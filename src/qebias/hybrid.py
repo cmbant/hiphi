@@ -37,13 +37,14 @@ def l_nodes(L0, L1, ratio=1.08, step=60):
 class LensingBiases:
     """Estimators x, y (estimators.Estimator); spectra as in FullSkyBiases.  `full` and `flat` are the two calculations."""
 
-    def __init__(self, x, y, Ctot, Cresp, Lmax=None):
-        self.full = FullSkyBiases(x, y, Ctot, Cresp, Lmax)
-        self.flat = FlatSkyBiases(x, y, Ctot, Cresp)
+    def __init__(self, x, y, Ctot, Cresp, Lmax=None, Cperp=None):
+        self.full = FullSkyBiases(x, y, Ctot, Cresp, Lmax, Cperp=Cperp)
+        self.flat = FlatSkyBiases(x, y, Ctot, Cresp, Cperp=Cperp)
         self.Lmax = self.full.Lmax
         self.same = x is y
         self._autos = [(self.full, self.flat)] if self.same else [
-            (FullSkyBiases(e, e, Ctot, Cresp, Lmax), FlatSkyBiases(e, e, Ctot, Cresp)) for e in (x, y)]
+            (FullSkyBiases(e, e, Ctot, Cresp, Lmax, Cperp=Cperp), FlatSkyBiases(e, e, Ctot, Cresp, Cperp=Cperp))
+            for e in (x, y)]
         self.info = {}
 
     def response(self, est=None, curl=False):

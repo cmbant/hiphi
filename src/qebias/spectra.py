@@ -4,7 +4,13 @@ an optional CAMB interface (lensed, gradient and lensing-potential spectra).
 
 All CMB spectra are raw C_l (index = multipole) in the units of the user (muK^2 from `camb_spectra`).  The response
 ("gradient") spectra are the lensed gradient spectra of Lewis, Challinor & Hanson (2011) for non-perturbative
-responses; the unlensed spectra give the leading-order response.
+responses; the unlensed spectra give the leading-order response.  The non-perturbative response also has a part
+perpendicular to l for polarization (LCH App. C); with the convention
+
+  i <X~(l) (d_a Y)~(-l)>' = l_a C_par^{XY}_l + (-l_y, l_x)_a C_perp^{XY}_l,
+
+the TEB matrix C_perp has only the elements EB = BE = C^{PP perp}/2 and TB = BT = C^{TP perp} (keys perp_EB,
+perp_TB), the signs checked against lensed flat-sky maps (lensing_bispectrum/camb_perp_signs.md).
 """
 import hashlib
 import os
@@ -50,22 +56,37 @@ class Experiment:
         return white_noise(self.delta_T, self.fwhm, lmax), white_noise(self.delta_P, self.fwhm, lmax)
 
 
-def matrices(spec, lmax, NT=0.0, NP=None, response="grad"):
+def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
     """(Ctot, Cresp): the (lmax + 1, 3, 3) TEB matrices of the observed spectra (lensed + noise; NP defaults to NT)
     and of the response spectra (response="grad": lensed gradient, "unl": unlensed), from a dict with keys len_TT,
-    len_EE, len_BB, len_TE and <response>_TT, ... (as returned by camb_spectra)."""
+    len_EE, len_BB, len_TE and <response>_TT, ... (as returned by camb_spectra).  perp=True: also the matrix of the
+    perpendicular gradient spectra (zero for response="unl"), (Ctot, Cresp, Cperp)."""
     NP = NT if NP is None else NP
     k = lambda n: np.asarray(spec[n])[:lmax + 1]  # noqa: E731
     NT, NP = (np.broadcast_to(np.asarray(N, float)[:lmax + 1] if np.ndim(N) else N, (lmax + 1,)) for N in (NT, NP))
     Ctot = teb_matrix(lmax, k("len_TT") + NT, k("len_EE") + NP, k("len_BB") + NP, k("len_TE"))
     r = lambda n: k(f"{response}_{n}") if f"{response}_{n}" in spec else np.zeros(lmax + 1)  # noqa: E731
     Cresp = teb_matrix(lmax, r("TT"), r("EE"), r("BB"), r("TE"))
-    return Ctot, Cresp
+    if not perp:
+        return Ctot, Cresp
+    Cperp = np.zeros((lmax + 1, 3, 3))
+    if response == "grad":
+        for (i, j), key in (((1, 2), "perp_EB"), ((0, 2), "perp_TB")):
+            if key in spec:
+                Cperp[:, i, j] = Cperp[:, j, i] = k(key)
+    return Ctot, Cresp, Cperp
+
+
+def _camb_perp(grad):
+    """perp_EB, perp_TB (module convention) from the columns PP_perp, TP_perp of CAMB's get_lensed_gradient_cls.
+    CAMB 2.0.5 returns minus LCH Eqs. (95)-(96) for both (camb_perp_signs.md), which is this convention."""
+    return grad[:, 3] / 2, grad[:, 5]
 
 
 def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, **kw):
     """Spectra from CAMB (requires the camb package) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
-    len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, pp (C^phiphi_L) and kk (C^kappakappa_L).
+    len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L)
+    and kk (C^kappakappa_L).
 
     pars: a camb.CAMBparams (default: camb.set_params(**kw) with a Planck-like fiducial model, non-linear lensing).
     cache: store the result in config.cache_dir() keyed by lmax and the parameters given in kw (not with pars)."""
@@ -73,7 +94,8 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, **kw):
     fid = dict(H0=67.5, ombh2=0.022, omch2=0.122, mnu=0.06, tau=0.055, As=2.1e-9, ns=0.965)
     fn = None
     if cache and pars is None:
-        key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy}.items()))
+        key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
+                                                      "camb": camb.__version__, "fmt": 2}.items()))
         fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         if os.path.exists(fn):
             with np.load(fn) as d:
@@ -89,6 +111,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, **kw):
     out = dict(unl_TT=unl[:, 0], unl_EE=unl[:, 1], unl_TE=unl[:, 3],
                len_TT=lens[:, 0], len_EE=lens[:, 1], len_BB=lens[:, 2], len_TE=lens[:, 3],
                grad_TT=grad[:, 0], grad_EE=grad[:, 1], grad_BB=grad[:, 2], grad_TE=grad[:, 4],
+               **dict(zip(("perp_EB", "perp_TB"), _camb_perp(grad))),
                pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4)
     if fn:
         np.savez(fn, **out)

@@ -28,9 +28,10 @@ NEG = [0, 2, 1]          # index of the component -b
 
 
 class FlatSkyBiases:
-    """x, y: estimators.Estimator; Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices, as FullSkyBiases."""
+    """x, y: estimators.Estimator; Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices, as FullSkyBiases; Cperp: optional TEB
+    matrix of the perpendicular gradient spectra (spectra.matrices), used with Cresp in the lens response."""
 
-    def __init__(self, x, y, Ctot, Cresp, shift=0.5, nthreads=None):
+    def __init__(self, x, y, Ctot, Cresp, shift=0.5, nthreads=None, Cperp=None):
         self.x, self.y = x, y
         if x.lmax != y.lmax:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
@@ -38,6 +39,7 @@ class FlatSkyBiases:
         pad = lambda a: np.concatenate([a, np.zeros((1,) + a.shape[1:], a.dtype)])  # noqa: E731
         self.Ct = pad(cov_to_spin(np.asarray(Ctot)[:self.lmax + 1]))
         self.Cg = pad(cov_to_spin(np.asarray(Cresp)[:self.lmax + 1]))
+        self.Cp = None if Cperp is None or not np.any(Cperp) else pad(cov_to_spin(np.asarray(Cperp)[:self.lmax + 1]))
         self.shift = shift
         self._nt = nthreads
         # sky components that enter (those with a nonzero weight in some leg)
@@ -175,15 +177,22 @@ class FlatSkyBiases:
             idx, p1, p2 = self._direct(L, dl)
             G = self._G(est, L, p1, p2, act=act)
             e12 = p1["e"] * np.conj(p2["e"])                    # exp(i (phi_1 - phi_2))
+            # Lhat.l for phi and Lhat_rot.l for the curl, Lhat_rot = (0, 1); the perpendicular spectra come with
+            # Lhat.l_perp, l_perp = (-l_y, l_x)
             a1, a2 = (p1["y"], p2["y"]) if curl else (p1["x"], p2["x"])
+            b1, b2 = (p1["x"], p2["x"]) if curl else (-p1["y"], -p2["y"])
             tot = 0.0
             for ib, b in enumerate(act):
                 for ibp, bp in enumerate(act):
-                    c = self.Cg[:, b, NEG[bp]]
-                    if not np.any(G[ib, ibp]) or not np.any(c):
+                    if not np.any(G[ib, ibp]):
                         continue
-                    f = (a1 * self._at(c, p1, cut=False) * e12 ** COMPS[bp]
-                         + a2 * self._at(c, p2, cut=False) * e12 ** (-COMPS[b]))
+                    r1, r2 = 0.0, 0.0
+                    for C, u1, u2 in ((self.Cg, a1, a2), (self.Cp, b1, b2)):
+                        c = None if C is None else C[:, b, NEG[bp]]
+                        if c is not None and np.any(c):
+                            r1 = r1 + u1 * self._at(c, p1, cut=False)
+                            r2 = r2 + u2 * self._at(c, p2, cut=False)
+                    f = r1 * e12 ** COMPS[bp] + r2 * e12 ** (-COMPS[b])
                     tot += np.sum(G[ib, ibp] * f)
             out[k] = (L + self.shift) * tot * dl ** 2 / (2 * np.pi) ** 2
         return out
@@ -234,16 +243,24 @@ class FlatSkyBiases:
         """Generator of the Fourier-transformed arrays per ordered pair of sky components (c, c'):
         yields (c, c') -> dict(U, V1[i], V2[j], Z[i][j]); all pairs are computed on demand by `get`."""
         G = self._G(est, L, p1, p2)
-        C1, C2 = self._C(self.Cg, p1), self._C(self.Cg, p2)
-        E1 = np.einsum("bcn,bdn->cdn", C1, G)                   # (C1^T G)^{c b'}
-        E2 = np.einsum("bdn,dcn->bcn", G, C2)                   # (G C2)^{b c'}
-        EE = np.einsum("cdn,den->cen", E1, C2)                  # (C1^T G C2)^{c c'}
+
+        def resp(p):
+            """response vectors l_i C(l) + (l_perp)_i C_perp(l), l_perp = (-l_y, l_x): (2, na, na, npts)"""
+            C = self._C(self.Cg, p)
+            A = np.array([p["x"] * C, p["y"] * C])
+            if self.Cp is not None:
+                Cp = self._C(self.Cp, p)
+                A = A + np.array([-p["y"] * Cp, p["x"] * Cp])
+            return A
+        A1, A2 = resp(p1), resp(p2)
+        E1 = np.einsum("ibcn,bdn->icdn", A1, G)                 # (A1_i^T G)^{c b'}
+        E2 = np.einsum("bdn,jdcn->jbcn", G, A2)                 # (G A2_j)^{b c'}
+        EE = np.einsum("icdn,jden->ijcen", E1, A2)              # (A1_i^T G A2_j)^{c c'}
         u1 = [np.conj(p1["e"]) ** COMPS[b] for b in self.act]
         u2 = [np.conj(p2["e"]) ** COMPS[b] for b in self.act]
-        l1, l2 = (p1["x"], p1["y"]), (p2["x"], p2["y"])
         na = len(self.act)
         active = [(c, d) for c in range(na) for d in range(na)
-                  if any(np.any(M[c, d]) for M in (G, E1, E2, EE))]
+                  if np.any(G[c, d]) or any(np.any(M[..., c, d, :]) for M in (E1, E2, EE))]
 
         def ft(v):
             a = np.zeros(n * n, complex)
@@ -253,9 +270,9 @@ class FlatSkyBiases:
         def get(c, d):
             ph = u1[c] * u2[d]
             return dict(U=ft(ph * G[c, d]),
-                        V1=[ft(l1[i] * ph * E1[c, d]) for i in range(2)],
-                        V2=[ft(l2[j] * ph * E2[c, d]) for j in range(2)],
-                        Z=[[ft(l1[i] * l2[j] * ph * EE[c, d]) for j in range(2)] for i in range(2)])
+                        V1=[ft(ph * E1[i, c, d]) for i in range(2)],
+                        V2=[ft(ph * E2[j, c, d]) for j in range(2)],
+                        Z=[[ft(ph * EE[i, j, c, d]) for j in range(2)] for i in range(2)])
         return active, get
 
     def N1u(self, Ls, clpp, dl=5.0, Lpmax=None, matrix=False, Lp_dense=40, Lp_step=4, eps=1e-7):

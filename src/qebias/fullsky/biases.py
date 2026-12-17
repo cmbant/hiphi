@@ -28,23 +28,37 @@ from ._clib import lib as _clib
 _U = lambda a: np.asarray(a, dtype=np.uint64)  # noqa: E731
 
 
+def _resp_spectra(cW, Cg_spin, ic):
+    """Response spectra of a leg on the sky component COMPS[ic] for its two derivative kernels, (e_dn, e_up):
+    Cg_spin is the spin-basis gradient matrix, or a pair (C_dn, C_up) of matrices when the perpendicular spectra are
+    included (FullSkyBiases)."""
+    Cd, Cu = Cg_spin if isinstance(Cg_spin, tuple) else (Cg_spin, Cg_spin)
+    ed = sum(v * Cd[:, COMPS.index(b), ic] for b, v in cW.items())
+    eu = ed if Cu is Cd else sum(v * Cu[:, COMPS.index(b), ic] for b, v in cW.items())
+    return ed, eu
+
+
+def _nl(Cg_spin):
+    return len(Cg_spin[0] if isinstance(Cg_spin, tuple) else Cg_spin) - 1
+
+
 class LegKernels:
     """Spectra of the three kernels (W, eth eta, ethbar eta) of a leg, per sky spin component."""
 
     def __init__(self, s, cW, Cg_spin):
         self.s = s
-        lmax = len(Cg_spin) - 1
+        lmax = _nl(Cg_spin)
         l = np.arange(lmax + 1.0)
         self.items = []          # (b, [(spectrum, spin at y, sign)] for W, eth eta, ethbar eta)
         for ic, c in enumerate(COMPS):
-            e = sum(v * Cg_spin[:, COMPS.index(b), ic] for b, v in cW.items())
+            ed, eu = _resp_spectra(cW, Cg_spin, ic)
             w = cW.get(c)
-            if w is None and not np.any(e != 0):
+            if w is None and not (np.any(ed != 0) or np.any(eu != 0)):
                 continue
             w = np.zeros(lmax + 1) if w is None else w
             up = np.sqrt(np.maximum((l - c) * (l + c + 1), 0))
             dn = np.sqrt(np.maximum((l + c) * (l - c + 1), 0))
-            self.items.append((c, w, -e * dn, e * up))
+            self.items.append((c, w, -ed * dn, eu * up))
 
     def maps(self, beta, phase_c, phase_y, prof=None):
         """Kernels at points at angle beta from the centre; phase_c = exp(i psi_c), phase_y = exp(i psi_y).
@@ -87,19 +101,19 @@ class LegS:
 
     def __init__(self, s, cW, Cg_spin):
         self.s = s
-        lmax = len(Cg_spin) - 1
+        lmax = _nl(Cg_spin)
         l = np.arange(lmax + 1.0)
         self.items = []          # (b, [(spin at y, spectrum)] * 6)
         for ic, c in enumerate(COMPS):
-            e = sum(v * Cg_spin[:, COMPS.index(b), ic] for b, v in cW.items())
+            ed, eu = _resp_spectra(cW, Cg_spin, ic)
             w = cW.get(c)
-            if w is None and not np.any(e != 0):
+            if w is None and not (np.any(ed != 0) or np.any(eu != 0)):
                 continue
             w = np.zeros(lmax + 1) if w is None else w
             up = np.sqrt(np.maximum((l - c) * (l + c + 1), 0))
             dn = np.sqrt(np.maximum((l + c) * (l - c + 1), 0))
-            self.items.append((c, [(c, w), (c, -e * (up ** 2 + dn ** 2)), (c - 1, -w * dn), (c + 1, w * up),
-                                   (c - 1, -e * dn), (c + 1, e * up)]))
+            self.items.append((c, [(c, w), (c, -(ed * dn ** 2 + eu * up ** 2)), (c - 1, -w * dn), (c + 1, w * up),
+                                   (c - 1, -ed * dn), (c + 1, eu * up)]))
 
     def maps(self, beta, phase_c, phase_y, prof=None):
         """dict b -> array (6, ...) of the kernels at points at angle beta from the centre."""
@@ -188,15 +202,22 @@ def jj(j1, j2, lmax, mmax=None):
 class FullSkyBiases:
     """Response, N0 and N1 for a pair of estimators x, y (estimators.Estimator) on the full sky.
 
-    Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices of the observed spectra and of the (gradient) response spectra."""
+    Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices of the observed spectra and of the (gradient) response spectra;
+    Cperp: optional TEB matrix of the perpendicular gradient spectra (spectra.matrices), which enter the lens response
+    with Cresp (in the response and N1; N0 does not depend on them)."""
 
-    def __init__(self, x, y, Ctot, Cresp, Lmax=None):
+    def __init__(self, x, y, Ctot, Cresp, Lmax=None, Cperp=None):
         self.x, self.y = x, y
         if x.lmax != y.lmax:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
         self.lmax = x.lmax
         self.Lmax = 2 * self.lmax if Lmax is None else Lmax
         self.Ct, self.Cg = cov_to_spin(np.asarray(Ctot)[:self.lmax + 1]), cov_to_spin(np.asarray(Cresp)[:self.lmax + 1])
+        if Cperp is not None and np.any(Cperp):
+            # the lowering and raising kernels see C_par +/- i C_perp (spin basis); the sign is fixed by the flat-sky
+            # limit (tests/test_perp.py), whose convention is checked against lensed maps
+            ip = 1j * cov_to_spin(np.asarray(Cperp)[:self.lmax + 1])
+            self.Cg = (self.Cg + ip, self.Cg - ip)
 
     # ---- one-dimensional quantities ------------------------------------------------------
     def _beta_nodes(self, n=None):
