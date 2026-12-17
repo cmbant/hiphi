@@ -14,8 +14,10 @@ The first-order response of the sky covariance to a lens phi(L'), L' = l1 - l3, 
   <X_b(l1) conj(X_c(l3))> = phi(L') L'.[ l1 C^{bc}(l1) u_c(l1) conj(u_c(l3)) - u_b(l1) conj(l3 C^{cb}(l3) u_b(l3)) ],
 u_b(l) = exp(-i b phi_l), so that N1 at fixed L is a sum of products (function of l1) x (function of l3) x
 L'_i L'_j C^phiphi(|l1 - l3|): correlations evaluated with FFTs on a grid in q = l1 - L/2 (the reflection
-l1 <-> l2 is then q -> -q).  9 complex FFTs per pair of sky components: 9 for T, 36 for EB, 81 for TEB, for any
-number of estimator terms.
+l1 <-> l2 is then q -> -q).  Symmetrizing G in its two legs drops V2 and the second pairing, combining Z_01 + Z_10
+leaves 6 FFTs per sky-component pair, and spin-conjugation symmetry halves the non-self-conjugate pairs and uses real
+FFTs for (0, 0): 6 real FFTs for T, 12 complex for EB, 6 real + 24 complex for TEB (for any number of estimator terms),
+with a general fallback for estimators without spin-conjugation symmetry.
 """
 import numpy as np
 from scipy.interpolate import CubicSpline
@@ -25,6 +27,33 @@ from .. import config
 from ..estimators import COMPS, cov_to_spin
 
 NEG = [0, 2, 1]          # index of the component -b
+
+
+def _refl2d(a, out=None):
+    """Fast reflection a[..., -kx % n, -ky % n] along the last two axes without np.roll."""
+    if out is None:
+        out = np.empty_like(a)
+    out[..., 0, 0] = a[..., 0, 0]
+    out[..., 0, 1:] = a[..., 0, :0:-1]
+    out[..., 1:, 0] = a[..., :0:-1, 0]
+    out[..., 1:, 1:] = a[..., :0:-1, :0:-1]
+    return out
+
+
+def _spin_conj_sign(G, neg_act, tol=1e-11):
+    """If G[neg_act][:, neg_act] == sigma * conj(G) with sigma in (+1, -1), return sigma; else None."""
+    if neg_act is None:
+        return None
+    sc = np.max(np.abs(G), initial=0.0)
+    if sc == 0.0:
+        return 1
+    Gc = np.conj(G)
+    Gf = G[neg_act][:, neg_act]
+    if np.max(np.abs(Gf - Gc)) <= tol * sc:
+        return 1
+    if np.max(np.abs(Gf + Gc)) <= tol * sc:
+        return -1
+    return None
 
 
 class FlatSkyBiases:
@@ -89,15 +118,15 @@ class FlatSkyBiases:
         ok = None
         for sgn in (1, -1):
             lx, ly = Lf / 2 + sgn * qx, sgn * qy
-            t = np.hypot(lx, ly) - self.shift
+            r = np.hypot(lx, ly)
+            t = r - self.shift
             good = (t > -1) & (t < self.lmax + 0.5 + dl / 2)
             ok = good if ok is None else ok & good
-            out.append((lx, ly, t))
+            out.append((lx, ly, r, t))
         idx = np.flatnonzero(ok)
         res = []
-        for lx, ly, t in out:
-            lx, ly, t = lx.ravel()[idx], ly.ravel()[idx], t.ravel()[idx]
-            r = np.hypot(lx, ly)
+        for lx, ly, r, t in out:
+            lx, ly, r, t = lx.ravel()[idx], ly.ravel()[idx], r.ravel()[idx], t.ravel()[idx]
             e = np.where(r > 0, (lx + 1j * ly) / np.where(r > 0, r, 1.0), 1.0)
             res.append(dict(x=lx, y=ly, t=t, w=dl, e=e))
         return idx, res[0], res[1]
@@ -131,36 +160,78 @@ class FlatSkyBiases:
         integer multipole L; terms: a subset of est.terms (default all); cut as in _at."""
         act = self.act if act is None else act
         na = len(act)
-        G = np.zeros((na, na, len(p1["x"])), complex)
+        npts = len(p1["x"])
+        G = np.zeros((na, na, npts), complex)
+        act_idx = {b: i for i, b in enumerate(act)}
         padz = lambda a: np.concatenate([a, [0.0]])  # noqa: E731
         cache = {}
+        band_cache = {}
+        ep_cache = ({}, {})
+
+        def at_fast(w, p, tag):
+            if not cut:
+                return self._at(padz(w), p, cut=False)
+            nz = np.flatnonzero(w)
+            if len(nz) == 0:
+                return np.zeros(npts, w.dtype)
+            i0, i1 = int(nz[0]), int(nz[-1])
+            bkey = (tag, i0, i1)
+            if bkey not in band_cache:
+                tc = np.clip(p["t"], i0, i1)
+                i = np.minimum(np.floor(tc).astype(np.int64), max(i1 - 1, i0))
+                f = tc - i
+                cov = None if cut == "cont" else self._cover(i0, i1, p)
+                band_cache[bkey] = (i, np.minimum(i + 1, i1), f, cov)
+            i, i1p, f, cov = band_cache[bkey]
+            v = w[i] * (1.0 - f) + w[i1p] * f
+            return v if cov is None else v * cov
+
+        def epow(p, tag, s):
+            c = ep_cache[tag]
+            if s not in c:
+                c[s] = p["e"] ** s
+            return c[s]
 
         def W(leg, p, tag):
             key = (id(leg), tag)
             if key not in cache:
-                cache[key] = {b: self._at(padz(w), p, cut) for b, w in est.cW(leg).items()}
+                cache[key] = {act_idx[COMPS.index(b)]: at_fast(w, p, tag)
+                              for b, w in est.cW(leg).items() if COMPS.index(b) in act_idx}
             return cache[key]
 
         for t in (est.terms if terms is None else terms):
             if L >= len(t.h) or t.h[L] == 0:
                 continue
-            ph = t.h[L] * p1["e"] ** t.A.s * p2["e"] ** t.B.s
-            WA, WB = W(t.A, p1, 1), W(t.B, p2, 2)
-            for b, wa in WA.items():
-                for bp, wb in WB.items():
-                    if COMPS.index(b) in act and COMPS.index(bp) in act:
-                        G[act.index(COMPS.index(b)), act.index(COMPS.index(bp))] += ph * wa * wb
+            ph = t.h[L] * epow(p1, 0, t.A.s) * epow(p2, 1, t.B.s)
+            WA, WB = W(t.A, p1, 0), W(t.B, p2, 1)
+            for ib, wa in WA.items():
+                pwa = ph * wa
+                for ibp, wb in WB.items():
+                    G[ib, ibp] += pwa * wb
         return G
 
     def _C(self, C, p, act=None):
         """Spectra matrix at the points p, restricted to the active components: (na, na, npts)."""
         act = self.act if act is None else act
         na = len(act)
-        out = np.zeros((na, na, len(p["x"])), complex)
+        npts = len(p["x"])
+        out = np.zeros((na, na, npts), complex)
+        n = len(C) - 2                                     # C ends with one padding zero
+        tc = np.clip(p["t"], 0, n)
+        i = np.minimum(np.floor(tc).astype(np.int64), max(n - 1, 0))
+        i1 = np.minimum(i + 1, n)
+        f = tc - i
+        f1 = 1.0 - f
+        done = {}
         for ib, b in enumerate(act):
             for ic, c in enumerate(act):
-                if np.any(C[:, b, c] != 0):
-                    out[ib, ic] = self._at(C[:, b, c], p, cut=False)
+                s = C[:, b, c]
+                if not np.any(s != 0):
+                    continue
+                key = s.tobytes()
+                if key not in done:
+                    done[key] = s[i] * f1 + s[i1] * f
+                out[ib, ic] = done[key]
         return out
 
     # ---- response and N0 -------------------------------------------------------------------------
@@ -239,41 +310,133 @@ class FlatSkyBiases:
         return out
 
     # ---- N1 --------------------------------------------------------------------------------------
-    def _fts(self, est, L, idx, p1, p2, n):
-        """Generator of the Fourier-transformed arrays per ordered pair of sky components (c, c'):
-        yields (c, c') -> dict(U, V1[i], V2[j], Z[i][j]); all pairs are computed on demand by `get`."""
-        G = self._G(est, L, p1, p2)
-
-        def resp(p):
-            """response vectors l_i C(l) + (l_perp)_i C_perp(l), l_perp = (-l_y, l_x): (2, na, na, npts)"""
-            C = self._C(self.Cg, p)
-            A = np.array([p["x"] * C, p["y"] * C])
-            if self.Cp is not None:
-                Cp = self._C(self.Cp, p)
-                A = A + np.array([-p["y"] * Cp, p["x"] * Cp])
-            return A
-        A1, A2 = resp(p1), resp(p2)
-        E1 = np.einsum("ibcn,bdn->icdn", A1, G)                 # (A1_i^T G)^{c b'}
-        E2 = np.einsum("bdn,jdcn->jbcn", G, A2)                 # (G A2_j)^{b c'}
-        EE = np.einsum("icdn,jden->ijcen", E1, A2)              # (A1_i^T G A2_j)^{c c'}
-        u1 = [np.conj(p1["e"]) ** COMPS[b] for b in self.act]
-        u2 = [np.conj(p2["e"]) ** COMPS[b] for b in self.act]
+    def _n1_sym_info(self):
+        """Precompute spin-conjugation symmetry info of the response spectra and pair partitions for N1u."""
         na = len(self.act)
-        active = [(c, d) for c in range(na) for d in range(na)
-                  if np.any(G[c, d]) or any(np.any(M[..., c, d, :]) for M in (E1, E2, EE))]
+        if na == 0 or not all(NEG[a] in self.act for a in self.act):
+            return None, False, [], []
+        neg_act = [self.act.index(NEG[a]) for a in self.act]
 
-        def ft(v):
-            a = np.zeros(n * n, complex)
-            a[idx] = v
-            return ducc0.fft.c2c(a.reshape(n, n), axes=(0, 1), forward=True, nthreads=self.nt)
+        def conj_ok(C):
+            if C is None:
+                return True
+            Ca = C[:, self.act][:, :, self.act]
+            sc = np.max(np.abs(Ca), initial=0.0)
+            return sc == 0.0 or np.max(np.abs(Ca[:, neg_act][:, :, neg_act] - np.conj(Ca))) <= 1e-11 * sc
 
-        def get(c, d):
+        c_conj = conj_ok(self.Cg) and conj_ok(self.Cp)
+        self_pairs = [(c, d) for c in range(na) for d in range(na) if (neg_act[c], neg_act[d]) == (c, d)]
+        canon_pairs = [(c, d) for c in range(na) for d in range(na) if (c, d) < (neg_act[c], neg_act[d])]
+        return neg_act, c_conj, self_pairs, canon_pairs
+
+    @staticmethod
+    def _n1_groups(pairs, neg_act=None):
+        """Group ordered pairs into self-contained transpose groups for V2 = refl(V1^T) evaluation.
+        Each entry is (kind, list_of_pairs) with kind in ('conj_trans', 'self_trans', 'pair_trans', 'pair_conj')."""
+        pset = set(pairs)
+        done = set()
+        groups = []
+        for p in pairs:
+            if p in done:
+                continue
+            c, d = p
+            pt = (d, c)
+            if neg_act is not None and pt == (neg_act[c], neg_act[d]):
+                done.add(p)
+                groups.append(("conj_trans", [p]))
+            elif pt == p:
+                done.add(p)
+                groups.append(("self_trans", [p]))
+            elif pt in pset:
+                done.add(p)
+                done.add(pt)
+                groups.append(("pair_trans", [p, pt]))
+            else:
+                q = (neg_act[d], neg_act[c])
+                done.add(p)
+                done.add(q)
+                groups.append(("pair_conj", [p, q]))
+        return groups
+
+    @staticmethod
+    def _n1_fields(G, A1, A2, u1, u2, pairs):
+        """Real-space fields (U, V1x, V1y, Z00, Z01+Z10, Z11) for each (c, d) in pairs, with G symmetrized."""
+        na = G.shape[0]
+        cs = sorted({c for c, _ in pairs})
+        E1 = {}
+        for c in cs:
+            for d in range(na):
+                e0 = A1[0, 0, c] * G[0, d]
+                e1 = A1[1, 0, c] * G[0, d]
+                for b in range(1, na):
+                    e0 = e0 + A1[0, b, c] * G[b, d]
+                    e1 = e1 + A1[1, b, c] * G[b, d]
+                E1[(c, d)] = (e0, e1)
+        out = {}
+        for c, d in pairs:
+            e0, e1 = E1[(c, d)]
+            eb0, eb1 = E1[(c, 0)]
+            a20, a21 = A2[0, 0, d], A2[1, 0, d]
+            z0 = eb0 * a20
+            z1 = eb0 * a21 + eb1 * a20
+            z2 = eb1 * a21
+            for b in range(1, na):
+                eb0, eb1 = E1[(c, b)]
+                a20, a21 = A2[0, b, d], A2[1, b, d]
+                z0 = z0 + eb0 * a20
+                z1 = z1 + eb0 * a21 + eb1 * a20
+                z2 = z2 + eb1 * a21
             ph = u1[c] * u2[d]
-            return dict(U=ft(ph * G[c, d]),
-                        V1=[ft(ph * E1[i, c, d]) for i in range(2)],
-                        V2=[ft(ph * E2[j, c, d]) for j in range(2)],
-                        Z=[[ft(ph * EE[i, j, c, d]) for j in range(2)] for i in range(2)])
-        return active, get
+            out[(c, d)] = (ph * G[c, d], ph * e0, ph * e1, ph * z0, ph * z1, ph * z2)
+        return out
+
+    @staticmethod
+    def _accum_auto(T, fx, v20=None, v21=None, v2_w=1.0, conj_sig=None):
+        """Accumulate 4 Re(Z conj(U) - v2_w V1 conj(V2)) into real array T (3, ...).
+        If conj_sig is +-1, uses V2 = conj_sig * conj(V1) directly (v20, v21 ignored)."""
+        ur, ui = fx[0].real, fx[0].imag
+        T[0] += 4.0 * (fx[3].real * ur + fx[3].imag * ui)
+        T[1] += 4.0 * (fx[4].real * ur + fx[4].imag * ui)
+        T[2] += 4.0 * (fx[5].real * ur + fx[5].imag * ui)
+        if v2_w == 0.0:
+            return
+        if conj_sig is not None:
+            w = 4.0 * v2_w * conj_sig
+            x0r, x0i = fx[1].real, fx[1].imag
+            x1r, x1i = fx[2].real, fx[2].imag
+            T[0] -= w * (x0r * x0r - x0i * x0i)
+            T[1] -= 2.0 * w * (x0r * x1r - x0i * x1i)
+            T[2] -= w * (x1r * x1r - x1i * x1i)
+        else:
+            w = 4.0 * v2_w
+            T[0] -= w * (fx[1].real * v20.real + fx[1].imag * v20.imag)
+            T[1] -= w * (fx[1].real * v21.real + fx[1].imag * v21.imag
+                         + fx[2].real * v20.real + fx[2].imag * v20.imag)
+            T[2] -= w * (fx[2].real * v21.real + fx[2].imag * v21.imag)
+
+    @staticmethod
+    def _accum_cross(T, fx, fy, v2x0, v2x1, v2y0, v2y1):
+        """Accumulate 2 (Zx conj(Uy) + Ux conj(Zy) - V1x conj(V2y) - V2x conj(V1y)) into complex T (3, ...)."""
+        cUy = np.conj(fy[0])
+        cV1y0, cV1y1 = np.conj(fy[1]), np.conj(fy[2])
+        cV2y0, cV2y1 = np.conj(v2y0), np.conj(v2y1)
+        T[0] += 2.0 * (fx[3] * cUy + fx[0] * np.conj(fy[3]) - fx[1] * cV2y0 - v2x0 * cV1y0)
+        T[1] += 2.0 * (fx[4] * cUy + fx[0] * np.conj(fy[4])
+                       - fx[1] * cV2y1 - fx[2] * cV2y0 - v2x1 * cV1y0 - v2x0 * cV1y1)
+        T[2] += 2.0 * (fx[5] * cUy + fx[0] * np.conj(fy[5]) - fx[2] * cV2y1 - v2x1 * cV1y1)
+
+    @staticmethod
+    def _expand_half(half, n, sxy, out):
+        """Add half-plane array (3, n, nh) obeying f(-kx, -ky) = sxy * conj(f(kx, ky)) into full (3, n, n) out."""
+        nh = n // 2 + 1
+        out[:, :, :nh] += half
+        n_rem = n - nh
+        if n_rem > 0:
+            src = np.conj(half[:, :, n_rem:0:-1]) if np.iscomplexobj(half) else half[:, :, n_rem:0:-1]
+            if sxy == -1:
+                src = -src
+            out[:, 0, nh:] += src[:, 0, :]
+            out[:, 1:, nh:] += src[:, :0:-1, :]
 
     def N1u(self, Ls, clpp, dl=5.0, Lpmax=None, matrix=False, Lp_dense=40, Lp_step=4, eps=1e-7):
         """Unnormalized N1 at the integer multipoles Ls (array), and with matrix=True also its derivative with
@@ -286,7 +449,13 @@ class FlatSkyBiases:
         clpp = np.asarray(clpp, dtype=float)
         Lp = len(clpp) - 1 if Lpmax is None else min(Lpmax, len(clpp) - 1)
         cl = clpp[:Lp + 1]
+        out = np.zeros(len(Ls), complex)
+        mat = np.zeros((len(Ls), Lp + 1), complex)
+        na = len(self.act)
+        if na == 0 or len(Ls) == 0:
+            return (out, mat) if matrix else out
         n = ducc0.fft.good_size(int((2 * (self.lmax + 2) + Lp + 2) / dl) + 2)
+        nh = n // 2 + 1
         Lr = np.unique(np.concatenate([np.arange(min(Lp_dense, Lp) + 1), np.arange(Lp_dense, Lp, Lp_step), [Lp]]))
         rad = Lr + self.shift
         # points per ring: more than the angular bandwidth r |x|_max, |x|_max = sqrt(2) pi / dl at the grid corners
@@ -298,48 +467,213 @@ class FlatSkyBiases:
                                 grid_shape=(n, n), epsilon=eps, nthreads=self.nt, fft_order=True)
         khkh = np.stack([kh[0] ** 2, kh[0] * kh[1], kh[1] ** 2]) / (nph[ring] * float(n) ** 2)
         Lc = np.arange(Lp + 1) + self.shift
-        refl = lambda a: np.roll(a[::-1, ::-1], (1, 1), axis=(0, 1))  # noqa: E731
         same = self.x is self.y
         norm = (dl ** 2 / (2 * np.pi) ** 2) ** 2
-        out = np.zeros(len(Ls), complex)
-        mat = np.zeros((len(Ls), Lp + 1), complex)
+        neg_act, c_conj, self_pairs, canon_pairs = self._n1_sym_info()
+        canon_groups = self._n1_groups(canon_pairs, neg_act) if c_conj else None
+        all_pairs = [(c, d) for c in range(na) for d in range(na)]
+        all_groups = self._n1_groups(all_pairs, None)
+
+        # Reusable FFT and reflection work buffers (scoped to this call)
+        rbuf = None
+        cbuf_x = cbuf_y = None
+        v2buf_x = v2buf_y = None
+
+        def fft_r2c(idx, fields_6, sig):
+            nonlocal rbuf
+            if rbuf is None:
+                rbuf = np.empty((6, n, n), float)
+            rbuf.fill(0.0)
+            flat = rbuf.reshape(6, n * n)
+            for k, v in enumerate(fields_6):
+                flat[k, idx] = v.real if sig == 1 else v.imag
+            res = ducc0.fft.r2c(rbuf, axes=(-2, -1), forward=True, nthreads=self.nt)
+            if sig == -1:
+                res *= 1j
+            return res
+
+        def fft_c2c(idx, fields_list, side):
+            nonlocal cbuf_x, cbuf_y
+            m = len(fields_list)
+            nb = 6 * m
+            buf = cbuf_x if side == 0 else cbuf_y
+            if buf is None or buf.shape[0] < nb:
+                buf = np.empty((nb, n, n), complex)
+                if side == 0:
+                    cbuf_x = buf
+                else:
+                    cbuf_y = buf
+            sub = buf[:nb]
+            sub.fill(0.0)
+            flat = sub.reshape(nb, n * n)
+            for ip, f6 in enumerate(fields_list):
+                for k, v in enumerate(f6):
+                    flat[6 * ip + k, idx] = v
+            ducc0.fft.c2c(sub, axes=(-2, -1), forward=True, nthreads=self.nt, out=sub)
+            return sub.reshape(m, 6, n, n)
+
+        def refl_v1(v1_pair, side):
+            nonlocal v2buf_x, v2buf_y
+            buf = v2buf_x if side == 0 else v2buf_y
+            if buf is None:
+                buf = np.empty((2, n, n), complex)
+                if side == 0:
+                    v2buf_x = buf
+                else:
+                    v2buf_y = buf
+            return _refl2d(v1_pair, out=buf)
+
+        def group_active(fdict, grp):
+            return any(np.any(v) for p in grp for v in fdict[p])
+
         for iL, L in enumerate(Ls):
             idx, p1, p2 = self._points(L, dl, n)
-            ax, getx = self._fts(self.x, L, idx, p1, p2, n)
-            ay, gety = (ax, getx) if same else self._fts(self.y, L, idx, p1, p2, n)
-            T = np.zeros((3, n, n), complex)                          # xx, xy + yx, yy
-            done = set()
-            for c, d in sorted(set(ax) | set(ay) | {(b, a) for a, b in ay}):
-                if (c, d) in done:
+            if len(idx) == 0:
+                continue
+            ix, iy = idx // n, idx % n
+            valid_perm = not (n % 2 == 0 and (np.any(ix == n // 2) or np.any(iy == n // 2)))
+            if valid_perm:
+                pos = np.full(n * n, -1, dtype=np.int64)
+                pos[idx] = np.arange(len(idx))
+                perm = pos[((-ix) % n) * n + ((-iy) % n)]
+                valid_perm = bool(np.all(perm >= 0))
+
+            Gx = self._G(self.x, L, p1, p2)
+            Gxs = Gx[:, :, perm] if valid_perm else self._G(self.x, L, p2, p1)
+            Gx = 0.5 * (Gx + np.swapaxes(Gxs, 0, 1))
+            if not np.any(Gx):
+                continue
+            if same:
+                Gy = Gx
+            else:
+                Gy = self._G(self.y, L, p1, p2)
+                Gys = Gy[:, :, perm] if valid_perm else self._G(self.y, L, p2, p1)
+                Gy = 0.5 * (Gy + np.swapaxes(Gys, 0, 1))
+                if not np.any(Gy):
                     continue
-                pairs = [(c, d)] if c == d else [(c, d), (d, c)]
-                done.update(pairs)
-                X = {p: getx(*p) for p in pairs if p in ax}
-                Y = X if same else {p: gety(*p) for p in pairs if p in ay}
-                for p in pairs:
-                    if p not in X:
+
+            # Response vectors l_i C(l) + (l_perp)_i C_perp(l), shared by x and y
+            C1 = self._C(self.Cg, p1)
+            A1 = np.array([p1["x"] * C1, p1["y"] * C1])
+            if self.Cp is not None:
+                Cp1 = self._C(self.Cp, p1)
+                A1 = A1 + np.array([-p1["y"] * Cp1, p1["x"] * Cp1])
+            if valid_perm:
+                A2 = A1[:, :, :, perm]
+            else:
+                C2 = self._C(self.Cg, p2)
+                A2 = np.array([p2["x"] * C2, p2["y"] * C2])
+                if self.Cp is not None:
+                    Cp2 = self._C(self.Cp, p2)
+                    A2 = A2 + np.array([-p2["y"] * Cp2, p2["x"] * Cp2])
+
+            u1 = [np.conj(p1["e"]) ** COMPS[b] for b in self.act]
+            u2 = [u[perm] for u in u1] if valid_perm else [np.conj(p2["e"]) ** COMPS[b] for b in self.act]
+
+            sig_x = _spin_conj_sign(Gx, neg_act) if c_conj else None
+            sig_y = sig_x if same else (_spin_conj_sign(Gy, neg_act) if c_conj else None)
+            use_spin_red = (sig_x is not None and sig_y is not None)
+
+            T = np.zeros((3, n, n), float if same else complex)        # xx, xy + yx, yy
+            if use_spin_red:
+                sxy = sig_x * sig_y
+                need = self_pairs + canon_pairs
+                fx_all = self._n1_fields(Gx, A1, A2, u1, u2, need)
+                fy_all = fx_all if same else self._n1_fields(Gy, A1, A2, u1, u2, need)
+
+                # 1. Canonical conjugate pairs (half of the off-zero pairs); symmetrize T once at the end
+                for kind, grp in canon_groups:
+                    if not group_active(fx_all, grp) or (not same and not group_active(fy_all, grp)):
                         continue
-                    fx = X[p]
-                    if p in Y:                                         # pairing (AC)(BD)
-                        fy = Y[p]
-                        cU = np.conj(fy["U"])
-                        for i in range(2):
-                            for j in range(2):
-                                T[i + j] += (fx["Z"][i][j] * cU - fx["V1"][i] * np.conj(fy["V2"][j])
-                                             - fx["V2"][j] * np.conj(fy["V1"][i]) + fx["U"] * np.conj(fy["Z"][i][j]))
-                    pr = (p[1], p[0])
-                    if pr in Y:                                        # pairing (AD)(BC): y reflected
-                        fy = Y[pr]
-                        cU = np.conj(refl(fy["U"]))
-                        cV1 = [np.conj(refl(v)) for v in fy["V1"]]
-                        cV2 = [np.conj(refl(v)) for v in fy["V2"]]
-                        for i in range(2):
-                            for j in range(2):
-                                T[i + j] += (fx["Z"][i][j] * cU - fx["V1"][i] * cV1[j] - fx["V2"][j] * cV2[i]
-                                             + fx["U"] * np.conj(refl(fy["Z"][j][i])))
-                del X, Y
+                    Fx = fft_c2c(idx, [fx_all[p] for p in grp], 0)
+                    Fy = Fx if same else fft_c2c(idx, [fy_all[p] for p in grp], 1)
+                    if kind == "conj_trans":
+                        if same:
+                            self._accum_auto(T, Fx[0], conj_sig=sig_x)
+                        else:
+                            v2x0, v2x1 = sig_x * np.conj(Fx[0, 1]), sig_x * np.conj(Fx[0, 2])
+                            v2y0, v2y1 = sig_y * np.conj(Fy[0, 1]), sig_y * np.conj(Fy[0, 2])
+                            self._accum_cross(T, Fx[0], Fy[0], v2x0, v2x1, v2y0, v2y1)
+                    elif kind == "self_trans":
+                        v2x = refl_v1(Fx[0, 1:3], 0)
+                        if same:
+                            self._accum_auto(T, Fx[0], v2x[0], v2x[1])
+                        else:
+                            v2y = refl_v1(Fy[0, 1:3], 1)
+                            self._accum_cross(T, Fx[0], Fy[0], v2x[0], v2x[1], v2y[0], v2y[1])
+                    elif kind == "pair_trans":
+                        if same:
+                            v2x = refl_v1(Fx[1, 1:3], 0)
+                            # q's V1*conj(V2) is refl of p's, so doubling p's V1*conj(V2) gives the same T + refl(T)
+                            self._accum_auto(T, Fx[0], v2x[0], v2x[1], v2_w=2.0)
+                            self._accum_auto(T, Fx[1], v2_w=0.0)
+                        else:
+                            for ip, iq in ((0, 1), (1, 0)):
+                                v2x = refl_v1(Fx[iq, 1:3], 0)
+                                v2y = refl_v1(Fy[iq, 1:3], 1)
+                                self._accum_cross(T, Fx[ip], Fy[ip], v2x[0], v2x[1], v2y[0], v2y[1])
+                    else:  # pair_conj
+                        for ip, iq in ((0, 1), (1, 0)):
+                            v2x0, v2x1 = sig_x * np.conj(Fx[iq, 1]), sig_x * np.conj(Fx[iq, 2])
+                            if same:
+                                self._accum_auto(T, Fx[ip], v2x0, v2x1)
+                            else:
+                                v2y0, v2y1 = sig_y * np.conj(Fy[iq, 1]), sig_y * np.conj(Fy[iq, 2])
+                                self._accum_cross(T, Fx[ip], Fy[ip], v2x0, v2x1, v2y0, v2y1)
+
+                if canon_pairs:
+                    Tr = _refl2d(T)
+                    if same:
+                        T += Tr
+                    elif sxy == 1:
+                        T += np.conj(Tr)
+                    else:
+                        T -= np.conj(Tr)
+                    del Tr
+
+                # 2. Self-conjugate pair(s) (0, 0) via half-plane r2c FFTs
+                if self_pairs:
+                    T_half = np.zeros((3, n, nh), float if same else complex)
+                    for p in self_pairs:
+                        if not any(np.any(v) for v in fx_all[p]) or (not same and not any(np.any(v) for v in fy_all[p])):
+                            continue
+                        Fx = fft_r2c(idx, fx_all[p], sig_x)
+                        if same:
+                            self._accum_auto(T_half, Fx, conj_sig=sig_x)
+                        else:
+                            Fy = fft_r2c(idx, fy_all[p], sig_y)
+                            v2x0, v2x1 = sig_x * np.conj(Fx[1]), sig_x * np.conj(Fx[2])
+                            v2y0, v2y1 = sig_y * np.conj(Fy[1]), sig_y * np.conj(Fy[2])
+                            self._accum_cross(T_half, Fx, Fy, v2x0, v2x1, v2y0, v2y1)
+                    self._expand_half(T_half, n, sxy, T)
+            else:
+                # General fallback (no spin-conjugation symmetry): still uses symmetrized G, combined Z01+Z10, batched FFTs
+                fx_all = self._n1_fields(Gx, A1, A2, u1, u2, all_pairs)
+                fy_all = fx_all if same else self._n1_fields(Gy, A1, A2, u1, u2, all_pairs)
+                for kind, grp in all_groups:
+                    if not group_active(fx_all, grp) or (not same and not group_active(fy_all, grp)):
+                        continue
+                    Fx = fft_c2c(idx, [fx_all[p] for p in grp], 0)
+                    Fy = Fx if same else fft_c2c(idx, [fy_all[p] for p in grp], 1)
+                    if kind == "self_trans":
+                        v2x = refl_v1(Fx[0, 1:3], 0)
+                        if same:
+                            self._accum_auto(T, Fx[0], v2x[0], v2x[1])
+                        else:
+                            v2y = refl_v1(Fy[0, 1:3], 1)
+                            self._accum_cross(T, Fx[0], Fy[0], v2x[0], v2x[1], v2y[0], v2y[1])
+                    else:  # pair_trans
+                        for ip, iq in ((0, 1), (1, 0)):
+                            v2x = refl_v1(Fx[iq, 1:3], 0)
+                            if same:
+                                self._accum_auto(T, Fx[ip], v2x[0], v2x[1])
+                            else:
+                                v2y = refl_v1(Fy[iq, 1:3], 1)
+                                self._accum_cross(T, Fx[ip], Fy[ip], v2x[0], v2x[1], v2y[0], v2y[1])
+
             # response to unit L'_i L'_j / |L'|^2, averaged over the direction of L' on each ring
-            r = np.einsum("ip,ip->p", khkh, plan.u2nu(forward=False, grid=T))
+            T_grid = T.astype(complex) if same else T
+            r = np.einsum("ip,ip->p", khkh, plan.u2nu(forward=False, grid=T_grid))
             g = np.bincount(ring, r.real, len(Lr)) + 1j * np.bincount(ring, r.imag, len(Lr))
             gi = CubicSpline(rad, g)(Lc) if len(Lr) > 1 else g
             mat[iL] = -norm * 2 * np.pi * Lc ** 3 / dl ** 2 * gi
