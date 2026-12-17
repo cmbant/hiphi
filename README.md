@@ -83,5 +83,7 @@ N_L / (R^x_L conj(R^y_L)).
 `pytest -m "not slow"` runs the quick checks (a few minutes); `pytest` adds the slow ones. The dense reference
 (`tests/test_dense.py`) compares the response, N0 and N1 with brute-force linear algebra at low lmax for lensing,
 curl and random general estimators; `tests/test_qescov.py` compares temperature N1 with qescov when it is installed;
-`tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the flat
+`tests/test_plancklens.py` compares the full-sky responses (T, polarization, GMV lensing and curl) with plancklens
+(agreement to 1e-8 above L = 30) and `tests/test_lensitbiases.py` the flat-sky response and N1 with lensitbiases, when
+those are installed; `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the flat
 sky against the independent, simulation-checked code of `lensing_bispectrum/code/qe.py`).
