@@ -495,7 +495,8 @@ class FullSkyBiases:
         beta_extra: extra separations for the taper, in units of pi / (taper beta_max) nodes on [0, pi].
         per_beta (not with matrix): also return the separations and the contribution of each to N1u_L, an array
         (separations, Lmax + 1), for diagnostics.
-        Requires parity-conserving, real kernel spectra (no TB, EB; real leg weights)."""
+        Requires parity-conserving, real kernel spectra in the spin basis (no TB, EB; real leg weights; the
+        perpendicular spectra qualify, as i Cperp is real there)."""
         lmax = self.lmax
         Lmax = self.Lmax if Lmax is None else min(Lmax, self.Lmax)
         Lp = len(clpp) - 1 if Lpmax is None else min(Lpmax, len(clpp) - 1)
