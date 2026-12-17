@@ -23,6 +23,14 @@ times a product of a function of s and one of t.  At fixed q the (s, t) sum is t
 sum_{s,t} X(s) Y(t) W_{beta delta}(s - t) with kernels W_{beta delta}(d) = (d - q)_beta (d - q)_delta C^pp_{|d - q|},
 done with FFTs (16 na^2 per (L, q) for na sky components, plus 3 per q shared by all L).  The lens mode q is
 integrated in polar coordinates (Gauss-Legendre in sqrt(q), uniform in angle).
+
+The integrand is symmetric in the two lens modes q and d - q, so the kernel is weighted by 2 a^4 / (a^4 + q^4),
+a = |d - q| (partition=4): the lattice then carries mainly the larger lens mode, where C^pp varies slowly, and the
+quadrature in q the smaller one.  This leaves the integral unchanged and makes the q quadrature converge much
+faster.  Convergence (T, lmax 600, 5 muK-arcmin, L = 300 and 800): nq = (32, 16) agrees with (64, 16) and
+(32, 32) to 1e-4; the lattice spacing dl = 30 is within 0.2% of dl = 10 (0.5% at dl = 40).  Only the gradient
+response spectra enter (the perpendicular spectra and the second-order descendants of the full non-perturbative
+response are not included).
 """
 import numpy as np
 import ducc0
@@ -50,7 +58,7 @@ class FlatN2:
     flat-sky wavenumber |l| = l + shift (as FlatSkyBiases); qmax: largest lens mode (default min(lmax + 2000, len(clpp)
     - 1)), applied to both lens modes."""
 
-    def __init__(self, x, y, Cresp, clpp, dl=45.0, shift=0.5, qmax=None, nthreads=None, partition=4):
+    def __init__(self, x, y, Cresp, clpp, dl=30.0, shift=0.5, qmax=None, nthreads=None, partition=4):
         self.x, self.y = x, y
         self.lmax = x.lmax
         Cresp = np.asarray(Cresp)
