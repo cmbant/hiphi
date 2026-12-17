@@ -387,6 +387,7 @@ class FullSkyBiases:
         lp = np.arange(Lp + 1.0)
         rows = np.zeros((Lmax_low + 1, Lp + 1), complex)
         n_ok = 0
+        auto = y is x
         for L in range(max(Lmin, 1), Lmax_low + 1):
             dL = np.zeros(L + 1)
             dL[L] = 4 * np.pi / (2 * L + 1)
@@ -414,32 +415,37 @@ class FullSkyBiases:
                                             terms.setdefault(key, []).append((gk, h * sp2))
                     return gj, terms
                 ox = [(_h(t, L + 1)[L], A, B, t.S) for t in x.terms for A, B in ((t.A, t.B), (t.B, t.A))]
-                oy = [(_h(u, L + 1)[L], u.A, u.B, u.S) for u in y.terms]
-                kx, ky = keys(x, ox), keys(y, oy)
+                # for an auto spectrum both leg orders on the y side too (twice the sum, halved below): the y
+                # coefficients are then those of x, and their transforms the conjugates of the x ones
+                oy = ox if auto else [(_h(u, L + 1)[L], u.A, u.B, u.S) for u in y.terms]
+                kx = keys(x, ox)
+                ky = kx if auto else keys(y, oy)
                 # the contractions: x key (c, i, c2, j) with y key (c, i1, c2, j1) for (i, i1) in J_a, (j, j1) in J_b
                 links = [((c, i, c2, j), (c, i1, c2, j1), (a, b)) for (c, i, c2, j) in kx
                          for a, pa in jpairs.items() for i0, i1 in pa if i0 == i
                          for b, pb in jpairs.items() for j0, j1 in pb if j0 == j and (c, i1, c2, j1) in ky]
-                gx, tx = plan(x, ox, {l[0] for l in links})
-                gy, ty = plan(y, oy, {l[1] for l in links})
-                # for an auto spectrum the y transforms are among the x ones (same keys): computed once
-                yk = (lambda k: k) if y is x else (lambda k: ("y",) + k)  # noqa: E731
-                gall = {**gx, **{yk(k): v for k, v in gy.items()}}
+                if auto:
+                    gall, tx = plan(x, ox, {l[0] for l in links} | {l[1] for l in links})
+                    ty = {}
+                else:
+                    gx, tx = plan(x, ox, {l[0] for l in links})
+                    gy, ty = plan(y, oy, {l[1] for l in links})
+                    gall = {**gx, **{("y",) + k: v for k, v in gy.items()}}
                 Ss = {v[3] for v in gall.values()}
                 dms = dict(zip(Ss, wigner.wig_many([(dL, M, -S) for S in Ss], th)))
                 gk = list(gall)
                 Gs = dict(zip(gk, wigner.wigc_many([(wth * gall[k][0] * dms[gall[k][3]], gall[k][1], gall[k][2])
                                                   for k in gk], th, lmax)))
                 cx = {k: pref * sum(f * Gs[g] for g, f in v) for k, v in tx.items()}
-                cy = {k: pref * sum(f * Gs[yk(g)] for g, f in v) for k, v in ty.items()}
+                cy = {k: pref * sum(f * Gs[("y",) + g] for g, f in v) for k, v in ty.items()}
                 jobs = [(v, M + sig(k[0], k[1]), -sig(k[2], k[3])) for k, v in list(cx.items()) + list(cy.items())]
                 res = wigner.wig_many(jobs, gam)
                 px = dict(zip(cx, res[:len(cx)]))
-                py = {k: np.conj(r) for k, r in zip(cy, res[len(cx):])}
+                py = {k: np.conj(r) for k, r in zip(cx if auto else cy, res[:len(cx)] if auto else res[len(cx):])}
                 q = {ab: 0 for ab in dspin}
                 for kx, ky, ab in links:
                     q[ab] = q[ab] + px[kx] * py[ky]
-                return q
+                return {ab: v / 2 for ab, v in q.items()} if auto else q
 
             # For the estimators met in practice (lensing and curl, T/pol./GMV, auto and cross) the contribution of
             # -M is that of M with a, b -> -a, -b (the conjugation that flips all spins); not for general estimators.
