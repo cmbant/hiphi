@@ -135,9 +135,11 @@ def _jobs(jobs, n_of):
             m, s, f = -m, -s, (-1.0) ** (m - s)
         parts = ((v.real, f), (v.imag, 1j * f)) if np.iscomplexobj(v) else ((v, f),)
         for x, fx in parts:
-            if np.any(x):
+            sc = np.abs(x).max()
+            if sc > 0:
+                # unit-normalized, so that packing vectors of very different size loses no precision
                 g = groups.setdefault((m, abs(s), n_of(v)), {1: [], -1: []})
-                g[1 if s >= 0 else -1].append((k, fx, np.ascontiguousarray(x, dtype=float)))
+                g[1 if s >= 0 else -1].append((k, fx * sc, np.ascontiguousarray(x / sc, dtype=float)))
     return groups
 
 

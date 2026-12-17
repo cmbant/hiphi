@@ -98,7 +98,7 @@ class LensingBiases:
             a, b = (rlow[Lswitch] @ cl, res[Lswitch] @ cl) if matrix else (rlow[Lswitch], res[Lswitch])
             m = complex(b / a - 1) if a != 0 else complex("nan")
             info["mismatch"] = m.real if m.imag == 0 else m        # complex only for a complex cross N1
-            res[:Lswitch] = rlow[:Lswitch]
+            res[1:Lswitch] = rlow[1:Lswitch]                       # the exact rows start at L = 1
         info["t_total"] = time.time() - t0
         if matrix:
             return res @ clpp[:Lp + 1], res
@@ -114,7 +114,7 @@ class LensingBiases:
         if nodes is None:
             nodes = np.unique(np.concatenate([[2, 3, 4, 6, 8, 11, 15, 20], l_nodes(20, Lmax)]))
         nodes = np.asarray(nodes)
-        nodes = np.unique(np.append(nodes[nodes <= Lmax], Lmax))
+        nodes = np.unique(np.append(nodes[(nodes >= 1) & (nodes <= Lmax)], Lmax))
         t0 = time.time()
         n1, mat = self.flat.N1u(nodes, clpp, dl=dl, Lpmax=Lpmax, matrix=True)
         scale = np.ones(Lmax + 1)

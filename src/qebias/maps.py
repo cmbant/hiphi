@@ -135,6 +135,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None):
     groups = {}
     for t in est.terms:
         h = np.asarray(t.h)[:Lmax + 1]
+        h = np.pad(h, (0, Lmax + 1 - len(h)))
         key = (t.S, h.tobytes())
         prod = leg_map(t.A) * leg_map(t.B)
         if key in groups:

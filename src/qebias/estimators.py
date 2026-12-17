@@ -127,14 +127,14 @@ def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True):
     Ctot = np.asarray(Ctot)
     n = len(Ctot)
     l = np.arange(n)
-    okT, okP = (l >= lmin) & (l <= lmax_T), (l >= lmin) & (l <= lmax_P)
+    okT, okP = (l >= lmin) & (l <= lmax_T), (l >= max(lmin, 2)) & (l <= lmax_P)
     F = np.zeros((n, 3, 3))
     tt, ee, bb, te = Ctot[:, 0, 0], Ctot[:, 1, 1], Ctot[:, 2, 2], Ctot[:, 0, 1]
     with np.errstate(divide="ignore", invalid="ignore"):
-        both = okT & okP & joint
+        both = okT & okP & joint & (tt * ee - te ** 2 > 0)
         det = np.where(both, tt * ee - te ** 2, 1.0)
         F[:, 0, 0] = np.where(both, ee / det, np.where(okT, 1 / tt, 0.0))
         F[:, 1, 1] = np.where(both, tt / det, np.where(okP, 1 / ee, 0.0))
         F[:, 0, 1] = F[:, 1, 0] = np.where(both, -te / det, 0.0)
         F[:, 2, 2] = np.where(okP, 1 / bb, 0.0)
-    return np.nan_to_num(F)
+    return np.nan_to_num(F, nan=0.0, posinf=0.0, neginf=0.0)       # vanishing spectra: mode not used

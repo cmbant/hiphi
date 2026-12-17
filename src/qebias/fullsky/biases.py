@@ -216,7 +216,7 @@ class FullSkyBiases:
             kB = LegKernels(*conj_leg(t.B.s, est.cW(t.B)), self.Cg).maps(th, one, one)
             Jp, Jm = J_maps(kA, kB, th.shape)
             rm, rp = wigner.wigc(w * Jm, th, t.S, 1, self.Lmax), wigner.wigc(w * Jp, th, t.S, -1, self.Lmax)
-            R += t.h[:self.Lmax + 1] * aL / 2 * 2 * np.pi * (1j * (rm + rp) if curl else rm - rp)
+            R += _h(t, self.Lmax + 1) * aL / 2 * 2 * np.pi * (1j * (rm + rp) if curl else rm - rp)
         return R
 
     def _xi(self, estA, A, estC, C, th):
@@ -234,7 +234,7 @@ class FullSkyBiases:
             for u in y.terms:
                 Xi = (self._xi(x, t.A, y, u.A, th) * self._xi(x, t.B, y, u.B, th)
                       + self._xi(x, t.A, y, u.B, th) * self._xi(x, t.B, y, u.A, th))
-                out += (t.h[:self.Lmax + 1] * np.conj(u.h[:self.Lmax + 1]) * 2 * np.pi
+                out += (_h(t, self.Lmax + 1) * np.conj(_h(u, self.Lmax + 1)) * 2 * np.pi
                         * wigner.wigc(w * Xi, th, t.S, u.S, self.Lmax))
         return out
 
@@ -277,7 +277,7 @@ class FullSkyBiases:
                 Xi[ip, ib] = v if matrix else v.sum()
         out = np.zeros((Lmax + 1,) + ((Lp + 1,) if matrix else ()), complex)
         for ip, (t, u) in enumerate(pairs):
-            hh = t.h[:Lmax + 1] * np.conj(u.h[:Lmax + 1]) * 2 * np.pi
+            hh = _h(t, Lmax + 1) * np.conj(_h(u, Lmax + 1)) * 2 * np.pi
             if matrix:
                 for k in range(Lp + 1):
                     out[:, k] += hh * wigner.wigc(bw * Xi[ip, :, k], bth, t.S, u.S, Lmax)
@@ -320,7 +320,7 @@ class FullSkyBiases:
                 Xi[ip, ib] = (-1) ** t.S * np.sum(cl * (jj(S(A, C), S(B, D), Lp) + jj(S(A, D), S(B, C), Lp)))
         out = np.zeros(Lmax + 1, complex)
         for ip, (t, u) in enumerate(pairs):
-            out += (t.h[:Lmax + 1] * np.conj(u.h[:Lmax + 1]) * 2 * np.pi
+            out += (_h(t, Lmax + 1) * np.conj(_h(u, Lmax + 1)) * 2 * np.pi
                     * wigner.wigc(bw * Xi[ip], bth, t.S, u.S, Lmax))
         return out
 
@@ -338,7 +338,7 @@ class FullSkyBiases:
         is one Wigner transform in theta_n and one in gamma, and the matrix row in L' is a spin-1 transform of Q.
         (The equivalent form with the scalar kernels S loses precision as (lmax / L')^2: Lap eta ~ l^2.)
         msym: use that the contribution of -M is that of M with all spins flipped (a, b -> -a, -b), halving the
-        cost; None (default) checks it at every M of the first L >= 2 and uses it if it holds (it does for the
+        cost; None (default) checks it at every M of the first two non-vanishing rows L >= 2 and uses it if it holds (it does for the
         lensing and curl estimators, T, polarization and GMV, auto and cross; not for general estimators)."""
         lmax = self.lmax
         Lp = len(clpp) - 1 if Lpmax is None else min(Lpmax, len(clpp) - 1)
@@ -365,6 +365,7 @@ class FullSkyBiases:
         flip = {(a, b): ("-+"[a == "-"], "-+"[b == "-"]) for a, b in dspin}
         lp = np.arange(Lp + 1.0)
         rows = np.zeros((Lmax_low + 1, Lp + 1), complex)
+        n_ok = 0
         for L in range(max(Lmin, 1), Lmax_low + 1):
             dL = np.zeros(L + 1)
             dL[L] = 4 * np.pi / (2 * L + 1)
@@ -391,8 +392,8 @@ class FullSkyBiases:
                                             gj.setdefault(gk, (F1, M + s1, -X2.s, S))
                                             terms.setdefault(key, []).append((gk, h * sp2))
                     return gj, terms
-                ox = [(t.h[L], A, B, t.S) for t in x.terms for A, B in ((t.A, t.B), (t.B, t.A))]
-                oy = [(u.h[L], u.A, u.B, u.S) for u in y.terms]
+                ox = [(_h(t, L + 1)[L], A, B, t.S) for t in x.terms for A, B in ((t.A, t.B), (t.B, t.A))]
+                oy = [(_h(u, L + 1)[L], u.A, u.B, u.S) for u in y.terms]
                 kx, ky = keys(x, ox), keys(y, oy)
                 # the contractions: x key (c, i, c2, j) with y key (c, i1, c2, j1) for (i, i1) in J_a, (j, j1) in J_b
                 links = [((c, i, c2, j), (c, i1, c2, j1), (a, b)) for (c, i, c2, j) in kx
@@ -419,15 +420,20 @@ class FullSkyBiases:
 
             # For the estimators met in practice (lensing and curl, T/pol./GMV, auto and cross) the contribution of
             # -M is that of M with a, b -> -a, -b (the conjugation that flips all spins); not for general estimators.
-            # With msym=None it is checked at every M of the first L >= 2 (and of L = 1 before it) and used after.
+            # With msym=None it is checked at every M of each non-vanishing row (L = 1 can only reject it) and used
+            # once two rows L >= 2 have passed.
             if msym is None:
                 qs = {M: dQ(M) for M in range(-L, L + 1)}
-                sc = max(np.abs(v).max() for q in qs.values() for v in q.values()) or 1.0
+                sc = max(np.abs(v).max() for q in qs.values() for v in q.values())
                 ok = all(np.abs(qs[-M][ab] - qs[M][flip[ab]]).max() < 1e-6 * sc   # round-off ~1e-9; else O(1)
                          for M in range(1, L + 1) for ab in dspin)
                 q = {ab: sum(qs[M][ab] for M in qs) for ab in dspin}
-                if not ok or L >= 2:
-                    msym = ok
+                if sc > 0:                     # a row that vanishes (e.g. h_L = 0) decides nothing
+                    if not ok:
+                        msym = False
+                    elif L >= 2:
+                        n_ok += 1
+                        msym = True if n_ok == 2 else None
             else:
                 q = {ab: 0 for ab in dspin}
                 for M in (range(0, L + 1) if msym else range(-L, L + 1)):
@@ -501,6 +507,9 @@ class FullSkyBiases:
                     psc.append(k.s)
                     psy.append(sy)
             comp.append(c3)
+        if not tabs or not plist:                  # no kernels (e.g. a zero filter): N1 vanishes
+            out = np.zeros((Lmax + 1, Lp + 1)) if matrix else np.zeros(Lmax + 1)
+            return (out @ cl, out) if matrix else out
         tab = np.ascontiguousarray(tabs)
         iarr = lambda a: np.ascontiguousarray(a, dtype=np.int32)  # noqa: E731
         psc, psy, ofs, comp = iarr(psc), iarr(psy), iarr(ofs), iarr(comp)
@@ -633,7 +642,7 @@ class FullSkyBiases:
             hh = {}
             for it in its:
                 t, u = tpairs[it]
-                h = t.h[:Lmax + 1] * np.conj(u.h[:Lmax + 1])
+                h = _h(t, Lmax + 1) * np.conj(_h(u, Lmax + 1))
                 key = h.tobytes()
                 if key in hh:
                     hh[key][1] += Xi[it]
@@ -654,6 +663,12 @@ class FullSkyBiases:
         if per_beta:
             return out, bth, contrib
         return out
+
+
+def _h(t, n):
+    """The weight h_L of a term for L < n (zero beyond its length)."""
+    h = np.asarray(t.h)[:n]
+    return np.pad(h, (0, n - len(h))) if len(h) < n else h
 
 
 def _slice_m(lmax, mmax):

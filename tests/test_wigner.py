@@ -133,3 +133,13 @@ if __name__ == "__main__":
     print("wig ok")
     test_kernel()
     print("kernel ok")
+
+
+def test_many_dynamic_range():
+    """Packed transforms of vectors of very different size keep full relative precision on each."""
+    th = np.linspace(0.1, 3.0, 50)
+    rng = np.random.default_rng(0)
+    a, b = rng.normal(size=40), 1e12 * rng.normal(size=40)
+    r = corr.wig_many([(a, 0, 2), (b, 0, -2)], th)
+    ref = corr.wig(a, th, 0, 2)
+    assert np.abs(r[0] - ref).max() < 1e-12 * np.abs(ref).max()
