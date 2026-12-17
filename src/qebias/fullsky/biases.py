@@ -422,14 +422,16 @@ class FullSkyBiases:
                          for b, pb in jpairs.items() for j0, j1 in pb if j0 == j and (c, i1, c2, j1) in ky]
                 gx, tx = plan(x, ox, {l[0] for l in links})
                 gy, ty = plan(y, oy, {l[1] for l in links})
-                gall = {**gx, **{("y",) + k: v for k, v in gy.items()}}
+                # for an auto spectrum the y transforms are among the x ones (same keys): computed once
+                yk = (lambda k: k) if y is x else (lambda k: ("y",) + k)  # noqa: E731
+                gall = {**gx, **{yk(k): v for k, v in gy.items()}}
                 Ss = {v[3] for v in gall.values()}
                 dms = dict(zip(Ss, wigner.wig_many([(dL, M, -S) for S in Ss], th)))
                 gk = list(gall)
                 Gs = dict(zip(gk, wigner.wigc_many([(wth * gall[k][0] * dms[gall[k][3]], gall[k][1], gall[k][2])
                                                   for k in gk], th, lmax)))
                 cx = {k: pref * sum(f * Gs[g] for g, f in v) for k, v in tx.items()}
-                cy = {k: pref * sum(f * Gs[("y",) + g] for g, f in v) for k, v in ty.items()}
+                cy = {k: pref * sum(f * Gs[yk(g)] for g, f in v) for k, v in ty.items()}
                 jobs = [(v, M + sig(k[0], k[1]), -sig(k[2], k[3])) for k, v in list(cx.items()) + list(cy.items())]
                 res = wigner.wig_many(jobs, gam)
                 px = dict(zip(cx, res[:len(cx)]))
