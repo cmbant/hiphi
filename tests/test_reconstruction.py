@@ -39,3 +39,9 @@ def test_reconstruction_options(cmb):
     with pytest.raises(ValueError):
         spectra.matrices(cmb, 10, response="unlensed")
     assert spectra._version_tuple("2.0.5rc1") == (2, 0, 5) and spectra._version_tuple("2.1") == (2, 1, 0)
+    with pytest.raises(ValueError):
+        qb.Reconstruction(exp, "EB", spec=cmb, weights="unl", perp_weights=True)
+    with pytest.raises(ValueError):
+        rT.N2([rT.Lmax + 1])
+    with pytest.raises(ValueError):
+        qb.Reconstruction(exp, "TE", spec=cmb)

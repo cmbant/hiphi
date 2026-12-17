@@ -38,6 +38,8 @@ faster.  Convergence (T, lmax 600, 5 muK-arcmin, L = 300 and 800): nq = (32, 16)
 response spectra enter (the perpendicular spectra and the second-order descendants of the full non-perturbative
 response are not included).
 """
+import copy
+
 import numpy as np
 import ducc0
 
@@ -89,9 +91,9 @@ class FlatN2:
     Cresp: (lr + 1, 3, 3) TEB response spectra to any lr >= lmax (the intermediate momenta of f2 exceed the CMB
     multipoles; zero beyond lr); clpp: C^phiphi_L.  dl: lattice spacing; shift: a full-sky multipole l is the
     flat-sky wavenumber |l| = l + shift (as FlatSkyBiases); qmax: largest lens mode (default min(lmax + 2000, len(clpp)
-    - 1)), applied to both lens modes."""
+    - 1)) and qmin: smallest (both applied to both lens modes; N2u can override qmin)."""
 
-    def __init__(self, x, y, Cresp, clpp, dl=30.0, shift=0.5, qmax=None, nthreads=None, partition=4):
+    def __init__(self, x, y, Cresp, clpp, dl=30.0, shift=0.5, qmax=None, nthreads=None, partition=4, qmin=2.0):
         self.x, self.y = x, y
         self.lmax = x.lmax
         Cresp = np.asarray(Cresp)
@@ -103,7 +105,9 @@ class FlatN2:
         self.qmax = float(qmax or min(self.lmax + 2000.0, len(self.clpp) - 1 - shift))
         self.shift, self.dl = shift, dl
         self.partition = partition
-        self.qmin = 0.0                                                 # lower cut of both lens modes (set by N2u)
+        self.qmin = float(qmin)
+        if not 0 <= self.qmin < self.qmax:
+            raise ValueError(f"need 0 <= qmin < qmax, not qmin = {qmin}, qmax = {self.qmax}")
         self._nt = nthreads
         # both weights vanish unless |s|, |t| <= lmax + 1, so |d_x|, |d_y| <= dmax; a period above 2 dmax avoids aliasing
         self.dmax = 2 * (self.lmax + 1 + shift) + dl
@@ -113,6 +117,8 @@ class FlatN2:
         self.dx, self.dy = np.meshgrid(k, k, indexing="ij")
         self.box = (np.abs(self.dx) <= self.dmax) & (np.abs(self.dy) <= self.dmax)
         na = len(self.act)
+        sc = np.abs(self.Cs).max(initial=0.0)
+        self.cs_herm = np.abs(self.Cs - np.conj(np.swapaxes(self.Cs, 1, 2))).max(initial=0.0) <= 1e-12 * sc
         if all(NEG[a] in self.act for a in self.act):
             self.neg_act = [self.act.index(NEG[a]) for a in self.act]
             Cs_flip = self.Cs[:, self.neg_act][:, :, self.neg_act]
@@ -227,6 +233,7 @@ class FlatN2:
             Gys = fb._G(self.y, L, p2, p1)
             gy = np.conj(0.5 * (Gy + np.swapaxes(Gys, 0, 1)))
             auto = np.max(np.abs(gx_sym - np.conj(gy)), initial=0.0) <= 1e-12 * np.max(np.abs(gx_sym), initial=0.0)
+        auto = auto and self.cs_herm                # the y side is the conjugate of the x side only then
         keep = np.flatnonzero(np.abs(gx_sym).sum((0, 1)) + np.abs(gy).sum((0, 1)) > 0)
         P = dict(idx=idx[keep], gx=gx_sym[..., keep], gy=gy[..., keep], auto=auto)
         l1 = np.array([p1["x"][keep], p1["y"][keep]])
@@ -418,6 +425,8 @@ class FlatN2:
     def ring(self, L, q, P=None, Wh=None):
         """Sum over the lattice points s, t of the integrand at the lens mode q (without the measure); even in q.
         Wh: kernels(q) (computed if None), shared by all L."""
+        if not self.act:
+            return 0j
         P = P or self._prep(L)
         if Wh is None:
             Wh_full, Wh_half = self.kernels(q)
@@ -614,7 +623,7 @@ class FlatN2:
     def ring_ref(self, L, q, P=None, Wh=None):
         """Reference (unreduced) ring for tests: the same value as ring with 16 na^2 FFTs."""
         P = P or self._prep(L)
-        Wh = self.kernels(q)[0] if Wh is None else Wh
+        Wh = self.kernels(q)[0] if Wh is None else (Wh[0] if isinstance(Wh, tuple) else Wh)
         FA, HA = self._sides(P, q, 1)
         FB, HB = self._sides(P, q, -1)
         gx, gy, u1, u2 = P["gx"], P["gy"], P["u1"], P["u2"]
@@ -660,15 +669,23 @@ class FlatN2:
             tot += np.einsum("ij,ckn,icn,jkn,n->", gx[:, :, i], gy, fa, fb, c)
         return complex(tot)
 
-    def N2u(self, Ls, nq=(32, 16), qmin=2.0, quadrant=None, verbose=False):
+    def N2u(self, Ls, nq=(32, 16), qmin=None, quadrant=None, verbose=False):
         """Unnormalized N2 at the integer multipoles Ls (complex array).  nq: (radial Gauss-Legendre nodes in sqrt(q),
-        angular nodes over the full circle, a multiple of 4); qmin: lower cut of both lens modes (with qmax the
-        upper).  The symmetrized weights make the integrand even in q, so only the half circle is evaluated.
+        angular nodes over the full circle, a multiple of 4); qmin: lower cut of both lens modes (default the
+        instance's; with qmax the upper).  The symmetrized weights make the integrand even in q, so only the half circle is evaluated.
         quadrant: integrate one quadrant using also the reflection q_y -> -q_y, which holds for parity-even or
         parity-odd pairs of estimators of the same kind (e.g. lensing x lensing, curl x curl); None checks it at
         one q per L."""
         Ls = np.atleast_1d(Ls).astype(int)
-        self.qmin = float(qmin)
+        if qmin is not None and float(qmin) != self.qmin:
+            if not 0 <= float(qmin) < self.qmax:
+                raise ValueError(f"need 0 <= qmin < qmax, not qmin = {qmin}, qmax = {self.qmax}")
+            m = copy.copy(self)                    # this instance keeps its qmin
+            m.qmin = float(qmin)
+            return m.N2u(Ls, nq, None, quadrant, verbose)
+        if len(Ls) == 0 or not self.act:
+            return np.zeros(len(Ls), complex)
+        qmin = self.qmin
         nr, nphi = nq
         if nphi % 4:
             raise ValueError("the angular node count must be a multiple of 4")
@@ -684,7 +701,7 @@ class FlatN2:
                 r0 = rq[nr // 2]
                 qs = [r0 * np.array([np.cos(p), np.sin(p)]) for p in (0.37, -0.37)]
                 v = [self.ring(L, qv, preps[L]) for qv in qs]
-                quad[L] = abs(v[1] - v[0]) < 1e-8 * abs(v[0])
+                quad[L] = abs(v[1] - v[0]) <= 1e-8 * abs(v[0])        # (also when the integrand vanishes)
             else:
                 quad[L] = bool(quadrant)
         out = np.zeros(len(Ls), complex)

@@ -49,6 +49,12 @@ class Reconstruction:
     def __init__(self, exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights="grad",
                  perp_weights=False, joint=None, est=None, camb_pars=None, spec_lmax=None, **camb_kw):
         self.exp, self.fields, self.curl = exp, fields, curl
+        if est is None and fields not in ("T", "EB", "TEB"):
+            raise ValueError(f"fields must be 'T', 'EB' or 'TEB', not {fields!r}")
+        if est is None and weights not in ("grad", "unl", "len"):
+            raise ValueError(f"weights must be 'grad', 'unl' or 'len', not {weights!r}")
+        if perp_weights and weights != "grad":
+            raise ValueError("perp_weights adds the perpendicular gradient spectra to gradient weights (weights='grad')")
         if est is not None:
             lmax = est.lmax
         else:
@@ -57,11 +63,13 @@ class Reconstruction:
         self.Lmax = 2 * lmax if Lmax is None else Lmax
         if spec is None:
             ls = spec_lmax or max(self.Lmax, lmax + 2500)
-            if camb_pars is not None and camb_pars.max_l < ls:
+            if camb_pars is not None and camb_pars.max_l < ls + _spectra.CAMB_MARGIN:
                 camb_pars = camb_pars.copy()
                 camb_pars.set_for_lmax(ls)
             spec = _spectra.camb_spectra(ls, pars=camb_pars, **camb_kw)
         self.spec = spec
+        if lmax > len(spec["len_TT"]) - 1:
+            raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < lmax = {lmax}")
         NT, NP = exp.noise(lmax)
         self.Ctot, self.Cresp, Cperp = _spectra.matrices(spec, lmax, NT, NP, perp=True)
         self.Cperp = Cperp if perp else None
@@ -72,16 +80,12 @@ class Reconstruction:
                 Cw = _spectra.matrices(spec, lmax, response="unl")[1]
             elif weights == "len":
                 Cw = _spectra.matrices(spec, lmax, response="len")[1]
-            else:
-                raise ValueError(f"weights must be 'grad', 'unl' or 'len', not {weights!r}")
             joint = (fields == "TEB") if joint is None else joint
             F = inverse_filter(self.Ctot, exp.lmin, exp.lmax_T if "T" in fields else -1,
                                exp.lmax_P if "E" in fields else -1, joint=joint)
             est = lensing(lmax, Cw, F, fields, Lmax=self.Lmax, curl=curl,
                           Cperp=Cperp if perp_weights else None)
         self.est = est
-        if est.lmax > len(spec["len_TT"]) - 1:
-            raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < est.lmax = {est.lmax}")
         self._full = self._lb = self._flat = None
         self._R = None
 
@@ -149,6 +153,8 @@ class Reconstruction:
         response.  The response spectra must extend to about lmax + 2000 (spec_lmax).  kw: FlatN2 (shift, qmax,
         nthreads, partition) or FlatN2.N2u (qmin, quadrant, verbose) arguments."""
         Ls = np.atleast_1d(Ls).astype(int)
+        if np.any((Ls < 0) | (Ls > self.Lmax)):
+            raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
         lr = len(self.spec["len_TT"]) - 1
         if lr < self.lmax + 1500:
             warnings.warn(f"the response spectra end at {lr}: N2 needs them to about lmax + 2000 = {self.lmax + 2000}")

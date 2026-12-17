@@ -72,3 +72,26 @@ def test_quadrant(ests, pair):
     m = FlatN2(E[pair[0]], E[pair[1]], Cg_ext, clpp, dl=40.0, qmax=900.0)
     a, b = m.N2u([60, 150], nq=(6, 8), quadrant=False), m.N2u([60, 150], nq=(6, 8), quadrant=True)
     assert np.abs(a - b).max() < 1e-12 * np.abs(a).max()
+
+
+def test_n2_edge_cases(ests, cmb):
+    """qmin does not change the instance, kernels tuples in ring_ref, a vanishing estimator, empty Ls, a
+    non-Hermitian response matrix (auto reduction off)."""
+    from qebias import Estimator
+    E, Cg_ext, clpp = ests
+    m = FlatN2(E["T"], E["T"], Cg_ext, clpp, dl=40.0, qmax=900.0)
+    q = np.array([120.0, 70.0])
+    r0 = m.ring(100, q)
+    m.N2u([100], nq=(4, 8), qmin=80.0)
+    assert m.ring(100, q) == r0
+    assert abs(m.ring_ref(100, q, Wh=m.kernels(q)) - r0) < 1e-12 * abs(r0)
+    with pytest.raises(ValueError):
+        m.N2u([100], qmin=-1.0)
+    assert len(m.N2u([], nq=(4, 8))) == 0
+    z = Estimator(E["T"].terms, 0 * E["T"].F)
+    assert np.all(FlatN2(z, z, Cg_ext, clpp, dl=40.0, qmax=900.0).N2u([100], nq=(4, 8)) == 0)
+    C = Cg_ext.copy()
+    C[:, 0, 1] *= 1.3
+    mh = FlatN2(E["TEB"], E["TEB"], C, clpp, dl=40.0, qmax=900.0)
+    a, b = mh.ring(100, q), mh.ring_ref(100, q)
+    assert abs(a - b) < 1e-12 * abs(b)

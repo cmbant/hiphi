@@ -69,6 +69,8 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
     k = lambda n: np.asarray(spec[n])[:lmax + 1]  # noqa: E731
     NT, NP = (np.broadcast_to(np.asarray(N, float)[:lmax + 1] if np.ndim(N) else N, (lmax + 1,)) for N in (NT, NP))
     Ctot = teb_matrix(lmax, k("len_TT") + NT, k("len_EE") + NP, k("len_BB") + NP, k("len_TE"))
+    if f"{response}_TT" not in spec:
+        raise KeyError(f"the spectra have no {response}_TT (needed for response={response!r})")
     r = lambda n: k(f"{response}_{n}") if f"{response}_{n}" in spec else np.zeros(lmax + 1)  # noqa: E731
     Cresp = teb_matrix(lmax, r("TT"), r("EE"), r("BB"), r("TE"))
     if not perp:
@@ -79,6 +81,9 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
             if key in spec:
                 Cperp[:, i, j] = Cperp[:, j, i] = k(key)
     return Ctot, Cresp, Cperp
+
+
+CAMB_MARGIN = 200   # CAMBparams.max_l >= lmax + CAMB_MARGIN, as set_params(lmax=...) and set_for_lmax(lmax) give
 
 
 def _camb_perp(grad, version):
@@ -134,8 +139,9 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
         pars = camb.set_params(**{**fid, **kw}, lmax=lmax + 500, lens_potential_accuracy=lens_potential_accuracy)
         pars.NonLinear = camb.model.NonLinear_both
         pars.Accuracy.AccurateBB = bool(full_sky)
-    elif pars.max_l < lmax:
-        raise ValueError(f"pars.max_l = {pars.max_l} < lmax = {lmax}")
+    elif pars.max_l < lmax + CAMB_MARGIN:
+        # CAMB's lensed (and gradient) spectra stop about 150 below max_l and lose accuracy near it
+        raise ValueError(f"pars.max_l = {pars.max_l} < lmax + {CAMB_MARGIN}: use pars.set_for_lmax(lmax)")
     res = camb.get_results(pars)
     o = dict(lmax=lmax, CMB_unit="muK", raw_cl=True)
     unl, lens = res.get_unlensed_scalar_cls(**o), res.get_lensed_scalar_cls(**o)
