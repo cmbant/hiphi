@@ -35,6 +35,9 @@ N0, N1 = rec.N0(), rec.N1()               # kappa normalization (norm="phi" for 
 N2 = rec.N2([100, 300, 1000])             # flat-sky N2 at chosen L
 ```
 
+With lmax = 3000 the full-sky N1 at all L takes a few minutes (Table II of the note) and N2 at two multipoles
+7, 28 and 53 s for T, polarization and GMV (default nq=(32, 16), dl=30; machine shared, a few threads).
+
 `Reconstruction(exp, fields, curl=False, spec=None, perp=True, weights="grad", perp_weights=False, est=None)`:
 `spec` is a dict of spectra as returned by `spectra.camb_spectra` (or None for CAMB); the weights use the lensed
 gradient spectra (`"unl"`, `"len"` for unlensed or lensed); `perp_weights=True` also puts the perpendicular spectra
