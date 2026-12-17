@@ -14,6 +14,7 @@ perp_TB), the signs checked against lensed flat-sky maps (lensing_bispectrum/cam
 """
 import hashlib
 import os
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -60,7 +61,10 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
     """(Ctot, Cresp): the (lmax + 1, 3, 3) TEB matrices of the observed spectra (lensed + noise; NP defaults to NT)
     and of the response spectra (response="grad": lensed gradient, "unl": unlensed), from a dict with keys len_TT,
     len_EE, len_BB, len_TE and <response>_TT, ... (as returned by camb_spectra).  perp=True: also the matrix of the
-    perpendicular gradient spectra (zero for response="unl"), (Ctot, Cresp, Cperp)."""
+    perpendicular gradient spectra (zero for response="unl"), (Ctot, Cresp, Cperp).  response="len" gives the lensed
+    spectra (e.g. for weights)."""
+    if response not in ("grad", "unl", "len"):
+        raise ValueError(f"response must be 'grad', 'unl' or 'len', not {response!r}")
     NP = NT if NP is None else NP
     k = lambda n: np.asarray(spec[n])[:lmax + 1]  # noqa: E731
     NT, NP = (np.broadcast_to(np.asarray(N, float)[:lmax + 1] if np.ndim(N) else N, (lmax + 1,)) for N in (NT, NP))
@@ -86,11 +90,12 @@ def _camb_perp(grad, version):
 
 
 def _version_tuple(v):
+    """(major, minor, patch) from the leading digits of each part ("2.0.6rc1" -> (2, 0, 6))."""
     out = []
     for part in str(v).split(".")[:3]:
-        digits = "".join(ch for ch in part if ch.isdigit())
-        out.append(int(digits or 0))
-    return tuple(out)
+        m = re.match(r"\d+", part)
+        out.append(int(m.group()) if m else 0)
+    return tuple(out + [0] * (3 - len(out)))
 
 
 def camb_full_sky_available():
@@ -108,23 +113,29 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
     pars: a camb.CAMBparams (default: camb.set_params(**kw) with a Planck-like fiducial model, non-linear lensing).
     cache: store the result in config.cache_dir() keyed by lmax and the parameters given in kw (not with pars).
     full_sky: full-sky gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation of LCH; default: when
-    available.  The result has full_sky=True/False."""
+    available.  The result has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
+    full-sky perpendicular spectra at l < 30 change by up to 50% without it (they are small there)."""
     import camb
     if full_sky is None:
         full_sky = camb_full_sky_available()
+    elif full_sky and not camb_full_sky_available():
+        raise ValueError(f"full_sky=True needs CAMB >= 2.0.6 (installed: {camb.__version__})")
     fid = dict(H0=67.5, ombh2=0.022, omch2=0.122, mnu=0.06, tau=0.055, As=2.1e-9, ns=0.965)
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 2,
+                                                      "camb": camb.__version__, "fmt": 3,
                                                       "full": bool(full_sky)}.items()))
         fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         if os.path.exists(fn):
             with np.load(fn) as d:
-                return {k: d[k] for k in d.files}
+                return {k: bool(d[k]) if k == "full_sky" else d[k] for k in d.files}
     if pars is None:
         pars = camb.set_params(**{**fid, **kw}, lmax=lmax + 500, lens_potential_accuracy=lens_potential_accuracy)
         pars.NonLinear = camb.model.NonLinear_both
+        pars.Accuracy.AccurateBB = bool(full_sky)
+    elif pars.max_l < lmax:
+        raise ValueError(f"pars.max_l = {pars.max_l} < lmax = {lmax}")
     res = camb.get_results(pars)
     o = dict(lmax=lmax, CMB_unit="muK", raw_cl=True)
     unl, lens = res.get_unlensed_scalar_cls(**o), res.get_lensed_scalar_cls(**o)
@@ -135,7 +146,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
                len_TT=lens[:, 0], len_EE=lens[:, 1], len_BB=lens[:, 2], len_TE=lens[:, 3],
                grad_TT=grad[:, 0], grad_EE=grad[:, 1], grad_BB=grad[:, 2], grad_TE=grad[:, 4],
                **dict(zip(("perp_EB", "perp_TB"), _camb_perp(grad, camb.__version__))),
-               pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4, full_sky=np.array(bool(full_sky)))
+               pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4, full_sky=bool(full_sky))
     if fn:
         np.savez(fn, **out)
     return out

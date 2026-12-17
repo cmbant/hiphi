@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+from qebias import lensing
 from qebias.flatsky import FlatN2
 
 from conftest import setup
@@ -36,4 +37,38 @@ def test_f2_symmetric(models):
     lp = rng.uniform(-300, 300, (2, 7))
     q2 = l - lp - q1
     a, b = m.f2(l, lp, q1, q2), m.f2(l, lp, q2, q1)
+    assert np.abs(a - b).max() < 1e-12 * np.abs(a).max()
+
+
+@pytest.fixture(scope="module")
+def ests(cmb):
+    lmax = 200
+    Ctot, Cg, clpp, est = setup(cmb, lmax)
+    from qebias import Estimator, Leg, Term, spectra
+    _, Cg_ext = spectra.matrices(cmb, 1500)
+    rng = np.random.default_rng(5)
+    w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)  # noqa: E731
+    gen = Estimator([Term(Leg(1, {0: w(), 2: w()}), Leg(-1, {-2: w(), 0: w()}), w())], est("TEB").F)
+    return dict(T=est("T"), EB=est("EB"), TEB=est("TEB"), Tc=est("T", True), TEBc=est("TEB", True), gen=gen,
+                Tu=lensing(lmax, Cg * 1.1, est("T").F, "T", Lmax=2 * lmax)), Cg_ext, cmb["pp"]
+
+
+@pytest.mark.parametrize("pair", [("T", "T"), ("Tc", "Tc"), ("EB", "EB"), ("TEB", "TEB"), ("TEBc", "TEBc"),
+                                  ("T", "Tu"), ("EB", "TEB"), ("gen", "gen"), ("gen", "TEB")])
+def test_ring_reductions(ests, pair):
+    """The reduced ring (auto-spectrum, spin-conjugation and combined-kernel reductions, half-plane FFTs) against
+    the unreduced 16 na^2 FFT ring, at q and -q (the symmetrized weights make the integrand even in q)."""
+    E, Cg_ext, clpp = ests
+    m = FlatN2(E[pair[0]], E[pair[1]], Cg_ext, clpp, dl=40.0, qmax=900.0)
+    q = np.array([120.0, 70.0])
+    f, r, rm = m.ring(100, q), m.ring_ref(100, q), m.ring_ref(100, -q)
+    assert abs(f - r) < 1e-12 * abs(r) and abs(rm - r) < 1e-12 * abs(r)
+
+
+@pytest.mark.parametrize("pair", [("T", "T"), ("EB", "TEB"), ("TEBc", "TEBc")])
+def test_quadrant(ests, pair):
+    """quadrant=True (one quadrant of q) equals the half-circle integral, and the automatic check selects it."""
+    E, Cg_ext, clpp = ests
+    m = FlatN2(E[pair[0]], E[pair[1]], Cg_ext, clpp, dl=40.0, qmax=900.0)
+    a, b = m.N2u([60, 150], nq=(6, 8), quadrant=False), m.N2u([60, 150], nq=(6, 8), quadrant=True)
     assert np.abs(a - b).max() < 1e-12 * np.abs(a).max()

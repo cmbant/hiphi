@@ -94,7 +94,7 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None):
 
     Cperp: TEB matrix of perpendicular gradient spectra (spectra.matrices) to include in the weights, so that the
     weights match the non-perturbative response of FullSkyBiases(..., Cperp=Cperp): eth^+ and eth^- then act on
-    X^w with Cw -/+ i Cperp (in the spin basis)."""
+    X^w with Cw + i Cperp and Cw - i Cperp respectively (spin basis), for which N0 equals the response."""
     if fields not in ("T", "EB", "TEB"):
         raise ValueError(f"fields must be 'T', 'EB' or 'TEB', not {fields!r}")
     Lmax = 2 * lmax if Lmax is None else Lmax
@@ -109,7 +109,7 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None):
           -2: {-2: 0.5 * (ee + bb), 2: 0.5 * (ee - bb), 0: -te * useT}}
     Xws = {1: Xw, -1: Xw}
     if Cperp is not None and np.any(Cperp):
-        # X^w_s = sum_a [cov_to_spin(C) diag(1, 1/2, 1/2)]_{s a} Xbar_a; the perpendicular part enters with -/+ i
+        # X^w_s = sum_a [cov_to_spin(C) diag(1, 1/2, 1/2)]_{s a} Xbar_a; the perpendicular part enters with +i (eth^+) and -i (eth^-)
         mask = np.array([useT, useP, useP], float)
         Cp = cov_to_spin(np.asarray(Cperp)[:lmax + 1] * mask[:, None] * mask[None, :]) * np.array([1, 0.5, 0.5])
         Xws = {sg: {s: {a: Xw[s].get(a, 0) + sg * 1j * Cp[:, COMPS.index(s), COMPS.index(a)]

@@ -14,6 +14,8 @@ perpendicular spectra in the weights too.  The normalization always uses the tru
 when the weights are not the response (e.g. the perpendicular spectra, present in the response but not in the
 standard weights).  A custom estimator (estimators.Estimator, e.g. general separable weights) can be given as est.
 """
+import warnings
+
 import numpy as np
 
 from . import spectra as _spectra
@@ -27,47 +29,68 @@ def norm_factor(L, norm):
     """Factor converting a power spectrum of phi (or the curl potential) to the normalization `norm`:
     "phi" (1), "kappa" ([L(L+1)]^2/4, also for omega), "deflection" (L(L+1))."""
     L = np.asarray(L, float)
-    return {"phi": np.ones_like(L), "kappa": (L * (L + 1)) ** 2 / 4, "deflection": L * (L + 1)}[norm]
+    if norm == "phi":
+        return np.ones_like(L)
+    if norm == "kappa":
+        return (L * (L + 1)) ** 2 / 4
+    if norm == "deflection":
+        return L * (L + 1)
+    raise ValueError(f"norm must be 'phi', 'kappa' or 'deflection', not {norm!r}")
 
 
 class Reconstruction:
     """Quadratic-estimator reconstruction of phi (curl=False) or of the curl potential for an experiment
     (spectra.Experiment).  fields: "T", "EB" (polarization) or "TEB" (GMV with joint=True, the default for TEB;
     joint=False filters T, E and B separately).  perp: include the perpendicular gradient spectra in the response
-    (and so in the normalization and N1).  Lmax: largest reconstruction multipole (default 2 lmax)."""
+    (and so in the normalization and N1).  Lmax: largest reconstruction multipole (default 2 lmax, with lmax the
+    largest multipole of the fields used, or est.lmax).  spec_lmax: multipole range of the CAMB spectra (default
+    max(Lmax, lmax + 2500), as N1 needs C^phiphi to Lmax and N2 the response spectra to about lmax + 2000)."""
 
     def __init__(self, exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights="grad",
                  perp_weights=False, joint=None, est=None, camb_pars=None, spec_lmax=None, **camb_kw):
         self.exp, self.fields, self.curl = exp, fields, curl
-        lmax = exp.lmax
+        if est is not None:
+            lmax = est.lmax
+        else:
+            lmax = max(exp.lmax_T if "T" in fields else 0, exp.lmax_P if ("E" in fields or "B" in fields) else 0)
         self.lmax = lmax
         self.Lmax = 2 * lmax if Lmax is None else Lmax
         if spec is None:
-            # to lmax + 2000 for N2 (intermediate momenta of the second-order response)
-            spec = _spectra.camb_spectra(spec_lmax or lmax + 2500, pars=camb_pars, **camb_kw)
+            ls = spec_lmax or max(self.Lmax, lmax + 2500)
+            if camb_pars is not None and camb_pars.max_l < ls:
+                camb_pars = camb_pars.copy()
+                camb_pars.set_for_lmax(ls)
+            spec = _spectra.camb_spectra(ls, pars=camb_pars, **camb_kw)
         self.spec = spec
         NT, NP = exp.noise(lmax)
-        self.Ctot, self.Cresp, self.Cperp = _spectra.matrices(spec, lmax, NT, NP, perp=True)
-        if not perp:
-            self.Cperp = None
-        self.clpp = np.asarray(spec["pp"], float)
+        self.Ctot, self.Cresp, Cperp = _spectra.matrices(spec, lmax, NT, NP, perp=True)
+        self.Cperp = Cperp if perp else None
         if est is None:
             if weights == "grad":
                 Cw = self.Cresp
             elif weights == "unl":
                 Cw = _spectra.matrices(spec, lmax, response="unl")[1]
             elif weights == "len":
-                Cw = _lensed(spec, lmax)
+                Cw = _spectra.matrices(spec, lmax, response="len")[1]
             else:
                 raise ValueError(f"weights must be 'grad', 'unl' or 'len', not {weights!r}")
             joint = (fields == "TEB") if joint is None else joint
             F = inverse_filter(self.Ctot, exp.lmin, exp.lmax_T if "T" in fields else -1,
                                exp.lmax_P if "E" in fields else -1, joint=joint)
             est = lensing(lmax, Cw, F, fields, Lmax=self.Lmax, curl=curl,
-                          Cperp=self.Cperp if perp_weights else None)
+                          Cperp=Cperp if perp_weights else None)
         self.est = est
+        if est.lmax > len(spec["len_TT"]) - 1:
+            raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < est.lmax = {est.lmax}")
         self._full = self._lb = self._flat = None
         self._R = None
+
+    @property
+    def clpp(self):
+        """C^phiphi_L of the spectra (needed for N1 and N2)."""
+        if "pp" not in self.spec:
+            raise KeyError("the spectra have no 'pp' (C^phiphi), needed for N1 and N2")
+        return np.asarray(self.spec["pp"], float)
 
     # ---- the calculations ----------------------------------------------------------------------------
     @property
@@ -123,14 +146,14 @@ class Reconstruction:
 
     def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), **kw):
         """Second-order pair bias N2 (flat sky, FlatN2) at the multipoles Ls, normalized with the full-sky
-        response.  The response spectra must extend to about lmax + 2000 (spec_lmax)."""
-        Ls = np.atleast_1d(Ls)
-        _, Cr = _spectra.matrices(self.spec, len(self.spec["len_TT"]) - 1)
+        response.  The response spectra must extend to about lmax + 2000 (spec_lmax).  kw: FlatN2 (shift, qmax,
+        nthreads, partition) or FlatN2.N2u (qmin, quadrant, verbose) arguments."""
+        Ls = np.atleast_1d(Ls).astype(int)
+        lr = len(self.spec["len_TT"]) - 1
+        if lr < self.lmax + 1500:
+            warnings.warn(f"the response spectra end at {lr}: N2 needs them to about lmax + 2000 = {self.lmax + 2000}")
+        ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
+        _, Cr = _spectra.matrices(self.spec, lr)
         m = FlatN2(self.est, self.est, Cr, self.clpp, dl=dl, **kw)
-        return self._normalize(m.N2u(Ls, nq=nq), Ls, norm)
+        return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)
 
-
-def _lensed(spec, lmax):
-    from .estimators import teb_matrix
-    k = lambda n: np.asarray(spec[n])[:lmax + 1]  # noqa: E731
-    return teb_matrix(lmax, k("len_TT"), k("len_EE"), k("len_BB"), k("len_TE"))

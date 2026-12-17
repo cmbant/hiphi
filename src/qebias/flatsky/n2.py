@@ -21,8 +21,14 @@ Method (as the TEB code of lensing_bispectrum/code/n2p.py, N2PMat).  With l1 = L
 spacing dl, the second lens mode of both links is +-(d - q), d = s - t, and every subset term of f2 is (d - q)_beta
 times a product of a function of s and one of t.  At fixed q the (s, t) sum is then a sum of lattice correlations
 sum_{s,t} X(s) Y(t) W_{beta delta}(s - t) with kernels W_{beta delta}(d) = (d - q)_beta (d - q)_delta C^pp_{|d - q|},
-done with FFTs (16 na^2 per (L, q) for na sky components, plus 3 per q shared by all L).  The lens mode q is
-integrated in polar coordinates (Gauss-Legendre in sqrt(q), uniform in angle).
+done with FFTs (16 na^2 per (L, q) for na sky components, plus 3 real ones per q shared by all L; ring_ref).  ring
+reduces this exactly: the cross kernel W_xy enters once (14 na^2); for an auto spectrum (gx = conj(gy)) the y-side
+transforms are reflections and conjugates of the x-side ones (7 na^2); and when the response spectra and both
+weights are symmetric under (b, b') -> (-b, -b') up to conjugation and a sign (lensing and curl estimators), only
+half of the spin pairs are transformed, the self-conjugate one with real FFTs (3.5, 14 and 31.5 complex FFTs for
+T, EB and TEB auto spectra).  Both weights are symmetrized in their legs, which leaves the estimators unchanged and
+makes the integrand even in q.  The lens mode q is integrated in polar coordinates (Gauss-Legendre in sqrt(q),
+uniform in angle over the half circle).
 
 The integrand is symmetric in the two lens modes q and d - q, so the kernel is weighted by 2 a^4 / (a^4 + q^4),
 a = |d - q| (partition=4): the lattice then carries mainly the larger lens mode, where C^pp varies slowly, and the
@@ -37,7 +43,7 @@ import ducc0
 
 from .. import config
 from ..estimators import COMPS, cov_to_spin
-from .biases import FlatSkyBiases
+from .biases import NEG, FlatSkyBiases
 
 
 def _interp(a, t):
@@ -48,6 +54,33 @@ def _interp(a, t):
     f = tc - i
     v = a[i] * (1 - f) + a[np.minimum(i + 1, n)] * f
     return np.where(t <= n, v, 0.0)
+
+
+def _refl2d(a, out=None):
+    """Fast reflection a[..., -kx % n, -ky % n] along last two axes without np.roll."""
+    if out is None:
+        out = np.empty_like(a)
+    out[..., 0, 0] = a[..., 0, 0]
+    out[..., 0, 1:] = a[..., 0, :0:-1]
+    out[..., 1:, 0] = a[..., :0:-1, 0]
+    out[..., 1:, 1:] = a[..., :0:-1, :0:-1]
+    return out
+
+
+def _spin_conj_sign(G, neg_act, tol=1e-11):
+    """If G[neg_act][:, neg_act] == sigma * conj(G) with sigma in (+1, -1), return sigma; else None."""
+    if neg_act is None:
+        return None
+    Gc = np.conj(G)
+    Gf = G[neg_act][:, neg_act]
+    sc = np.max(np.abs(G), initial=0.0)
+    if sc == 0.0:
+        return 1
+    if np.max(np.abs(Gf - Gc)) <= tol * sc:
+        return 1
+    if np.max(np.abs(Gf + Gc)) <= tol * sc:
+        return -1
+    return None
 
 
 class FlatN2:
@@ -70,6 +103,7 @@ class FlatN2:
         self.qmax = float(qmax or min(self.lmax + 2000.0, len(self.clpp) - 1 - shift))
         self.shift, self.dl = shift, dl
         self.partition = partition
+        self.qmin = 0.0                                                 # lower cut of both lens modes (set by N2u)
         self._nt = nthreads
         # both weights vanish unless |s|, |t| <= lmax + 1, so |d_x|, |d_y| <= dmax; a period above 2 dmax avoids aliasing
         self.dmax = 2 * (self.lmax + 1 + shift) + dl
@@ -78,15 +112,68 @@ class FlatN2:
         k = np.fft.fftfreq(n, 1.0 / n) * dl
         self.dx, self.dy = np.meshgrid(k, k, indexing="ij")
         self.box = (np.abs(self.dx) <= self.dmax) & (np.abs(self.dy) <= self.dmax)
+        na = len(self.act)
+        if all(NEG[a] in self.act for a in self.act):
+            self.neg_act = [self.act.index(NEG[a]) for a in self.act]
+            Cs_flip = self.Cs[:, self.neg_act][:, :, self.neg_act]
+            sc = np.max(np.abs(self.Cs), initial=0.0)
+            self.cs_conj = (sc == 0.0) or (np.max(np.abs(Cs_flip - np.conj(self.Cs))) <= 1e-11 * sc)
+        else:
+            self.neg_act = None
+            self.cs_conj = False
+
+        # Partition all (i, j) pairs into self-conjugate pairs and canonical conjugate pairs (i, j) < (ni, nj)
+        self.self_pairs = []
+        self.canon_pairs = []
+        self.conj_map = {}
+        if self.neg_act is not None:
+            for i in range(na):
+                for j in range(na):
+                    ni, nj = self.neg_act[i], self.neg_act[j]
+                    self.conj_map[(i, j)] = (ni, nj)
+                    if (i, j) == (ni, nj):
+                        self.self_pairs.append((i, j))
+                    elif (i, j) < (ni, nj):
+                        self.canon_pairs.append((i, j))
+
+        # Precompute unique nonzero spectra of Cs for fast _M interpolation
+        self._cs_unique = []       # list of (spec_1d, list of (i, j))
+        used = set()
+        for i in range(na):
+            for j in range(na):
+                if (i, j) in used or not np.any(self.Cs[:, i, j]):
+                    continue
+                s = self.Cs[:, i, j]
+                grp = [(i, j)]
+                used.add((i, j))
+                for i2 in range(na):
+                    for j2 in range(na):
+                        if (i2, j2) not in used and np.array_equal(self.Cs[:, i2, j2], s):
+                            grp.append((i2, j2))
+                            used.add((i2, j2))
+                self._cs_unique.append((s, grp))
+
+        # Half-plane r2c quadrature weights along ky
+        nh = self.n // 2 + 1
+        wt = np.full(nh, 2.0)
+        wt[0] = 1.0
+        if self.n % 2 == 0:
+            wt[-1] = 1.0
+        self._r2c_wt = wt
+        # Reusable work buffers (lazily sized)
+        self._buf_c = {}
+        self._buf_r = {}
+
 
     @property
     def nt(self):
         return self._nt or config.NTHREADS
 
     # ---- spectra and phases at arbitrary wavevectors ------------------------------------------------------------
+
     def _pp(self, r):
-        """C^phiphi at the wavenumbers r (cut at qmax)."""
-        return np.where(r <= self.qmax, _interp(self.clpp, r - self.shift), 0.0)
+        """C^phiphi at the wavenumbers r (cut outside [qmin, qmax])."""
+        return np.where((r <= self.qmax) & (r >= self.qmin), _interp(self.clpp, r - self.shift), 0.0)
 
     def _ppw(self, a, b):
         """C^phiphi_a times the lens-mode partition weight 2 a^k / (a^k + b^k) (see kernels)."""
@@ -102,14 +189,14 @@ class FlatN2:
         return np.array([e ** b for b in self.ca])
 
     def _M(self, px, py):
-        """conj(u_b(p)) C^{bc}(p) u_c(p): (na, na, npts)."""
+        """Faster _M: interpolates each unique nonzero spectrum in Cs only once."""
         t = np.hypot(px, py) - self.shift
         na = len(self.act)
-        C = np.zeros((na, na, len(t)), complex)
-        for i in range(na):
-            for j in range(na):
-                if np.any(self.Cs[:, i, j]):
-                    C[i, j] = _interp(self.Cs[:, i, j], t)
+        C = np.zeros((na, na, len(t)), self.Cs.dtype)
+        for s, grp in self._cs_unique:
+            v = _interp(s, t)
+            for i, j in grp:
+                C[i, j] = v
         u = self._u(px, py)
         return np.conj(u)[:, None] * C * u[None, :]
 
@@ -124,23 +211,69 @@ class FlatN2:
         return out
 
     # ---- per-L set-up -----------------------------------------------------------------------------------------
+
+    # ---- per-L set-up -----------------------------------------------------------------------------------------
     def _prep(self, L):
         fb, n, dl = self.fb, self.n, self.dl
         idx, p1, p2 = fb._points(L, dl, n)
         Gx = fb._G(self.x, L, p1, p2)
-        Gy = fb._G(self.y, L, p1, p2)
-        Gys = fb._G(self.y, L, p2, p1)                                  # G_y(l4, l3)
-        gy = np.conj(0.5 * (Gy + np.swapaxes(Gys, 0, 1)))
-        keep = np.flatnonzero(np.abs(Gx).sum((0, 1)) + np.abs(gy).sum((0, 1)) > 0)
-        P = dict(idx=idx[keep], gx=Gx[..., keep], gy=gy[..., keep])
+        Gxs = fb._G(self.x, L, p2, p1)
+        gx_sym = 0.5 * (Gx + np.swapaxes(Gxs, 0, 1))
+        if self.x is self.y:
+            gy = np.conj(gx_sym)
+            auto = True
+        else:
+            Gy = fb._G(self.y, L, p1, p2)
+            Gys = fb._G(self.y, L, p2, p1)
+            gy = np.conj(0.5 * (Gy + np.swapaxes(Gys, 0, 1)))
+            auto = np.max(np.abs(gx_sym - np.conj(gy)), initial=0.0) <= 1e-12 * np.max(np.abs(gx_sym), initial=0.0)
+        keep = np.flatnonzero(np.abs(gx_sym).sum((0, 1)) + np.abs(gy).sum((0, 1)) > 0)
+        P = dict(idx=idx[keep], gx=gx_sym[..., keep], gy=gy[..., keep], auto=auto)
         l1 = np.array([p1["x"][keep], p1["y"][keep]])
         l2 = np.array([p2["x"][keep], p2["y"][keep]])
         P.update(l1=l1, l2=l2, u1=self._u(*l1), u2=self._u(*l2), M1=self._M(*l1), M2=self._M(*l2))
-        # q-independent X4 (x side) and Y1 (y side); with l3, l4 = l1, l2 on the same points
-        P["X4"] = P["gx"] * P["u1"][:, None] * P["u2"][None, :]
-        P["Y1"] = P["gy"] * np.conj(P["u1"])[:, None] * np.conj(P["u2"])[None, :]
-        P["X4h"] = self._fft(P["idx"], P["X4"][None], inverse=True)[0]
-        P["Y1h"] = self._fft(P["idx"], P["Y1"][None])[0]
+        sig_x = _spin_conj_sign(P["gx"], self.neg_act) if self.cs_conj else None
+        sig_y = sig_x if auto else (_spin_conj_sign(P["gy"], self.neg_act) if self.cs_conj else None)
+        P["sig_x"], P["sig_y"] = sig_x, sig_y
+        P["use_spin_red"] = (sig_x is not None and sig_y is not None)
+
+        # Pre-transform X4 and Y1 in the exact layout needed by ring()
+        X4 = P["gx"] * P["u1"][:, None] * P["u2"][None, :]
+        if P["use_spin_red"]:
+            # Store self_pairs as r2c half-plane and canon_pairs as c2c full-plane (copies, since _prep is cached)
+            if self.self_pairs:
+                sp = np.stack([X4[i, j] for i, j in self.self_pairs], axis=0)
+                xh = self._r2c_half(P["idx"], sp.real if sig_x == 1 else sp.imag, inverse=True, tag="px_r").copy()
+                if sig_x == -1:
+                    xh *= 1j
+                P["X4h_self"] = xh
+            if self.canon_pairs:
+                cp = np.stack([X4[i, j] for i, j in self.canon_pairs], axis=0)
+                P["X4h_canon"] = self._c2c_inplace(P["idx"], cp, inverse=True, tag="px_c").copy()
+            if auto:
+                if self.self_pairs:
+                    P["Y1h_self"] = np.conj(P["X4h_self"])
+                if self.canon_pairs:
+                    P["Y1h_canon"] = np.conj(P["X4h_canon"])
+            else:
+                Y1 = P["gy"] * np.conj(P["u1"])[:, None] * np.conj(P["u2"])[None, :]
+                if self.self_pairs:
+                    sp = np.stack([Y1[i, j] for i, j in self.self_pairs], axis=0)
+                    yh = self._r2c_half(P["idx"], sp.real if sig_y == 1 else sp.imag, inverse=False, tag="py_r").copy()
+                    if sig_y == -1:
+                        yh *= 1j
+                    P["Y1h_self"] = yh
+                if self.canon_pairs:
+                    cp = np.stack([Y1[i, j] for i, j in self.canon_pairs], axis=0)
+                    P["Y1h_canon"] = self._c2c_inplace(P["idx"], cp, inverse=False, tag="py_c").copy()
+        else:
+            na = len(self.act)
+            P["X4h"] = self._c2c_inplace(P["idx"], X4.reshape(na * na, -1), inverse=True, tag="px_g").reshape(na, na, n, n).copy()
+            if auto:
+                P["Y1h"] = np.conj(P["X4h"])
+            else:
+                Y1 = P["gy"] * np.conj(P["u1"])[:, None] * np.conj(P["u2"])[None, :]
+                P["Y1h"] = self._c2c_inplace(P["idx"], Y1.reshape(na * na, -1), inverse=False, tag="py_g").reshape(na, na, n, n).copy()
         return P
 
     def _fft(self, idx, a, inverse=False):
@@ -153,15 +286,52 @@ class FlatN2:
         out = out.reshape(sh + (n, n))
         return ducc0.fft.c2c(out, axes=(-2, -1), forward=not inverse, nthreads=self.nt, inorm=0)
 
+    def _c2c_inplace(self, idx, arr, inverse=False, tag="x"):
+        """Scatter arr (m, npts) into a reusable (m, n, n) complex buffer and run in-place ducc0 c2c FFT."""
+        n = self.n
+        m = arr.shape[0]
+        key = (tag, m)
+        buf = self._buf_c.get(key)
+        if buf is None:
+            buf = np.empty((m, n, n), complex)
+            self._buf_c[key] = buf
+        buf.fill(0.0)
+        buf.reshape(m, n * n)[:, idx] = arr
+        ducc0.fft.c2c(buf, axes=(-2, -1), forward=not inverse, nthreads=self.nt, inorm=0, out=buf)
+        return buf
+
+    def _r2c_half(self, idx, arr_real, inverse=False, tag="r"):
+        """Scatter REAL arr_real (m, npts) into a reusable (m, n, n) float buffer and run ducc0 r2c FFT -> (m, n, nh)."""
+        n = self.n
+        m = arr_real.shape[0]
+        key = (tag, m)
+        buf = self._buf_r.get(key)
+        if buf is None:
+            buf = np.empty((m, n, n), float)
+            self._buf_r[key] = buf
+        buf.fill(0.0)
+        buf.reshape(m, n * n)[:, idx] = arr_real
+        half = ducc0.fft.r2c(buf, axes=(-2, -1), forward=True, nthreads=self.nt, inorm=0)
+        if inverse:
+            np.conj(half, out=half)
+        return half
+
     def kernels(self, q):
-        """FFTs of W_xx, W_xy, W_yy at the lens mode q.  With partition = k > 0 the kernel is multiplied by
-        2 a^k / (a^k + |q|^k), a = |d - q|: the integrand is symmetric in the two lens modes, so this leaves the
-        integral unchanged while the lattice samples only the larger mode (C^pp a^2 grows as a^-2 at small a, which
-        the lattice resolves poorly) and the quadrature in q, which is fine at small q, takes the smaller."""
+        """Real-to-complex FFTs of W_xx, W_xy, W_yy; returns (full (3, n, n), half (3, n, nh))."""
         ex, ey = self.dx - q[0], self.dy - q[1]
         c = np.where(self.box, self._ppw(np.hypot(ex, ey), np.hypot(*q)), 0.0)
-        W = np.array([ex * ex * c, ex * ey * c, ey * ey * c]).astype(complex)
-        return ducc0.fft.c2c(W, axes=(-2, -1), forward=True, nthreads=self.nt)
+        W = np.stack([ex * ex * c, ex * ey * c, ey * ey * c])
+        half = ducc0.fft.r2c(W, axes=(-2, -1), forward=True, nthreads=self.nt, inorm=0)
+        n = self.n
+        nh = n // 2 + 1
+        full = np.empty((3, n, n), complex)
+        full[:, :, :nh] = half
+        n_rem = n - nh
+        if n_rem > 0:
+            src = np.conj(half[:, :, n_rem:0:-1])
+            full[:, 0, nh:] = src[:, 0, :]
+            full[:, 1:, nh:] = src[:, :0:-1, :]
+        return full, half
 
     def _sides(self, P, q, sgn):
         """F_beta (s side) and H_beta (t side) of one link as (2, na, na, npts) arrays: link A (sgn = +1:
@@ -182,10 +352,269 @@ class FlatN2:
         H = H * np.conj(ua)[None, None, :, :]
         return F, H
 
+    def _sides_F_only(self, P, q, sgn):
+        """Only F_beta (s side) — skips HA, HB completely in auto-spectrum mode."""
+        la, Ma, ua = (P["l1"], P["M1"], P["u1"]) if sgn > 0 else (P["l2"], P["M2"], P["u2"])
+        qx, qy = q
+        w0 = qx * la[0] + qy * la[1]
+        p1 = la - sgn * np.asarray(q)[:, None]
+        M1 = self._M(*p1)
+        w1 = -(qx * p1[0] + qy * p1[1])
+        F = (w0 * la)[:, None, None, :] * Ma[None] + (w1 * p1)[:, None, None, :] * M1[None]
+        return ua[None, :, None, :] * F
+
+    def _contract_X(self, gx, u1, u2, FA, FB):
+        """Compute [X1_00, X1_01+10, X1_11, X2_0, X2_1, X3_0, X3_1] of shape (7, na, na, npts) via fast matmul."""
+        # points first: (npts, na, na) stacks of small matrices for matmul
+        gT = np.moveaxis(gx, -1, 0)                      # (npts, na, na)
+        FAT = np.moveaxis(FA, -1, 1)                     # (2, npts, na, na)
+        FBT = np.moveaxis(FB, -1, 1)                     # (2, npts, na, na)
+        # GA[b, n, c, j] = sum_i FA[b, n, i, c] * gx[n, i, j]  ->  FA^T @ gx
+        GAT = np.matmul(np.swapaxes(FAT, -1, -2), gT[None])   # (2, npts, na, na): indices (b, n, c, j)
+        # X1[b, d, n, c, k] = sum_j GA[b, n, c, j] * FB[d, n, j, k]
+        X1_00 = np.matmul(GAT[0], FBT[0])                # (npts, na, na)
+        X1_01 = np.matmul(GAT[0], FBT[1]) + np.matmul(GAT[1], FBT[0])
+        X1_11 = np.matmul(GAT[1], FBT[1])
+        # X2[b, n, c, j] = GA[b, n, c, j] * u2[j, n]
+        u2T = u2.T[:, None, :]                           # (npts, 1, na)
+        X2 = GAT * u2T[None]                             # (2, npts, na, na)
+        # X3[d, n, i, k] = u1[i, n] * sum_j gx[n, i, j] * FB[d, n, j, k]
+        u1T = u1.T[:, :, None]                           # (npts, na, 1)
+        X3 = np.matmul(gT[None], FBT) * u1T[None]        # (2, npts, na, na)
+        # Stack to (7, npts, na, na) -> moveaxis -> (7, na, na, npts)
+        out = np.empty((7, gT.shape[0], gT.shape[1], gT.shape[2]), complex)
+        out[0] = X1_00
+        out[1] = X1_01
+        out[2] = X1_11
+        out[3:5] = X2
+        out[5:7] = X3
+        return np.moveaxis(out, 1, -1)
+
+    def _contract_Y(self, gy, cu1, cu2, HA, HB):
+        """Compute [Y4_00, Y4_01+10, Y4_11, Y2_0, Y2_1, Y3_0, Y3_1] of shape (7, na, na, npts) via fast matmul."""
+        gT = np.moveaxis(gy, -1, 0)                      # (npts, na, na)  (c, k)
+        HAT = np.moveaxis(HA, -1, 1)                     # (2, npts, na, na) (i, c)
+        HBT = np.moveaxis(HB, -1, 1)                     # (2, npts, na, na) (j, k)
+        # HBy[d, n, c, j] = sum_k gy[n, c, k] * HB[d, n, j, k]  ->  gy @ HB^T
+        HByT = np.matmul(gT[None], np.swapaxes(HBT, -1, -2))  # (2, npts, na, na) (c, j)
+        # Y4[b, d, n, i, j] = sum_c HA[b, n, i, c] * HBy[d, n, c, j]
+        Y4_00 = np.matmul(HAT[0], HByT[0])
+        Y4_01 = np.matmul(HAT[0], HByT[1]) + np.matmul(HAT[1], HByT[0])
+        Y4_11 = np.matmul(HAT[1], HByT[1])
+        # Y2[d, n, c, j] = cu1[c, n] * HBy[d, n, c, j]
+        cu1T = cu1.T[:, :, None]
+        Y2 = HByT * cu1T[None]
+        # Y3[b, n, i, k] = (sum_c HA[b, n, i, c] * gy[n, c, k]) * cu2[k, n]
+        cu2T = cu2.T[:, None, :]
+        Y3 = np.matmul(HAT, gT[None]) * cu2T[None]
+        out = np.empty((7, gT.shape[0], gT.shape[1], gT.shape[2]), complex)
+        out[0] = Y4_00
+        out[1] = Y4_01
+        out[2] = Y4_11
+        out[3:5] = Y2
+        out[5:7] = Y3
+        return np.moveaxis(out, 1, -1)
+
     def ring(self, L, q, P=None, Wh=None):
-        """sum over the lattice points s, t of the integrand at the lens mode q (without the measure)."""
+        """Sum over the lattice points s, t of the integrand at the lens mode q (without the measure); even in q.
+        Wh: kernels(q) (computed if None), shared by all L."""
         P = P or self._prep(L)
-        Wh = self.kernels(q) if Wh is None else Wh
+        if Wh is None:
+            Wh_full, Wh_half = self.kernels(q)
+        elif isinstance(Wh, tuple):
+            Wh_full, Wh_half = Wh
+        else:
+            Wh_full = Wh
+            Wh_half = Wh[:, :, :self.n // 2 + 1]
+
+        auto = P["auto"]
+        gx, u1, u2, idx = P["gx"], P["u1"], P["u2"], P["idx"]
+        n = self.n
+
+        if auto:
+            FA = self._sides_F_only(P, q, 1)
+            FB = self._sides_F_only(P, q, -1)
+        else:
+            FA, HA = self._sides(P, q, 1)
+            FB, HB = self._sides(P, q, -1)
+
+        Xall = self._contract_X(gx, u1, u2, FA, FB)      # (7, na, na, npts)
+
+        if P["use_spin_red"]:
+            return self._ring_spin_reduced(P, Xall, None if auto else (HA, HB), Wh_full, Wh_half)
+
+        # Fallback for estimators without spin-conjugation symmetry (combined W_xy and auto-spectrum reductions only)
+        na = len(self.act)
+        cX = self._c2c_inplace(idx, Xall.reshape(7 * na * na, -1), inverse=True, tag="x_g").reshape(7, na, na, n, n)
+        cX1, cX2, cX3 = cX[:3], cX[3:5], cX[5:7]
+        if auto:
+            Y1h = P["Y1h"]
+            val14 = 2.0 * np.sum(Wh_full * np.sum(cX1 * Y1h[None], axis=(1, 2))).real
+            hY2 = np.conj(_refl2d(np.swapaxes(cX2, 1, 2)))
+            hY3 = np.conj(_refl2d(np.swapaxes(cX3, 1, 2)))
+            acc0 = np.sum(cX2[0] * hY2[0] + cX3[0] * hY3[0], axis=(0, 1))
+            acc1 = np.sum(cX2[0] * hY2[1] + cX2[1] * hY2[0] + cX3[1] * hY3[0] + cX3[0] * hY3[1], axis=(0, 1))
+            acc2 = np.sum(cX2[1] * hY2[1] + cX3[1] * hY3[1], axis=(0, 1))
+            val23 = np.sum(Wh_full[0] * acc0 + Wh_full[1] * acc1 + Wh_full[2] * acc2)
+            return complex(val14 + val23) / n ** 2
+        else:
+            Yall = self._contract_Y(P["gy"], np.conj(u1), np.conj(u2), HA, HB)
+            hY = self._c2c_inplace(idx, Yall.reshape(7 * na * na, -1), inverse=False, tag="y_g").reshape(7, na, na, n, n)
+            hY4, hY2, hY3 = hY[:3], hY[3:5], hY[5:7]
+            X4h, Y1h = P["X4h"], P["Y1h"]
+            acc0 = np.sum(cX1[0] * Y1h + cX2[0] * hY2[0] + cX3[0] * hY3[0] + X4h * hY4[0], axis=(0, 1))
+            acc1 = np.sum(cX1[1] * Y1h + cX2[0] * hY2[1] + cX2[1] * hY2[0]
+                          + cX3[1] * hY3[0] + cX3[0] * hY3[1] + X4h * hY4[1], axis=(0, 1))
+            acc2 = np.sum(cX1[2] * Y1h + cX2[1] * hY2[1] + cX3[1] * hY3[1] + X4h * hY4[2], axis=(0, 1))
+            tot = Wh_full[0] * acc0 + Wh_full[1] * acc1 + Wh_full[2] * acc2
+            return complex(tot.sum()) / n ** 2
+
+    def _ring_spin_reduced(self, P, Xall, H_pair, Wh_full, Wh_half):
+        """
+        Zero-expansion spin-conjugation-reduced FFT & contraction:
+        - self_pairs ((0,0)): half-plane r2c FFT, contracted on the half plane;
+        - canon_pairs (half of remaining pairs): in-place batched c2c FFT, contracted on canonical pairs ONLY,
+          the partner contributes (sig_x sig_y) conj(canonical contribution).
+        """
+        idx = P["idx"]
+        n = self.n
+        nh = n // 2 + 1
+        wt = self._r2c_wt
+        auto = P["auto"]
+        sx, sy = P["sig_x"], P["sig_y"]
+        sxy = sx * sy
+        n_self = len(self.self_pairs)
+        n_can = len(self.canon_pairs)
+
+        # ---- 1. Transform X on self_pairs (r2c) and canon_pairs (c2c) ----
+        cX_self = None
+        if n_self:
+            sp = np.stack([Xall[:, i, j, :] for i, j in self.self_pairs], axis=1).reshape(7 * n_self, -1)
+            cX_self = self._r2c_half(idx, sp.real if sx == 1 else sp.imag, inverse=True, tag="x_r").reshape(7, n_self, n, nh)
+            if sx == -1:
+                cX_self *= 1j
+
+        cX_can = None
+        if n_can:
+            cp = np.stack([Xall[:, i, j, :] for i, j in self.canon_pairs], axis=1).reshape(7 * n_can, -1)
+            cX_can = self._c2c_inplace(idx, cp, inverse=True, tag="x_c").reshape(7, n_can, n, n)
+
+        total = 0.0 + 0.0j
+
+        if auto:
+            # ---- auto spectrum: no y-side FFTs, term 4 = conj(term 1) ----
+            # A. self-conjugate pair(s) (0, 0) on the half plane
+            if n_self:
+                Y1s = P["Y1h_self"]                                  # (n_self, n, nh)
+                # Term 1 + Term 4 = 2 * Re(Wh * cX1 * Y1h); Term 2, 3: hY2 = sx * cX2, hY3 = sx * cX3
+                t1 = np.sum(cX_self[:3] * Y1s[None], axis=1)         # (3, n, nh)
+                x20, x21 = cX_self[3], cX_self[4]
+                x30, x31 = cX_self[5], cX_self[6]
+                a0 = 2.0 * t1[0] + sx * np.sum(x20 * x20 + x30 * x30, axis=0)
+                a1 = 2.0 * t1[1] + sx * np.sum(2.0 * x20 * x21 + 2.0 * x30 * x31, axis=0)
+                a2 = 2.0 * t1[2] + sx * np.sum(x21 * x21 + x31 * x31, axis=0)
+                total += np.sum(((Wh_half[0] * a0 + Wh_half[1] * a1 + Wh_half[2] * a2).real) * wt[None, :])
+
+            # B. Canonical pairs on full plane (each pair + its conjugate partner = 2 * Re(...))
+            if n_can:
+                Y1c = P["Y1h_canon"]                                 # (n_can, n, n)
+                # Term 1 + Term 4 for canonical pairs + their conjugate partners:
+                # For each canon pair: Term1 + Term4 = 2*Re(val), and conjugate partner adds another 2*Re(val) -> 4 Re
+                t1_c = np.sum(cX_can[:3] * Y1c[None], axis=1)        # (3, n, n)
+                total += 4.0 * np.sum(Wh_full * t1_c).real
+
+                # Term 2 + Term 3 for canonical pairs:
+                # Classify each canon pair p = (i, j) by its transpose (j, i):
+                #   Case 1: (j, i) == conj(i, j)  [e.g. (+2, -2)]: hY2[d, i, j] = sx * cX2[d, i, j] (no reflection)
+                #   Case 2: (j, i) == (i, j)      [e.g. (+2, +2)]: hY2[d, i, j] = conj(refl(cX2[d, i, j]))
+                #   Case 3: (j, i) is another canon pair q > p [e.g. (0, +2) and (+2, 0)]:
+                #           pair p and pair q are complex conjugates after Wh sum -> do p once with weight 4 Re
+                can_idx = {pair: idx_p for idx_p, pair in enumerate(self.canon_pairs)}
+                W0, W1, W2 = Wh_full[0], Wh_full[1], Wh_full[2]
+                done_t = set()
+                rbuf = np.empty((4, n, n), complex)   # reusable 2D refl buffer for [x20, x21, x30, x31]
+                for p, (i, j) in enumerate(self.canon_pairs):
+                    if p in done_t:
+                        continue
+                    x20, x21, x30, x31 = cX_can[3, p], cX_can[4, p], cX_can[5, p], cX_can[6, p]
+                    if (j, i) == self.conj_map[(i, j)]:
+                        # Case 1: (+2, -2): hY2 = sx * cX2, hY3 = sx * cX3 (no reflection)
+                        a0 = sx * (x20 * x20 + x30 * x30)
+                        a1 = sx * (2.0 * x20 * x21 + 2.0 * x30 * x31)
+                        a2 = sx * (x21 * x21 + x31 * x31)
+                        total += 2.0 * np.sum(W0 * a0 + W1 * a1 + W2 * a2).real
+                    elif (j, i) == (i, j):
+                        # Case 2: (+2, +2): self-transpose (reflection of p only)
+                        _refl2d(cX_can[3:7, p], out=rbuf)
+                        np.conj(rbuf, out=rbuf)
+                        y20, y21, y30, y31 = rbuf[0], rbuf[1], rbuf[2], rbuf[3]
+                        a0 = x20 * y20 + x30 * y30
+                        a1 = x20 * y21 + x21 * y20 + x31 * y30 + x30 * y31
+                        a2 = x21 * y21 + x31 * y31
+                        total += 2.0 * np.sum(W0 * a0 + W1 * a1 + W2 * a2).real
+                    else:
+                        # Case 3: (j, i) is another canon pair q (or its conjugate)
+                        if (j, i) in can_idx:
+                            q = can_idx[(j, i)]
+                            done_t.add(q)
+                            _refl2d(cX_can[3:7, q], out=rbuf)
+                            np.conj(rbuf, out=rbuf)
+                            y20, y21, y30, y31 = rbuf[0], rbuf[1], rbuf[2], rbuf[3]
+                            a0 = x20 * y20 + x30 * y30
+                            a1 = x20 * y21 + x21 * y20 + x31 * y30 + x30 * y31
+                            a2 = x21 * y21 + x31 * y31
+                            # p + q (= conj of p) + conj_partner(p) + conj_partner(q) = 4 Re
+                            total += 4.0 * np.sum(W0 * a0 + W1 * a1 + W2 * a2).real
+                        else:
+                            # (j, i) = conj(q) for some canon pair q -> hY2[d, i, j] = sx * cX2[d, q] (no reflection)
+                            q = can_idx[self.conj_map[(j, i)]]
+                            done_t.add(q)
+                            y20, y21, y30, y31 = cX_can[3, q], cX_can[4, q], cX_can[5, q], cX_can[6, q]
+                            a0 = sx * (x20 * y20 + x30 * y30)
+                            a1 = sx * (x20 * y21 + x21 * y20 + x31 * y30 + x30 * y31)
+                            a2 = sx * (x21 * y21 + x31 * y31)
+                            total += 4.0 * np.sum(W0 * a0 + W1 * a1 + W2 * a2).real
+            return complex(total) / n ** 2
+
+        # ---- Cross-spectrum with spin-conjugation symmetry ----
+        HA, HB = H_pair
+        Yall = self._contract_Y(P["gy"], np.conj(P["u1"]), np.conj(P["u2"]), HA, HB)
+
+        # A. Self-conjugate pair(s) on half-plane (r2c)
+        if n_self:
+            sp = np.stack([Yall[:, i, j, :] for i, j in self.self_pairs], axis=1).reshape(7 * n_self, -1)
+            hY_self = self._r2c_half(idx, sp.real if sy == 1 else sp.imag, inverse=False, tag="y_r").reshape(7, n_self, n, nh)
+            if sy == -1:
+                hY_self *= 1j
+            X4s, Y1s = P["X4h_self"], P["Y1h_self"]
+            a0 = np.sum(cX_self[0] * Y1s + cX_self[3] * hY_self[3] + cX_self[5] * hY_self[5] + X4s * hY_self[0], axis=0)
+            a1 = np.sum(cX_self[1] * Y1s + cX_self[3] * hY_self[4] + cX_self[4] * hY_self[3]
+                        + cX_self[6] * hY_self[5] + cX_self[5] * hY_self[6] + X4s * hY_self[1], axis=0)
+            a2 = np.sum(cX_self[2] * Y1s + cX_self[4] * hY_self[4] + cX_self[6] * hY_self[6] + X4s * hY_self[2], axis=0)
+            prod = Wh_half[0] * a0 + Wh_half[1] * a1 + Wh_half[2] * a2
+            if sxy == 1:
+                total += np.sum(prod.real * wt[None, :])
+            else:
+                total += 1j * np.sum(prod.imag * wt[None, :])
+
+        # B. Canonical pairs on full plane (c2c; partner = sxy conj(canonical))
+        if n_can:
+            cp = np.stack([Yall[:, i, j, :] for i, j in self.canon_pairs], axis=1).reshape(7 * n_can, -1)
+            hY_can = self._c2c_inplace(idx, cp, inverse=False, tag="y_c").reshape(7, n_can, n, n)
+            X4c, Y1c = P["X4h_canon"], P["Y1h_canon"]
+            a0 = np.sum(cX_can[0] * Y1c + cX_can[3] * hY_can[3] + cX_can[5] * hY_can[5] + X4c * hY_can[0], axis=0)
+            a1 = np.sum(cX_can[1] * Y1c + cX_can[3] * hY_can[4] + cX_can[4] * hY_can[3]
+                        + cX_can[6] * hY_can[5] + cX_can[5] * hY_can[6] + X4c * hY_can[1], axis=0)
+            a2 = np.sum(cX_can[2] * Y1c + cX_can[4] * hY_can[4] + cX_can[6] * hY_can[6] + X4c * hY_can[2], axis=0)
+            v = np.sum(Wh_full[0] * a0 + Wh_full[1] * a1 + Wh_full[2] * a2)
+            total += (2.0 * v.real) if sxy == 1 else (2j * v.imag)
+
+        return complex(total) / n ** 2
+
+    def ring_ref(self, L, q, P=None, Wh=None):
+        """Reference (unreduced) ring for tests: the same value as ring with 16 na^2 FFTs."""
+        P = P or self._prep(L)
+        Wh = self.kernels(q)[0] if Wh is None else Wh
         FA, HA = self._sides(P, q, 1)
         FB, HB = self._sides(P, q, -1)
         gx, gy, u1, u2 = P["gx"], P["gy"], P["u1"], P["u2"]
@@ -205,7 +634,8 @@ class FlatN2:
         cX1 = self._fft(idx, X1, inverse=True)
         cX2, cX3 = self._fft(idx, X2, inverse=True), self._fft(idx, X3, inverse=True)
         hY2, hY3, hY4 = self._fft(idx, Y2), self._fft(idx, Y3), self._fft(idx, Y4)
-        X4h, Y1h = P["X4h"], P["Y1h"]
+        X4h = self._fft(idx, (gx * u1[:, None] * u2[None, :])[None], inverse=True)[0]
+        Y1h = self._fft(idx, (gy * cu1[:, None] * cu2[None, :])[None])[0]
         acc = {}
         for b in range(2):
             for d in range(2):
@@ -232,34 +662,38 @@ class FlatN2:
 
     def N2u(self, Ls, nq=(32, 16), qmin=2.0, quadrant=None, verbose=False):
         """Unnormalized N2 at the integer multipoles Ls (complex array).  nq: (radial Gauss-Legendre nodes in sqrt(q),
-        angular nodes over the full circle, a multiple of 4).  quadrant: integrate one quadrant of q using the
-        reflections q_y -> -q_y and q_x -> -q_x (with L reversed), which hold for parity-even or parity-odd pairs
-        of estimators of the same kind (e.g. lensing x lensing, curl x curl); None checks them at one q per L."""
-        Ls = np.atleast_1d(Ls)
+        angular nodes over the full circle, a multiple of 4); qmin: lower cut of both lens modes (with qmax the
+        upper).  The symmetrized weights make the integrand even in q, so only the half circle is evaluated.
+        quadrant: integrate one quadrant using also the reflection q_y -> -q_y, which holds for parity-even or
+        parity-odd pairs of estimators of the same kind (e.g. lensing x lensing, curl x curl); None checks it at
+        one q per L."""
+        Ls = np.atleast_1d(Ls).astype(int)
+        self.qmin = float(qmin)
         nr, nphi = nq
         if nphi % 4:
             raise ValueError("the angular node count must be a multiple of 4")
         xg, wg = np.polynomial.legendre.leggauss(nr)
         a, b = np.sqrt(qmin), np.sqrt(self.qmax)
         tq = 0.5 * (b - a) * (xg + 1) + a
-        rq, wr = tq ** 2, 0.5 * (b - a) * wg * 2 * tq ** 3             # q dq = 2 t^3 dt
+        rq, wr = tq ** 2, 0.5 * (b - a) * wg * 2 * tq ** 3
         phis = (np.arange(nphi) + 0.5) * 2 * np.pi / nphi
-        preps = {L: self._prep(int(L)) for L in Ls}
+        preps = {L: self._prep(L) for L in Ls}
         quad = {}
         for L in Ls:
             if quadrant is None:
                 r0 = rq[nr // 2]
-                qs = [r0 * np.array([np.cos(p), np.sin(p)]) for p in (0.37, -0.37, np.pi - 0.37)]
-                v = [self.ring(int(L), qv, preps[L]) for qv in qs]
-                quad[L] = abs(v[1] - v[0]) < 1e-8 * abs(v[0]) and abs(v[2] - v[0]) < 1e-8 * abs(v[0])
+                qs = [r0 * np.array([np.cos(p), np.sin(p)]) for p in (0.37, -0.37)]
+                v = [self.ring(L, qv, preps[L]) for qv in qs]
+                quad[L] = abs(v[1] - v[0]) < 1e-8 * abs(v[0])
             else:
                 quad[L] = bool(quadrant)
         out = np.zeros(len(Ls), complex)
+        half_phis = phis[phis < np.pi]
         for ir, (r, w) in enumerate(zip(rq, wr)):
             cq = self._pp(r)
             if cq == 0:
                 continue
-            for ip, ph in enumerate(phis):
+            for ph in half_phis:
                 inq = ph < np.pi / 2
                 if not inq and all(quad.values()):
                     continue
@@ -268,8 +702,7 @@ class FlatN2:
                 for iL, L in enumerate(Ls):
                     if quad[L] and not inq:
                         continue
-                    out[iL] += (4 if quad[L] else 1) * w * (2 * np.pi / nphi) * cq * self.ring(int(L), qv, preps[L], Wh)
+                    out[iL] += (4 if quad[L] else 2) * w * (2 * np.pi / nphi) * cq * self.ring(L, qv, preps[L], Wh)
             if verbose:
                 print(f"  q = {r:.0f} done", flush=True)
-        # measures: (dl^2 / (2 pi)^2)^2 for s, t and 1 / (2 pi)^2 for q
         return out * (self.dl ** 2 / (2 * np.pi) ** 2) ** 2 / (2 * np.pi) ** 2
