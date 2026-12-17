@@ -1,6 +1,7 @@
 """Exact low-L N1 rows (FullSkyBiases.N1u_lowL) against the untruncated two-centre calculation N1u_exact, for
 temperature, polarization, the GMV curl estimator and a cross spectrum, with the N1 matrix; lmax 12."""
 import numpy as np
+import pytest
 
 from conftest import setup
 from qebias import FullSkyBiases
@@ -42,3 +43,16 @@ def test_inverse_filter_zero_spectra():
     C = teb_matrix(10, TT=1 + l, EE=0.5 + l, BB=0 * l, TE=0.1 + 0 * l)
     F = inverse_filter(C, 0, 10, 10)
     assert np.all(np.isfinite(F)) and np.all(F[:, 2, 2] == 0) and np.all(F[:2, 1, 1] == 0) and F[0, 0, 0] == 1
+
+
+@pytest.mark.slow
+def test_n1_matrix(cmb, lmax=40):
+    """The two-centre N1 matrix (untruncated) against N1u_exact's matrix, and N1 = matrix @ C^phiphi."""
+    Ctot, Cg, clpp, est = setup(cmb, lmax)
+    e = est("TEB")
+    fb = FullSkyBiases(e, e, Ctot, Cg)
+    n1, m = fb.N1u(clpp, matrix=True, beta_max=np.pi, taper=0.0, Lsplit=None)
+    ref = fb.N1u_exact(clpp, matrix=True)
+    L = slice(2, 2 * lmax)
+    assert np.abs(m[L] - ref[L]).max() < 1e-6 * np.abs(ref[L]).max()
+    assert np.abs(n1 - fb.N1u(clpp, beta_max=np.pi, taper=0.0, Lsplit=None)).max() < 1e-10 * np.abs(n1).max()

@@ -6,7 +6,10 @@ Fast biases of CMB quadratic estimators with general separable weights, on the f
   for lensing and curl estimators from temperature, polarization or both (GMV), cross spectra of two estimators,
   and any other estimator that is a sum of products of filtered spin-weighted maps;
 * the second-order pair bias N2 (flat sky): the ring of two second-order links whose lens legs are contracted with
-  each other.
+  each other;
+* the true (non-perturbative) response of any estimator, with the lensed gradient spectra and the perpendicular
+  gradient spectra of polarization (Lewis, Challinor & Hanson 2011), flat-sky or full-sky (CAMB >= 2.0.6), so that
+  estimators are normalized by their actual response rather than by 1/N0.
 
 The full-sky N1 at all L costs about as much as a flat-sky calculation: the two estimator points are integrated over
 their separation, the lens position over the sphere (truncated where that is harmless), with exact rows from
@@ -20,7 +23,24 @@ pip install -e .            # numpy, scipy, ducc0; builds the OpenMP kernel (or 
 pip install -e .[test]      # with pytest and camb
 ```
 
-## Example
+## Quick start
+
+```python
+import qebias as qb
+
+exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=3000, lmax_P=3000)
+rec = qb.Reconstruction(exp, "TEB")       # GMV lensing; CAMB spectra are computed (and cached) when none are given
+R = rec.response()                        # true response, including the perpendicular spectra
+N0, N1 = rec.N0(), rec.N1()               # kappa normalization (norm="phi" for phi), L = 0..Lmax
+N2 = rec.N2([100, 300, 1000])             # flat-sky N2 at chosen L
+```
+
+`Reconstruction(exp, fields, curl=False, spec=None, perp=True, weights="grad", perp_weights=False, est=None)`:
+`spec` is a dict of spectra as returned by `spectra.camb_spectra` (or None for CAMB); the weights use the lensed
+gradient spectra (`"unl"`, `"len"` for unlensed or lensed); `perp_weights=True` also puts the perpendicular spectra
+in the weights (then N0 = 1/R again); `est` takes any `Estimator` instead.
+
+## Lower level
 
 ```python
 import numpy as np
@@ -49,10 +69,11 @@ N_L / (R^x_L conj(R^y_L)).
 | module | contents |
 |---|---|
 | `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `lensing()` (lensing or curl, T / EB / TEB), `inverse_filter()`, `teb_matrix()` |
-| `spectra` | white noise, `Experiment`, `matrices()` (observed and response TEB matrices), `camb_spectra()` |
+| `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6) |
 | `fullsky.FullSkyBiases` | full-sky response, N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky response, N0 and N1 (with the matrix) at chosen L |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators |
+| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; flat-sky N1 interpolated in L |
 | `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
@@ -61,4 +82,6 @@ N_L / (R^x_L conj(R^y_L)).
 
 `pytest -m "not slow"` runs the quick checks (a few minutes); `pytest` adds the slow ones. The dense reference
 (`tests/test_dense.py`) compares the response, N0 and N1 with brute-force linear algebra at low lmax for lensing,
-curl and random general estimators; `tests/test_qescov.py` compares temperature N1 with qescov when it is installed.
+curl and random general estimators; `tests/test_qescov.py` compares temperature N1 with qescov when it is installed;
+`tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the flat
+sky against the independent, simulation-checked code of `lensing_bispectrum/code/qe.py`).

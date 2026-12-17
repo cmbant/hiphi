@@ -669,10 +669,13 @@ class FullSkyBiases:
                     hh[key][1] += Xi[it]
                 else:
                     hh[key] = [h, Xi[it].copy()]
+            if matrix:
+                # the transform is linear in the separation profile: one matrix (Lmax + 1, separations) for all L'
+                eye = np.eye(len(bth))
+                D = np.array(wigner.wigc_many([(eye[i], S1, S2) for i in range(len(bth))], bth, Lmax)).T
             for h, X in hh.values():
                 if matrix:
-                    for k in range(Lp + 1):
-                        out[:, k] += h * 2 * np.pi * wigner.wigc(bw * X[:, k], bth, S1, S2, Lmax)
+                    out += (h * 2 * np.pi)[:, None] * (D @ (bw[:, None] * X))
                 else:
                     out += h * 2 * np.pi * wigner.wigc(bw * X, bth, S1, S2, Lmax)
                     if per_beta:
