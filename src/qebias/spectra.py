@@ -77,25 +77,47 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
     return Ctot, Cresp, Cperp
 
 
-def _camb_perp(grad):
+def _camb_perp(grad, version):
     """perp_EB, perp_TB (module convention) from the columns PP_perp, TP_perp of CAMB's get_lensed_gradient_cls.
-    CAMB 2.0.5 returns minus LCH Eqs. (95)-(96) for both (camb_perp_signs.md), which is this convention."""
-    return grad[:, 3] / 2, grad[:, 5]
+    CAMB up to 2.0.5 returns minus LCH Eqs. (95)-(96) for both (camb_perp_signs.md), which is this convention;
+    from 2.0.6 CAMB follows Eqs. (95)-(96), with the sign of Eq. (99) corrected."""
+    sign = 1.0 if _version_tuple(version) < (2, 0, 6) else -1.0
+    return sign * grad[:, 3] / 2, sign * grad[:, 5]
 
 
-def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, **kw):
+def _version_tuple(v):
+    out = []
+    for part in str(v).split(".")[:3]:
+        digits = "".join(ch for ch in part if ch.isdigit())
+        out.append(int(digits or 0))
+    return tuple(out)
+
+
+def camb_full_sky_available():
+    """True if the installed CAMB computes full-sky lensed gradient spectra (get_lensed_gradient_cls(full_sky=...))."""
+    import inspect
+    import camb
+    return "full_sky" in inspect.signature(camb.CAMBdata.get_lensed_gradient_cls).parameters
+
+
+def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sky=None, **kw):
     """Spectra from CAMB (requires the camb package) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
     len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L)
     and kk (C^kappakappa_L).
 
     pars: a camb.CAMBparams (default: camb.set_params(**kw) with a Planck-like fiducial model, non-linear lensing).
-    cache: store the result in config.cache_dir() keyed by lmax and the parameters given in kw (not with pars)."""
+    cache: store the result in config.cache_dir() keyed by lmax and the parameters given in kw (not with pars).
+    full_sky: full-sky gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation of LCH; default: when
+    available.  The result has full_sky=True/False."""
     import camb
+    if full_sky is None:
+        full_sky = camb_full_sky_available()
     fid = dict(H0=67.5, ombh2=0.022, omch2=0.122, mnu=0.06, tau=0.055, As=2.1e-9, ns=0.965)
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 2}.items()))
+                                                      "camb": camb.__version__, "fmt": 2,
+                                                      "full": bool(full_sky)}.items()))
         fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         if os.path.exists(fn):
             with np.load(fn) as d:
@@ -105,14 +127,15 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, **kw):
         pars.NonLinear = camb.model.NonLinear_both
     res = camb.get_results(pars)
     o = dict(lmax=lmax, CMB_unit="muK", raw_cl=True)
-    unl, lens, grad = res.get_unlensed_scalar_cls(**o), res.get_lensed_scalar_cls(**o), res.get_lensed_gradient_cls(**o)
+    unl, lens = res.get_unlensed_scalar_cls(**o), res.get_lensed_scalar_cls(**o)
+    grad = res.get_lensed_gradient_cls(**o, **({"full_sky": True} if full_sky else {}))
     pp = res.get_lens_potential_cls(lmax=lmax, raw_cl=True)[:, 0]
     L = np.arange(lmax + 1.0)
     out = dict(unl_TT=unl[:, 0], unl_EE=unl[:, 1], unl_TE=unl[:, 3],
                len_TT=lens[:, 0], len_EE=lens[:, 1], len_BB=lens[:, 2], len_TE=lens[:, 3],
                grad_TT=grad[:, 0], grad_EE=grad[:, 1], grad_BB=grad[:, 2], grad_TE=grad[:, 4],
-               **dict(zip(("perp_EB", "perp_TB"), _camb_perp(grad))),
-               pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4)
+               **dict(zip(("perp_EB", "perp_TB"), _camb_perp(grad, camb.__version__))),
+               pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4, full_sky=np.array(bool(full_sky)))
     if fn:
         np.savez(fn, **out)
     return out

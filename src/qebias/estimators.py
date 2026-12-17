@@ -80,7 +80,7 @@ def conj_leg(s, cW):
     return -s, {-c: (-1) ** (c + s) * np.conj(v) for c, v in cW.items()}
 
 
-def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False):
+def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None):
     """Estimator of the lensing potential (curl=True: of the curl potential) from the fields in `fields`
     ("T", "EB" = polarization, "TEB"), with weight spectra Cw ((lmax + 1, 3, 3), TEB basis; normally the gradient
     spectra) and filter F:
@@ -90,7 +90,11 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False):
 
     i.e. xbar = -div(sum_fields Xbar grad X^w) in harmonic space; with F the inverse covariance this is the GMV
     estimator, with diagonal F and fields restricted it is a Hu-Okamoto one.  For the curl potential the
-    combination is -i (a_L / 2) ([_1 V_+]_LM + [_-1 V_-]_LM)."""
+    combination is -i (a_L / 2) ([_1 V_+]_LM + [_-1 V_-]_LM).
+
+    Cperp: TEB matrix of perpendicular gradient spectra (spectra.matrices) to include in the weights, so that the
+    weights match the non-perturbative response of FullSkyBiases(..., Cperp=Cperp): eth^+ and eth^- then act on
+    X^w with Cw -/+ i Cperp (in the spin basis)."""
     if fields not in ("T", "EB", "TEB"):
         raise ValueError(f"fields must be 'T', 'EB' or 'TEB', not {fields!r}")
     Lmax = 2 * lmax if Lmax is None else Lmax
@@ -103,6 +107,13 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False):
     Xw = {0: {0: tt * useT, 2: -0.5 * te * useP, -2: -0.5 * te * useP},
           2: {2: 0.5 * (ee + bb), -2: 0.5 * (ee - bb), 0: -te * useT},
           -2: {-2: 0.5 * (ee + bb), 2: 0.5 * (ee - bb), 0: -te * useT}}
+    Xws = {1: Xw, -1: Xw}
+    if Cperp is not None and np.any(Cperp):
+        # X^w_s = sum_a [cov_to_spin(C) diag(1, 1/2, 1/2)]_{s a} Xbar_a; the perpendicular part enters with -/+ i
+        mask = np.array([useT, useP, useP], float)
+        Cp = cov_to_spin(np.asarray(Cperp)[:lmax + 1] * mask[:, None] * mask[None, :]) * np.array([1, 0.5, 0.5])
+        Xws = {sg: {s: {a: Xw[s].get(a, 0) + sg * 1j * Cp[:, COMPS.index(s), COMPS.index(a)]
+                        for a in COMPS} for s in COMPS} for sg in (1, -1)}
     aL = np.sqrt(np.arange(Lmax + 1.0) * np.arange(1, Lmax + 2.0))
     terms = []
     for sgn in (1, -1):
@@ -111,7 +122,7 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False):
             # eth  sY = sqrt((l-s)(l+s+1)) (s+1)Y;   ethbar sY = -sqrt((l+s)(l-s+1)) (s-1)Y
             d = np.sqrt(np.maximum((l - s) * (l + s + 1), 0)) if sgn == 1 else -np.sqrt(np.maximum((l + s) * (l - s + 1), 0))
             A = Leg(-s, {-s: one * (1.0 if s == 0 else 0.5)})        # conj(_s Xbar(n)) = _-s Xbar(n)
-            B = Leg(s + sgn, {a: w * d for a, w in Xw[s].items() if np.any(w != 0)})
+            B = Leg(s + sgn, {a: w * d for a, w in Xws[sgn][s].items() if np.any(w != 0)})
             terms.append(Term(A, B, h))
     return Estimator(terms, F)
 
