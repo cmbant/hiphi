@@ -15,6 +15,9 @@ perp_TB), the signs checked against lensed flat-sky maps (lensing_bispectrum/cam
 import hashlib
 import os
 import re
+import threading
+import zipfile
+import zlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -258,12 +261,12 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
             try:
                 with np.load(fn) as d:
                     return {k: bool(d[k]) if k == "full_sky" else d[k] for k in d.files}
-            except (OSError, ValueError, EOFError):        # unreadable cache file: recompute and replace it
+            except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error):  # unreadable cache file: recompute
                 pass
     pars = _camb_pars(lmax, pars, lens_potential_accuracy, full_sky, kw)
     out = _spectra_from_results(camb.get_results(pars), lmax, full_sky)
     if fn:
-        tmp = f"{fn}.{os.getpid()}.tmp.npz"
+        tmp = f"{fn}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
         np.savez(tmp, **out)
         os.replace(tmp, fn)
     return out

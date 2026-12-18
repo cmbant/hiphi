@@ -198,3 +198,16 @@ def test_hardening_and_lmax_cross(cmb):
     x = r.cross(big)
     assert x.lmax == 400 and x.Lmax == 400
     assert np.abs(x.N0()[L] / r.N0()[L] - 1).max() < 1e-8         # (other quadrature nodes: rounding at low L)
+    # primary_lensing works with different Lmax on the two sides
+    r_tau = qb.Reconstruction(exp, "T", field="tau", spec=cmb, Lmax=300)
+    assert r_tau.cross(big).primary_lensing().shape == (301,)
+    # LensingBiases forwards Clen to its flat-sky helper
+    assert np.isfinite(r_tau.hybrid.flat.response([100], field="tau")).all()
+    # scale-invariant hardening across units (e.g. Kelvin vs muK)
+    spec_K = {k: (v * 1e-12 if k.startswith(("unl_", "len_", "grad_", "perp_")) else v) for k, v in cmb.items()}
+    r_K = qb.Reconstruction(qb.Experiment(delta_T=6e-6, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200), "T",
+                            spec=spec_K, Lmax=200)
+    h_K = r_K.hardened(("src", "amp"))
+    LK = np.arange(2, 201)
+    assert np.abs(h_K.response("src")[LK]).max() < 1e-12 * np.abs(r_K.response("src")[LK]).max()
+    assert np.abs(h_K.response("amp")[LK]).max() < 1e-12 * np.abs(r_K.response("amp")[LK]).max()

@@ -123,6 +123,8 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None):
     Returns a complex array xbar[L, Lmax + M], L = 0..Lmax, M = -Lmax..Lmax (zero for |M| > L)."""
     many = isinstance(est, (list, tuple))
     ests = list(est) if many else [est]
+    if not ests:
+        return []
     lmax = ests[0].lmax
     for e in ests[1:]:
         if e.lmax != lmax or not np.array_equal(e.F[:lmax + 1], ests[0].F[:lmax + 1]):
@@ -130,7 +132,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None):
     Lmax = 2 * lmax if Lmax is None else Lmax
     grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax))
     Xs = spin_components(ests[0], tlm, elm, blm)
-    maps_, coeffs = {}, {}
+    maps_ = {}
 
     def leg_key(leg):
         return (leg.s,) + tuple((c, np.asarray(w)[:lmax + 1].tobytes()) for c, w in sorted(leg.w.items()))

@@ -43,7 +43,7 @@ class LensingBiases:
 
     def __init__(self, x, y, Ctot, Cresp, Lmax=None, Cperp=None, Clen=None):
         self.full = FullSkyBiases(x, y, Ctot, Cresp, Lmax, Cperp=Cperp, Clen=Clen)
-        self.flat = FlatSkyBiases(x, y, Ctot, Cresp, Cperp=Cperp, Lmax=self.full.Lmax)
+        self.flat = FlatSkyBiases(x, y, Ctot, Cresp, Cperp=Cperp, Lmax=self.full.Lmax, Clen=Clen)
         self.Lmax = self.full.Lmax
         self.same = x is y
         self._autos = [self.full] if self.same else [

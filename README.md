@@ -93,13 +93,21 @@ is padded with zeros, `estimators.pad`), giving the biases of their cross-spectr
 **Iterative (partially delensed) reconstruction.** `spectra.CambLensing(lmax)` keeps a CAMB model and returns the
 spectra lensed by any residual lensing spectrum, `spectra(clpp_res)` (lensed, lensed-gradient and gradient-gradient
 spectra from CAMB with that C^phiphi; `pp` stays the full spectrum, `pp_res` is the residual).
-`qb.iterative_N0(exp, fields, n_iter=4)` iterates the usual estimate of the noise of iterative lensing
+`qb.IterativeLensing(exp, fields, n_iter=4)` iterates the usual analytic model of iterative (MAP) lensing
 reconstruction: each step rebuilds the estimator, filter and true response from the CMB lensed only by the residual
-C^phiphi (1 - W), W = C^phiphi / (C^phiphi + N0) of the previous step, and returns the N0 of each step and the last
-`Reconstruction` (whose response, N0 and other methods are then those of the delensed CMB):
+C^phiphi (1 - W), W = C^phiphi / (C^phiphi + N0) of the previous step. It keeps every step (`it.steps`, each a
+`Reconstruction`), their N0 (`it.N0s`), the Wiener filter `it.W`, the residual spectrum `it.clpp_res` and the
+partially delensed spectra `it.spec` (e.g. `it.spec["len_BB"]`, the residual lensing B modes). `it.N1()` is the N1
+of the iterative estimator: the quadratic-estimator N1 with the partially delensed spectra in the filter, weights
+and response and the residual lensing spectrum in the trispectrum (as in Legrand & Carron 2022; `lenses="full"` for
+the full C^phiphi), with `matrix=True` the derivative with respect to the full C^phiphi at fixed W.
+`qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` takes `clpp=` (the lensing spectrum
+in the trispectrum) and `flat=True` (the flat-sky N1 at all L, same output, about three times faster):
 
 ```python
-N0s, rec_it = qb.iterative_N0(exp, "EB", n_iter=3)      # N0s[0]: quadratic estimator; N0s[-1]: iterated
+it = qb.IterativeLensing(exp, "EB", n_iter=4)
+N0_qe, N0_it = it.N0s[0], it.N0s[-1]
+N1_qe, N1_it = it.steps[0].N1(flat=True), it.N1(flat=True)
 ```
 
 With the same (lensed rather than lensed-gradient) spectra in the response, the iterated N0 agrees with plancklens
@@ -151,10 +159,10 @@ N_L / (R^x_L conj(R^y_L)).
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations) and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
-| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `iterative_N0` for partially delensed (iterated) N0 |
+| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the flat-sky N1 for comparison (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms |
-| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`qe_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, lists of estimators share legs |
+| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`qe_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
 ## Tests

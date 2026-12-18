@@ -76,6 +76,12 @@ def test_qe_flat_list(n=32, lmax=50):
     joint = qe_flat(ests, T, E, B, box)
     for e_, j in zip(ests, joint):
         assert np.allclose(qe_flat(e_, T, E, B, box), j, rtol=0, atol=1e-13 * np.abs(j).max())
+    assert qe_flat([], T, E, B, box) == []
+    # estimator with shorter h than Lmax must be zero beyond len(h) - 1, not extrapolated
+    est_short = es.quadratic(lmax, Cw, F, "lens", "T", Lmax=20)
+    xs = qe_flat(est_short, T, E, B, box, Lmax=2 * lmax)
+    lx, ly = lgrid(n, box)
+    assert np.all(xs[np.hypot(lx, ly) >= 21.0] == 0)
 
 
 def test_flat_no_reference_cycles():

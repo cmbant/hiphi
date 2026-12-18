@@ -104,9 +104,11 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None):
     """Unnormalized estimator xbar(L) of `est` for the Fourier coefficients T, E, B ((n, n) arrays, module docstring;
     unused fields may be zeros) of a box of side `box` radians.  `est` may be a list of estimators with the same
     lmax (then a list is returned; leg maps and identical products are shared, e.g. lensing gradient and curl).
-    Returns xbar on the same (n, n) Fourier grid, zero for |L| > Lmax + shift (default Lmax = 2 lmax)."""
+    Returns xbar on the same (n, n) Fourier grid, zero for |L| >= Lmax + 0.5 + shift (default Lmax = 2 lmax)."""
     many = isinstance(est, (list, tuple))
     ests = list(est) if many else [est]
+    if not ests:
+        return []
     lmax = ests[0].lmax
     if any(e.lmax != lmax for e in ests):
         raise ValueError("the estimators must have the same lmax")
@@ -119,8 +121,7 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None):
     # grid for the products: Nyquist above (2 (lmax + shift + 1) + Lmax + shift) / 2 so that no product mode aliases
     # into |L| <= Lmax + shift, and at least the input grid
     need = int(np.ceil((2 * (lmax + shift + 1) + Lmax + shift + 1) / dk)) + 1
-    m = max(n, ducc0.fft.good_size(need))
-    m += m % 2
+    m = 2 * ducc0.fft.good_size((max(n, need) + 1) // 2)        # even and FFT-friendly
     lx, ly = lgrid(m, box)
     ll = np.hypot(lx, ly)
     t = ll - shift
@@ -155,16 +156,18 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None):
             maps_[k] = ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=nt) / box ** 2
         return maps_[k]
 
-    keep = t < Lmax + 0.5
     outs = []
     for e_ in ests:
         out = np.zeros((m, m), complex)
         for tm in e_.terms:
+            h_arr = np.asarray(tm.h)[:Lmax + 1]
+            if len(h_arr) == 0:
+                continue
             k = (tm.S, leg_key(e_, tm.A), leg_key(e_, tm.B))
             if k not in prods:
                 P = ducc0.fft.c2c(leg_map(e_, tm.A) * leg_map(e_, tm.B), axes=(0, 1), forward=True, nthreads=nt)
                 prods[k] = P * dx ** 2 * (1j ** tm.S) * np.conj(e) ** tm.S
-            h = _interp(np.asarray(tm.h)[:Lmax + 1], t, band=False)
-            out += np.where(keep, h, 0) * prods[k]
+            h = _interp(h_arr, t, band=False)
+            out += np.where(t < len(h_arr) - 0.5, h, 0) * prods[k]
         outs.append(out[np.ix_(kin, kin)])
     return outs if many else outs[0]

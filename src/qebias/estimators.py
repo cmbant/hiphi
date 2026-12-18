@@ -298,6 +298,9 @@ def harden(x, sources, coeffs):
     """Bias-hardened estimator xbar - sum_j a^j_L sbar^j (unnormalized), for estimators sources[j] with the same
     filter and lmax as x and coefficient arrays coeffs[j] = a^j_L (Reconstruction.hardened chooses them so that the
     response to each source field vanishes).  A general separable estimator for the field of x."""
+    sources, coeffs = list(sources), list(coeffs)
+    if len(sources) != len(coeffs):
+        raise ValueError("sources and coeffs must have the same length")
     terms = list(x.terms)
     for s, a in zip(sources, coeffs):
         if s.lmax != x.lmax or not np.array_equal(s.F, x.F):

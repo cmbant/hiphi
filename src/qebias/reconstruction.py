@@ -21,6 +21,8 @@ under the null hypothesis; their N0 and their lensing N1 are as for lensing (N1 
 response(field=...) gives cross-responses (e.g. of a lensing estimator to point sources, for bias hardening).
 Hu-Okamoto estimators: pairs="TT,TE,EE,EB,TB" (a subset) with separately filtered fields.
 """
+import warnings
+
 import numpy as np
 
 from . import spectra as _spectra
@@ -242,17 +244,31 @@ class Reconstruction:
         Rs = np.array([[resp(s, k) for k in against] for s in srcs])            # (j, k, L)
         n = len(against)
         a = np.zeros((n, self.Lmax + 1), complex)
-        for L in range(self.Lmax + 1):
-            M = Rs[:, :, L].T                                                   # M[k, j] = R^{s_j, k}
-            if np.linalg.matrix_rank(M) == n:
-                a[:, L] = np.linalg.solve(M, Rx[:, L])
+        bad = []
+        if n:
+            for L in range(self.Lmax + 1):
+                M = Rs[:, :, L].T                                               # M[k, j] = R^{s_j, k}
+                rn = np.max(np.abs(M), axis=1)
+                if np.all(rn > 0):
+                    M1 = M / rn[:, None]
+                    cn = np.max(np.abs(M1), axis=0)
+                    if np.all(cn > 0):
+                        Ms = M1 / cn[None, :]
+                        if np.linalg.matrix_rank(Ms) == n:
+                            a[:, L] = np.linalg.solve(Ms, Rx[:, L] / rn) / cn
+                            continue
+                if L >= 2 and np.any(Rx[:, L] != 0):
+                    bad.append(L)
+        if bad:
+            warnings.warn(f"hardening against {tuple(against)} is degenerate (dependent source responses) at "
+                          f"{len(bad)} multipoles from L = {bad[0]}: left unhardened there", stacklevel=2)
         a = np.real_if_close(a)
         est = harden(self.est, srcs, a)
         return Reconstruction(self.exp, self.fields, spec=self.spec, Lmax=self.Lmax, perp=self.Cperp is not None,
                               est=est, field=self.field, pairs=self.pairs)
 
     def cross(self, other):
-        """CrossReconstruction of this estimator with another Reconstruction's (same spectra, lmax and Lmax)."""
+        """CrossReconstruction of this estimator with another Reconstruction's (same spectra and noise; lmax and Lmax may differ)."""
         return CrossReconstruction(self, other)
 
     def _normalize(self, Nu, L, norm):
@@ -354,8 +370,8 @@ class CrossReconstruction:
         L = np.arange(self.Lmax + 1)
         if len(self.a.clpp) - 1 < self.Lmax:
             raise ValueError(f"clpp ends at L = {len(self.a.clpp) - 1} < Lmax = {self.Lmax}, needed for primary_lensing")
-        Ra = self.a.full.response(field="lens")
-        Rb = self.b.full.response(field="lens")
+        Ra = self.a.full.response(field="lens")[L]
+        Rb = self.b.full.response(field="lens")[L]
         return self._normalize(Ra * np.conj(Rb) * self.a.clpp[:self.Lmax + 1], L, norm)[1]
 
     def _normalize(self, Nu, L, norm):
@@ -408,25 +424,34 @@ class IterativeLensing:
     modes)."""
 
     def __init__(self, exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, **rec_kw):
-        if rec_kw.get("curl") or rec_kw.get("field", "lens") != "lens":
+        if n_iter < 0:
+            raise ValueError(f"n_iter must be >= 0, not {n_iter}")
+        if rec_kw.get("curl") or (rec_kw.get("field") or "lens") != "lens":
             raise ValueError("iterative lensing is for the lensing (gradient) estimator")
-        lmax = exp.lmax if fields != "T" else exp.lmax_T
+        for k in ("est", "spec"):
+            if k in rec_kw:
+                raise ValueError(f"{k} cannot be given: each step builds its own from the partially delensed spectra")
+        used = pairs_fields(field_pairs(fields, rec_kw.get("pairs")))
+        lmax = max(exp.lmax_T if "T" in used else 0, exp.lmax_P if ("E" in used or "B" in used) else 0)
         Lmax = 2 * lmax if Lmax is None else Lmax
         if camb is None:
             camb = _spectra.CambLensing(spec_lmax or max(Lmax, 2 * lmax, lmax + 2500))
         self.camb = camb
         spec = camb.spectra(gradgrad=False)
         self.clpp = clpp = np.asarray(spec["pp"], float)
+        if n_iter > 0 and len(clpp) - 1 < Lmax:
+            raise ValueError(f"the CAMB spectra end at L = {len(clpp) - 1} < Lmax = {Lmax}")
         L = np.arange(Lmax + 1)
+        nf = norm_factor(L, "kappa")
         self.steps, self.N0s = [], []
         self.W = np.zeros(Lmax + 1)
         for it in range(n_iter + 1):
             rec = Reconstruction(exp, fields, spec=spec, Lmax=Lmax, **rec_kw)
             self.steps.append(rec)
-            self.N0s.append(rec.N0())
+            n0 = rec.N0(norm="phi").real
+            self.N0s.append(n0 * nf)
             if it == n_iter:
                 break
-            n0 = rec.N0(norm="phi").real
             with np.errstate(divide="ignore", invalid="ignore"):
                 W = np.where(n0 > 0, clpp[:Lmax + 1] / (clpp[:Lmax + 1] + n0), 0.0)
             W[L < 2] = 0
