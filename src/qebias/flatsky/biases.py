@@ -19,6 +19,8 @@ leaves 6 FFTs per sky-component pair, and spin-conjugation symmetry halves the n
 FFTs for (0, 0): 6 real FFTs for T, 12 complex for EB, 6 real + 24 complex for TEB (for any number of estimator terms),
 with a general fallback for estimators without spin-conjugation symmetry.
 """
+import time
+
 import numpy as np
 from scipy.interpolate import CubicSpline
 import ducc0
@@ -71,13 +73,17 @@ def _spin_conj_sign(G, neg_act, tol=1e-11):
 
 class FlatSkyBiases:
     """x, y: estimators.Estimator; Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices, as FullSkyBiases; Cperp: optional TEB
-    matrix of the perpendicular gradient spectra (spectra.matrices), used with Cresp in the lens response."""
+    matrix of the perpendicular gradient spectra (spectra.matrices), used with Cresp in the lens response; Lmax: largest
+    multipole of N1u (default 2 lmax)."""
 
-    def __init__(self, x, y, Ctot, Cresp, shift=0.5, nthreads=None, Cperp=None):
+    def __init__(self, x, y, Ctot, Cresp, shift=0.5, nthreads=None, Cperp=None, Lmax=None):
         self.x, self.y = x, y
         if x.lmax != y.lmax:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
         self.lmax = x.lmax
+        self.Lmax = 2 * self.lmax if Lmax is None else int(Lmax)
+        self.info = {}
+        self._kernels = None
         for name, arr in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp)):
             if arr is not None and len(arr) < self.lmax + 1:
                 raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
@@ -456,7 +462,82 @@ class FlatSkyBiases:
             out[:, 0, nh:] += src[:, 0, :]
             out[:, 1:, nh:] += src[:, :0:-1, :]
 
-    def N1u(self, Ls, clpp, dl=5.0, Lpmax=None, matrix=False, Lp_dense=40, Lp_step=4, eps=1e-7):
+    def N1u(self, clpp, matrix=False, Lmax=None, Lpmax=None, Lswitch=30, nodes=None, dl=5.0, verbose=False, **kw):
+        """Unnormalized flat-sky N1 for L = 0..Lmax (complex in general; default Lmax = self.Lmax), and with
+        matrix=True also the (Lmax + 1, Lpmax + 1) array of its derivative with respect to C^phiphi_L' (N1u = matrix
+        @ clpp): the flat-sky counterpart of LensingBiases.N1u, with the same interface and output.
+
+        L >= Lswitch: the two-centre method (flatsky.twocentre.n1u, which takes the other keywords: separations to
+        beta_max = 8 deg, lens cap rk = 6 deg, ...; the default angles are for lmax >~ 2000 and scale as 1/lmax).
+        L < Lswitch: N1u_points (grid spacing dl) at nodes (default 0, 1, 3, 8, 18) and the two-centre values
+        at Lswitch, +5, +10, +15, joined by a cubic spline of N1u in units of sum_tu |h_t(L) h_u(L)| over the terms
+        of x and y, which carries the steep dependence on L (L(L+1) for lensing; multipoles where it vanishes are
+        zero): <~1e-4 for the lensing N1 of temperature, polarization and GMV.  Lswitch <= 0: two-centre at all L.
+        self.info holds the timings."""
+        from . import twocentre
+        clpp = np.asarray(clpp, dtype=float)
+        Lmax = self.Lmax if Lmax is None else int(Lmax)
+        Lp = lens_lmax(clpp, Lpmax, self.lmax)
+        cl = clpp[:Lp + 1]
+        t0 = time.time()
+        Lswitch = max(int(Lswitch), 0)
+        self.info = info = {}
+        anchors = list(range(Lswitch, Lswitch + 16, 5)) if 0 < Lswitch <= Lmax else []
+        if Lswitch == 0 or Lswitch <= Lmax:
+            res, mat, tci = twocentre.n1u(self, clpp, max([Lmax] + anchors), Lp, matrix=matrix, verbose=verbose,
+                                          kernels=self._kernels, **kw)
+            self._kernels = tci.pop("kernels")
+            info.update(tci)
+        else:
+            res = np.zeros(Lmax + 1, complex)
+            mat = np.zeros((Lmax + 1, Lp + 1), complex) if matrix else None
+        if Lswitch > 0:
+            t1 = time.time()
+            Llo = np.arange(min(Lswitch, Lmax + 1))
+            Ltop = max([len(Llo) - 1] + anchors)
+            # sum |h_t h_u| carries the steep dependence on L (L(L+1) for lensing)
+            from ..fullsky.biases import _h
+            scale = sum(np.abs(_h(t, Ltop + 1) * _h(u, Ltop + 1)) for t in self.x.terms for u in self.y.terms)
+            nodes = [0, 1, 3, 8, 18] if nodes is None else nodes
+            nodes = {int(L) for L in nodes if 0 <= L < len(Llo) and scale[int(L)] > 0}
+            if not anchors and scale[Llo[-1]] > 0:
+                nodes.add(int(Llo[-1]))                       # Lmax < Lswitch: the last multipole is a node
+            anchors = [L for L in anchors if scale[L] > 0]
+            kn = np.array(sorted(nodes) + anchors, dtype=int)
+            pts = sorted(nodes)
+            if matrix:
+                pv, pm = self.N1u_points(pts, clpp, dl=dl, Lpmax=Lp, matrix=True)
+                rows = np.concatenate([pm, mat[anchors]]) if anchors else pm
+            else:
+                pv = self.N1u_points(pts, clpp, dl=dl, Lpmax=Lp)
+            vals = np.concatenate([pv, res[anchors]]) if anchors else pv
+            sl = scale[Llo]
+            res[Llo] = 0
+            if matrix:
+                mat[Llo] = 0
+            if len(kn) >= 2:
+                spl = CubicSpline(kn, vals / scale[kn])
+                res[Llo] = np.where(sl > 0, spl(Llo) * sl, 0)
+                if matrix:
+                    splm = CubicSpline(kn, rows / scale[kn][:, None], axis=0)
+                    mat[Llo] = np.where((sl > 0)[:, None], splm(Llo) * sl[:, None], 0)
+            for i, L in enumerate(kn):                          # the nodes themselves exactly
+                if L < len(Llo):
+                    res[L] = vals[i]
+                    if matrix:
+                        mat[L] = rows[i]
+            info.update(t_nodes=time.time() - t1, nodes=kn)
+        info["t_total"] = time.time() - t0
+        res = res[:Lmax + 1]
+        if matrix:
+            mat = mat[:Lmax + 1]
+            res = mat @ cl
+        if np.abs(res.imag).max(initial=0) <= 1e-9 * np.abs(res).max(initial=0):
+            res = res.real
+            mat = mat.real if matrix else None
+        return (res, mat) if matrix else res
+
+    def N1u_points(self, Ls, clpp, dl=5.0, Lpmax=None, matrix=False, Lp_dense=40, Lp_step=4, eps=1e-7):
         """Unnormalized N1 at the integer multipoles Ls (array), and with matrix=True also its derivative with
         respect to C^phiphi_L' (array (len(Ls), Lpmax + 1), real for an auto spectrum, with N1 = matrix @ clpp).  dl: grid spacing.
 

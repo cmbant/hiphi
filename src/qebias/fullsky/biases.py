@@ -97,9 +97,10 @@ def J_maps(mA, mC, shape=None):
 
 class LegS:
     """Spectra of the six kernels (W, Lap eta, eth W, ethbar W, eth eta, ethbar eta) of a leg per sky spin
-    component b; derivatives act on the sky point y.  W^b(n, y) = K^{s b}[w], eta^b = K^{s b}[e], e = w Cresp."""
+    component b; derivatives act on the sky point y.  W^b(n, y) = K^{s b}[w], eta^b = K^{s b}[e], e = w Cresp.
+    shift: flat-sky kernels, whose raising and lowering factors are the wavenumber l + shift."""
 
-    def __init__(self, s, cW, Cg_spin):
+    def __init__(self, s, cW, Cg_spin, shift=None):
         self.s = s
         lmax = _nl(Cg_spin)
         l = np.arange(lmax + 1.0)
@@ -110,8 +111,11 @@ class LegS:
             if w is None and not (np.any(ed != 0) or np.any(eu != 0)):
                 continue
             w = np.zeros(lmax + 1) if w is None else w
-            up = np.sqrt(np.maximum((l - c) * (l + c + 1), 0))
-            dn = np.sqrt(np.maximum((l + c) * (l - c + 1), 0))
+            if shift is None:
+                up = np.sqrt(np.maximum((l - c) * (l + c + 1), 0))
+                dn = np.sqrt(np.maximum((l + c) * (l - c + 1), 0))
+            else:
+                up = dn = l + shift
             self.items.append((c, [(c, w), (c, -(ed * dn ** 2 + eu * up ** 2)), (c - 1, -w * dn), (c + 1, w * up),
                                    (c - 1, -ed * dn), (c + 1, eu * up)]))
 
@@ -776,7 +780,7 @@ class FullSkyBiases:
                 lib.s_maps_r(ctypes.c_int(nr), P(th), P(wr), ctypes.c_int(nphi), ctypes.c_double(beta / 2),
                              ctypes.c_int(len(tab)), ctypes.c_long(ngrid), ctypes.c_double(dx), ctypes.c_int(pad),
                              P(tab), P(psc, ip_), P(psy, ip_), P(ofs, ip_), P(comp, ip_), ctypes.c_int(npair),
-                             P(pa, ip_), P(pcc, ip_), P(F))
+                             P(pa, ip_), P(pcc, ip_), P(F), ctypes.c_int(config.NTHREADS))
                 t1 = time.time()
                 geom = dict(theta=th[:nr], nphi=_U(np.full(nr, nphi)), phi0=np.zeros(nr),
                             ringstart=_U(np.arange(nr) * nphi))
@@ -871,7 +875,7 @@ def _same_spectra(c1, c2, tol=1e-11):
         np.max(np.abs(c1[b] - c2[b]), initial=0.0) <= tol * np.max(np.abs(c1[b]), initial=0.0) for b in c1)
 
 
-def _pairs(x, y, Cg):
+def _pairs(x, y, Cg, shift=None):
     """Distinct legs of the estimators x, y (estimators.Estimator; legs with the same spin and kernel spectra, which
     include the filter, are one leg), their kernels, and the leg pairs (a at n, c at n') whose response kernels S
     are needed for N1, reduced by the conjugation and n <-> n' symmetries.  tidx[i] holds the leg indices
@@ -912,7 +916,7 @@ def _pairs(x, y, Cg):
             need.setdefault(canon(a, c)[0], len(need))
     ps = _Pairs()
     ps.legs, ps.cWs, ps.canon, ps.tpairs, ps.tidx = legs, cWs, canon, tpairs, tidx
-    ps.K = [LegS(l.s, c, Cg) for l, c in zip(legs, cWs)]
+    ps.K = [LegS(l.s, c, Cg, shift) for l, c in zip(legs, cWs)]
     ps.plist = sorted(need, key=need.get)
     return ps
 

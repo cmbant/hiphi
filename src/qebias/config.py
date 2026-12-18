@@ -5,7 +5,7 @@ NTHREADS = int(os.environ.get("OMP_NUM_THREADS", 0)) or os.cpu_count() or 1
 
 
 def set_nthreads(n):
-    """Threads for ducc0 transforms (the OpenMP kernels follow OMP_NUM_THREADS, read when they are first loaded)."""
+    """Threads for the ducc0 transforms and the OpenMP kernels."""
     global NTHREADS
     NTHREADS = max(1, int(n))
 

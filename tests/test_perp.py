@@ -40,7 +40,7 @@ def test_n1_full_vs_flat(pol):
     e = est("EB")
     Ls = [200]
     full = FullSkyBiases(e, e, Ctot, Cg, Cperp=Cp).N1u(clpp)[Ls] / FullSkyBiases(e, e, Ctot, Cg).N1u(clpp)[Ls] - 1
-    flat = FlatSkyBiases(e, e, Ctot, Cg, Cperp=Cp).N1u(Ls, clpp) / FlatSkyBiases(e, e, Ctot, Cg).N1u(Ls, clpp) - 1
+    flat = FlatSkyBiases(e, e, Ctot, Cg, Cperp=Cp).N1u_points(Ls, clpp) / FlatSkyBiases(e, e, Ctot, Cg).N1u_points(Ls, clpp) - 1
     assert abs(full[0]) > 1e-4 and abs(full[0] - flat[0]) < 0.02 * abs(full[0])
 
 

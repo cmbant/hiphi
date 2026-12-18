@@ -62,7 +62,7 @@ def test_reconstruction_options(cmb):
     with pytest.raises(ValueError):
         rT.flat.N0u([-1])
     with pytest.raises(ValueError):
-        rT.flat.N1u([-1], cmb["pp"])
+        rT.flat.N1u_points([-1], cmb["pp"])
     # spectra.camb_spectra validation & NonLinear preservation in Reconstruction
     camb = pytest.importorskip("camb")
     p = camb.set_params(H0=67.5, ombh2=0.022, omch2=0.122, lmax=200)
@@ -94,8 +94,8 @@ def test_spectra_ranges_and_cross(cmb):
     with pytest.raises(ValueError, match="2 lmax"):
         qb.Reconstruction(exp, "T", spec=short, Lmax=100).N1()
     with pytest.raises(ValueError, match="2 lmax"):
-        rT.flat.N1u([50], short["pp"])
-    rT.flat.N1u([50], short["pp"], Lpmax=149)                 # deliberate truncation is allowed
+        rT.flat.N1u_points([50], short["pp"])
+    rT.flat.N1u_points([50], short["pp"], Lpmax=149)                 # deliberate truncation is allowed
     with pytest.raises(ValueError, match="qmax"):
         qb.FlatN2(rT.est, rT.est, rT.Cresp, cmb["pp"][:1000])     # default qmax = lmax + 2000
     with pytest.raises(ValueError, match="needed for N2"):

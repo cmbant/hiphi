@@ -42,7 +42,7 @@ def test_vs_lensitbiases(cmb, fields, key, lmax=1000, box=10):
     fb = FlatSkyBiases(e, e, Ctot, Cg, shift=0.0)
     R = fb.response(Ls).real
     N0 = fb.N0u(Ls).real / R ** 2
-    n1u, mat = fb.N1u(Ls, clpp, matrix=True)
+    n1u, mat = fb.N1u_points(Ls, clpp, matrix=True)
     n1 = n1u.real / R ** 2
     assert np.abs(R / R_ref - 1).max() < 1e-2, R / R_ref - 1      # lensitbiases box discreteness
     assert np.abs(N0 / (1.0 / R_ref) - 1).max() < 1e-2

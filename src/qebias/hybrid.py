@@ -21,7 +21,6 @@ import time
 import warnings
 
 import numpy as np
-from scipy.interpolate import CubicSpline
 
 from .estimators import lens_lmax
 from .fullsky import FullSkyBiases
@@ -44,7 +43,7 @@ class LensingBiases:
 
     def __init__(self, x, y, Ctot, Cresp, Lmax=None, Cperp=None, Clen=None):
         self.full = FullSkyBiases(x, y, Ctot, Cresp, Lmax, Cperp=Cperp, Clen=Clen)
-        self.flat = FlatSkyBiases(x, y, Ctot, Cresp, Cperp=Cperp)
+        self.flat = FlatSkyBiases(x, y, Ctot, Cresp, Cperp=Cperp, Lmax=self.full.Lmax)
         self.Lmax = self.full.Lmax
         self.same = x is y
         self._autos = [self.full] if self.same else [
@@ -123,43 +122,9 @@ class LensingBiases:
             return res @ clpp[:Lp + 1], res
         return res
 
-    def N1u_flat(self, clpp, matrix=False, Lpmax=None, dl=5.0, nodes=None):
-        """Unnormalized flat-sky N1 for L = 0..Lmax (and its matrix): FlatSkyBiases.N1u at nodes in L
-        (default: 8 below L = 20, then l_nodes; about 60 to L = 2000), interpolated in log L in units of the
-        full-sky N0, which carries the steep dependence on L (multipoles where that N0 vanishes are skipped and
-        set to zero).  L < 2 is not computed.  The flat-sky normalization is self.flat.response."""
-        clpp = np.asarray(clpp, dtype=float)
-        Lmax = self.Lmax
-        if nodes is None:
-            nodes = np.unique(np.concatenate([[2, 3, 4, 6, 8, 11, 15, 20], l_nodes(20, Lmax)]))
-        nodes = np.asarray(nodes, dtype=int)
-        nodes = np.unique(np.append(nodes[(nodes >= 1) & (nodes <= Lmax)], Lmax))
-        t0 = time.time()
-        n1, mat = self.flat.N1u(nodes, clpp, dl=dl, Lpmax=Lpmax, matrix=True)
-        scale = np.ones(Lmax + 1)
-        for bf in self._autos:
-            scale = scale * np.abs(bf.N0u().real)
-        scale = scale ** (1.0 if self.same else 0.5)
-        self.info = dict(t_flat=time.time() - t0, nodes=nodes)
-        good = np.isfinite(scale) & (scale > 0)
-        L = np.arange(2, Lmax + 1)
-        L = L[good[L]]
-        ok = good[nodes]
+    def N1u_flat(self, clpp, matrix=False, Lpmax=None, **kw):
+        """Unnormalized flat-sky N1 for L = 0..Lmax (and its matrix), FlatSkyBiases.N1u (two-centre method in the
+        plane, with the same truncations as the full sky; keywords go there).  The flat-sky normalization is
+        self.flat.response."""
+        return self.flat.N1u(clpp, matrix=matrix, Lmax=self.Lmax, Lpmax=Lpmax, **kw)
 
-        def interp(v):
-            """v at the nodes (first axis) -> out at all L, interpolated in log L in units of scale"""
-            out = np.zeros((Lmax + 1,) + v.shape[1:], complex)
-            r = v[ok] / scale[nodes[ok]].reshape((-1,) + (1,) * (v.ndim - 1))
-            if ok.sum() >= 2:
-                f = CubicSpline(np.log(nodes[ok]), r)(np.log(L))
-            elif ok.sum() == 1:
-                f = np.repeat(r, len(L), axis=0)
-            else:
-                return out
-            out[L] = f * scale[L].reshape((-1,) + (1,) * (v.ndim - 1))
-            return out
-
-        if matrix:
-            out = interp(mat)
-            return out @ clpp[:mat.shape[1]], out
-        return interp(n1)

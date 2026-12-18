@@ -14,7 +14,9 @@ Fast biases of CMB quadratic estimators with general separable weights, on the f
 
 The full-sky N1 at all L costs about as much as a flat-sky calculation: the two estimator points are integrated over
 their separation, the lens position over the sphere (truncated where that is harmless), with exact rows from
-one-dimensional Wigner transforms at low L. The method and its accuracy are described in the note
+one-dimensional Wigner transforms at low L. The flat-sky N1 at all L (`FlatSkyBiases.N1u`, same interface and
+output as `LensingBiases.N1u`) uses the same method in the plane, with fast Fourier and Hankel transforms in place of
+spherical transforms (about twice as fast), and the per-multipole flat-sky calculation at a few low L. The method and its accuracy are described in the note
 `lensing_bispectrum/fullsky_biases.tex` of the repository this package lives in.
 
 ## Install
@@ -113,10 +115,10 @@ N_L / (R^x_L conj(R^y_L)).
 | `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `inverse_filter()`, `teb_matrix()` |
 | `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
-| `flatsky.FlatSkyBiases` | flat-sky response, N0 and N1 (with the matrix) at chosen L |
+| `flatsky.FlatSkyBiases` | flat-sky response and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum |
-| `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; flat-sky N1 interpolated in L |
+| `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the flat-sky N1 for comparison (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
@@ -128,6 +130,7 @@ curl and random general estimators, and `tests/test_fields.py` the responses and
 fields (applied at map level), N0 and lensing N1 of their estimators and of Hu-Okamoto pairs; `tests/test_tempura.py`
 compares the full-sky normalizations and cross-responses of Hu-Okamoto lensing, curl, amplitude, rotation and source
 estimators with tempura (pytempura) when it is installed (about 1e-5; not a requirement); `tests/test_qescov.py` compares temperature N1 with qescov when it is installed;
+`tests/test_flat_twocentre.py` compares the flat-sky N1 at all L with the per-multipole calculation;
 `tests/test_lensitbiases.py` compares the flat-sky response and N1 with lensitbiases, only when `LENSITBIASES`
 points to a checkout (it is not a requirement); `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the flat
 sky against the independent, simulation-checked code of `lensing_bispectrum/code/qe.py`, and the full-sky response

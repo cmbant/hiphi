@@ -173,12 +173,12 @@ def test_n1u_matches_unreduced(flat_n1_env, pair, use_perp):
     fb = FlatSkyBiases(E[pair[0]], E[pair[1]], Ctot, Cg, Cperp=Cp if use_perp else None)
     Ls = np.array([30, 90])
     dl = 11.3                                                   # gives odd n = 45
-    n1, mat = fb.N1u(Ls, clpp, dl=dl, matrix=True)
+    n1, mat = fb.N1u_points(Ls, clpp, dl=dl, matrix=True)
     n1_sym, mat_sym = _n1u_unreduced(fb, Ls, clpp, dl=dl, matrix=True, sym_G=True)
     n1_raw, mat_raw = _n1u_unreduced(fb, Ls, clpp, dl=dl, matrix=True, sym_G=False)
     if pair == ("TEB", "TEBc"):
         # Parity-odd cross spectrum vanishes identically (up to NUFFT eps); check against TEB auto scale
-        n1_auto, mat_auto = FlatSkyBiases(E["TEB"], E["TEB"], Ctot, Cg, Cperp=Cp if use_perp else None).N1u(
+        n1_auto, mat_auto = FlatSkyBiases(E["TEB"], E["TEB"], Ctot, Cg, Cperp=Cp if use_perp else None).N1u_points(
             Ls, clpp, dl=dl, matrix=True)
         assert np.abs(mat - mat_sym).max() <= 1e-12 * np.abs(mat_auto).max()
         assert np.abs(mat).max() <= 1e-8 * np.abs(mat_auto).max()
@@ -200,20 +200,20 @@ def test_n1u_even_grid_and_edges(flat_n1_env):
     n = ducc0.fft.good_size(int((2 * (fb.lmax + 2) + len(clpp) + 1) / dl) + 2)
     assert n % 2 == 0, f"expected even n, got {n}"
     Ls = np.array([0, 40, 2 * fb.lmax + 10])
-    n1, mat = fb.N1u(Ls, clpp, dl=dl, matrix=True)
+    n1, mat = fb.N1u_points(Ls, clpp, dl=dl, matrix=True)
     n1_sym, mat_sym = _n1u_unreduced(fb, Ls, clpp, dl=dl, matrix=True, sym_G=True)
     assert np.abs(mat - mat_sym).max() <= 1e-12 * np.abs(mat_sym).max()
     assert np.abs(n1 - n1_sym).max() <= 1e-12 * np.abs(n1_sym).max()
     assert n1[0] == 0 and n1[2] == 0
 
     # Empty Ls
-    n1_e, mat_e = fb.N1u([], clpp, matrix=True)
+    n1_e, mat_e = fb.N1u_points([], clpp, matrix=True)
     assert n1_e.shape == (0,) and mat_e.shape == (0, len(clpp))
 
     # Zero-filter estimator
     z = lensing(fb.lmax, Cg, np.zeros_like(E["TEB"].F), "TEB")
     fbz = FlatSkyBiases(z, z, Ctot, Cg)
-    n1_z, mat_z = fbz.N1u([40], clpp, matrix=True)
+    n1_z, mat_z = fbz.N1u_points([40], clpp, matrix=True)
     assert np.all(n1_z == 0) and np.all(mat_z == 0)
 
 
@@ -227,7 +227,7 @@ def test_leg_order_invariance(cmb):
     A, B = Leg(1, {0: w(), 2: w()}), Leg(-1, {-2: w(), 0: w()})
     h = np.resize(w(), 2 * lmax + 1)
     F = est("TEB").F
-    v = [FlatSkyBiases(g, g, Ctot, Cg).N1u(np.array([40, 150]), clpp, dl=10.0)
+    v = [FlatSkyBiases(g, g, Ctot, Cg).N1u_points(np.array([40, 150]), clpp, dl=10.0)
          for g in (Estimator([Term(A, B, h)], F), Estimator([Term(B, A, h)], F))]
     assert np.abs(v[0] - v[1]).max() < 1e-9 * np.abs(v[0]).max()
     assert np.abs(v[0].imag).max() < 1e-6 * np.abs(v[0]).max()
