@@ -17,7 +17,7 @@ The full-sky N1 at all L costs about as much as a flat-sky calculation: the two 
 their separation, the lens position over the sphere (truncated where that is harmless), with exact rows from
 one-dimensional Wigner transforms at low L. The flat-sky N1 at all L (`FlatSkyBiases.N1u`, same interface and
 output as `LensingBiases.N1u`) uses the same method in the plane, with fast Fourier and Hankel transforms in place of
-spherical transforms (about twice as fast), and the per-multipole flat-sky calculation at a few low L. The method and its accuracy are described in the note
+spherical transforms (about three times as fast), and the per-multipole flat-sky calculation at a few low L. The method and its accuracy are described in the note
 `lensing_bispectrum/fullsky_biases.tex` of the repository this package lives in.
 
 ## Install
@@ -149,7 +149,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `inverse_filter()`, `teb_matrix()` |
 | `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()`, `CambLensing` (partially delensed spectra) (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
-| `flatsky.FlatSkyBiases` | flat-sky response (lensing and curl) and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
+| `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations) and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `iterative_N0` for partially delensed (iterated) N0 |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the flat-sky N1 for comparison (`N1u_flat`) |

@@ -19,15 +19,18 @@ leaves 6 FFTs per sky-component pair, and spin-conjugation symmetry halves the n
 FFTs for (0, 0): 6 real FFTs for T, 12 complex for EB, 6 real + 24 complex for TEB (for any number of estimator terms),
 with a general fallback for estimators without spin-conjugation symmetry.
 """
+import ctypes
 import time
 import warnings
 
 import numpy as np
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import BSpline, CubicSpline, make_interp_spline
+from scipy.sparse.linalg import spsolve
 import ducc0
 
 from .. import config
-from ..estimators import COMPS, cov_to_spin, lens_lmax
+from ..estimators import COMPS, FIELDS, MODULATIONS, cov_to_spin, lens_lmax
+from ..fullsky._clib import lib as _clib
 
 NEG = [0, 2, 1]          # index of the component -b
 
@@ -75,9 +78,10 @@ def _spin_conj_sign(G, neg_act, tol=1e-11):
 class FlatSkyBiases:
     """x, y: estimators.Estimator; Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices, as FullSkyBiases; Cperp: optional TEB
     matrix of the perpendicular gradient spectra (spectra.matrices), used with Cresp in the lens response; Lmax: largest
-    multipole of N1u (default 2 lmax)."""
+    multipole of N1u (default 2 lmax); Clen: TEB matrix of the lensed spectra, for the linear responses to the
+    modulation fields (response(field=...))."""
 
-    def __init__(self, x, y, Ctot, Cresp, shift=0.5, nthreads=None, Cperp=None, Lmax=None):
+    def __init__(self, x, y, Ctot, Cresp, shift=0.5, nthreads=None, Cperp=None, Lmax=None, Clen=None):
         self.x, self.y = x, y
         if x.lmax != y.lmax:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
@@ -85,13 +89,14 @@ class FlatSkyBiases:
         self.Lmax = 2 * self.lmax if Lmax is None else int(Lmax)
         self.info = {}
         self._kernels = None
-        for name, arr in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp)):
+        for name, arr in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
             if arr is not None and len(arr) < self.lmax + 1:
                 raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
         pad = lambda a: np.concatenate([a, np.zeros((1,) + a.shape[1:], a.dtype)])  # noqa: E731
         self.Ct = pad(cov_to_spin(np.asarray(Ctot)[:self.lmax + 1]))
         self.Cg = pad(cov_to_spin(np.asarray(Cresp)[:self.lmax + 1]))
         self.Cp = None if Cperp is None or not np.any(Cperp) else pad(cov_to_spin(np.asarray(Cperp)[:self.lmax + 1]))
+        self.Cl = None if Clen is None else pad(cov_to_spin(np.asarray(Clen)[:self.lmax + 1]))
         self.shift = shift
         self._nt = nthreads
         # sky components that enter (those with a nonzero weight in some leg)
@@ -212,7 +217,24 @@ class FlatSkyBiases:
         def epow(p, tag, s):
             c = ep_cache[tag]
             if s not in c:
-                c[s] = p["e"] ** s
+                if s == 0:
+                    c[s] = np.ones(npts, complex)
+                elif s == 1:
+                    c[s] = p["e"]
+                elif s == -1:
+                    c[s] = np.conj(p["e"])
+                elif s == 2:
+                    e = p["e"]
+                    c[s] = e * e
+                elif s == -2:
+                    ec = epow(p, tag, -1)
+                    c[s] = ec * ec
+                elif s == 3:
+                    c[s] = epow(p, tag, 2) * p["e"]
+                elif s == -3:
+                    c[s] = epow(p, tag, -2) * epow(p, tag, -1)
+                else:
+                    c[s] = p["e"] ** s
             return c[s]
 
         def W(leg, p, tag):
@@ -262,18 +284,24 @@ class FlatSkyBiases:
         n = 2 * int((self.lmax + 2 + self.shift) / dl) + 2
         return self._points(L, dl, n)
 
-    def response(self, Ls, est=None, curl=None, dl=4.0):
-        """Response of est (default x) to phi (curl=False) or to the curl potential (curl=True), at the integer
-        multipoles Ls; curl=None: the response to the estimator's own field, which must be lensing or curl (the
-        responses to the other fields are only on the full sky, FullSkyBiases.response)."""
+    def response(self, Ls, est=None, curl=None, field=None, dl=4.0):
+        """Response of est (default x) at the integer multipoles Ls to phi (curl=False), to the curl potential
+        (curl=True), or otherwise to `field` (estimators.FIELDS; default est.field), as FullSkyBiases.response:
+        non-perturbative in the lenses with Cresp and Cperp; linear for the modulations delta _sX = m_s x _sX (with
+        the lensed spectra Clen) and the source power (delta <T(n) T(n')> = S(n) delta(n, n')).  A field other than
+        the estimator's own gives the cross-response used for bias hardening."""
         Ls = _check_Ls(Ls)
         est = est or self.x
-        if curl is None:
-            field = getattr(est, "field", None) or "lens"
-            if field not in ("lens", "curl"):
-                raise NotImplementedError(f"the flat-sky response to {field!r} (use FullSkyBiases.response, or "
-                                          "curl=False for the response of this estimator to the lenses)")
-            curl = field == "curl"
+        if curl is not None:
+            if field is not None and field != ("curl" if curl else "lens"):
+                raise ValueError(f"curl={curl} with field={field!r}")
+            field = "curl" if curl else "lens"
+        field = field or getattr(est, "field", None) or "lens"
+        if field not in FIELDS:
+            raise ValueError(f"field must be one of {', '.join(FIELDS)}, not {field!r}")
+        if field not in ("lens", "curl"):
+            return self._response_linear(Ls, est, field, dl)
+        curl = field == "curl"
         act = self.act if est is self.x or est is self.y else self._active(est)
         out = np.zeros(len(Ls), complex)
         for k, L in enumerate(Ls):
@@ -298,6 +326,36 @@ class FlatSkyBiases:
                     f = r1 * e12 ** COMPS[bp] + r2 * e12 ** (-COMPS[b])
                     tot += np.sum(G[ib, ibp] * f)
             out[k] = (L + self.shift) * tot * dl ** 2 / (2 * np.pi) ** 2
+        return out
+
+    def _response_linear(self, Ls, est, field, dl):
+        """Linear responses: delta <X_b(l1) X_b'(l2)> = m_{s_b'} C^{b,-b'}(l1) e12^{s_b'} + m_{s_b} C^{b,-b'}(l2)
+        e12^{-s_b} per unit modulation x(L), L = l1 + l2 (the lensing response with L.l_j replaced by m_s), and 1
+        for TT per unit source power."""
+        if field != "src" and self.Cl is None:
+            raise ValueError(f"the response to {field} needs the lensed spectra: FlatSkyBiases(..., Clen=...)")
+        act = self.act if est is self.x or est is self.y else self._active(est)
+        out = np.zeros(len(Ls), complex)
+        for k, L in enumerate(Ls):
+            idx, p1, p2 = self._direct(L, dl)
+            G = self._G(est, L, p1, p2, act=act)
+            tot = 0.0
+            if field == "src":
+                if 0 in act:
+                    tot = np.sum(G[act.index(0), act.index(0)])
+            else:
+                m = MODULATIONS[field]
+                e12 = p1["e"] * np.conj(p2["e"])
+                for ib, b in enumerate(act):
+                    for ibp, bp in enumerate(act):
+                        c = self.Cl[:, b, NEG[bp]]
+                        if not np.any(G[ib, ibp]) or not np.any(c):
+                            continue
+                        sb, sbp = COMPS[b], COMPS[bp]
+                        f = (m[sbp] * self._at(c, p1, cut=False) * e12 ** sbp
+                             + m[sb] * self._at(c, p2, cut=False) * e12 ** (-sb))
+                        tot += np.sum(G[ib, ibp] * f)
+            out[k] = tot * dl ** 2 / (2 * np.pi) ** 2
         return out
 
     def N0u(self, Ls, dl=4.0):
@@ -424,28 +482,27 @@ class FlatSkyBiases:
         return out
 
     @staticmethod
-    def _accum_auto(T, fx, v20=None, v21=None, v2_w=1.0, conj_sig=None):
+    def _accum_auto(T, fx, v20=None, v21=None, v2_w=1.0, conj_sig=None, nthreads=None):
         """Accumulate 4 Re(Z conj(U) - v2_w V1 conj(V2)) into real array T (3, ...).
         If conj_sig is +-1, uses V2 = conj_sig * conj(V1) directly (v20, v21 ignored)."""
-        ur, ui = fx[0].real, fx[0].imag
-        T[0] += 4.0 * (fx[3].real * ur + fx[3].imag * ui)
-        T[1] += 4.0 * (fx[4].real * ur + fx[4].imag * ui)
-        T[2] += 4.0 * (fx[5].real * ur + fx[5].imag * ui)
-        if v2_w == 0.0:
-            return
-        if conj_sig is not None:
-            w = 4.0 * v2_w * conj_sig
-            x0r, x0i = fx[1].real, fx[1].imag
-            x1r, x1i = fx[2].real, fx[2].imag
-            T[0] -= w * (x0r * x0r - x0i * x0i)
-            T[1] -= 2.0 * w * (x0r * x1r - x0i * x1i)
-            T[2] -= w * (x1r * x1r - x1i * x1i)
-        else:
-            w = 4.0 * v2_w
-            T[0] -= w * (fx[1].real * v20.real + fx[1].imag * v20.imag)
-            T[1] -= w * (fx[1].real * v21.real + fx[1].imag * v21.imag
-                         + fx[2].real * v20.real + fx[2].imag * v20.imag)
-            T[2] -= w * (fx[2].real * v21.real + fx[2].imag * v21.imag)
+        dp = ctypes.POINTER(ctypes.c_double)
+        n = T[0].size
+
+        def P(a, dt=np.complex128):
+            # the C kernel reads flat contiguous buffers of n elements: refuse anything else rather than misread it
+            if a.dtype != dt or not a.flags.c_contiguous or a.size != n:
+                raise ValueError("_accum_auto needs C-contiguous arrays of matching size and dtype")
+            return a.ctypes.data_as(dp)
+
+        if v2_w != 0.0 and conj_sig is None and (v20 is None or v21 is None):
+            raise ValueError("_accum_auto needs v20 and v21 unless conj_sig is given or v2_w = 0")
+        nt = config.NTHREADS if nthreads is None else nthreads
+        _clib().accum_auto_c(
+            ctypes.c_long(n), P(T[0], np.float64), P(T[1], np.float64), P(T[2], np.float64),
+            P(fx[0]), P(fx[1]), P(fx[2]), P(fx[3]), P(fx[4]), P(fx[5]),
+            None if v20 is None else P(v20), None if v21 is None else P(v21),
+            ctypes.c_double(v2_w), ctypes.c_int(0 if conj_sig is None else int(conj_sig)),
+            ctypes.c_int(nt))
 
     @staticmethod
     def _accum_cross(T, fx, fy, v2x0, v2x1, v2y0, v2y1):
@@ -492,11 +549,11 @@ class FlatSkyBiases:
         Lswitch = max(int(Lswitch), 0)
         self.info = info = {}
         anchors = list(range(Lswitch, Lswitch + 16, 5)) if 0 < Lswitch <= Lmax else []
-        if self.lmax < 1000 and "beta_max" not in kw:
-            warnings.warn(f"the default truncation angles of FlatSkyBiases.N1u are for lmax >~ 2000, not lmax = "
-                          f"{self.lmax}: scale beta_max and rk up by about 2000 / lmax, or check against "
-                          "N1u_points", stacklevel=2)
         if Lswitch == 0 or Lswitch <= Lmax:
+            if self.lmax < 1000 and "beta_max" not in kw:
+                warnings.warn(f"the default truncation angles of FlatSkyBiases.N1u are for lmax >~ 2000, not lmax = "
+                              f"{self.lmax}: scale beta_max and rk up by about 2000 / lmax, or check against "
+                              "N1u_points", stacklevel=2)
             res, mat, tci = twocentre.n1u(self, clpp, max([Lmax] + anchors), Lp, matrix=matrix, verbose=verbose,
                                           kernels=self._kernels, **kw)
             self._kernels = tci.pop("kernels")
@@ -584,12 +641,31 @@ class FlatSkyBiases:
         ring = np.repeat(np.arange(len(Lr)), nph)
         ph = 2 * np.pi * (np.concatenate([np.arange(m) for m in nph]) + 0.5) / nph[ring]
         kh = np.stack([np.cos(ph), np.sin(ph)])
-        plan = ducc0.nufft.plan(nu2u=False, coord=np.ascontiguousarray((kh * rad[ring] * (2 * np.pi / (n * dl))).T),
-                                grid_shape=(n, n), epsilon=eps, nthreads=self.nt, fft_order=True)
+        coord = np.ascontiguousarray((kh * rad[ring] * (2 * np.pi / (n * dl))).T)
         khkh = np.stack([kh[0] ** 2, kh[0] * kh[1], kh[1] ** 2]) / (nph[ring] * float(n) ** 2)
         Lc = np.arange(Lp + 1) + self.shift
         same = self.x is self.y
         norm = (dl ** 2 / (2 * np.pi) ** 2) ** 2
+        if not matrix:
+            # Exact adjoint of u2nu + CubicSpline via one nu2u before the L loop (matches matrix=True @ cl to ~1e-15).
+            wL = (2 * np.pi * Lc ** 3 / dl ** 2) * cl
+            if len(Lr) >= 4:
+                tk = make_interp_spline(rad, np.zeros(len(rad)), k=3, bc_type="not-a-knot").t
+                wr = spsolve(BSpline.design_matrix(rad, tk, 3).T.tocsc(), BSpline.design_matrix(Lc, tk, 3).T @ wL)
+            elif len(Lr) > 1:
+                wr = np.array([CubicSpline(rad, np.eye(len(Lr))[i])(Lc) @ wL for i in range(len(Lr))])
+            else:
+                wr = wL
+            K_buf = np.empty((3, n, n), complex)
+            ducc0.nufft.nu2u(points=np.ascontiguousarray((khkh * wr[ring]).astype(complex)), coord=coord,
+                             forward=False, out=K_buf, epsilon=eps, nthreads=self.nt, fft_order=True)
+            K_phi = np.ascontiguousarray(K_buf.real) if same else K_buf
+            del K_buf
+            plan = None
+        else:
+            plan = ducc0.nufft.plan(nu2u=False, coord=coord, grid_shape=(n, n), epsilon=eps, nthreads=self.nt,
+                                    fft_order=True)
+            K_phi = None
         neg_act, c_conj, self_pairs, canon_pairs = self._n1_sym_info()
         canon_groups = self._n1_groups(canon_pairs, neg_act) if c_conj else None
         all_pairs = [(c, d) for c in range(na) for d in range(na)]
@@ -600,7 +676,7 @@ class FlatSkyBiases:
         cbuf_x = cbuf_y = None
         v2buf_x = v2buf_y = None
 
-        def fft_r2c(idx, fields_6, sig):
+        def fft_r2c(idx, fields_6, sig, row_hi, row_lo):
             nonlocal rbuf
             if rbuf is None:
                 rbuf = np.empty((6, n, n), float)
@@ -608,12 +684,21 @@ class FlatSkyBiases:
             flat = rbuf.reshape(6, n * n)
             for k, v in enumerate(fields_6):
                 flat[k, idx] = v.real if sig == 1 else v.imag
-            res = ducc0.fft.r2c(rbuf, axes=(-2, -1), forward=True, nthreads=self.nt)
+            if row_hi + 1 < row_lo:
+                res = np.zeros((6, n, nh), complex)
+                if row_hi >= 0:
+                    ducc0.fft.r2c(rbuf[:, :row_hi + 1], axes=(-1,), forward=True, nthreads=self.nt,
+                                  out=res[:, :row_hi + 1])
+                if row_lo < n:
+                    ducc0.fft.r2c(rbuf[:, row_lo:], axes=(-1,), forward=True, nthreads=self.nt, out=res[:, row_lo:])
+                ducc0.fft.c2c(res, axes=(-2,), forward=True, nthreads=self.nt, out=res)
+            else:
+                res = ducc0.fft.r2c(rbuf, axes=(-2, -1), forward=True, nthreads=self.nt)
             if sig == -1:
                 res *= 1j
             return res
 
-        def fft_c2c(idx, fields_list, side):
+        def fft_c2c(idx, fields_list, side, row_hi, row_lo):
             nonlocal cbuf_x, cbuf_y
             m = len(fields_list)
             nb = 6 * m
@@ -630,7 +715,15 @@ class FlatSkyBiases:
             for ip, f6 in enumerate(fields_list):
                 for k, v in enumerate(f6):
                     flat[6 * ip + k, idx] = v
-            ducc0.fft.c2c(sub, axes=(-2, -1), forward=True, nthreads=self.nt, out=sub)
+            if row_hi + 1 < row_lo:
+                if row_hi >= 0:
+                    ducc0.fft.c2c(sub[:, :row_hi + 1], axes=(-1,), forward=True, nthreads=self.nt,
+                                  out=sub[:, :row_hi + 1])
+                if row_lo < n:
+                    ducc0.fft.c2c(sub[:, row_lo:], axes=(-1,), forward=True, nthreads=self.nt, out=sub[:, row_lo:])
+                ducc0.fft.c2c(sub, axes=(-2,), forward=True, nthreads=self.nt, out=sub)
+            else:
+                ducc0.fft.c2c(sub, axes=(-2, -1), forward=True, nthreads=self.nt, out=sub)
             return sub.reshape(m, 6, n, n)
 
         def refl_v1(v1_pair, side):
@@ -652,6 +745,11 @@ class FlatSkyBiases:
             if len(idx) == 0:
                 continue
             ix, iy = idx // n, idx % n
+            # Active FFT row ranges [0..row_hi] and [row_lo..n-1] (about half the rows are zero for small L)
+            ix_pos = ix[ix < nh]
+            ix_neg = ix[ix >= nh]
+            row_hi = int(ix_pos.max()) if ix_pos.size else -1
+            row_lo = int(ix_neg.min()) if ix_neg.size else n
             valid_perm = not (n % 2 == 0 and (np.any(ix == n // 2) or np.any(iy == n // 2)))
             if valid_perm:
                 pos = np.full(n * n, -1, dtype=np.int64)
@@ -706,11 +804,11 @@ class FlatSkyBiases:
                 for kind, grp in canon_groups:
                     if not group_active(fx_all, grp) or (not same and not group_active(fy_all, grp)):
                         continue
-                    Fx = fft_c2c(idx, [fx_all[p] for p in grp], 0)
-                    Fy = Fx if same else fft_c2c(idx, [fy_all[p] for p in grp], 1)
+                    Fx = fft_c2c(idx, [fx_all[p] for p in grp], 0, row_hi, row_lo)
+                    Fy = Fx if same else fft_c2c(idx, [fy_all[p] for p in grp], 1, row_hi, row_lo)
                     if kind == "conj_trans":
                         if same:
-                            self._accum_auto(T, Fx[0], conj_sig=sig_x)
+                            self._accum_auto(T, Fx[0], conj_sig=sig_x, nthreads=self.nt)
                         else:
                             v2x0, v2x1 = sig_x * np.conj(Fx[0, 1]), sig_x * np.conj(Fx[0, 2])
                             v2y0, v2y1 = sig_y * np.conj(Fy[0, 1]), sig_y * np.conj(Fy[0, 2])
@@ -718,7 +816,7 @@ class FlatSkyBiases:
                     elif kind == "self_trans":
                         v2x = refl_v1(Fx[0, 1:3], 0)
                         if same:
-                            self._accum_auto(T, Fx[0], v2x[0], v2x[1])
+                            self._accum_auto(T, Fx[0], v2x[0], v2x[1], nthreads=self.nt)
                         else:
                             v2y = refl_v1(Fy[0, 1:3], 1)
                             self._accum_cross(T, Fx[0], Fy[0], v2x[0], v2x[1], v2y[0], v2y[1])
@@ -726,8 +824,8 @@ class FlatSkyBiases:
                         if same:
                             v2x = refl_v1(Fx[1, 1:3], 0)
                             # q's V1*conj(V2) is refl of p's, so doubling p's V1*conj(V2) gives the same T + refl(T)
-                            self._accum_auto(T, Fx[0], v2x[0], v2x[1], v2_w=2.0)
-                            self._accum_auto(T, Fx[1], v2_w=0.0)
+                            self._accum_auto(T, Fx[0], v2x[0], v2x[1], v2_w=2.0, nthreads=self.nt)
+                            self._accum_auto(T, Fx[1], v2_w=0.0, nthreads=self.nt)
                         else:
                             for ip, iq in ((0, 1), (1, 0)):
                                 v2x = refl_v1(Fx[iq, 1:3], 0)
@@ -737,7 +835,7 @@ class FlatSkyBiases:
                         for ip, iq in ((0, 1), (1, 0)):
                             v2x0, v2x1 = sig_x * np.conj(Fx[iq, 1]), sig_x * np.conj(Fx[iq, 2])
                             if same:
-                                self._accum_auto(T, Fx[ip], v2x0, v2x1)
+                                self._accum_auto(T, Fx[ip], v2x0, v2x1, nthreads=self.nt)
                             else:
                                 v2y0, v2y1 = sig_y * np.conj(Fy[iq, 1]), sig_y * np.conj(Fy[iq, 2])
                                 self._accum_cross(T, Fx[ip], Fy[ip], v2x0, v2x1, v2y0, v2y1)
@@ -758,11 +856,11 @@ class FlatSkyBiases:
                     for p in self_pairs:
                         if not any(np.any(v) for v in fx_all[p]) or (not same and not any(np.any(v) for v in fy_all[p])):
                             continue
-                        Fx = fft_r2c(idx, fx_all[p], sig_x)
+                        Fx = fft_r2c(idx, fx_all[p], sig_x, row_hi, row_lo)
                         if same:
-                            self._accum_auto(T_half, Fx, conj_sig=sig_x)
+                            self._accum_auto(T_half, Fx, conj_sig=sig_x, nthreads=self.nt)
                         else:
-                            Fy = fft_r2c(idx, fy_all[p], sig_y)
+                            Fy = fft_r2c(idx, fy_all[p], sig_y, row_hi, row_lo)
                             v2x0, v2x1 = sig_x * np.conj(Fx[1]), sig_x * np.conj(Fx[2])
                             v2y0, v2y1 = sig_y * np.conj(Fy[1]), sig_y * np.conj(Fy[2])
                             self._accum_cross(T_half, Fx, Fy, v2x0, v2x1, v2y0, v2y1)
@@ -774,12 +872,12 @@ class FlatSkyBiases:
                 for kind, grp in all_groups:
                     if not group_active(fx_all, grp) or (not same and not group_active(fy_all, grp)):
                         continue
-                    Fx = fft_c2c(idx, [fx_all[p] for p in grp], 0)
-                    Fy = Fx if same else fft_c2c(idx, [fy_all[p] for p in grp], 1)
+                    Fx = fft_c2c(idx, [fx_all[p] for p in grp], 0, row_hi, row_lo)
+                    Fy = Fx if same else fft_c2c(idx, [fy_all[p] for p in grp], 1, row_hi, row_lo)
                     if kind == "self_trans":
                         v2x = refl_v1(Fx[0, 1:3], 0)
                         if same:
-                            self._accum_auto(T, Fx[0], v2x[0], v2x[1])
+                            self._accum_auto(T, Fx[0], v2x[0], v2x[1], nthreads=self.nt)
                         else:
                             v2y = refl_v1(Fy[0, 1:3], 1)
                             self._accum_cross(T, Fx[0], Fy[0], v2x[0], v2x[1], v2y[0], v2y[1])
@@ -787,18 +885,21 @@ class FlatSkyBiases:
                         for ip, iq in ((0, 1), (1, 0)):
                             v2x = refl_v1(Fx[iq, 1:3], 0)
                             if same:
-                                self._accum_auto(T, Fx[ip], v2x[0], v2x[1])
+                                self._accum_auto(T, Fx[ip], v2x[0], v2x[1], nthreads=self.nt)
                             else:
                                 v2y = refl_v1(Fy[iq, 1:3], 1)
                                 self._accum_cross(T, Fx[ip], Fy[ip], v2x[0], v2x[1], v2y[0], v2y[1])
 
             # response to unit L'_i L'_j / |L'|^2, averaged over the direction of L' on each ring
-            T_grid = T.astype(complex) if same else T
-            r = np.einsum("ip,ip->p", khkh, plan.u2nu(forward=False, grid=T_grid))
-            g = np.bincount(ring, r.real, len(Lr)) + 1j * np.bincount(ring, r.imag, len(Lr))
-            gi = CubicSpline(rad, g)(Lc) if len(Lr) > 1 else g
-            mat[iL] = -norm * 2 * np.pi * Lc ** 3 / dl ** 2 * gi
-            out[iL] = mat[iL] @ cl
+            if not matrix:
+                out[iL] = -norm * np.sum(T * K_phi)
+            else:
+                T_grid = T.astype(complex) if same else T
+                r = np.einsum("ip,ip->p", khkh, plan.u2nu(forward=False, grid=T_grid))
+                g = np.bincount(ring, r.real, len(Lr)) + 1j * np.bincount(ring, r.imag, len(Lr))
+                gi = CubicSpline(rad, g)(Lc) if len(Lr) > 1 else g
+                mat[iL] = -norm * 2 * np.pi * Lc ** 3 / dl ** 2 * gi
+                out[iL] = mat[iL] @ cl
         if matrix:
             return out, mat
         return out

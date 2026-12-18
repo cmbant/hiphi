@@ -163,8 +163,21 @@ def test_review_guards(cmb):
     F = np.broadcast_to(np.eye(3), (60, 3, 3))
     Cw = es.teb_matrix(40, TT=np.ones(41))
     assert es.quadratic(40, Cw, F, fields="T").lmax == 40
-    with pytest.raises(NotImplementedError):
-        qb.Reconstruction(exp, "T", spec=cmb, field="amp").flat.response([10])
+
+
+def test_flat_linear_responses(cmb):
+    """Flat-sky responses and cross-responses to the modulation and source fields against the full sky."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=600, lmax_P=600)
+    Ls = [100, 400, 900]
+    for field, fields, others in (("amp", "T", ("amp", "src", "lens")), ("tau", "TEB", ("tau", "lens")),
+                                  ("rot", "EB", ("rot",)), ("src", "T", ("src", "amp")), ("lens", "T", ("src",))):
+        r = qb.Reconstruction(exp, fields, spec=cmb, field=field, Lmax=1000)
+        for o in others:
+            full = r.full.response(field=o)[Ls]
+            assert np.allclose(r.flat.response(Ls, field=o), full, rtol=2e-3, atol=0), (field, fields, o)
+    r = qb.Reconstruction(exp, "EB", spec=cmb, field="rot", Lmax=1000)
+    big = np.abs(r.flat.response(Ls)).max()
+    assert np.abs(r.flat.response(Ls, field="amp")).max() < 1e-12 * big     # EB does not see an amplitude
 
 
 def test_hardening_and_lmax_cross(cmb):

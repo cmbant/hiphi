@@ -157,7 +157,8 @@ class Reconstruction:
     @property
     def flat(self):
         if self._flat is None:
-            self._flat = FlatSkyBiases(self.est, self.est, self.Ctot, self.Cresp, Cperp=self.Cperp, Lmax=self.Lmax)
+            self._flat = FlatSkyBiases(self.est, self.est, self.Ctot, self.Cresp, Cperp=self.Cperp, Lmax=self.Lmax,
+                                       Clen=self.Clen)
         return self._flat
 
     # ---- normalized quantities -------------------------------------------------------------------------
@@ -342,7 +343,7 @@ class CrossReconstruction:
     def flat(self):
         if self._flat is None:
             self._flat = FlatSkyBiases(self.ea, self.eb, self._m.Ctot, self._m.Cresp, Cperp=self._m.Cperp,
-                                       Lmax=self.Lmax)
+                                       Lmax=self.Lmax, Clen=self._m.Clen)
         return self._flat
 
     def primary_lensing(self, norm="kappa"):

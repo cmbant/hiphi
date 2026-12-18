@@ -75,3 +75,30 @@ def test_flat_matrix_columns(cmb):
         assert np.all(np.abs(n1[Ls] / pts - 1) < 2e-3), (Lp, n1[Ls] / pts - 1)
     f0 = FlatSkyBiases(ests[0], ests[0], Ctot, Cg, Lmax=950, shift=0.0)
     assert np.all(np.abs(f0.N1u(clpp, Lswitch=0)[Ls] / f0.N1u_points(Ls, clpp) - 1) < 2e-3)
+
+
+def test_flat_twocentre_guards(cmb):
+    """Parameter validation, no spurious small-lmax warning when Lmax < Lswitch, and kernel cache reuse across
+    nthreads changes."""
+    import warnings
+    from qebias import config
+    Ctot, Cg, _, ests = _setup(cmb, "lens", ("T",), False)
+    clpp = np.asarray(cmb["pp"])[:2 * LMAX + 1]
+    fb = FlatSkyBiases(ests[0], ests[0], Ctot, Cg, Lmax=50)
+    with pytest.raises(ValueError, match="Lsplit"):
+        fb.N1u(clpp, Lsplit=-10, Lswitch=0)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        fb.N1u(clpp, Lmax=20)
+    assert not any("truncation angles" in str(x.message) for x in w)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        fb.N1u(clpp, Lmax=50)
+        k0 = fb._kernels
+        old_nt = config.NTHREADS
+        try:
+            config.set_nthreads(max(1, old_nt - 1) if old_nt > 1 else 2)
+            fb.N1u(clpp, Lmax=50)
+            assert fb._kernels is k0
+        finally:
+            config.set_nthreads(old_nt)

@@ -47,6 +47,6 @@ def _load():
     except ImportError:
         path = _compile()
     dll = ctypes.CDLL(path)
-    for f in (dll.s_maps_r, dll.s_maps_r_flat, dll.s_maps_cart, dll.contract_cart):
+    for f in (dll.s_maps_r, dll.s_maps_r_flat, dll.s_maps_cart, dll.contract_cart, dll.accum_auto_c):
         f.restype = None
     return dll
