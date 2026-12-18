@@ -28,6 +28,7 @@ import numpy as np
 from . import spectra as _spectra
 from .estimators import field_pairs, harden, inverse_filter, pad, pairs_fields, quadratic, teb_matrix, FIELDS
 from .flatsky import FlatSkyBiases, FlatN2
+from .flatsky.biases import _check_Ls
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
 
@@ -37,6 +38,21 @@ N2_RESP_MARGIN = 2000   # N2 needs the response spectra to lmax + N2_RESP_MARGIN
 
 def _lensing_field(field):
     return field in ("lens", "curl")
+
+
+def _camb_pars_for(camb_pars, ls):
+    """camb_pars (or None), copied and extended with set_for_lmax if it is not accurate to the multipole ls."""
+    if camb_pars is None:
+        return None
+    if not camb_pars.DoLensing:
+        raise ValueError("camb_pars.DoLensing must be True")
+    need = max(ls, _spectra.CAMB_LMIN)
+    if _spectra.camb_accurate_lmax(camb_pars) < need:
+        nl = camb_pars.NonLinear
+        camb_pars = camb_pars.copy()
+        camb_pars.set_for_lmax(need, lens_output_margin=_spectra.CAMB_MARGIN)
+        camb_pars.NonLinear = nl       # set_for_lmax switches on non-linear lensing
+    return camb_pars
 
 
 def field_norm(L, norm, field):
@@ -100,16 +116,7 @@ class Reconstruction:
         self.Lmax = 2 * lmax if Lmax is None else Lmax
         if spec is None:
             ls = spec_lmax or (max(self.Lmax, 2 * lmax, lmax + 2500) if lensing_field else max(self.Lmax, 2 * lmax))
-            if camb_pars is not None:
-                if not camb_pars.DoLensing:
-                    raise ValueError("camb_pars.DoLensing must be True")
-                need = max(ls, _spectra.CAMB_LMIN)
-                if _spectra.camb_accurate_lmax(camb_pars) < need:
-                    nl = camb_pars.NonLinear
-                    camb_pars = camb_pars.copy()
-                    camb_pars.set_for_lmax(need, lens_output_margin=_spectra.CAMB_MARGIN)
-                    camb_pars.NonLinear = nl       # set_for_lmax switches on non-linear lensing
-            spec = _spectra.camb_spectra(ls, pars=camb_pars, **camb_kw)
+            spec = _spectra.camb_spectra(ls, pars=_camb_pars_for(camb_pars, ls), **camb_kw)
         self.spec = spec
         if lmax > len(spec["len_TT"]) - 1:
             raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < lmax = {lmax}")
@@ -126,10 +133,11 @@ class Reconstruction:
                 Cw = _spectra.matrices(spec, lmax, response="len")[1]
             joint = (fields == "TEB" and pairs is None) if joint is None else joint
             F = inverse_filter(self.Ctot, exp.lmin, exp.lmax_T if "T" in used else -1,
-                               exp.lmax_P if ("E" in used or "B" in used) else -1, joint=joint)
+                               exp.lmax_P if ("E" in used or "B" in used) else -1, joint=joint,
+                               lmin_P=getattr(exp, "lmin_pol", None))
             est = quadratic(lmax, Cw, F, field, fields, pairs, Lmax=self.Lmax, Cperp=Cperp if perp_weights else None)
         self.est = est
-        self._full = self._lb = self._flat = None
+        self._full = self._lb = None
         self._R = None
 
     @property
@@ -158,10 +166,8 @@ class Reconstruction:
 
     @property
     def flat(self):
-        if self._flat is None:
-            self._flat = FlatSkyBiases(self.est, self.est, self.Ctot, self.Cresp, Cperp=self.Cperp, Lmax=self.Lmax,
-                                       Clen=self.Clen)
-        return self._flat
+        """FlatSkyBiases of the estimator with itself (flat-sky responses, N0, N1)."""
+        return self.hybrid.flat
 
     # ---- normalized quantities -------------------------------------------------------------------------
     def response(self, field=None):
@@ -185,6 +191,19 @@ class Reconstruction:
             raise ValueError(f"clpp ends at L = {len(self.clpp) - 1} < Lmax = {self.Lmax}, needed for primary_lensing")
         Rp = self.full.response(field="lens")
         return self._normalize(np.abs(Rp) ** 2 * self.clpp[:self.Lmax + 1], L, norm)
+
+    def normalize(self, xbar, norm="phi"):
+        """Normalized estimate from the unnormalized xbar of maps.qe_alm (xbar[L, Lmax + M], or any array whose
+        first axis is L = 0..): xbar_LM / R_L, times L(L+1)/2 for norm="kappa" (sqrt(L(L+1)) for "deflection") for
+        lensing and curl; zero where R_L = 0.  Its power spectrum (maps.alm_power) has the mean N0(norm) + signal."""
+        xbar = np.asarray(xbar)
+        L = np.arange(xbar.shape[0])
+        if L[-1] > self.Lmax:
+            raise ValueError(f"xbar extends to L = {L[-1]} > Lmax = {self.Lmax}")
+        R = self._response()[L]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            f = np.where(np.abs(R) > 0, field_norm(L, norm, self.field) / np.where(np.abs(R) > 0, R, 1.0), 0.0)
+        return xbar * f.reshape((-1,) + (1,) * (xbar.ndim - 1))
 
     def _response(self):
         self.response()
@@ -235,7 +254,8 @@ class Reconstruction:
         for f in against:
             fl = source_fields or ("T" if f == "src" else self.fields)
             pr = None if (f == "src" or source_fields) else self.pairs
-            srcs.append(quadratic(self.lmax, self.Clen, self.est.F, field=f, fields=fl, pairs=pr, Lmax=self.Lmax))
+            Cw_s = self.Cresp if _lensing_field(f) else self.Clen
+            srcs.append(quadratic(self.lmax, Cw_s, self.est.F, field=f, fields=fl, pairs=pr, Lmax=self.Lmax))
 
         def resp(e, k):
             return FullSkyBiases(e, e, self.Ctot, self.Cresp, self.Lmax, Cperp=self.Cperp,
@@ -287,8 +307,10 @@ class Reconstruction:
         """N1 bias (full sky, LensingBiases.N1u), L = 0..Lmax; matrix=True also returns dN1_L / dC^phiphi_L'
         (in the same normalization for N1, per unit C^phiphi_L').  clpp: the lensing spectrum in the trispectrum
         (default the model's, self.clpp; e.g. a residual spectrum after delensing); flat=True: the flat-sky
-        two-centre N1 (FlatSkyBiases.N1u, same output, about three times faster)."""
-        res = (self.flat if flat else self.hybrid).N1u(self.clpp if clpp is None else clpp, matrix=matrix, **kw)
+        two-centre N1 with exact full-sky rows below Lswitch = 30 (LensingBiases.N1u_flat, same output, about three
+        times faster).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax."""
+        h = self.hybrid
+        res = (h.N1u_flat if flat else h.N1u)(self.clpp if clpp is None else clpp, matrix=matrix, **kw)
         L = np.arange(len(res[0] if matrix else res))
         if not matrix:
             return self._normalize(res, L, norm)
@@ -304,12 +326,12 @@ class Reconstruction:
         response, "exact" (CAMB's lensed gradient-gradient spectra, spec["gradgrad"]; the default when present) or
         "grad" (the lensed gradient spectra in its place).  kw: FlatN2 (shift, qmax, nthreads, partition) or
         FlatN2.N2u (qmin, quadrant, verbose) arguments."""
-        Ls = np.atleast_1d(Ls).astype(int)
-        if np.any((Ls < 0) | (Ls > self.Lmax)):
+        Ls = _check_Ls(Ls)
+        if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
         if not _lensing_field(self.field):
             raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
-        ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
+        ukw = {k: kw.pop(k) for k in ("quadrant", "verbose") if k in kw}
         resp = self._n2_resp(kw.get("qmax"))
         gg = self._n2_gradgrad(f2, len(resp) - 1)
         m = FlatN2(self.est, self.est, resp, self.clpp, dl=dl, gradgrad=gg, **kw)
@@ -341,7 +363,7 @@ class CrossReconstruction:
         self.lmax, self.Lmax, self.spec = max(a.lmax, b.lmax), min(a.Lmax, b.Lmax), a.spec
         self._m = a if a.lmax >= b.lmax else b
         self.ea, self.eb = pad(a.est, self.lmax), pad(b.est, self.lmax)
-        self._full = self._lb = self._flat = None
+        self._full = self._lb = None
 
     @property
     def full(self):
@@ -359,14 +381,13 @@ class CrossReconstruction:
 
     @property
     def flat(self):
-        if self._flat is None:
-            self._flat = FlatSkyBiases(self.ea, self.eb, self._m.Ctot, self._m.Cresp, Cperp=self._m.Cperp,
-                                       Lmax=self.Lmax, Clen=self._m.Clen)
-        return self._flat
+        return self.hybrid.flat
 
     def primary_lensing(self, norm="kappa"):
         """First-order primary lensing cross-spectrum (R^{a,phi}_L / R^a_L) conj(R^{b,phi}_L / R^b_L) C^phiphi_L
         (L = 0..Lmax), in the normalization of each estimator."""
+        if _lensing_field(self.a.field) and _lensing_field(self.b.field):
+            raise ValueError("for two lensing or curl estimators the primary term is the signal (or zero)")
         L = np.arange(self.Lmax + 1)
         if len(self.a.clpp) - 1 < self.Lmax:
             raise ValueError(f"clpp ends at L = {len(self.a.clpp) - 1} < Lmax = {self.Lmax}, needed for primary_lensing")
@@ -389,7 +410,8 @@ class CrossReconstruction:
     def N1(self, norm="kappa", matrix=False, clpp=None, flat=False, **kw):
         """N1 of the cross-spectrum (full sky, LensingBiases.N1u); matrix=True also returns dN1_L / dC^phiphi_L';
         clpp and flat as Reconstruction.N1."""
-        res = (self.flat if flat else self.hybrid).N1u(self.a.clpp if clpp is None else clpp, matrix=matrix, **kw)
+        h = self.hybrid
+        res = (h.N1u_flat if flat else h.N1u)(self.a.clpp if clpp is None else clpp, matrix=matrix, **kw)
         L = np.arange(len(res[0] if matrix else res))
         if not matrix:
             return self._normalize(res, L, norm)[1]
@@ -398,12 +420,12 @@ class CrossReconstruction:
 
     def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), f2=None, **kw):
         """N2 of the cross-spectrum (flat sky, FlatN2) at the multipoles Ls; arguments as Reconstruction.N2."""
-        Ls = np.atleast_1d(Ls).astype(int)
-        if np.any((Ls < 0) | (Ls > self.Lmax)):
+        Ls = _check_Ls(Ls)
+        if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
         if not (_lensing_field(self.a.field) and _lensing_field(self.b.field)):
             raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
-        ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
+        ukw = {k: kw.pop(k) for k in ("quadrant", "verbose") if k in kw}
         resp = self._m._n2_resp(kw.get("qmax"))
         gg = self._m._n2_gradgrad(f2, len(resp) - 1)
         m = FlatN2(self.ea, self.eb, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
@@ -416,74 +438,97 @@ class IterativeLensing:
     lensed only by the residual lenses, C^phiphi_L (1 - W_L), with W_L = C^phiphi_L / (C^phiphi_L + N0_L) the Wiener
     filter of the previous step's N0 (step 0 is the quadratic estimator).
 
-    exp, fields and rec_kw (perp, weights, joint, pairs, ...) as Reconstruction (lensing); camb: a
-    spectra.CambLensing for the CMB model (default: the fiducial model to spec_lmax, by default max(Lmax, 2 lmax,
-    lmax + 2500)).  Attributes: steps (the Reconstruction of each step), rec (the last), N0s (their normalized N0,
-    kappa normalization), clpp (the full C^phiphi), W (the Wiener filter that delensed the last step; zero for
-    n_iter = 0), spec (the partially delensed spectra of the last step, e.g. spec["len_BB"] the residual lensing B
-    modes)."""
+    exp, fields and the Reconstruction keywords (perp, weights, perp_weights, joint, pairs) as Reconstruction
+    (lensing).  Lmax: largest multipole of the outputs (N0, N1, response; default 2 lmax); Lmax_delens: largest
+    multipole of the reconstructions that delens the CMB (default max(Lmax, 2 lmax): delensing with the lenses to
+    only L = 400, say, would leave much of the lensing B modes).  camb: a spectra.CambLensing for the CMB model;
+    by default one is made to spec_lmax (default max(Lmax_delens, 2 lmax, lmax + 2500)) for the fiducial model, or
+    for camb_pars or CAMB parameter keywords as for Reconstruction.  Attributes: steps (the Reconstruction of each
+    step, to Lmax_delens), rec (the last), N0s (their normalized N0, kappa normalization, L = 0..Lmax), clpp (the
+    full C^phiphi), Ws (the Wiener filter that delensed each step, L = 0..Lmax_delens; zero for step 0), W = Ws[-1],
+    spec (the partially delensed spectra of the last step, e.g. spec["len_BB"] the residual lensing B modes and
+    spec["pp_res"] the residual lensing spectrum, for n_iter > 0)."""
 
-    def __init__(self, exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, **rec_kw):
+    def __init__(self, exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, camb_pars=None,
+                 Lmax_delens=None, **kw):
         if n_iter < 0:
             raise ValueError(f"n_iter must be >= 0, not {n_iter}")
-        if rec_kw.get("curl") or (rec_kw.get("field") or "lens") != "lens":
+        if kw.get("curl") or (kw.get("field") or "lens") != "lens":
             raise ValueError("iterative lensing is for the lensing (gradient) estimator")
         for k in ("est", "spec"):
-            if k in rec_kw:
+            if k in kw:
                 raise ValueError(f"{k} cannot be given: each step builds its own from the partially delensed spectra")
+        rec_keys = ("perp", "weights", "perp_weights", "joint", "pairs", "curl", "field")
+        rec_kw = {k: kw.pop(k) for k in rec_keys if k in kw}
+        if camb is not None and (camb_pars is not None or kw):
+            raise ValueError("pass either camb or CAMB parameters (camb_pars / keywords), not both")
         used = pairs_fields(field_pairs(fields, rec_kw.get("pairs")))
         lmax = max(exp.lmax_T if "T" in used else 0, exp.lmax_P if ("E" in used or "B" in used) else 0)
-        Lmax = 2 * lmax if Lmax is None else Lmax
+        Lmax = 2 * lmax if Lmax is None else int(Lmax)
+        Ld = max(Lmax, 2 * lmax) if Lmax_delens is None else int(Lmax_delens)
+        if Ld < Lmax:
+            raise ValueError(f"Lmax_delens = {Ld} < Lmax = {Lmax}")
         if camb is None:
-            camb = _spectra.CambLensing(spec_lmax or max(Lmax, 2 * lmax, lmax + 2500))
+            ls = spec_lmax or max(Ld, 2 * lmax, lmax + 2500)
+            camb = _spectra.CambLensing(ls, pars=_camb_pars_for(camb_pars, ls), **kw)
         self.camb = camb
         spec = camb.spectra(gradgrad=False)
         self.clpp = clpp = np.asarray(spec["pp"], float)
-        if n_iter > 0 and len(clpp) - 1 < Lmax:
-            raise ValueError(f"the CAMB spectra end at L = {len(clpp) - 1} < Lmax = {Lmax}")
-        L = np.arange(Lmax + 1)
-        nf = norm_factor(L, "kappa")
+        if n_iter > 0 and len(clpp) - 1 < Ld:
+            raise ValueError(f"the CAMB spectra end at L = {len(clpp) - 1} < Lmax_delens = {Ld}")
+        L = np.arange(Ld + 1)
+        nf = norm_factor(L[:Lmax + 1], "kappa")
         self.steps, self.N0s = [], []
-        self.W = np.zeros(Lmax + 1)
+        self.Ws = [np.zeros(Ld + 1)]
         for it in range(n_iter + 1):
-            rec = Reconstruction(exp, fields, spec=spec, Lmax=Lmax, **rec_kw)
+            rec = Reconstruction(exp, fields, spec=spec, Lmax=Ld, **rec_kw)
             self.steps.append(rec)
             n0 = rec.N0(norm="phi").real
-            self.N0s.append(n0 * nf)
+            self.N0s.append(n0[:Lmax + 1] * nf)
             if it == n_iter:
                 break
             with np.errstate(divide="ignore", invalid="ignore"):
-                W = np.where(n0 > 0, clpp[:Lmax + 1] / (clpp[:Lmax + 1] + n0), 0.0)
+                W = np.where(n0 > 0, clpp[:Ld + 1] / (clpp[:Ld + 1] + n0), 0.0)
             W[L < 2] = 0
-            self.W = W
-            spec = camb.spectra(clpp_res=clpp[:Lmax + 1] * (1 - W), gradgrad=False)
-        self.rec, self.spec, self.Lmax = self.steps[-1], spec, Lmax
+            self.Ws.append(W)
+            spec = camb.spectra(clpp_res=clpp[:Ld + 1] * (1 - W), gradgrad=False)
+        self.rec, self.spec, self.Lmax, self.Lmax_delens = self.steps[-1], spec, Lmax, Ld
+        self.W = self.Ws[-1]
 
     @property
     def clpp_res(self):
-        """The residual lensing spectrum C^phiphi_L (1 - W_L), continued by the full C^phiphi above Lmax."""
+        """The residual lensing spectrum C^phiphi_L (1 - W_L) of the last step, continued by the full C^phiphi above
+        Lmax_delens."""
+        return self._clpp_res(-1)
+
+    def _clpp_res(self, step):
         cl = self.clpp.copy()
-        cl[:self.Lmax + 1] *= 1 - self.W[:len(cl[:self.Lmax + 1])]
+        W = self.Ws[step]
+        n = min(len(cl), len(W))
+        cl[:n] *= 1 - W[:n]
         return cl
 
     def N0(self, norm="kappa", step=-1):
         """Gaussian noise of step `step` (default the last), L = 0..Lmax."""
-        return self.steps[step].N0(norm=norm)
+        return self.steps[step].N0(norm=norm)[:self.Lmax + 1]
 
-    def response(self):
-        """Response of the last step's estimator (with the partially delensed spectra)."""
-        return self.steps[-1].response()
+    def response(self, step=-1):
+        """Response of the estimator of step `step` (default the last, with the partially delensed spectra), L =
+        0..Lmax."""
+        return self.steps[step].response()[:self.Lmax + 1]
 
-    def N1(self, norm="kappa", matrix=False, lenses="residual", flat=False, **kw):
-        """N1 of the last step: the quadratic-estimator N1 with the partially delensed spectra in the filter, weights
-        and response and, with lenses="residual" (default, as in Legrand & Carron 2022), the residual lensing
-        spectrum clpp_res in the trispectrum; lenses="full" uses the full C^phiphi.  matrix=True also returns
-        dN1_L / dC^phiphi_L' with respect to the full C^phiphi at fixed W (the residual-spectrum derivative times
-        1 - W_L').  flat=True: the flat-sky N1 (faster); kw: N1u arguments."""
+    def N1(self, norm="kappa", matrix=False, lenses="residual", flat=False, step=-1, **kw):
+        """N1 of step `step` (default the last; 0 is the quadratic estimator), L = 0..Lmax: the quadratic-estimator
+        N1 with that step's partially delensed spectra in the filter, weights and response and, with
+        lenses="residual" (default, as in Legrand & Carron 2022), its residual lensing spectrum C^phiphi (1 - W) in
+        the trispectrum; lenses="full" uses the full C^phiphi.  matrix=True also returns dN1_L / dC^phiphi_L' with
+        respect to the full C^phiphi at fixed W (the residual-spectrum derivative times 1 - W_L').  flat=True: the
+        flat-sky N1 (faster); kw: Reconstruction.N1 arguments."""
         if lenses not in ("residual", "full"):
             raise ValueError(f"lenses must be 'residual' or 'full', not {lenses!r}")
-        cl = self.clpp_res if lenses == "residual" else self.clpp
-        res = self.rec.N1(norm=norm, matrix=matrix, clpp=cl, flat=flat, **kw)
+        cl = self._clpp_res(step) if lenses == "residual" else self.clpp
+        kw["Lmax"] = min(int(kw.get("Lmax", self.Lmax)), self.Lmax)
+        res = self.steps[step].N1(norm=norm, matrix=matrix, clpp=cl, flat=flat, **kw)
         if not matrix or lenses == "full":
             return res
         n1, mat = res
@@ -495,7 +540,7 @@ class IterativeLensing:
 def iterative_N0(exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, **rec_kw):
     """The N0 of IterativeLensing (same arguments): returns (N0s, rec), the n_iter + 1 normalized N0 (kappa
     normalization, L = 0..Lmax) and the final Reconstruction, whose spectra (rec.spec) are the partially delensed
-    ones (rec.spec["pp_res"] the residual lensing spectrum, rec.spec["pp"] the full one).  For the N1 of the
-    iterative estimator use IterativeLensing.N1."""
+    ones (for n_iter > 0, rec.spec["pp_res"] the residual lensing spectrum, rec.spec["pp"] the full one).  For the
+    N1 of the iterative estimator use IterativeLensing.N1."""
     it = IterativeLensing(exp, fields, n_iter, camb, Lmax, spec_lmax, **rec_kw)
     return it.N0s, it.rec

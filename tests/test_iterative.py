@@ -38,12 +38,15 @@ def test_iterative_N1():
     c = spectra.CambLensing(3500)
     exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=800, lmax_P=800)
     it = qb.IterativeLensing(exp, "EB", n_iter=2, camb=c, Lmax=1000)
-    assert np.all(it.clpp_res[1001:] == it.clpp[1001:]) and np.all(it.clpp_res[2:1001] < it.clpp[2:1001])
+    Ld = it.Lmax_delens                                     # the delensing reconstructions go to 2 lmax = 1600
+    assert Ld == 1600 and len(it.N0()) == 1001 and len(it.W) == Ld + 1
+    assert np.all(it.clpp_res[Ld + 1:] == it.clpp[Ld + 1:]) and np.all(it.clpp_res[2:Ld + 1] < it.clpp[2:Ld + 1])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)        # small-lmax truncation warning of the flat N1
         n1, mat = it.N1(matrix=True, flat=True, beta_max=np.radians(16), rk=np.radians(12))
         qe = it.steps[0].N1(flat=True, beta_max=np.radians(16), rk=np.radians(12)).real
         full = it.N1(lenses="full", flat=True, beta_max=np.radians(16), rk=np.radians(12)).real
+    assert np.allclose(it.N1(step=0, flat=True, beta_max=np.radians(16), rk=np.radians(12)).real, qe[:1001])
     L = np.arange(30, 1001)
     assert np.allclose(mat @ it.clpp[:mat.shape[1]], n1, rtol=1e-10, atol=1e-12 * np.abs(n1).max())
     assert np.all(n1[L].real < full[L]) and np.all(n1[L].real < qe[L])

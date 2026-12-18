@@ -259,13 +259,15 @@ def lensing_TT(lmax, cl_weight, F, Lmax=None):
     return lensing(lmax, teb_matrix(lmax, TT=cl_weight), F, "T", Lmax)
 
 
-def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True):
-    """Inverse-covariance filter (lmax + 1, 3, 3) with multipole cuts: joint=True inverts the TEB matrix (GMV),
-    joint=False filters T, E, B separately (Hu-Okamoto)."""
+def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True, lmin_P=None):
+    """Inverse-covariance filter (lmax + 1, 3, 3) with multipole cuts, T in lmin..lmax_T and E, B in lmin_P..lmax_P
+    (lmin_P defaults to lmin; l < 2 is never used): joint=True inverts the TEB matrix (GMV) where T and E are both
+    used, joint=False filters T, E, B separately (Hu-Okamoto)."""
     Ctot = np.asarray(Ctot)
     n = len(Ctot)
     l = np.arange(n)
-    okT, okP = (l >= lmin) & (l <= lmax_T), (l >= max(lmin, 2)) & (l <= lmax_P)
+    lmin_P = lmin if lmin_P is None else lmin_P
+    okT, okP = (l >= max(lmin, 2)) & (l <= lmax_T), (l >= max(lmin_P, 2)) & (l <= lmax_P)
     F = np.zeros((n, 3, 3))
     tt, ee, bb, te = Ctot[:, 0, 0], Ctot[:, 1, 1], Ctot[:, 2, 2], Ctot[:, 0, 1]
     with np.errstate(divide="ignore", invalid="ignore"):

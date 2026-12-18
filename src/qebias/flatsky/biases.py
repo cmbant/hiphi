@@ -533,7 +533,7 @@ class FlatSkyBiases:
         self.info holds the timings."""
         from . import twocentre
         clpp = np.asarray(clpp, dtype=float)
-        Lmax = self.Lmax if Lmax is None else int(Lmax)
+        Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
         Lp = lens_lmax(clpp, Lpmax, self.lmax)
         cl = clpp[:Lp + 1]
         t0 = time.time()

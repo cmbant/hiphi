@@ -63,7 +63,8 @@ class LensingBiases:
 
         Lswitch: multipoles below it come from the exact rows of FullSkyBiases.N1u_lowL (low="exact", cost growing as
         Lswitch^2), or with low="wide" from a second run with separations up to beta_wide and the cap margin rk_wide;
-        the others use beta_hi and rk_hi (Lswitch <= 2: one pass).  Lsplit: lens multipoles analysed on the whole
+        the others use beta_hi and rk_hi (Lswitch <= 2: one pass; beta_max and rk, as in FullSkyBiases.N1u and
+        FlatSkyBiases.N1u, are accepted for beta_hi and rk_hi).  Lsplit: lens multipoles analysed on the whole
         sphere.  Lmax: largest estimator multipole wanted (default self.Lmax).
         Other keywords go to FullSkyBiases.N1u.  self.info holds the timings and `mismatch`, the relative difference of
         the two tiers at L = Lswitch (a measure of the truncation error of the upper tier there; nan if N1 vanishes
@@ -79,6 +80,11 @@ class LensingBiases:
         Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
         if kw.pop("per_beta", False):
             raise ValueError("per_beta is only available from FullSkyBiases.N1u")
+        # beta_max, rk (the names of FullSkyBiases.N1u and FlatSkyBiases.N1u) set the upper tier's beta_hi, rk_hi
+        if "beta_max" in kw:
+            beta_hi = kw.pop("beta_max")
+        if "rk" in kw:
+            rk_hi = kw.pop("rk")
         if low not in ("exact", "wide"):
             raise ValueError("low must be 'exact' or 'wide'")
         use_low = int(Lswitch) > 2
@@ -124,9 +130,38 @@ class LensingBiases:
             return res @ clpp[:Lp + 1], res
         return res
 
-    def N1u_flat(self, clpp, matrix=False, Lpmax=None, **kw):
-        """Unnormalized flat-sky N1 for L = 0..Lmax (and its matrix), FlatSkyBiases.N1u (two-centre method in the
-        plane, with the same truncations as the full sky; keywords go there).  The flat-sky normalization is
-        self.flat.response."""
-        return self.flat.N1u(clpp, matrix=matrix, Lmax=self.Lmax, Lpmax=Lpmax, **kw)
-
+    def N1u_flat(self, clpp, matrix=False, Lswitch=30, Lpmax=None, Lmax=None, **kw):
+        """Unnormalized N1 for L = 0..Lmax (and its matrix) from the flat-sky two-centre method (FlatSkyBiases.N1u,
+        with the same truncations as the full sky; keywords go there), with the multipoles below Lswitch from the
+        exact full-sky rows of FullSkyBiases.N1u_lowL (Lswitch <= 2: flat sky at all L).  The flat-sky N1 is
+        24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10 for lmax = 3000, from the curvature of the sky; at
+        L >= 30 it is within about 0.3% of the full sky.  self.info["mismatch"]: the relative difference of the two at
+        L = Lswitch.  The flat-sky normalization is self.flat.response."""
+        clpp = np.asarray(clpp, dtype=float)
+        Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
+        Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
+        t0 = time.time()
+        res = self.flat.N1u(clpp, matrix=matrix, Lmax=Lmax, Lpmax=Lp, **kw)
+        info = self.info = {"t_flat": time.time() - t0}
+        if int(Lswitch) <= 2:
+            return res
+        Lswitch = min(int(Lswitch), Lmax)
+        t1 = time.time()
+        rlow = self.full.N1u_lowL(clpp, Lswitch, Lpmax=Lp, matrix=matrix, Lmin=0)
+        info["t_low"] = time.time() - t1
+        cl = clpp[:Lp + 1]
+        if matrix:
+            mat, mlow = res[1], rlow[1]
+            a, b = mlow[Lswitch] @ cl, mat[Lswitch] @ cl
+            mat = np.array(mat, dtype=np.result_type(mat, mlow))
+            mat[:Lswitch] = mlow[:Lswitch]
+            out = (np.real_if_close(mat @ cl), np.real_if_close(mat))
+        else:
+            a, b = rlow[Lswitch], res[Lswitch]
+            res = np.array(res, dtype=np.result_type(res, rlow))
+            res[:Lswitch] = rlow[:Lswitch]
+            out = np.real_if_close(res)
+        m = complex(b / a - 1) if a != 0 else complex("nan")
+        info["mismatch"] = m.real if m.imag == 0 else m
+        info["t_total"] = time.time() - t0
+        return out

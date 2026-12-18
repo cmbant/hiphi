@@ -37,12 +37,13 @@ def test_lowL_general_vanishing_rows(cmb, lmax=8):
 
 
 def test_inverse_filter_zero_spectra():
-    """Vanishing spectra (BB = 0, l < 2 for polarization) give zero filter entries, not overflow."""
+    """Vanishing spectra (BB = 0) give zero filter entries, not overflow; l < 2 is never used (CAMB's monopole and
+    dipole of T vanish, so the noise alone would otherwise weight them enormously)."""
     from qebias import inverse_filter, teb_matrix
     l = np.arange(11.0)
     C = teb_matrix(10, TT=1 + l, EE=0.5 + l, BB=0 * l, TE=0.1 + 0 * l)
     F = inverse_filter(C, 0, 10, 10)
-    assert np.all(np.isfinite(F)) and np.all(F[:, 2, 2] == 0) and np.all(F[:2, 1, 1] == 0) and F[0, 0, 0] == 1
+    assert np.all(np.isfinite(F)) and np.all(F[:, 2, 2] == 0) and np.all(F[:2] == 0) and F[2, 0, 0] > 0
 
 
 def test_lowL_L0_and_edge_cases(cmb, lmax=8):

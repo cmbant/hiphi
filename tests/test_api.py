@@ -1,0 +1,104 @@
+"""Convenience API: two-sky (symmetrized) map-level estimators, None and over-long inputs, the curved-sky simulation
+helpers, Reconstruction.normalize, Experiment noise options, and keyword handling of the N1 wrappers."""
+import numpy as np
+import pytest
+
+import qebias as qb
+from qebias import estimators as es
+from qebias import maps
+from qebias.flatsky.maps import qe_flat
+
+
+def _toy(lmax, field="lens", fields="TEB"):
+    l = np.arange(lmax + 1.0)
+    Cw = es.teb_matrix(lmax, TT=1e3 / (l + 10) ** 1.5, EE=30 / (l + 20) ** 1.2, BB=3 / (l + 20),
+                       TE=10 / (l + 15) ** 1.3)
+    F = np.linalg.inv(Cw[2:] + 0.1 * np.eye(3) * Cw[2:, :1, :1])
+    F = np.concatenate([np.zeros((2, 3, 3)), F])
+    return Cw, es.quadratic(lmax, Cw, F, field=field, fields=fields)
+
+
+@pytest.mark.parametrize("field", ["lens", "amp"])
+def test_qe_alm_two_skies(field, lmax=24):
+    Cw, est = _toy(lmax, field)
+    X = maps.gaussian_alm(Cw, rng=1)
+    Y = maps.gaussian_alm(Cw, rng=2)
+    S = tuple(a + b for a, b in zip(X, Y))
+    qx, qy, qs = (maps.qe_alm(est, *f) for f in (X, Y, S))
+    qxy = maps.qe_alm(est, *X, fields2=Y)
+    assert np.allclose(qxy, (qs - qx - qy) / 2, rtol=0, atol=1e-12 * np.abs(qs).max())
+    assert np.allclose(maps.qe_alm(est, *X, fields2=X), qx, rtol=0, atol=1e-13 * np.abs(qx).max())
+    # None for an unused field, and inputs to a larger lmax truncated
+    _, eT = _toy(lmax, field, "T")
+    big = maps.gaussian_alm(np.pad(Cw, ((0, 8), (0, 0), (0, 0)), mode="edge"), rng=3)
+    a = maps.qe_alm(eT, big[0], None, None)
+    b = maps.qe_alm(eT, maps.truncate_alm(big[0], lmax), 0 * X[1], 0 * X[2])
+    assert np.array_equal(a, b)
+    with pytest.raises(ValueError, match="lmax"):
+        maps.qe_alm(eT, maps.truncate_alm(big[0], lmax - 1), None, None)
+
+
+def test_qe_flat_two_skies(n=24, lmax=40):
+    rng = np.random.default_rng(7)
+    box = 2 * np.pi * n / (2.2 * lmax)
+    _, est = _toy(lmax)
+    X = [rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)) for _ in range(3)]
+    Y = [rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)) for _ in range(3)]
+    qx, qy = qe_flat(est, *X, box), qe_flat(est, *Y, box)
+    qs = qe_flat(est, *[a + b for a, b in zip(X, Y)], box)
+    qxy = qe_flat(est, *X, box, fields2=Y)
+    assert np.allclose(qxy, (qs - qx - qy) / 2, rtol=0, atol=1e-12 * np.abs(qs).max())
+    _, eT = _toy(lmax, "lens", "T")
+    assert np.array_equal(qe_flat(eT, X[0], None, None, box), qe_flat(eT, X[0], 0 * X[0], 0 * X[0], box))
+
+
+def test_alm_helpers(lmax=200):
+    Cw, _ = _toy(lmax)
+    t, e, b = maps.gaussian_alm(Cw, rng=0)
+    assert maps.alm_lmax(t) == lmax
+    full = maps.full_from_packed(t, lmax)
+    assert np.allclose(maps.packed_from_full(full), t)
+    assert np.allclose(maps.alm_power(full), maps.alm_power(t))
+    assert np.allclose(maps.alm_power(maps.full_from_packed(e, lmax), full), maps.alm_power(e, t))
+    # mode-weighted power over all multipoles (about 4e4 modes)
+    w = 2 * np.arange(lmax + 1.0) + 1
+    for (a, b), (i, j) in (((t, t), (0, 0)), ((e, e), (1, 1)), ((b, b), (2, 2)), ((t, e), (0, 1))):
+        Cij = Cw[2:, i, j]
+        est = np.sum(w[2:] * maps.alm_power(a, b)[2:] * Cij) / np.sum(w[2:] * Cij ** 2)
+        sig = np.sqrt(np.sum(w[2:] * Cij ** 2 * (Cw[2:, i, i] * Cw[2:, j, j] + Cij ** 2))) / np.sum(w[2:] * Cij ** 2)
+        assert abs(est - 1) < 4 * sig
+
+
+def test_experiment_options():
+    exp = qb.Experiment(delta_T=6, fwhm=1.4, lmax_T=500, lmax_P=500)
+    NT, NP = exp.noise()
+    same = qb.Experiment(delta_T=99, fwhm=1.4, lmax_T=500, lmax_P=500, N_T=NT, N_P=NP)
+    assert np.array_equal(same.noise()[0], NT) and np.array_equal(same.noise()[1], NP)
+    assert hash(same) == hash(qb.Experiment(delta_T=99, fwhm=1.4, lmax_T=500, lmax_P=500, N_T=NT, N_P=NP))
+    with pytest.raises(ValueError, match="ends at"):
+        same.noise(600)
+    C = np.ones((501, 3, 3)) * np.eye(3)
+    F = qb.inverse_filter(C, 30, 500, 500, joint=False, lmin_P=10)
+    assert F[29, 0, 0] == 0 and F[29, 1, 1] == 1 and F[9, 1, 1] == 0 and F[30, 0, 0] == 1
+    F0 = qb.inverse_filter(C, 0, 500, 500)
+    assert np.all(F0[:2] == 0)          # the monopole and dipole are never used
+
+
+def test_reconstruction_normalize_and_wrappers():
+    pytest.importorskip("camb")
+    exp = qb.Experiment(delta_T=6, fwhm=1.4, lmin=2, lmax_T=300, lmax_P=300)
+    rec = qb.Reconstruction(exp, "T")
+    xbar = np.ones((rec.Lmax + 1, 3))
+    k = rec.normalize(xbar, "kappa")
+    L = np.arange(rec.Lmax + 1)
+    R = rec.response()
+    assert np.allclose(k[10], L[10] * 11 / 2 / R[10])
+    assert np.all(k[0] == 0)
+    # beta_max / rk name the upper tier's angles of LensingBiases.N1u
+    a = rec.hybrid.N1u(rec.clpp, beta_hi=np.radians(20), rk_hi=np.radians(10), Lmax=60, Lswitch=0)
+    b = rec.hybrid.N1u(rec.clpp, beta_max=np.radians(20), rk=np.radians(10), Lmax=60, Lswitch=0)
+    assert np.array_equal(a, b)
+    # Lmax beyond the reconstruction's is clamped also for the flat sky
+    assert len(rec.N1(flat=True, Lmax=rec.Lmax + 50, Lswitch=0)) == rec.Lmax + 1
+    with pytest.raises(ValueError, match="integers"):
+        rec.N2([50.7])

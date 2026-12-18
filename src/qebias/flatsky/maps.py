@@ -86,37 +86,46 @@ def annular_power(a, box, edges, b=None, shift=0.5):
 
 
 def annular_average(spec, n, box, edges, shift=0.5):
-    """Band averages over the modes of the annuli of annular_power of a spectrum given at the multipoles 0, 1, ...
-    (linear interpolation in |l| - shift): the prediction for the band powers of annular_power."""
+    """Band averages over the modes of the annuli of annular_power of the real part of a spectrum given at the
+    multipoles 0, 1, ... (linear interpolation in |l| - shift): the prediction for the band powers of annular_power."""
     lx, ly = lgrid(n, box)
     t = (np.hypot(lx, ly) - shift).ravel()
     spec = np.asarray(spec)
-    v = np.interp(t, np.arange(len(spec)), spec.real) + (1j * np.interp(t, np.arange(len(spec)), spec.imag)
-                                                          if np.iscomplexobj(spec) else 0)
+    v = np.interp(t, np.arange(len(spec)), spec.real)
     k = np.digitize(t, edges) - 1
     ok = (k >= 0) & (k < len(edges) - 1)
     cnt = np.bincount(k[ok], minlength=len(edges) - 1)
     with np.errstate(invalid="ignore", divide="ignore"):
-        return np.bincount(k[ok], np.real(v[ok]), len(edges) - 1) / cnt
+        return np.bincount(k[ok], v[ok], len(edges) - 1) / cnt
 
 
-def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None):
-    """Unnormalized estimator xbar(L) of `est` for the Fourier coefficients T, E, B ((n, n) arrays, module docstring;
-    unused fields may be zeros) of a box of side `box` radians.  `est` may be a list of estimators with the same
-    lmax (then a list is returned; leg maps and identical products are shared, e.g. lensing gradient and curl).
-    Returns xbar on the same (n, n) Fourier grid, zero for |L| >= Lmax + 0.5 + shift (default Lmax = 2 lmax)."""
+def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None):
+    """Unnormalized estimator xbar(L) of `est` (an Estimator or a Reconstruction) for the Fourier coefficients T, E,
+    B ((n, n) arrays, module docstring; unused fields may be None) of a box of side `box` radians.  fields2 =
+    (T2, E2, B2): the symmetrized estimator of two different skies X, Y (each term h [A(X) B(Y) + A(Y) B(X)] / 2),
+    the usual one for Y = X.  `est` may be a list of estimators with the same lmax (then a list is returned; leg
+    maps and identical products are shared, e.g. lensing gradient and curl).
+    Returns xbar on the same (n, n) Fourier grid, zero for |L| >= Lmax + 0.5 + shift (default: the estimator's
+    Lmax, the length of its h_L)."""
     many = isinstance(est, (list, tuple))
-    ests = list(est) if many else [est]
+    ests = [getattr(e, "est", e) for e in (est if many else [est])]
     if not ests:
         return []
     lmax = ests[0].lmax
     if any(e.lmax != lmax for e in ests):
         raise ValueError("the estimators must have the same lmax")
-    Lmax = 2 * lmax if Lmax is None else int(Lmax)
+    Lmax = max(len(np.atleast_1d(t.h)) - 1 for e in ests for t in e.terms) if Lmax is None else int(Lmax)
     nt = nthreads or config.NTHREADS
-    n = np.shape(T)[0]
-    if np.shape(T) != (n, n) or np.shape(E) != (n, n) or np.shape(B) != (n, n):
-        raise ValueError("T, E, B must be (n, n) arrays")
+    skies = [(T, E, B)]
+    if fields2 is not None:
+        if len(fields2) != 3:
+            raise ValueError("fields2 must be (T2, E2, B2)")
+        skies.append(tuple(fields2))
+    shapes = {np.shape(a) for sky in skies for a in sky if a is not None}
+    if len(shapes) != 1 or len(next(iter(shapes))) != 2 or len(set(next(iter(shapes)))) != 1:
+        raise ValueError("T, E, B (and fields2) must be (n, n) arrays (or None)")
+    n = next(iter(shapes))[0]
+    skies = [tuple(np.zeros((n, n), complex) if a is None else a for a in sky) for sky in skies]
     dk = 2 * np.pi / box
     # grid for the products: Nyquist above (2 (lmax + shift + 1) + Lmax + shift) / 2 so that no product mode aliases
     # into |L| <= Lmax + shift, and at least the input grid
@@ -128,14 +137,17 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None):
     e = np.where(ll > 0, (lx + 1j * ly) / np.where(ll > 0, ll, 1.0), 1.0)
     # embed the input modes in the product grid
     kin = np.fft.fftfreq(n, 1.0 / n).astype(int) % m
-    X = {}
-    for c, a in spin_components(T, E, B).items():
-        Xm = np.zeros((m, m), complex)
-        Xm[np.ix_(kin, kin)] = a
-        if n % 2 == 0:              # the Nyquist row/column of the input is ambiguous in sign: drop it
-            Xm[(n // 2) % m, :] = Xm[(-n // 2) % m, :] = 0
-            Xm[:, (n // 2) % m] = Xm[:, (-n // 2) % m] = 0
-        X[c] = Xm
+    Xs = []
+    for sky in skies:
+        X = {}
+        for c, a in spin_components(*sky).items():
+            Xm = np.zeros((m, m), complex)
+            Xm[np.ix_(kin, kin)] = a
+            if n % 2 == 0:              # the Nyquist row/column of the input is ambiguous in sign: drop it
+                Xm[(n // 2) % m, :] = Xm[(-n // 2) % m, :] = 0
+                Xm[:, (n // 2) % m] = Xm[:, (-n // 2) % m] = 0
+            X[c] = Xm
+        Xs.append(X)
     dx = box / m
     cache_w, maps_, prods = {}, {}, {}
 
@@ -148,10 +160,10 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None):
     def leg_key(e_, leg):
         return (leg.s,) + tuple((b, np.asarray(w).tobytes()) for b, w in sorted(e_.cW(leg).items()))
 
-    def leg_map(e_, leg):
-        k = leg_key(e_, leg)
+    def leg_map(e_, leg, i=0):
+        k = (i,) + leg_key(e_, leg)
         if k not in maps_:
-            a = sum(wl(w) * X[b] for b, w in e_.cW(leg).items()) if e_.cW(leg) else np.zeros((m, m), complex)
+            a = sum(wl(w) * Xs[i][b] for b, w in e_.cW(leg).items()) if e_.cW(leg) else np.zeros((m, m), complex)
             a = a * (1j ** (-leg.s)) * e ** leg.s
             maps_[k] = ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=nt) / box ** 2
         return maps_[k]
@@ -165,7 +177,12 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None):
                 continue
             k = (tm.S, leg_key(e_, tm.A), leg_key(e_, tm.B))
             if k not in prods:
-                P = ducc0.fft.c2c(leg_map(e_, tm.A) * leg_map(e_, tm.B), axes=(0, 1), forward=True, nthreads=nt)
+                if len(Xs) == 1:
+                    prod = leg_map(e_, tm.A) * leg_map(e_, tm.B)
+                else:
+                    prod = 0.5 * (leg_map(e_, tm.A, 0) * leg_map(e_, tm.B, 1)
+                                  + leg_map(e_, tm.A, 1) * leg_map(e_, tm.B, 0))
+                P = ducc0.fft.c2c(prod, axes=(0, 1), forward=True, nthreads=nt)
                 prods[k] = P * dx ** 2 * (1j ** tm.S) * np.conj(e) ** tm.S
             h = _interp(h_arr, t, band=False)
             out += np.where(t < len(h_arr) - 0.5, h, 0) * prods[k]

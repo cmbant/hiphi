@@ -12,7 +12,7 @@ Follows only the definitions of the `estimators` module docstring:
 Coefficient layouts
   * Input fields: real-field coefficients in the ducc0/healpy layout (m >= 0, index m (2 lmax + 1 - m) / 2 + l).
   * Internally, and for the output, "full" complex arrays a[l, lmax + m] over all m = -lmax..lmax (zero for |m| > l);
-    no real-field symmetry is assumed (xbar of the curl or of a general estimator need not be a real field).
+    no real-field symmetry is assumed (xbar of a general estimator with complex weights need not be a real field).
 
 Quadrature: Gauss-Legendre rings with nring = band // 2 + 1 and nphi > band, band = 2 lmax + Lmax, integrate all the
 products exactly, so qe_alm is exact up to round-off for band-limited inputs.
@@ -45,6 +45,64 @@ def full_from_packed(alm, lmax):
     return out
 
 
+def alm_lmax(alm):
+    """lmax of packed real-field (ducc0/healpy layout) coefficients, from their number (lmax + 1)(lmax + 2) / 2."""
+    n = len(alm)
+    lmax = int(round((np.sqrt(8 * n + 1) - 3) / 2))
+    if (lmax + 1) * (lmax + 2) // 2 != n:
+        raise ValueError(f"{n} coefficients is not a packed real-field layout with mmax = lmax")
+    return lmax
+
+
+def truncate_alm(alm, lmax):
+    """Packed real-field coefficients cut to a smaller lmax (e.g. simulated skies to the estimator's lmax)."""
+    alm = np.asarray(alm)
+    lin = alm_lmax(alm)
+    if lmax > lin:
+        raise ValueError(f"cannot truncate coefficients of lmax = {lin} to lmax = {lmax}")
+    l, m = packed_index(lin)
+    return alm[l <= lmax]
+
+
+def packed_from_full(a):
+    """Full coefficients a[l, lmax + m] of a real field -> packed real-field coefficients (m >= 0).  For a field that
+    need not be real use realfield_split."""
+    lmax = a.shape[0] - 1
+    l, m = packed_index(lmax)
+    return a[l, lmax + m]
+
+
+def alm_power(a, b=None):
+    """Cross-power spectrum sum_m a_lm conj(b_lm) / (2l + 1) (real part for real fields) of full coefficients
+    a[l, lmax + m] (e.g. xbar of qe_alm) or of packed real-field coefficients; b defaults to a."""
+    a = np.asarray(a)
+    b = a if b is None else np.asarray(b)
+    if a.shape != b.shape:
+        raise ValueError(f"the two coefficient arrays differ in shape, {a.shape} and {b.shape}")
+    if a.ndim == 2:
+        lmax = a.shape[0] - 1
+        return np.real_if_close(np.sum(a * np.conj(b), axis=1) / (2 * np.arange(lmax + 1) + 1))
+    lmax = alm_lmax(a)
+    l, m = packed_index(lmax)
+    w = np.where(m == 0, 1.0, 2.0)
+    return np.bincount(l, w * np.real(a * np.conj(b)), lmax + 1) / (2 * np.arange(lmax + 1) + 1)
+
+
+def gaussian_alm(C, lmax=None, rng=None):
+    """Gaussian real-field T, E, B packed coefficients (ducc0/healpy layout) with the (lmax + 1, 3, 3) TEB power
+    matrices C (e.g. Reconstruction.Ctot for the observed, noisy sky; a non-negative definite matrix per l)."""
+    C = np.asarray(C, dtype=float)
+    lmax = len(C) - 1 if lmax is None else int(lmax)
+    rng = np.random.default_rng(rng)
+    w, v = np.linalg.eigh(C[:lmax + 1])
+    sq = np.einsum("lab,lb,lcb->lac", v, np.sqrt(np.clip(w, 0, None)), v)      # symmetric square roots
+    l, m = packed_index(lmax)
+    z = rng.standard_normal((3, len(l))) + 1j * rng.standard_normal((3, len(l)))
+    z = np.where(m == 0, np.sqrt(2.0) * z.real, z) / np.sqrt(2.0)
+    a = np.einsum("nab,bn->an", sq[l], z)
+    return a[0], a[1], a[2]
+
+
 def realfield_split(a, lmax):
     """Full complex coefficients a -> packed real-field coefficients (g, c) with a = g + i c for all m."""
     l, m = packed_index(lmax)
@@ -56,6 +114,7 @@ class GLGrid:
     """Gauss-Legendre geometry exact for integrands of total band limit `band` (and syntheses up to `mmax`)."""
 
     def __init__(self, band, mmax=0, nthreads=None):
+        self.band, self.mmax = int(band), int(mmax)
         self.nring = band // 2 + 1
         self.nphi = ducc0.fft.good_size(max(band, 2 * mmax) + 1)
         th = ducc0.misc.GL_thetas(self.nring)
@@ -105,47 +164,80 @@ class GLGrid:
         return out
 
 
+def _packed_input(a, lmax, name):
+    """Packed coefficients to lmax: None -> zeros, a larger lmax is truncated."""
+    if a is None:
+        return np.zeros((lmax + 1) * (lmax + 2) // 2, complex)
+    a = np.asarray(a)
+    try:
+        lin = alm_lmax(a)
+    except ValueError:
+        raise ValueError(f"{name}: {len(a)} coefficients is not a packed layout with mmax = lmax") from None
+    if lin < lmax:
+        raise ValueError(f"{name} has lmax = {lin} < the estimator lmax = {lmax}")
+    return truncate_alm(a, lmax) if lin > lmax else a
+
+
 def spin_components(est, tlm, elm, blm):
-    """Full coefficients {0, 2, -2} of the filtered spin components _aXbar (filter est.F, TEB basis)."""
+    """Full coefficients {0, 2, -2} of the filtered spin components _aXbar (filter est.F, TEB basis); fields may be
+    None (zero) or have a larger lmax (truncated)."""
     lmax = est.lmax
-    X = np.stack([full_from_packed(np.asarray(a), lmax) for a in (tlm, elm, blm)])   # (3, l, m)
+    X = np.stack([full_from_packed(_packed_input(a, lmax, n), lmax)
+                  for a, n in ((tlm, "tlm"), (elm, "elm"), (blm, "blm"))])   # (3, l, m)
     Xb = np.einsum("lab,blm->alm", est.F[:lmax + 1], X)
     return {0: Xb[0], 2: -(Xb[1] + 1j * Xb[2]), -2: -(Xb[1] - 1j * Xb[2])}
 
 
-def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None):
-    """Unnormalized estimator xbar_LM of `est` (estimators.Estimator) for real sky fields with ducc0-layout coefficients
-    tlm, elm, blm (lmax = est.lmax; unused fields may be zero arrays).  Pass `grid` (a GLGrid for band
-    2 lmax + Lmax) to reuse the geometry over many calls.  `est` may also be a list of estimators with the same lmax
-    and filter (e.g. the lensing gradient and curl estimators): the leg maps and the transforms of identical leg
-    products are then shared, so the curl comes with the gradient at no extra cost, and a list is returned.
+def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None):
+    """Unnormalized estimator xbar_LM of `est` (estimators.Estimator, or a Reconstruction) for real sky fields with
+    ducc0/healpy-layout coefficients tlm, elm, blm (to lmax >= est.lmax, truncated to est.lmax; unused fields may be
+    None).  fields2 = (tlm2, elm2, blm2): the symmetrized estimator of two different skies X, Y (each term
+    h [A(X) B(Y) + A(Y) B(X)] / 2, e.g. for realization-dependent N0 or Monte Carlo N1), which reduces to the usual
+    one for Y = X.  Pass `grid` (a GLGrid for band 2 lmax + Lmax) to reuse the geometry over many calls (nthreads
+    sets the threads of a new one).  `est` may also be a list of estimators with the same lmax and filter (e.g. the
+    lensing gradient and curl estimators): the leg maps and the transforms of identical leg products are then
+    shared, so the curl comes with the gradient at no extra cost, and a list is returned.
 
-    Returns a complex array xbar[L, Lmax + M], L = 0..Lmax, M = -Lmax..Lmax (zero for |M| > L)."""
+    Returns a complex array xbar[L, Lmax + M], L = 0..Lmax (default: the estimator's, the length of its h_L),
+    M = -Lmax..Lmax (zero for |M| > L); divide by the response (Reconstruction.normalize) for the normalized field,
+    and alm_power gives power spectra."""
     many = isinstance(est, (list, tuple))
-    ests = list(est) if many else [est]
+    ests = [getattr(e, "est", e) for e in (est if many else [est])]
     if not ests:
         return []
     lmax = ests[0].lmax
     for e in ests[1:]:
         if e.lmax != lmax or not np.array_equal(e.F[:lmax + 1], ests[0].F[:lmax + 1]):
-            raise ValueError("the estimators must have the same lmax and filter")
-    Lmax = 2 * lmax if Lmax is None else Lmax
-    grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax))
-    Xs = spin_components(ests[0], tlm, elm, blm)
+            raise ValueError("the estimators must have the same lmax and filter (call qe_alm for each filter)")
+    Lmax = max(len(np.atleast_1d(t.h)) - 1 for e in ests for t in e.terms) if Lmax is None else int(Lmax)
+    if grid is not None and (grid.band < 2 * lmax + Lmax or grid.mmax < max(lmax, Lmax)):
+        raise ValueError(f"grid must be a GLGrid(band >= 2 lmax + Lmax = {2 * lmax + Lmax}, mmax >= {max(lmax, Lmax)}),"
+                         f" not GLGrid({grid.band}, {grid.mmax}): the products would alias")
+    grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads)
+    Xs = [spin_components(ests[0], tlm, elm, blm)]
+    if fields2 is not None:
+        if len(fields2) != 3:
+            raise ValueError("fields2 must be (tlm2, elm2, blm2)")
+        Xs.append(spin_components(ests[0], *fields2))
     maps_ = {}
 
     def leg_key(leg):
         return (leg.s,) + tuple((c, np.asarray(w)[:lmax + 1].tobytes()) for c, w in sorted(leg.w.items()))
 
-    def leg_map(leg):
-        k = leg_key(leg)
+    def leg_map(leg, i=0):
+        k = (i,) + leg_key(leg)
         if k not in maps_:
             if not leg.w:
                 maps_[k] = np.zeros(grid.wpix.shape, complex)
             else:
-                a = sum(np.asarray(w)[:lmax + 1, None] * Xs[c] for c, w in leg.w.items())
+                a = sum(np.asarray(w)[:lmax + 1, None] * Xs[i][c] for c, w in leg.w.items())
                 maps_[k] = grid.synth(a, leg.s)
         return maps_[k]
+
+    def product(t):
+        if len(Xs) == 1:
+            return leg_map(t.A) * leg_map(t.B)
+        return 0.5 * (leg_map(t.A, 0) * leg_map(t.B, 1) + leg_map(t.A, 1) * leg_map(t.B, 0))
 
     # group terms sharing spin and h (one analysis per group); groups of different estimators with the same leg
     # products share the analysis
@@ -161,7 +253,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None):
             work.setdefault(key, [terms, []])[1].append((ie, h))
     outs = [np.zeros((Lmax + 1, 2 * Lmax + 1), complex) for _ in ests]
     for (S, _), (terms, uses) in work.items():
-        c = grid.coeffs(sum(leg_map(t.A) * leg_map(t.B) for t in terms), S, Lmax)
+        c = grid.coeffs(sum(product(t) for t in terms), S, Lmax)
         for ie, h in uses:
             outs[ie] += h[:, None] * c
     return outs if many else outs[0]

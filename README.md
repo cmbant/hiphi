@@ -53,16 +53,33 @@ N2 uses the exact second-order lensing response when the spectra include CAMB's 
 correlations in place of the gradient spectra. `rec.N2(Ls, f2="grad")` uses the lensed gradient spectra instead
 (as before); for the SO-like example that changes N2 by up to 4% at 100 <= L <= 2000 (1-2% at most L) and is 1.2-1.5 times faster.
 
-`Reconstruction(exp, fields, curl=False, spec=None, Lmax=None, perp=True, weights=None, perp_weights=False,
-est=None, field=None, pairs=None)`: `spec` is a dict of spectra as returned by `spectra.camb_spectra` (or None for
-CAMB); the weights of lensing estimators use the lensed gradient spectra (`weights="unl"`, `"len"` for unlensed or
-lensed); `perp_weights=True` also puts the perpendicular spectra in the weights (then N0 = 1/R again); `est` takes
-any `Estimator` instead.
+`Reconstruction(exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights=None, perp_weights=False,
+joint=None, est=None, camb_pars=None, spec_lmax=None, field=None, pairs=None, **camb_kw)`: `spec` is a dict of spectra
+as returned by `spectra.camb_spectra` (or None for CAMB, using `camb_pars` or `camb_kw`); the weights of lensing
+estimators use the lensed gradient spectra (`weights="unl"`, `"len"` for unlensed or lensed); `perp_weights=True`
+also puts the perpendicular spectra in the weights (then N0 = 1/R again); `est` takes any `Estimator` instead.
+
+`Experiment(delta_T, fwhm, lmin=2, lmax_T=3000, lmax_P=3000, pol_factor=sqrt(2), lmin_P=None, N_T=None, N_P=None)`:
+white noise of depth `delta_T` (muK-arcmin; `pol_factor * delta_T` for polarization) deconvolved by a Gaussian beam of
+`fwhm` arcmin, or noise spectra `N_T`, `N_P` (arrays from l = 0, beam-deconvolved, e.g. with 1/f noise or residual
+foregrounds; each replaces the white noise of its field). Temperature uses lmin..lmax_T, polarization
+lmin_P..lmax_P (`lmin_P` defaults to `lmin`); l < 2 is never used.
+
+**Your own spectra.** `spec` is a dict of raw C_l from l = 0 (not D_l), in the units of the noise (muK^2 for
+`Experiment` depths in muK-arcmin): `len_TT`, `len_EE`, `len_BB`, `len_TE` (observed, with the noise added),
+`grad_TT`, `grad_EE`, `grad_BB`, `grad_TE` (lensed gradient spectra, the non-perturbative response; unlensed spectra
+give the leading-order one), optionally `perp_EB`, `perp_TB` (perpendicular gradient spectra, with the sign
+convention of the `spectra` module docstring, minus those of Lewis, Challinor & Hanson App. C), `unl_*` for
+`weights="unl"`, `pp` (raw C^phiphi_L, not [L(L+1)]^2 C_L / 2pi; needed for N1 and N2) and `gradgrad` (CAMB's
+gradient-gradient spectra, for the exact N2). The default CAMB model is H0 = 67.5, ombh2 = 0.022, omch2 = 0.122,
+mnu = 0.06 eV, tau = 0.055, As = 2.1e-9, ns = 0.965 with non-linear lensing (`lens_potential_accuracy=4`); keywords
+(`H0=70`, ...) or `camb_pars` change it. Results are cached in `$QEBIAS_CACHE` (default `~/.cache/qebias`), and
+`qb.set_nthreads(n)` (default `OMP_NUM_THREADS`, else all cores) sets the threads of the transforms and kernels.
 
 **Other fields and Hu-Okamoto pairs.** `field` is one of `qb.FIELDS`: `"lens"` (default), `"curl"`, `"amp"`
 (amplitude modulation, delta X = x X for T and Q +- iU), `"tau"` (patchy screening, X -> exp(-tau) X), `"rot"`
-(rotation, Q + iU -> exp(2 i alpha)(Q + iU)) or `"src"` (unresolved point sources, delta <T(n) T(n')> = S(n)
-delta(n, n'), temperature only). Their weights use the lensed spectra and they are normalized by their linear
+(rotation, Q + iU -> exp(2 i alpha)(Q + iU), alpha in radians) or `"src"` (unresolved point sources, delta
+<T(n) T(n')> = S(n) delta(n, n'), temperature only, S in muK^2 sr); tau has the opposite response to amp. Their weights use the lensed spectra and they are normalized by their linear
 response to the field (with the lensed spectra), which is all that is needed for a field that vanishes under the null
 hypothesis; N0 and the lensing N1 (non-perturbative in the lenses, as for lensing) are as above, N2 is for lensing
 only. `rec.response(field)` gives cross-responses (e.g. the source response of a lensing estimator, for bias
@@ -96,24 +113,42 @@ spectra from CAMB with that C^phiphi; `pp` stays the full spectrum, `pp_res` is 
 `qb.IterativeLensing(exp, fields, n_iter=4)` iterates the usual analytic model of iterative (MAP) lensing
 reconstruction: each step rebuilds the estimator, filter and true response from the CMB lensed only by the residual
 C^phiphi (1 - W), W = C^phiphi / (C^phiphi + N0) of the previous step. It keeps every step (`it.steps`, each a
-`Reconstruction`), their N0 (`it.N0s`), the Wiener filter `it.W`, the residual spectrum `it.clpp_res` and the
-partially delensed spectra `it.spec` (e.g. `it.spec["len_BB"]`, the residual lensing B modes). `it.N1()` is the N1
-of the iterative estimator: the quadratic-estimator N1 with the partially delensed spectra in the filter, weights
-and response and the residual lensing spectrum in the trispectrum (as in Legrand & Carron 2022; `lenses="full"` for
-the full C^phiphi), with `matrix=True` the derivative with respect to the full C^phiphi at fixed W.
+`Reconstruction`, to `Lmax_delens`), their N0 (`it.N0s`), the Wiener filters `it.Ws` (`it.W` the last), the
+residual spectrum `it.clpp_res` and the partially delensed spectra `it.spec` (e.g. `it.spec["len_BB"]`, the
+residual lensing B modes). `it.N1()` is the N1 of the iterative estimator: the quadratic-estimator N1 with the
+partially delensed spectra in the filter, weights and response and the residual lensing spectrum in the trispectrum
+(as in Legrand & Carron 2022; `lenses="full"` for the full C^phiphi), with `matrix=True` the derivative with respect
+to the full C^phiphi at fixed W; `it.N1(step=k)`, `it.N0(step=k)` those of step k (0: the quadratic estimator).
+The reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)), so a small output `Lmax`
+does not cut the delensing short; `camb=` (a `CambLensing`), `camb_pars=` or CAMB keywords choose the model.
 `qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` takes `clpp=` (the lensing spectrum
-in the trispectrum) and `flat=True` (the flat-sky N1 at all L, same output, about three times faster):
+in the trispectrum) and `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L < 30 come
+from the exact full-sky rows, as the flat sky is 24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10):
 
 ```python
 it = qb.IterativeLensing(exp, "EB", n_iter=4)
 N0_qe, N0_it = it.N0s[0], it.N0s[-1]
-N1_qe, N1_it = it.steps[0].N1(flat=True), it.N1(flat=True)
+N1_qe, N1_it = it.N1(flat=True, step=0), it.N1(flat=True)   # L = 0..Lmax
 ```
 
 With the same (lensed rather than lensed-gradient) spectra in the response, the iterated N0 agrees with plancklens
 (`n0s.get_N0_iter`) to 1e-4 for temperature and polarization (1 muK-arcmin, 1 arcmin, lmax 3000); the
 lensed-gradient response used here changes the quadratic-estimator N0 by up to 3% for temperature and 1% for polarization. Four steps at lmax 3000
 take a few seconds.
+
+**Simulations.** `maps.qe_alm(rec, tlm, elm, blm)` evaluates the (unnormalized) estimator on harmonic coefficients
+(ducc0/healpy layout; unused fields may be None, a larger lmax is truncated), `rec.normalize(xbar, "kappa")`
+normalizes it, and `fields2=(tlm2, elm2, blm2)` gives the symmetrized estimator of two skies (realization-dependent
+N0, Monte Carlo N1). `maps.gaussian_alm(rec.Ctot)` makes Gaussian T, E, B coefficients, `maps.alm_power` power
+spectra of either layout. `flatsky.maps` has the same on a periodic box (`qe_flat`, `gaussian_teb`, `annular_power`,
+`annular_average`):
+
+```python
+from qebias import maps
+grid = maps.GLGrid(2 * rec.lmax + rec.Lmax, rec.Lmax)     # reuse the geometry over simulations
+k = rec.normalize(maps.qe_alm(rec, *maps.gaussian_alm(rec.Ctot, rng=1), grid=grid), "kappa")
+ratio = maps.alm_power(k) / rec.N0()                     # one Gaussian simulation: 1 within the noise
+```
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
 rather than truncating silently: N1 needs C^phiphi to 2 lmax (all lens modes coupling the CMB multipoles; pass
@@ -160,9 +195,9 @@ N_L / (R^x_L conj(R^y_L)).
 | `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations) and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |
-| `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the flat-sky N1 for comparison (`N1u_flat`) |
-| `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms |
-| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`qe_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
+| `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
+| `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
+| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`qe_flat`, also of two skies), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
 ## Tests

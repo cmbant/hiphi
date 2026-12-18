@@ -232,6 +232,8 @@ class FullSkyBiases:
         point-source power S, delta <T(n) T(n')> = S(n) delta(n, n').  A response to another field than the
         estimator's own (e.g. of a lensing estimator to sources) is the cross-response used for bias hardening."""
         est = est or self.x
+        if est.lmax != self.lmax:
+            raise ValueError(f"estimator lmax = {est.lmax} does not match FullSkyBiases lmax = {self.lmax}")
         if curl is not None:
             if field is not None and field != ("curl" if curl else "lens"):
                 raise ValueError(f"curl={curl} with field={field!r}")
@@ -679,7 +681,7 @@ class FullSkyBiases:
                     psy.append(sy)
             comp.append(c3)
         if not tab_jobs or not plist:                  # no kernels (e.g. a zero filter): N1 vanishes
-            out = np.zeros((Lmax + 1, Lp + 1)) if matrix else np.zeros(Lmax + 1)
+            out = np.zeros((Lmax + 1, Lp + 1), complex) if matrix else np.zeros(Lmax + 1, complex)
             if matrix:
                 return out @ cl, out
             if per_beta:

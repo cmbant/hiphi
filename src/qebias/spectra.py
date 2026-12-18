@@ -9,8 +9,9 @@ perpendicular to l for polarization (LCH App. C); with the convention
 
   i <X~(l) (d_a Y)~(-l)>' = l_a C_par^{XY}_l + (-l_y, l_x)_a C_perp^{XY}_l,
 
-the TEB matrix C_perp has only the elements EB = BE = C^{PP perp}/2 and TB = BT = C^{TP perp} (keys perp_EB,
-perp_TB), the signs checked against lensed flat-sky maps (lensing_bispectrum/camb_perp_signs.md).
+the TEB matrix C_perp has only the elements EB = BE = -C^{PP perp}/2 and TB = BT = -C^{TP perp} relative to the
+LCH App. C / CAMB >= 2.0.6 definitions (keys perp_EB, perp_TB; CAMB <= 2.0.5 returned the opposite sign), the signs
+checked against lensed flat-sky maps (lensing_bispectrum/camb_perp_signs.md).
 """
 import hashlib
 import os
@@ -37,14 +38,29 @@ def white_noise(delta, fwhm, lmax):
 
 @dataclass(frozen=True)
 class Experiment:
-    """White-noise experiment: temperature depth delta_T (muK-arcmin), polarization depth pol_factor * delta_T, beam
-    fwhm (arcmin) and the multipole cuts of the reconstruction."""
+    """Experiment: white noise of temperature depth delta_T (muK-arcmin, or the units of the spectra times arcmin) and
+    polarization depth pol_factor * delta_T, deconvolved by a Gaussian beam of fwhm (arcmin), or given noise spectra
+    N_T, N_P (arrays from l = 0, deconvolved by the beam, e.g. with 1/f noise or residual foregrounds; each replaces
+    the white noise of its field); and the multipole cuts of the reconstruction: T uses lmin..lmax_T, E and B
+    lmin_P..lmax_P (lmin_P defaults to lmin; the monopole and dipole are never used)."""
     delta_T: float
     fwhm: float
     lmin: int = 2
     lmax_T: int = 3000
     lmax_P: int = 3000
     pol_factor: float = np.sqrt(2.0)
+    lmin_P: int = None
+    N_T: tuple = None
+    N_P: tuple = None
+
+    def __post_init__(self):
+        for k in ("N_T", "N_P"):        # stored as tuples, so that the experiment stays hashable and comparable
+            v = getattr(self, k)
+            if v is not None:
+                v = np.asarray(v, dtype=float)
+                if v.ndim != 1:
+                    raise ValueError(f"{k} must be a one-dimensional array of noise power from l = 0")
+                object.__setattr__(self, k, tuple(v))
 
     @property
     def delta_P(self):
@@ -54,10 +70,22 @@ class Experiment:
     def lmax(self):
         return max(self.lmax_T, self.lmax_P)
 
+    @property
+    def lmin_pol(self):
+        return self.lmin if self.lmin_P is None else self.lmin_P
+
     def noise(self, lmax=None):
         """(N_T, N_P) to lmax (default the largest multipole used)."""
         lmax = self.lmax if lmax is None else lmax
-        return white_noise(self.delta_T, self.fwhm, lmax), white_noise(self.delta_P, self.fwhm, lmax)
+        out = []
+        for N, d in ((self.N_T, self.delta_T), (self.N_P, self.delta_P)):
+            if N is None:
+                out.append(white_noise(d, self.fwhm, lmax))
+            elif len(N) < lmax + 1:
+                raise ValueError(f"the noise spectrum ends at l = {len(N) - 1} < lmax = {lmax}")
+            else:
+                out.append(np.array(N[:lmax + 1]))
+        return tuple(out)
 
 
 def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):

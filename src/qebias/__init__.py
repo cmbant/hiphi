@@ -14,8 +14,9 @@ estimators).
   Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0, N1, N2 for
                   an Experiment, with CAMB spectra computed when none are given
 
-All biases are unnormalized: for estimators x, y with responses R^x, R^y (FullSkyBiases.response) the bias of the
-normalized cross spectrum is N_L / (R^x_L conj(R^y_L)).
+All low-level bias classes (FullSkyBiases, FlatSkyBiases, LensingBiases, FlatN2) return unnormalized quantities: for
+estimators x, y with responses R^x, R^y (FullSkyBiases.response) the bias of the normalized cross spectrum is
+N_L / (R^x_L conj(R^y_L)).  Reconstruction, CrossReconstruction and IterativeLensing normalize by the true response.
 """
 from . import config, estimators, maps, spectra, wigner
 from .config import set_nthreads
