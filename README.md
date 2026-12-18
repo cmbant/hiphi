@@ -3,8 +3,9 @@
 Fast biases of CMB quadratic estimators with general separable weights, on the full sky and the flat sky:
 
 * the response R_L, the Gaussian bias N0 and the first-order bias N1 (with the N1 matrix dN1_L / dC^phiphi_L'),
-  for lensing and curl estimators from temperature, polarization or both (GMV), cross spectra of two estimators,
-  and any other estimator that is a sum of products of filtered spin-weighted maps;
+  for lensing and curl estimators from temperature, polarization or both (GMV) or Hu-Okamoto pairs, estimators of
+  other fields (amplitude modulation or patchy tau, polarization rotation, point sources) with their lensing N1,
+  cross spectra of two estimators, and any other estimator that is a sum of products of filtered spin-weighted maps;
 * the second-order pair bias N2 (flat sky): the ring of two second-order links whose lens legs are contracted with
   each other;
 * the true (non-perturbative) response of any estimator, with the lensed gradient spectra and the perpendicular
@@ -29,19 +30,52 @@ pip install -e .[test]      # with pytest and camb
 import qebias as qb
 
 exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=3000, lmax_P=3000)
-rec = qb.Reconstruction(exp, "TEB")       # GMV lensing; CAMB spectra are computed (and cached) when none are given
+rec = qb.Reconstruction(exp, "TEB", Lmax=3000)   # GMV lensing; CAMB spectra are computed (and cached) if none given
 R = rec.response()                        # true response, including the perpendicular spectra
 N0, N1 = rec.N0(), rec.N1()               # kappa normalization (norm="phi" for phi), L = 0..Lmax
 N2 = rec.N2([100, 300, 1000])             # flat-sky N2 at chosen L
+
+pol = qb.Reconstruction(exp, "EB", Lmax=3000, spec=rec.spec)
+x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), x.N2(Ls)
 ```
 
-With lmax = 3000 the full-sky N1 at all L takes a few minutes (Table II of the note) and N2 at two multipoles
-7, 28 and 53 s for T, polarization and GMV (default nq=(32, 16), dl=30; machine shared, a few threads).
+`Lmax` (the largest reconstruction multipole) defaults to 2 lmax. With lmax = 3000 the full-sky N1 at all L <= 3000
+takes about 0.5, 2 and 4 minutes for T, polarization and GMV on three threads (Table II of the note), and N2 at two
+multipoles 7, 28 and 53 s (default nq=(32, 16), dl=30). The example notebook `examples/biases.ipynb` computes N0, N1
+and N2 and plots them.
 
-`Reconstruction(exp, fields, curl=False, spec=None, perp=True, weights="grad", perp_weights=False, est=None)`:
-`spec` is a dict of spectra as returned by `spectra.camb_spectra` (or None for CAMB); the weights use the lensed
-gradient spectra (`"unl"`, `"len"` for unlensed or lensed); `perp_weights=True` also puts the perpendicular spectra
-in the weights (then N0 = 1/R again); `est` takes any `Estimator` instead.
+`Reconstruction(exp, fields, curl=False, spec=None, Lmax=None, perp=True, weights=None, perp_weights=False,
+est=None, field=None, pairs=None)`: `spec` is a dict of spectra as returned by `spectra.camb_spectra` (or None for
+CAMB); the weights of lensing estimators use the lensed gradient spectra (`weights="unl"`, `"len"` for unlensed or
+lensed); `perp_weights=True` also puts the perpendicular spectra in the weights (then N0 = 1/R again); `est` takes
+any `Estimator` instead.
+
+**Other fields and Hu-Okamoto pairs.** `field` is one of `qb.FIELDS`: `"lens"` (default), `"curl"`, `"amp"`
+(amplitude modulation, delta X = x X for T and Q +- iU), `"tau"` (patchy screening, X -> exp(-tau) X), `"rot"`
+(rotation, Q + iU -> exp(2 i alpha)(Q + iU)) or `"src"` (unresolved point sources, delta <T(n) T(n')> = S(n)
+delta(n, n'), temperature only). Their weights use the lensed spectra and they are normalized by their linear
+response to the field (with the lensed spectra), which is all that is needed for a field that vanishes under the null
+hypothesis; N0 and the lensing N1 (non-perturbative in the lenses, as for lensing) are as above, N2 is for lensing
+only. `rec.response(field)` gives cross-responses (e.g. the source response of a lensing estimator, for bias
+hardening) and `rec.primary_lensing()` the lensing bias |R^phi/R|^2 C^phiphi of a non-lensing estimator that adds to
+its N1. `pairs="TT,TE,EE,EB,TB"` (any subset) builds Hu-Okamoto estimators from separately filtered fields, each pair
+XY taking both orderings (EB: the plain B leg with the weighted E, and the plain E with the weighted B when the
+weights have C^BB).
+
+```python
+tau = qb.Reconstruction(exp, "TEB", field="tau", spec=rec.spec)
+N0_tau, N1_tau = tau.N0(), tau.N1()        # norm applies only to lensing and curl: tau is not rescaled
+rot = qb.Reconstruction(exp, field="rot", pairs="EB", spec=rec.spec)
+R_src = rec.response("src")               # point-source response of the GMV lensing estimator
+```
+
+**Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
+rather than truncating silently: N1 needs C^phiphi to 2 lmax (all lens modes coupling the CMB multipoles; pass
+`Lpmax` to truncate deliberately), N2 needs C^phiphi to its largest lens mode `qmax` (default lmax + 2000) and the
+response spectra to lmax + 2000 (the defaults give N2 to about 2e-4 of itself at lmax 2000 and 2e-3 at lmax 3000;
+`qmax=lmax + 3000, nq=(64, 16)` gives 2e-4 at lmax 3000). `Reconstruction` computes the CAMB spectra to max(Lmax, 2 lmax, lmax + 2500).
+`camb_spectra` always lenses with a CAMB calculation accurate to at least max(lmax, 2500), with a lensing margin of
+500 multipoles (CAMB's default of 200 leaves the lensed BB near the end of the range wrong by about 1%).
 
 ## Lower level
 
@@ -49,19 +83,22 @@ in the weights (then N0 = 1/R again); `est` takes any `Estimator` instead.
 import numpy as np
 import qebias as qb
 
-spec = qb.spectra.camb_spectra(4000)                 # needs camb; or supply your own spectra
-exp = qb.spectra.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=3000, lmax_P=3000)
+exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=3000, lmax_P=3000)
 lmax = exp.lmax
+spec = qb.spectra.camb_spectra(2 * lmax)               # needs camb; or supply your own spectra (C^phiphi to 2 lmax)
 NT, NP = exp.noise(lmax)
-Ctot, Cg = qb.spectra.matrices(spec, lmax, NT, NP)    # observed and (lensed-gradient) response TEB matrices
+Ctot, Cg, Cp = qb.spectra.matrices(spec, lmax, NT, NP, perp=True)  # observed, response and perpendicular matrices
 F = qb.inverse_filter(Ctot, exp.lmin, exp.lmax_T, exp.lmax_P, joint=True)
-gmv = qb.lensing(lmax, Cg, F, "TEB")                  # GMV lensing estimator; curl=True for the curl estimator
+gmv = qb.lensing(lmax, Cg, F, "TEB")                   # GMV lensing estimator; curl=True for the curl estimator
 
-lb = qb.LensingBiases(gmv, gmv, Ctot, Cg)
+lb = qb.LensingBiases(gmv, gmv, Ctot, Cg, Cperp=Cp)
 R = lb.response().real
-N0 = lb.N0u().real / R ** 2
-n1u, dn1 = lb.N1u(spec["pp"][:2 * lmax + 1], matrix=True)
-N1 = n1u.real / R ** 2                                # phi normalization; times (L(L+1))^2/4 for kappa
+L = np.arange(len(R))
+with np.errstate(divide="ignore", invalid="ignore"):   # R_0 = 0
+    norm = np.where(R != 0, 1 / R ** 2, 0.0)          # phi normalization; times (L(L+1))^2/4 for kappa
+N0 = lb.N0u().real * norm
+n1u, dn1 = lb.N1u(spec["pp"], matrix=True)
+N1 = n1u.real * norm
 ```
 
 All bias methods return unnormalized quantities: for estimators x and y the bias of the normalized cross spectrum is
@@ -71,12 +108,12 @@ N_L / (R^x_L conj(R^y_L)).
 
 | module | contents |
 |---|---|
-| `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `lensing()` (lensing or curl, T / EB / TEB), `inverse_filter()`, `teb_matrix()` |
+| `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `inverse_filter()`, `teb_matrix()` |
 | `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6) |
-| `fullsky.FullSkyBiases` | full-sky response, N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
+| `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky response, N0 and N1 (with the matrix) at chosen L |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators |
-| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given |
+| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; flat-sky N1 interpolated in L |
 | `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
@@ -85,8 +122,11 @@ N_L / (R^x_L conj(R^y_L)).
 
 `pytest -m "not slow"` runs the quick checks (a few minutes); `pytest` adds the slow ones. The dense reference
 (`tests/test_dense.py`) compares the response, N0 and N1 with brute-force linear algebra at low lmax for lensing,
-curl and random general estimators; `tests/test_qescov.py` compares temperature N1 with qescov when it is installed;
-`tests/test_plancklens.py` compares the full-sky responses (T, polarization, GMV lensing and curl) with plancklens
-(agreement to 1e-8 above L = 30) and `tests/test_lensitbiases.py` the flat-sky response and N1 with lensitbiases, when
-those are installed; `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the flat
-sky against the independent, simulation-checked code of `lensing_bispectrum/code/qe.py`).
+curl and random general estimators, and `tests/test_fields.py` the responses and cross-responses to the other
+fields (applied at map level), N0 and lensing N1 of their estimators and of Hu-Okamoto pairs; `tests/test_tempura.py`
+compares the full-sky normalizations and cross-responses of Hu-Okamoto lensing, curl, amplitude, rotation and source
+estimators with tempura (pytempura) when it is installed (about 1e-5; not a requirement); `tests/test_qescov.py` compares temperature N1 with qescov when it is installed;
+`tests/test_lensitbiases.py` compares the flat-sky response and N1 with lensitbiases, only when `LENSITBIASES`
+points to a checkout (it is not a requirement); `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the flat
+sky against the independent, simulation-checked code of `lensing_bispectrum/code/qe.py`, and the full-sky response
+and N1 against a direct Wigner-3j evaluation).

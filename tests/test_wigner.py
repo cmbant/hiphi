@@ -143,3 +143,11 @@ def test_many_dynamic_range():
     r = corr.wig_many([(a, 0, 2), (b, 0, -2)], th)
     ref = corr.wig(a, th, 0, 2)
     assert np.abs(r[0] - ref).max() < 1e-12 * np.abs(ref).max()
+
+
+def test_many_empty():
+    """Empty vectors or empty theta do not crash wig_many / wigc_many."""
+    r1 = corr.wig_many([(np.zeros(0), 0, 0)], np.array([0.5, 1.0]))
+    assert len(r1) == 1 and r1[0].shape == (2,) and np.all(r1[0] == 0)
+    r2 = corr.wigc_many([(np.zeros(0), 0, 0)], np.zeros(0), 5)
+    assert len(r2) == 1 and r2[0].shape == (6,) and np.all(r2[0] == 0)

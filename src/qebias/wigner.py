@@ -125,11 +125,13 @@ def wigc(xi, theta, s1, s2, lmax):
 
 
 def _jobs(jobs, n_of):
-    """Split (vector, m, s) jobs into real parts grouped by (m >= 0, |s|, length) with d^l_{m s} = (-1)^(m-s)
-    d^l_{-m,-s}: dict (m, |s|, n) -> {+1: [...], -1: [...]} of (job index, factor, real vector) by the sign of s."""
+    """Split (vector, m, s) jobs into real parts grouped by (|s|, n) -> m >= 0 -> {+1: [...], -1: [...]}
+    using d^l_{m s} = (-1)^(m-s) d^l_{-m,-s}: entries are (job index, factor, real vector) by the sign of s."""
     groups = {}
     for k, (v, m, s) in enumerate(jobs):
         v = np.asarray(v)
+        if v.size == 0:
+            continue
         f = 1.0
         if m < 0:
             m, s, f = -m, -s, (-1.0) ** (m - s)
@@ -138,7 +140,8 @@ def _jobs(jobs, n_of):
             sc = np.abs(x).max()
             if sc > 0:
                 # unit-normalized, so that packing vectors of very different size loses no precision
-                g = groups.setdefault((m, abs(s), n_of(v)), {1: [], -1: []})
+                by_m = groups.setdefault((abs(s), n_of(v)), {})
+                g = by_m.setdefault(m, {1: [], -1: []})
                 g[1 if s >= 0 else -1].append((k, fx * sc, np.ascontiguousarray(x / sc, dtype=float)))
     return groups
 
@@ -157,66 +160,128 @@ def _pack(items, n):
 
 def wig_many(jobs, theta):
     """[wig(cl, theta, m, s) for (cl, m, s) in jobs], packing four real transforms (real and imaginary parts, spins
-    +s and -s) into each spin-s ducc0 call and two into each spin-0 call."""
+    +s and -s) per m and batching distinct m values into each spin-s ducc0 call (two per m for spin-0)."""
     theta = np.ascontiguousarray(theta, dtype=float)
     nt = len(theta)
     out = [np.zeros(nt, complex if np.iscomplexobj(v) else float) for v, _, _ in jobs]
-    for (m, s, n), g in _jobs(jobs, len).items():
+    if nt == 0 or not jobs:
+        return out
+    for (s, n), by_m in _jobs(jobs, len).items():
         lmax = n - 1
-        if lmax < max(m, s):
+        if lmax < s:
             continue
         pref = np.sqrt((2 * np.arange(n) + 1) / (4 * np.pi))
-        kw = dict(lmax=lmax, mval=_U(m), mstart=_U(0), theta=theta, nthreads=config.NTHREADS)
-        if s == 0:
-            for it in _pairs(g[1]):
-                leg = ducc0.sht.alm2leg(alm=(pref * _pack(it, n))[None, :], spin=0, **kw)[0, :, 0]
-                res = [leg.real, leg.imag]
-                for p, (k, f, _) in enumerate(it):
-                    out[k] = out[k] + f * res[p]
-            continue
-        P, M = _pairs(g[1]), _pairs(g[-1])
-        for i in range(max(len(P), len(M))):
-            ip, im = (P[i] if i < len(P) else []), (M[i] if i < len(M) else [])
-            v, u = _pack(ip, n), _pack(im, n)            # spin +s from v, spin -s from u
-            alm = np.array([pref * (u + v) / 2, pref * (u - v) / 2j])
-            leg = ducc0.sht.alm2leg(alm=alm, spin=s, **kw)[:, :, 0]
-            tp, tm = -(leg[0] - 1j * leg[1]), (-1) ** (s + 1) * (leg[0] + 1j * leg[1])
-            for it, t in ((ip, tp), (im, tm)):
-                res = [t.real, t.imag]
-                for p, (k, f, _) in enumerate(it):
-                    out[k] = out[k] + f * res[p]
+        # Build per-m slot lists; each slot batches all active distinct m values into one ducc0 call
+        slots = {}
+        for m, g in by_m.items():
+            if lmax < m:
+                continue
+            if s == 0:
+                for i, it in enumerate(_pairs(g[1])):
+                    slots.setdefault(i, []).append((m, it, []))
+            else:
+                P, M = _pairs(g[1]), _pairs(g[-1])
+                for i in range(max(len(P), len(M))):
+                    slots.setdefault(i, []).append((m, P[i] if i < len(P) else [], M[i] if i < len(M) else []))
+        for batch in slots.values():
+            nb = len(batch)
+            mval = np.array([b[0] for b in batch], dtype=np.uint64)
+            mstart = (np.arange(nb, dtype=np.uint64) * np.uint64(n))
+            kw = dict(lmax=lmax, mval=mval, mstart=mstart, theta=theta, nthreads=config.NTHREADS)
+            if s == 0:
+                alm = np.empty((1, nb * n), complex)
+                for j, (_, ip, _) in enumerate(batch):
+                    alm[0, j * n:(j + 1) * n] = pref * _pack(ip, n)
+                leg = ducc0.sht.alm2leg(alm=alm, spin=0, **kw)[0]
+                for j, (_, ip, _) in enumerate(batch):
+                    lj = leg[:, j]
+                    res = (lj.real, lj.imag)
+                    for p, (k, f, _) in enumerate(ip):
+                        out[k] = out[k] + f * res[p]
+            else:
+                alm = np.empty((2, nb * n), complex)
+                for j, (_, ip, im) in enumerate(batch):
+                    v, u = _pack(ip, n), _pack(im, n)            # spin +s from v, spin -s from u
+                    alm[0, j * n:(j + 1) * n] = pref * (u + v) * 0.5
+                    alm[1, j * n:(j + 1) * n] = pref * (u - v) * (-0.5j)
+                leg = ducc0.sht.alm2leg(alm=alm, spin=s, **kw)
+                sgn = (-1) ** (s + 1)
+                for j, (_, ip, im) in enumerate(batch):
+                    l0, l1 = leg[0, :, j], leg[1, :, j]
+                    if ip:
+                        tp = -(l0 - 1j * l1)
+                        res = (tp.real, tp.imag)
+                        for p, (k, f, _) in enumerate(ip):
+                            out[k] = out[k] + f * res[p]
+                    if im:
+                        tm = sgn * (l0 + 1j * l1)
+                        res = (tm.real, tm.imag)
+                        for p, (k, f, _) in enumerate(im):
+                            out[k] = out[k] + f * res[p]
     return out
 
 
 def wigc_many(jobs, theta, lmax):
-    """[wigc(xi, theta, m, s, lmax) for (xi, m, s) in jobs], packed as in wig_many."""
+    """[wigc(xi, theta, m, s, lmax) for (xi, m, s) in jobs], packed and m-batched as in wig_many."""
     theta = np.ascontiguousarray(theta, dtype=float)
+    nt = len(theta)
     out = [np.zeros(lmax + 1, complex if np.iscomplexobj(v) else float) for v, _, _ in jobs]
-    fac = np.sqrt(4 * np.pi / (2 * np.arange(lmax + 1) + 1))
-    for (m, s, _), g in _jobs(jobs, lambda v: 0).items():
-        if lmax < max(m, s):
+    if nt == 0 or not jobs:
+        return out
+    n = lmax + 1
+    fac = np.sqrt(4 * np.pi / (2 * np.arange(n) + 1))
+    for (s, _), by_m in _jobs(jobs, lambda v: 0).items():
+        if lmax < s:
             continue
-        kw = dict(lmax=lmax, mval=_U(m), mstart=_U(0), theta=theta, nthreads=config.NTHREADS)
-        nt = len(theta)
-        if s == 0:
-            for it in _pairs(g[1]):
-                a = ducc0.sht.leg2alm(leg=_pack(it, nt).reshape(1, -1, 1), spin=0, **kw)[0] * fac
-                a[:m] = 0
-                res = [a.real, a.imag]
-                for p, (k, f, _) in enumerate(it):
-                    out[k] = out[k] + f * res[p]
-            continue
-        P, M = _pairs(g[1]), _pairs(g[-1])
+        slots = {}
+        for m, g in by_m.items():
+            if lmax < m:
+                continue
+            if s == 0:
+                for i, it in enumerate(_pairs(g[1])):
+                    slots.setdefault(i, []).append((m, it, []))
+            else:
+                P, M = _pairs(g[1]), _pairs(g[-1])
+                for i in range(max(len(P), len(M))):
+                    slots.setdefault(i, []).append((m, P[i] if i < len(P) else [], M[i] if i < len(M) else []))
         sp, sm = -1.0, -(-1.0) ** s
-        for i in range(max(len(P), len(M))):
-            ip, im = (P[i] if i < len(P) else []), (M[i] if i < len(M) else [])
-            x, y = _pack(ip, nt), _pack(im, nt)          # spin +s from x, spin -s from y
-            leg = np.array([sp * x + sm * y, 1j * sp * x - 1j * sm * y]).reshape(2, -1, 1)
-            G, C = ducc0.sht.leg2alm(leg=leg, spin=s, **kw) * fac
-            wp, wm = (G - 1j * C) / 2, (G + 1j * C) / 2
-            for it, w in ((ip, wp), (im, wm)):
-                w[:max(m, s)] = 0
-                res = [w.real, w.imag]
-                for p, (k, f, _) in enumerate(it):
-                    out[k] = out[k] + f * res[p]
+        for batch in slots.values():
+            nb = len(batch)
+            mval = np.array([b[0] for b in batch], dtype=np.uint64)
+            mstart = (np.arange(nb, dtype=np.uint64) * np.uint64(n))
+            kw = dict(lmax=lmax, mval=mval, mstart=mstart, theta=theta, nthreads=config.NTHREADS)
+            if s == 0:
+                leg = np.empty((1, nt, nb), complex)
+                for j, (_, ip, _) in enumerate(batch):
+                    leg[0, :, j] = _pack(ip, nt)
+                alm = ducc0.sht.leg2alm(leg=leg, spin=0, **kw)[0].reshape(nb, n)
+                for j, (m, ip, _) in enumerate(batch):
+                    a = np.zeros(n, complex)               # entries l < m of alm are undefined
+                    a[m:] = alm[j, m:] * fac[m:]
+                    res = (a.real, a.imag)
+                    for p, (k, f, _) in enumerate(ip):
+                        out[k] = out[k] + f * res[p]
+            else:
+                leg = np.empty((2, nt, nb), complex)
+                for j, (_, ip, im) in enumerate(batch):
+                    x, y = _pack(ip, nt), _pack(im, nt)          # spin +s from x, spin -s from y
+                    leg[0, :, j] = sp * x + sm * y
+                    leg[1, :, j] = 1j * sp * x - 1j * sm * y
+                GC = ducc0.sht.leg2alm(leg=leg, spin=s, **kw).reshape(2, nb, n)
+                for j, (m, ip, im) in enumerate(batch):
+                    cut = max(m, s)                        # entries l < cut are undefined
+                    G, C = np.zeros(n, complex), np.zeros(n, complex)
+                    G[cut:], C[cut:] = GC[0, j, cut:] * fac[cut:], GC[1, j, cut:] * fac[cut:]
+                    if ip:
+                        wp = (G - 1j * C) * 0.5
+                        wp[:cut] = 0
+                        res = (wp.real, wp.imag)
+                        for p, (k, f, _) in enumerate(ip):
+                            out[k] = out[k] + f * res[p]
+                    if im:
+                        wm = (G + 1j * C) * 0.5
+                        wm[:cut] = 0
+                        res = (wm.real, wm.imag)
+                        for p, (k, f, _) in enumerate(im):
+                            out[k] = out[k] + f * res[p]
     return out

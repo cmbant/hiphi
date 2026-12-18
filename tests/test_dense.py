@@ -402,7 +402,7 @@ def run(lmax=5, extra=3, seed=7):
         x, y = est[xn], est[yn]
         b = Biases(x, y, Ctot, Cresp)
         t0 = time.time()
-        Rn, N0n, N1n = b.response(x), b.N0u(), b.N1u_exact(clpp)
+        Rn, N0n, N1n = b.response(x, curl=False), b.N0u(), b.N1u_exact(clpp)
         N1l = b.N1u_lowL(clpp, 2 * lmax)
         try:       # production routine without truncation (needs real, parity-conserving kernels)
             N1f = b.N1u(clpp, beta_max=np.pi, taper=0, margin=10 ** 6, os_=64)

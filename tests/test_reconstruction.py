@@ -1,5 +1,6 @@
 """High-level Reconstruction: normalization by the true response, consistency with the low-level classes."""
 import numpy as np
+import pytest
 
 import qebias as qb
 
@@ -45,3 +46,69 @@ def test_reconstruction_options(cmb):
         rT.N2([rT.Lmax + 1])
     with pytest.raises(ValueError):
         qb.Reconstruction(exp, "TE", spec=cmb)
+    with pytest.raises(ValueError):
+        qb.Reconstruction(exp, "T", spec=cmb, H0=70.0)
+    # Custom est allows arbitrary unused weights / perp_weights values
+    assert qb.Reconstruction(exp, spec=cmb, est=rT.est, weights="unl", perp_weights=True).est is rT.est
+    # Asymmetric lmax_T != lmax_P: N0 = 1/R with and without Cperp
+    exp_a = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=150, lmax_P=100)
+    ra = qb.Reconstruction(exp_a, "TEB", spec=cmb, perp_weights=True)
+    La = np.arange(2, ra.Lmax)
+    assert np.abs(ra.N0()[La] / (qb.norm_factor(La, "kappa") / ra.response()[La].real) - 1).max() < 1e-9
+    # FlatSkyBiases float Ls accepted and negative L rejected
+    assert np.allclose(rT.flat.response([50.0]), rT.flat.response([50]))
+    with pytest.raises(ValueError):
+        rT.flat.response([-1])
+    with pytest.raises(ValueError):
+        rT.flat.N0u([-1])
+    with pytest.raises(ValueError):
+        rT.flat.N1u([-1], cmb["pp"])
+    # spectra.camb_spectra validation & NonLinear preservation in Reconstruction
+    camb = pytest.importorskip("camb")
+    p = camb.set_params(H0=67.5, ombh2=0.022, omch2=0.122, lmax=200)
+    with pytest.raises(ValueError):
+        spectra.camb_spectra(100, pars=p, cache=False, H0=70.0)
+    p_nl = p.copy()
+    p_nl.DoLensing = False
+    with pytest.raises(ValueError):
+        spectra.camb_spectra(100, pars=p_nl, cache=False)
+    p_lin = camb.set_params(H0=67.5, ombh2=0.022, omch2=0.122, lmax=300)
+    p_lin.NonLinear = camb.model.NonLinear_none
+    exp_s = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=100, lmax_P=100)
+    rec_lin = qb.Reconstruction(exp_s, "T", camb_pars=p_lin, spec_lmax=600)
+    p_ref = p_lin.copy()                                  # as Reconstruction extends it, linear lensing kept
+    p_ref.set_for_lmax(spectra.CAMB_LMIN, lens_output_margin=spectra.CAMB_MARGIN)
+    p_ref.NonLinear = camb.model.NonLinear_none
+    s_ref = spectra.camb_spectra(600, pars=p_ref, cache=False)
+    assert np.abs(rec_lin.spec["pp"][100:] / s_ref["pp"][100:] - 1).max() < 1e-4
+
+
+def test_spectra_ranges_and_cross(cmb):
+    """Spectra that stop too early are refused; CrossReconstruction normalizes by R^a conj(R^b)."""
+    import warnings
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=100, lmax_P=100)
+    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
+    rP = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=100)
+    assert np.isrealobj(rT.response())
+    short = dict(cmb, pp=cmb["pp"][:150])                     # C^phiphi short of 2 lmax = 200
+    with pytest.raises(ValueError, match="2 lmax"):
+        qb.Reconstruction(exp, "T", spec=short, Lmax=100).N1()
+    with pytest.raises(ValueError, match="2 lmax"):
+        rT.flat.N1u([50], short["pp"])
+    rT.flat.N1u([50], short["pp"], Lpmax=149)                 # deliberate truncation is allowed
+    with pytest.raises(ValueError, match="qmax"):
+        qb.FlatN2(rT.est, rT.est, rT.Cresp, cmb["pp"][:1000])     # default qmax = lmax + 2000
+    with pytest.raises(ValueError, match="needed for N2"):
+        qb.Reconstruction(exp, "T", spec={k: (v[:1500] if np.ndim(v) else v) for k, v in cmb.items()},
+                          Lmax=100).N2([50])
+    x = rT.cross(rP)
+    L = np.arange(2, 101)
+    n0x = qb.FullSkyBiases(rT.est, rP.est, rT.Ctot, rT.Cresp, 100, Cperp=rT.Cperp).N0u()[L]
+    ref = n0x / (rT.response()[L] * rP.response()[L]) * (L * (L + 1.0)) ** 2 / 4
+    assert np.allclose(x.N0()[L], ref.real, rtol=1e-12, atol=0)
+    with pytest.raises(ValueError, match="same spectra"):
+        rT.cross(qb.Reconstruction(exp, "EB", spec=dict(cmb, pp=2 * cmb["pp"]), Lmax=100))
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        rT.hybrid.N1u(rT.clpp, Lswitch=2, Lmax=20)
+    assert any("truncation angles" in str(m.message) for m in w)

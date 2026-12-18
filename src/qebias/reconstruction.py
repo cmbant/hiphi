@@ -1,5 +1,6 @@
 """
-High-level interface: lensing (or curl) reconstruction for an experiment, with its normalization and biases.
+High-level interface: quadratic-estimator reconstruction (lensing, curl, or another field: amplitude modulation or
+patchy tau, polarization rotation, point sources) for an experiment, with its normalization and biases.
 
     rec = Reconstruction(Experiment(delta_T=6, fwhm=1.4, lmin=30, lmax_T=3000, lmax_P=3000), fields="TEB")
     rec.response()       # true response R_L (full sky, non-perturbative: gradient + perpendicular spectra)
@@ -13,16 +14,32 @@ by default (weights="grad"), "unl" or "len" for the unlensed or lensed spectra, 
 perpendicular spectra in the weights too.  The normalization always uses the true response, so N0 differs from 1/R
 when the weights are not the response (e.g. the perpendicular spectra, present in the response but not in the
 standard weights).  A custom estimator (estimators.Estimator, e.g. general separable weights) can be given as est.
-"""
-import warnings
 
+Other fields (field="amp", "tau", "rot", "src"; estimators.quadratic): lensed-spectra weights by default, normalized by
+the linear response to the field (with the lensed spectra), which is exact to first order in a field that vanishes
+under the null hypothesis; their N0 and their lensing N1 are as for lensing (N1 non-perturbative in the lenses), and
+response(field=...) gives cross-responses (e.g. of a lensing estimator to point sources, for bias hardening).
+Hu-Okamoto estimators: pairs="TT,TE,EE,EB,TB" (a subset) with separately filtered fields.
+"""
 import numpy as np
 
 from . import spectra as _spectra
-from .estimators import inverse_filter, lensing
+from .estimators import field_pairs, inverse_filter, pairs_fields, quadratic, FIELDS
 from .flatsky import FlatSkyBiases, FlatN2
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
+
+
+N2_RESP_MARGIN = 2000   # N2 needs the response spectra to lmax + N2_RESP_MARGIN (FlatN2 sets them to zero beyond)
+
+
+def _lensing_field(field):
+    return field in ("lens", "curl")
+
+
+def field_norm(L, norm, field):
+    """Square root of norm_factor for lensing and curl estimators, 1 for the other fields (left unscaled)."""
+    return np.sqrt(norm_factor(L, norm)) if _lensing_field(field) else np.ones_like(np.asarray(L, float))
 
 
 def norm_factor(L, norm):
@@ -40,38 +57,62 @@ def norm_factor(L, norm):
 
 class Reconstruction:
     """Quadratic-estimator reconstruction of phi (curl=False) or of the curl potential for an experiment
-    (spectra.Experiment).  fields: "T", "EB" (polarization) or "TEB" (GMV with joint=True, the default for TEB;
-    joint=False filters T, E and B separately).  perp: include the perpendicular gradient spectra in the response
+    (spectra.Experiment), or of another field (field: estimators.FIELDS, "lens" by default, "curl" as curl=True).
+    fields: "T", "EB" (polarization) or "TEB" (GMV with joint=True, the default for TEB; joint=False filters T, E and
+    B separately); or pairs: Hu-Okamoto pairs (e.g. "EB" or "TT,TE,EE", separately filtered unless joint=True).  perp: include the perpendicular gradient spectra in the response
     (and so in the normalization and N1).  Lmax: largest reconstruction multipole (default 2 lmax, with lmax the
     largest multipole of the fields used, or est.lmax).  spec_lmax: multipole range of the CAMB spectra (default
-    max(Lmax, lmax + 2500), as N1 needs C^phiphi to Lmax and N2 the response spectra to about lmax + 2000)."""
+    max(Lmax, 2 lmax, lmax + 2500): N1 needs C^phiphi to 2 lmax, N2 C^phiphi and the response spectra beyond
+    lmax + 2000)."""
 
-    def __init__(self, exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights="grad",
-                 perp_weights=False, joint=None, est=None, camb_pars=None, spec_lmax=None, **camb_kw):
-        self.exp, self.fields, self.curl = exp, fields, curl
-        if est is None and fields not in ("T", "EB", "TEB"):
-            raise ValueError(f"fields must be 'T', 'EB' or 'TEB', not {fields!r}")
+    def __init__(self, exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights=None,
+                 perp_weights=False, joint=None, est=None, camb_pars=None, spec_lmax=None, field=None, pairs=None,
+                 **camb_kw):
+        if field is None:
+            field = "curl" if curl else (getattr(est, "field", None) or "lens")
+        elif curl and field != "curl":
+            raise ValueError(f"curl=True with field={field!r}")
+        if field not in FIELDS:
+            raise ValueError(f"field must be one of {', '.join(FIELDS)}, not {field!r}")
+        self.field, self.curl = field, field == "curl"
+        self.exp, self.fields, self.pairs = exp, fields, pairs
+        lensing_field = _lensing_field(field)
+        if weights is None:
+            weights = "grad" if lensing_field else "len"
+        if est is None:
+            used = pairs_fields(field_pairs(fields, pairs))
         if est is None and weights not in ("grad", "unl", "len"):
             raise ValueError(f"weights must be 'grad', 'unl' or 'len', not {weights!r}")
-        if perp_weights and weights != "grad":
+        if est is None and perp_weights and weights != "grad":
             raise ValueError("perp_weights adds the perpendicular gradient spectra to gradient weights (weights='grad')")
+        if perp_weights and not lensing_field:
+            raise ValueError("perp_weights is for lensing and curl estimators")
+        if spec is not None and (camb_pars is not None or camb_kw):
+            raise ValueError("pass either spec or CAMB parameters (camb_pars / keywords), not both")
         if est is not None:
             lmax = est.lmax
         else:
-            lmax = max(exp.lmax_T if "T" in fields else 0, exp.lmax_P if ("E" in fields or "B" in fields) else 0)
+            lmax = max(exp.lmax_T if "T" in used else 0, exp.lmax_P if ("E" in used or "B" in used) else 0)
         self.lmax = lmax
         self.Lmax = 2 * lmax if Lmax is None else Lmax
         if spec is None:
-            ls = spec_lmax or max(self.Lmax, lmax + 2500)
-            if camb_pars is not None and _spectra.camb_accurate_lmax(camb_pars) < ls:
-                camb_pars = camb_pars.copy()
-                camb_pars.set_for_lmax(ls)
+            ls = spec_lmax or max(self.Lmax, 2 * lmax, lmax + 2500)
+            if camb_pars is not None:
+                if not camb_pars.DoLensing:
+                    raise ValueError("camb_pars.DoLensing must be True")
+                need = max(ls, _spectra.CAMB_LMIN)
+                if _spectra.camb_accurate_lmax(camb_pars) < need:
+                    nl = camb_pars.NonLinear
+                    camb_pars = camb_pars.copy()
+                    camb_pars.set_for_lmax(need, lens_output_margin=_spectra.CAMB_MARGIN)
+                    camb_pars.NonLinear = nl       # set_for_lmax switches on non-linear lensing
             spec = _spectra.camb_spectra(ls, pars=camb_pars, **camb_kw)
         self.spec = spec
         if lmax > len(spec["len_TT"]) - 1:
             raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < lmax = {lmax}")
         NT, NP = exp.noise(lmax)
         self.Ctot, self.Cresp, Cperp = _spectra.matrices(spec, lmax, NT, NP, perp=True)
+        self.Clen = _spectra.matrices(spec, lmax, response="len")[1]
         self.Cperp = Cperp if perp else None
         if est is None:
             if weights == "grad":
@@ -80,11 +121,10 @@ class Reconstruction:
                 Cw = _spectra.matrices(spec, lmax, response="unl")[1]
             elif weights == "len":
                 Cw = _spectra.matrices(spec, lmax, response="len")[1]
-            joint = (fields == "TEB") if joint is None else joint
-            F = inverse_filter(self.Ctot, exp.lmin, exp.lmax_T if "T" in fields else -1,
-                               exp.lmax_P if "E" in fields else -1, joint=joint)
-            est = lensing(lmax, Cw, F, fields, Lmax=self.Lmax, curl=curl,
-                          Cperp=Cperp if perp_weights else None)
+            joint = (fields == "TEB" and pairs is None) if joint is None else joint
+            F = inverse_filter(self.Ctot, exp.lmin, exp.lmax_T if "T" in used else -1,
+                               exp.lmax_P if ("E" in used or "B" in used) else -1, joint=joint)
+            est = quadratic(lmax, Cw, F, field, fields, pairs, Lmax=self.Lmax, Cperp=Cperp if perp_weights else None)
         self.est = est
         self._full = self._lb = self._flat = None
         self._R = None
@@ -101,14 +141,16 @@ class Reconstruction:
     def full(self):
         """FullSkyBiases of the estimator with itself."""
         if self._full is None:
-            self._full = FullSkyBiases(self.est, self.est, self.Ctot, self.Cresp, self.Lmax, Cperp=self.Cperp)
+            self._full = FullSkyBiases(self.est, self.est, self.Ctot, self.Cresp, self.Lmax, Cperp=self.Cperp,
+                                       Clen=self.Clen)
         return self._full
 
     @property
     def hybrid(self):
         """LensingBiases (full-sky N1 at all L with harmless truncations and exact low-L rows)."""
         if self._lb is None:
-            self._lb = LensingBiases(self.est, self.est, self.Ctot, self.Cresp, self.Lmax, Cperp=self.Cperp)
+            self._lb = LensingBiases(self.est, self.est, self.Ctot, self.Cresp, self.Lmax, Cperp=self.Cperp,
+                                     Clen=self.Clen)
         return self._lb
 
     @property
@@ -118,20 +160,54 @@ class Reconstruction:
         return self._flat
 
     # ---- normalized quantities -------------------------------------------------------------------------
-    def response(self):
-        """True response R_L, <xbar_LM> = R_L phi_LM (or the curl potential), L = 0..Lmax."""
+    def response(self, field=None):
+        """True response R_L, <xbar_LM> = R_L x_LM to the estimator's own field (phi, the curl potential, ...), L =
+        0..Lmax (real unless the estimator has a complex response); field: the (unnormalized) cross-response to
+        another field (FullSkyBiases.response), e.g. "src" for the point-source response of a lensing estimator."""
+        if field is not None and field != self.field:
+            return np.real_if_close(self.full.response(field=field))
         if self._R is None:
-            self._R = self.full.response(curl=self.curl)
+            self._R = self.full.response(field=self.field)
+        return np.real_if_close(self._R)
+
+    def primary_lensing(self, norm="kappa"):
+        """For an estimator of a field other than lensing: its first-order lensing bias from the response to the lenses,
+        |R^phi_L / R_L|^2 C^phiphi_L (L = 0..Lmax), which adds to N1 (the lensing N1 of rec.N1()) at first order in
+        C^phiphi.  Bias hardening removes it."""
+        if _lensing_field(self.field):
+            raise ValueError("for a lensing or curl estimator the primary term is the signal (or zero)")
+        L = np.arange(self.Lmax + 1)
+        Rp = self.full.response(field="lens")
+        cl = np.zeros(self.Lmax + 1)
+        n = min(len(self.clpp), self.Lmax + 1)
+        cl[:n] = self.clpp[:n]
+        return self._normalize(np.abs(Rp) ** 2 * cl, L, norm)
+
+    def _response(self):
+        self.response()
         return self._R
 
+    def _n2_resp(self):
+        """Response spectra for N2, to the end of the spectra, which must reach lmax + N2_RESP_MARGIN."""
+        lr = len(self.spec["len_TT"]) - 1
+        if lr < self.lmax + N2_RESP_MARGIN:
+            raise ValueError(f"the response spectra end at {lr} < lmax + {N2_RESP_MARGIN} = {self.lmax + N2_RESP_MARGIN}, "
+                             "needed for N2 (spec_lmax)")
+        return _spectra.matrices(self.spec, lr)[1]
+
+    def cross(self, other):
+        """CrossReconstruction of this estimator with another Reconstruction's (same spectra, lmax and Lmax)."""
+        return CrossReconstruction(self, other)
+
     def _normalize(self, Nu, L, norm):
-        R = self.response()[L]
+        R = self._response()[L]
         with np.errstate(divide="ignore", invalid="ignore"):
             out = np.where(np.abs(R) > 0, Nu / np.abs(R) ** 2, 0.0)
-        return np.real_if_close(out * norm_factor(L, norm))
+        return np.real_if_close(out * field_norm(L, norm, self.field) ** 2)
 
     def N0(self, norm="kappa"):
-        """Gaussian reconstruction noise of the normalized estimator, L = 0..Lmax."""
+        """Gaussian reconstruction noise of the normalized estimator, L = 0..Lmax (norm: for lensing and curl
+        estimators; other fields are not rescaled)."""
         L = np.arange(self.Lmax + 1)
         return self._normalize(self.full.N0u(), L, norm)
 
@@ -143,9 +219,9 @@ class Reconstruction:
         if not matrix:
             return self._normalize(res, L, norm)
         n1, mat = res
-        R2 = np.abs(self.response()[L]) ** 2
+        R2 = np.abs(self._response()[L]) ** 2
         with np.errstate(divide="ignore", invalid="ignore"):
-            f = np.where(R2 > 0, norm_factor(L, norm) / R2, 0.0)
+            f = np.where(R2 > 0, field_norm(L, norm, self.field) ** 2 / R2, 0.0)
         return np.real_if_close(n1 * f), np.real_if_close(mat * f[:, None])
 
     def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), **kw):
@@ -155,11 +231,72 @@ class Reconstruction:
         Ls = np.atleast_1d(Ls).astype(int)
         if np.any((Ls < 0) | (Ls > self.Lmax)):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
-        lr = len(self.spec["len_TT"]) - 1
-        if lr < self.lmax + 1500:
-            warnings.warn(f"the response spectra end at {lr}: N2 needs them to about lmax + 2000 = {self.lmax + 2000}")
+        if not _lensing_field(self.field):
+            raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
         ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
-        _, Cr = _spectra.matrices(self.spec, lr)
-        m = FlatN2(self.est, self.est, Cr, self.clpp, dl=dl, **kw)
+        m = FlatN2(self.est, self.est, self._n2_resp(), self.clpp, dl=dl, **kw)
         return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)
 
+
+
+class CrossReconstruction:
+    """Biases of the cross-spectrum of two reconstructions a, b (Reconstruction objects with the same spectra, lmax
+    and Lmax), e.g. temperature x polarization, or lensing x curl.  Each estimator is normalized by its own true
+    response, so the biases are N_L / (R^a_L conj(R^b_L)).  Usually made with a.cross(b)."""
+
+    def __init__(self, a, b):
+        if a.lmax != b.lmax or a.Lmax != b.Lmax:
+            raise ValueError(f"need equal lmax and Lmax, not ({a.lmax}, {a.Lmax}) and ({b.lmax}, {b.Lmax}); build both "
+                             "estimators with the same lmax (e.g. pass est=)")
+        if a.spec is not b.spec and not all(np.array_equal(np.asarray(a.spec[k]), np.asarray(b.spec.get(k, [])))
+                                            for k in a.spec if k != "full_sky"):
+            raise ValueError("the two reconstructions must use the same spectra (pass spec=a.spec to the second)")
+        self.a, self.b = a, b
+        self.lmax, self.Lmax, self.spec = a.lmax, a.Lmax, a.spec
+        self._full = self._lb = None
+
+    @property
+    def full(self):
+        if self._full is None:
+            self._full = FullSkyBiases(self.a.est, self.b.est, self.a.Ctot, self.a.Cresp, self.Lmax, Cperp=self.a.Cperp,
+                                       Clen=self.a.Clen)
+        return self._full
+
+    @property
+    def hybrid(self):
+        if self._lb is None:
+            self._lb = LensingBiases(self.a.est, self.b.est, self.a.Ctot, self.a.Cresp, self.Lmax, Cperp=self.a.Cperp,
+                                     Clen=self.a.Clen)
+        return self._lb
+
+    def _normalize(self, Nu, L, norm):
+        RR = self.a._response()[L] * np.conj(self.b._response()[L])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            nf = field_norm(L, norm, self.a.field) * field_norm(L, norm, self.b.field)
+            f = np.where(np.abs(RR) > 0, nf / np.where(np.abs(RR) > 0, RR, 1.0), 0.0)
+        return f, np.real_if_close(Nu * f if np.ndim(Nu) == 1 else Nu * f[:, None])
+
+    def N0(self, norm="kappa"):
+        """Gaussian noise cross-spectrum of the two normalized estimators, L = 0..Lmax."""
+        L = np.arange(self.Lmax + 1)
+        return self._normalize(self.full.N0u(), L, norm)[1]
+
+    def N1(self, norm="kappa", matrix=False, **kw):
+        """N1 of the cross-spectrum (full sky, LensingBiases.N1u); matrix=True also returns dN1_L / dC^phiphi_L'."""
+        L = np.arange(self.Lmax + 1)
+        res = self.hybrid.N1u(self.a.clpp, matrix=matrix, **kw)
+        if not matrix:
+            return self._normalize(res, L, norm)[1]
+        f, n1 = self._normalize(res[0], L, norm)
+        return n1, np.real_if_close(res[1] * f[:, None])
+
+    def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), **kw):
+        """N2 of the cross-spectrum (flat sky, FlatN2) at the multipoles Ls; arguments as Reconstruction.N2."""
+        Ls = np.atleast_1d(Ls).astype(int)
+        if np.any((Ls < 0) | (Ls > self.Lmax)):
+            raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
+        if not (_lensing_field(self.a.field) and _lensing_field(self.b.field)):
+            raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
+        ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
+        m = FlatN2(self.a.est, self.b.est, self.a._n2_resp(), self.a.clpp, dl=dl, **kw)
+        return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)[1]

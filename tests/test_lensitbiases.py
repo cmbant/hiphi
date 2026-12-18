@@ -1,5 +1,5 @@
-"""Flat-sky response and N1 against lensitbiases (github.com/carronj/lensitbiases), when it is importable (set
-LENSITBIASES to its checkout).  Both with |l| = l (shift 0) and lensed-gradient weights; temperature and GMV."""
+"""Flat-sky response and N1 against lensitbiases (github.com/carronj/lensitbiases).  Optional and off by default:
+runs only when LENSITBIASES is set to a lensitbiases checkout (lensitbiases is not a requirement of qebias).  Both with |l| = l (shift 0) and lensed-gradient weights; temperature and GMV."""
 import os
 import sys
 
@@ -9,22 +9,23 @@ import pytest
 from conftest import setup
 from qebias import FlatSkyBiases
 
-path = os.environ.get("LENSITBIASES", "/home/user/scratch/lib/lensitbiases")
-sys.path.insert(0, path)
+if not os.environ.get("LENSITBIASES"):
+    pytest.skip("optional lensitbiases comparison: set LENSITBIASES to its checkout", allow_module_level=True)
+sys.path.insert(0, os.environ["LENSITBIASES"])
 lensit = pytest.importorskip("lensitbiases")
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("fields,key", [("T", "ptt"), ("TEB", "p")])
+@pytest.mark.parametrize("fields,key", [("T", "ptt"), ("EB", "p_p"), ("TEB", "p")])
 def test_vs_lensitbiases(cmb, fields, key, lmax=1000, box=10):
     from lensitbiases import n0_fft, n1_fft
     Ctot, Cg, clpp, est = setup(cmb, lmax, lmin=30, delta=6.0, fwhm=1.4)
     e = est(fields)
     l = np.arange(lmax + 1)
-    ok = (l >= 30)
     F = e.F
-    fal = dict(tt=F[:, 0, 0].copy(), ee=F[:, 1, 1].copy() if fields == "TEB" else 0 * l,
-               bb=F[:, 2, 2].copy() if fields == "TEB" else 0 * l)
+    fal = dict(tt=F[:, 0, 0].copy() if "T" in fields else 0.0 * l,
+               ee=F[:, 1, 1].copy() if "E" in fields else 0.0 * l,
+               bb=F[:, 2, 2].copy() if "E" in fields else 0.0 * l)
     if fields == "TEB":
         fal["te"] = F[:, 0, 1].copy()
     z = np.zeros(lmax + 1)
@@ -35,10 +36,18 @@ def test_vs_lensitbiases(cmb, fields, key, lmax=1000, box=10):
     (Rg, _), Lbox = n0lib.get_nhl(key)
     R_ref = np.interp(Ls, Lbox, Rg)
     lib = n1_fft.n1_fft(fal, cg, cg, np.asarray(cmb["pp"], dtype=float), lminbox=box, lmaxbox=2 * lmax + 100)
-    n1_ref = np.array([lib.get_n1(key, L, do_n1mat=False) for L in Ls]) / R_ref ** 2
+    res_ref = [lib.get_n1(key, int(L), do_n1mat=True) for L in Ls]
+    n1_ref = np.array([r[0] for r in res_ref]) / R_ref ** 2
+    mat_ref = np.array([r[1] for r in res_ref])
     fb = FlatSkyBiases(e, e, Ctot, Cg, shift=0.0)
     R = fb.response(Ls).real
-    n1 = fb.N1u(Ls, clpp).real / R ** 2
+    N0 = fb.N0u(Ls).real / R ** 2
+    n1u, mat = fb.N1u(Ls, clpp, matrix=True)
+    n1 = n1u.real / R ** 2
     assert np.abs(R / R_ref - 1).max() < 1e-2, R / R_ref - 1      # lensitbiases box discreteness
+    assert np.abs(N0 / (1.0 / R_ref) - 1).max() < 1e-2
     assert np.abs(n1 / n1_ref - 1).max() < 1e-2, n1 / n1_ref - 1
-    del ok
+    # Check sensitivity matrix shape via an L'-weighted contraction
+    nl = min(mat.shape[1], mat_ref.shape[1])
+    w_alt = clpp[:nl] * (np.arange(nl) / 300.0)
+    assert np.abs(((mat[:, :nl].real @ w_alt) / R ** 2) / ((mat_ref[:, :nl] @ w_alt) / R_ref ** 2) - 1).max() < 1e-2

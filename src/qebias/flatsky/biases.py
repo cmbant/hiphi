@@ -1,5 +1,5 @@
 """
-Flat-sky response, N0 and N1 of the same estimators (estimators.Estimator) as n1.py, for comparison and for the
+Flat-sky response, N0 and N1 of the same estimators (estimators.Estimator) as fullsky.FullSkyBiases, for comparison and for the
 multipoles where the sky curvature does not matter.
 
 Conventions: the flat-sky harmonic of spin s is  _sE_l(n) = i^{-s} exp(i s phi_l) exp(i l.n)  (the limit of sY_lm),
@@ -24,9 +24,22 @@ from scipy.interpolate import CubicSpline
 import ducc0
 
 from .. import config
-from ..estimators import COMPS, cov_to_spin
+from ..estimators import COMPS, cov_to_spin, lens_lmax
 
 NEG = [0, 2, 1]          # index of the component -b
+
+
+def _check_Ls(Ls):
+    """Validate and convert multipole list/array Ls to a 1D non-negative integer array."""
+    arr = np.atleast_1d(Ls)
+    if arr.size == 0:
+        return np.zeros(0, dtype=int)
+    if np.issubdtype(arr.dtype, np.floating) and not np.all(arr == np.floor(arr)):
+        raise ValueError("multipoles Ls must be integers")
+    out = arr.astype(int)
+    if np.any(out < 0):
+        raise ValueError("multipoles Ls must be non-negative")
+    return out
 
 
 def _refl2d(a, out=None):
@@ -241,6 +254,7 @@ class FlatSkyBiases:
 
     def response(self, Ls, est=None, curl=False, dl=4.0):
         """Response of est (default x) to phi (or to the curl potential), at the integer multipoles Ls."""
+        Ls = _check_Ls(Ls)
         est = est or self.x
         act = self.act if est is self.x or est is self.y else self._active(est)
         out = np.zeros(len(Ls), complex)
@@ -270,6 +284,7 @@ class FlatSkyBiases:
 
     def N0u(self, Ls, dl=4.0):
         """Unnormalized Gaussian power of x and y."""
+        Ls = _check_Ls(Ls)
         out = np.zeros(len(Ls), complex)
         gx, gy = self._groups(self.x), self._groups(self.y)
         na = len(self.act)
@@ -446,8 +461,9 @@ class FlatSkyBiases:
         on the real-space grid), so its average over the direction of L' at fixed |L'| = L' + shift is done
         exactly by a non-uniform FFT onto rings.  Rings are taken at every L' up to Lp_dense and every Lp_step
         above, with a cubic spline in between (the matrix rows are smooth in L')."""
+        Ls = _check_Ls(Ls)
         clpp = np.asarray(clpp, dtype=float)
-        Lp = len(clpp) - 1 if Lpmax is None else min(Lpmax, len(clpp) - 1)
+        Lp = lens_lmax(clpp, Lpmax, self.lmax)
         cl = clpp[:Lp + 1]
         out = np.zeros(len(Ls), complex)
         mat = np.zeros((len(Ls), Lp + 1), complex)

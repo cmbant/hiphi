@@ -89,7 +89,14 @@ def test_n2_edge_cases(ests, cmb):
         m.N2u([100], qmin=-1.0)
     assert len(m.N2u([], nq=(4, 8))) == 0
     z = Estimator(E["T"].terms, 0 * E["T"].F)
-    assert np.all(FlatN2(z, z, Cg_ext, clpp, dl=40.0, qmax=900.0).N2u([100], nq=(4, 8)) == 0)
+    mz = FlatN2(z, z, Cg_ext, clpp, dl=40.0, qmax=900.0)
+    assert np.all(mz.N2u([100], nq=(4, 8)) == 0) and mz.ring_ref(100, q) == 0j and mz.ring_direct(100, q) == 0j
+    with pytest.raises(ValueError):
+        FlatN2(E["T"], E["T"], Cg_ext, clpp, dl=40.0, qmax=0.0)
+    with pytest.raises(ValueError):
+        FlatN2(E["T"], E["T"], Cg_ext[:10], clpp, dl=40.0, qmax=900.0)
+    with pytest.raises(ValueError):
+        m.N2u([-1], nq=(4, 8))
     C = Cg_ext.copy()
     C[:, 0, 1] *= 1.3
     mh = FlatN2(E["TEB"], E["TEB"], C, clpp, dl=40.0, qmax=900.0)

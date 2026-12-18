@@ -45,6 +45,41 @@ def test_inverse_filter_zero_spectra():
     assert np.all(np.isfinite(F)) and np.all(F[:, 2, 2] == 0) and np.all(F[:2, 1, 1] == 0) and F[0, 0, 0] == 1
 
 
+def test_lowL_L0_and_edge_cases(cmb, lmax=8):
+    """N1u_lowL at L=0 for a spin-0 estimator, FullSkyBiases.N1u / LensingBiases / maps.qe_alm edge cases."""
+    import qebias as qb
+    from qebias import Estimator, Leg, LensingBiases, Term, lensing, teb_matrix
+    Ctot, Cg, clpp, est = setup(cmb, lmax)
+    # 1. Spin-0 estimator at L = 0
+    F = est("T").F
+    e0 = Estimator([Term(Leg(0, {0: np.ones(lmax + 1)}), Leg(0, {0: np.ones(lmax + 1)}), np.ones(2 * lmax + 1))], F)
+    fb0 = FullSkyBiases(e0, e0, Ctot, Cg)
+    ex0, lo0 = fb0.N1u_exact(clpp), fb0.N1u_lowL(clpp, 4, Lmin=0)
+    assert abs(lo0[0] - ex0[0]) < 1e-11 * abs(ex0[0])
+    # 2. LensingBiases.N1u with Lmax < Lswitch and float nodes in N1u_flat
+    eT = est("T")
+    lb = LensingBiases(eT, eT, Ctot, Cg)
+    r_sub = lb.N1u(clpp, Lmax=6, Lswitch=10)
+    assert r_sub.shape == (7,)
+    ref_T = lb.full.N1u_exact(clpp)
+    assert np.abs(r_sub[1:7] - ref_T[1:7]).max() < 1e-10 * np.abs(ref_T[1:7]).max()
+    r_fl = lb.N1u_flat(clpp, nodes=[4.0, 8.0, 12.0])
+    assert r_fl.shape == (2 * lmax + 1,) and np.all(np.isfinite(r_fl))
+    # 3. FullSkyBiases.N1u validation and zero-filter per_beta
+    ez = Estimator(eT.terms, 0 * F)
+    out, bth, contrib = FullSkyBiases(ez, ez, Ctot, Cg).N1u(clpp, per_beta=True)
+    assert out.shape == (2 * lmax + 1,) and bth.shape == (0,) and contrib.shape == (0, 2 * lmax + 1)
+    fbT = FullSkyBiases(eT, eT, Ctot, Cg)
+    for bad_kw in (dict(matrix=True, per_beta=True), dict(rk=0.0), dict(beta_max=0.0), dict(Lsplit=-1)):
+        with pytest.raises(ValueError):
+            fbT.N1u(clpp, **bad_kw)
+    # 4. qb.maps export & qe_alm on zero-weight leg
+    e_zw = lensing(lmax, teb_matrix(lmax, TT=np.zeros(lmax + 1)), F, "T")
+    z = np.zeros((lmax + 1) * (lmax + 2) // 2, complex)
+    z[2] = 1.0
+    assert np.all(qb.maps.qe_alm(e_zw, z, 0 * z, 0 * z) == 0)
+
+
 @pytest.mark.slow
 def test_n1_matrix(cmb, lmax=40):
     """The two-centre N1 matrix (untruncated) against N1u_exact's matrix, and N1 = matrix @ C^phiphi."""

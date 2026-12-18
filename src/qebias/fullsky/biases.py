@@ -22,7 +22,7 @@ import ducc0
 
 from .. import config
 from .. import wigner
-from ..estimators import COMPS, conj_leg, cov_to_spin
+from ..estimators import COMPS, MODULATIONS, FIELDS, conj_leg, cov_to_spin, lens_lmax
 from ._clib import lib as _clib
 
 _U = lambda a: np.asarray(a, dtype=np.uint64)  # noqa: E731
@@ -204,10 +204,12 @@ class FullSkyBiases:
 
     Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices of the observed spectra and of the (gradient) response spectra;
     Cperp: optional TEB matrix of the perpendicular gradient spectra (spectra.matrices), which enter the lens response
-    with Cresp (in the response and N1; N0 does not depend on them)."""
+    with Cresp (in the response and N1; N0 does not depend on them).  Clen: TEB matrix of the lensed spectra, for the
+    (linear) responses to the modulation fields (estimators.MODULATIONS); N1 is always the lensing N1."""
 
-    def __init__(self, x, y, Ctot, Cresp, Lmax=None, Cperp=None):
+    def __init__(self, x, y, Ctot, Cresp, Lmax=None, Cperp=None, Clen=None):
         self.x, self.y = x, y
+        self.Clen = None if Clen is None else cov_to_spin(np.asarray(Clen)[:x.lmax + 1])
         if x.lmax != y.lmax:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
         self.lmax = x.lmax
@@ -223,10 +225,24 @@ class FullSkyBiases:
     def _beta_nodes(self, n=None):
         return wigner.gl_nodes(n or (3 * self.lmax + self.Lmax) // 2 + 2)
 
-    def response(self, est=None, curl=False):
-        """R_L with <xbar_LM> = R_L phi_LM; with curl=True the response to the curl potential Omega_LM
-        (deflection grad phi + curl Omega: eth phi -> eth (phi + i Omega), ethbar phi -> ethbar (phi - i Omega))."""
+    def response(self, est=None, curl=None, field=None):
+        """R_L with <xbar_LM> = R_L x_LM for the field x: curl=True the curl potential, curl=False phi, otherwise
+        `field` (estimators.FIELDS), by default est.field (phi for a general estimator).  Lensing: non-perturbative (Cresp and Cperp); with curl the response to the curl
+        potential Omega_LM (deflection grad phi + curl Omega: eth phi -> eth (phi + i Omega), ethbar phi -> ethbar (phi
+        - i Omega)).  Modulations delta _sX = m_s x _sX: linear, with the lensed spectra Clen.  src: response to the
+        point-source power S, delta <T(n) T(n')> = S(n) delta(n, n').  A response to another field than the
+        estimator's own (e.g. of a lensing estimator to sources) is the cross-response used for bias hardening."""
         est = est or self.x
+        if curl is not None:
+            if field is not None and field != ("curl" if curl else "lens"):
+                raise ValueError(f"curl={curl} with field={field!r}")
+            field = "curl" if curl else "lens"
+        field = field or getattr(est, "field", None) or "lens"
+        if field not in FIELDS:
+            raise ValueError(f"field must be one of {', '.join(FIELDS)}, not {field!r}")
+        if field not in ("lens", "curl"):
+            return self._response_linear(est, field)
+        curl = field == "curl"
         th, w = self._beta_nodes()
         one = np.ones_like(th)
         L = np.arange(self.Lmax + 1.0)
@@ -238,6 +254,41 @@ class FullSkyBiases:
             Jp, Jm = J_maps(kA, kB, th.shape)
             rm, rp = wigner.wigc(w * Jm, th, t.S, 1, self.Lmax), wigner.wigc(w * Jp, th, t.S, -1, self.Lmax)
             R += _h(t, self.Lmax + 1) * aL / 2 * 2 * np.pi * (1j * (rm + rp) if curl else rm - rp)
+        return R
+
+    def _mod_maps(self, s, cW, th):
+        """dict c -> (W, eta) kernel profiles of a leg (spin s, kernel spectra cW) on the sky component c: W its kernel,
+        eta = <leg conj(_cX)> with the lensed spectra."""
+        out = {}
+        for ic, c in enumerate(COMPS):
+            e = sum((v * self.Clen[:, COMPS.index(b), ic] for b, v in cW.items()), np.zeros(self.lmax + 1, complex))
+            w = cW.get(c)
+            if w is None and not np.any(e != 0):
+                continue
+            w = np.zeros(self.lmax + 1) if w is None else w
+            out[c] = (wigner.wig(w, th, s, c), wigner.wig(e, th, s, c))
+        return out
+
+    def _response_linear(self, est, field):
+        if field != "src" and self.Clen is None:
+            raise ValueError(f"the response to {field} needs the lensed spectra: FullSkyBiases(..., Clen=...)")
+        th, w = self._beta_nodes()
+        R = np.zeros(self.Lmax + 1, complex)
+        for t in est.terms:
+            cA = est.cW(t.A)
+            sC, cC = conj_leg(t.B.s, est.cW(t.B))
+            if field == "src":
+                if 0 not in cA or 0 not in cC:
+                    continue
+                K = wigner.wig(cA[0], th, t.A.s, 0) * np.conj(wigner.wig(cC[0], th, sC, 0))
+            else:
+                m = MODULATIONS[field]
+                kA, kC = self._mod_maps(t.A.s, cA, th), self._mod_maps(sC, cC, th)
+                K = np.zeros(th.shape, complex)
+                for c in kA.keys() & kC.keys():
+                    (WA, eA), (WC, eC) = kA[c], kC[c]
+                    K = K + m[c] * WA * np.conj(eC) + np.conj(m[c]) * np.conj(WC) * eA
+            R += _h(t, self.Lmax + 1) * 2 * np.pi * wigner.wigc(w * K, th, t.S, 0, self.Lmax)
         return R
 
     def _xi(self, estA, A, estC, C, th):
@@ -264,7 +315,7 @@ class FullSkyBiases:
         """Unnormalized N1, no truncation: full-sphere transforms for every Gauss-Legendre separation.
         Cost O(lmax^4): for validation at low lmax only."""
         lmax, Lmax = self.lmax, self.Lmax
-        Lp = len(clpp) - 1 if Lpmax is None else Lpmax
+        Lp = lens_lmax(clpp, Lpmax, lmax)
         grid = Grid((2 * lmax + Lp) // 2 + 3, ducc0.fft.good_size(2 * lmax + Lp + 3))
         bth, bw = wigner.gl_nodes(nbeta or (2 * lmax + Lmax) // 2 + 3)
         x, y = self.x, self.y
@@ -310,7 +361,7 @@ class FullSkyBiases:
         """As N1u_exact, with the scalar kernels S and the pole at the midpoint of n and n' (n at (beta/2, pi),
         n' at (beta/2, 0)); an independent arrangement of the same calculation."""
         lmax, Lmax = self.lmax, self.Lmax
-        Lp = len(clpp) - 1 if Lpmax is None else Lpmax
+        Lp = lens_lmax(clpp, Lpmax, lmax)
         nphi = ducc0.fft.good_size(2 * lmax + Lp + 3)
         nphi += nphi % 2
         grid = Grid((2 * lmax + Lp) // 2 + 3, nphi)
@@ -359,10 +410,10 @@ class FullSkyBiases:
         is one Wigner transform in theta_n and one in gamma, and the matrix row in L' is a spin-1 transform of Q.
         (The equivalent form with the scalar kernels S loses precision as (lmax / L')^2: Lap eta ~ l^2.)
         msym: use that the contribution of -M is that of M with all spins flipped (a, b -> -a, -b), halving the
-        cost; None (default) checks it at every M of the first two non-vanishing rows L >= 2 and uses it if it holds (it does for the
-        lensing and curl estimators, T, polarization and GMV, auto and cross; not for general estimators)."""
+        cost; None (default) checks it at every M of the first two non-vanishing rows L >= 2 and uses it if it holds (it does for
+        lensing x lensing and curl x curl estimators, T, polarization and GMV, auto and cross; not for lensing x curl or general estimators)."""
         lmax = self.lmax
-        Lp = len(clpp) - 1 if Lpmax is None else min(Lpmax, len(clpp) - 1)
+        Lp = lens_lmax(clpp, Lpmax, lmax)
         cl = np.asarray(clpp)[:Lp + 1]
         th, wth = wigner.gl_nodes(nth or (2 * lmax + Lmax_low) // 2 + 3)
         gam, wg = wigner.gl_nodes(ngam or (2 * lmax + Lp) // 2 + 3)
@@ -374,89 +425,156 @@ class FullSkyBiases:
             (kernels that vanish are left out)."""
             key = (id(est), id(leg))
             if key not in kern:
-                kern[key] = [(c, [(i, sy, sp, wigner.wig(sp, th, leg.s, sy))
-                                  for i, (sy, sp) in enumerate(((c, w), (c - 1, ep), (c + 1, em))) if np.any(sp != 0)])
-                             for c, w, ep, em in LegKernels(leg.s, est.cW(leg), self.Cg).items]
+                raw = [(c, i, sy, sp)
+                       for c, w, ep, em in LegKernels(leg.s, est.cW(leg), self.Cg).items
+                       for i, (sy, sp) in enumerate(((c, w), (c - 1, ep), (c + 1, em))) if np.any(sp != 0)]
+                profs = wigner.wig_many([(sp, leg.s, sy) for _, _, sy, sp in raw], th) if raw else []
+                by_c = {}
+                for (c, i, sy, sp), pr in zip(raw, profs):
+                    by_c.setdefault(c, []).append((i, sy, sp, pr))
+                kern[key] = list(by_c.items())
             return kern[key]
 
         sig = lambda c, i: c + (0, -1, 1)[i]  # noqa: E731
         jpairs = {"+": ((0, 2), (1, 0)), "-": ((0, 1), (2, 0))}         # J_+ = W conj(C_2) + conj(W_C) A_1, ...
         # D_ab(gamma) = sign * sum_L' C_L' L'(L'+1) (2L'+1)/(4 pi) d^L'_{s1 s2}(gamma)
         dspin = {("+", "+"): (-1, 1, -1), ("+", "-"): (-1, -1, 1), ("-", "+"): (1, 1, 1), ("-", "-"): (1, -1, -1)}
+        dspin_items = list(dspin.items())
         flip = {(a, b): ("-+"[a == "-"], "-+"[b == "-"]) for a, b in dspin}
         lp = np.arange(Lp + 1.0)
         rows = np.zeros((Lmax_low + 1, Lp + 1), complex)
         n_ok = 0
         auto = y is x
-        for L in range(max(Lmin, 1), Lmax_low + 1):
+
+        # Static topology across all L and M: leg orders, kernel keys, contractions, and G-transform templates
+        ox_base = [(t, A, B, t.S) for t in x.terms for A, B in ((t.A, t.B), (t.B, t.A))]
+        # for an auto spectrum both leg orders on the y side too (twice the sum, halved below): the y
+        # coefficients are then those of x, and their transforms the conjugates of the x ones
+        oy_base = ox_base if auto else [(u, u.A, u.B, u.S) for u in y.terms]
+
+        def keys_of(est, orders):
+            return {(c, i, c2, j) for _, X1, X2, _ in orders for c, l1 in K(est, X1) for i, *_ in l1
+                    for c2, l2 in K(est, X2) for j, *_ in l2}
+
+        def plan_base(est, orders, need):
+            """Static G-transform specs and per-key term lists: (gk -> (F1, s1, -X2.s, S)), (key -> [(gk, term, sp2)])."""
+            gj, terms = {}, {}
+            for t, X1, X2, S in orders:
+                for c, l1 in K(est, X1):
+                    for i, s1, _, F1 in l1:
+                        gk = (id(X1), c, i, X2.s, S)
+                        for c2, l2 in K(est, X2):
+                            for j, s2, sp2, _ in l2:
+                                key = (c, i, c2, j)
+                                if key in need:
+                                    gj.setdefault(gk, (wth * F1, s1, -X2.s, S))
+                                    terms.setdefault(key, []).append((gk, t, sp2))
+            return gj, terms
+
+        kx_set = keys_of(x, ox_base)
+        ky_set = kx_set if auto else keys_of(y, oy_base)
+        links = [((c, i, c2, j), (c, i1, c2, j1), (a, b)) for (c, i, c2, j) in kx_set
+                 for a, pa in jpairs.items() for i0, i1 in pa if i0 == i
+                 for b, pb in jpairs.items() for j0, j1 in pb if j0 == j and (c, i1, c2, j1) in ky_set]
+        if not links:
+            return (rows @ cl, rows) if matrix else rows @ cl
+        if auto:
+            gall, tx_base = plan_base(x, ox_base, {l[0] for l in links} | {l[1] for l in links})
+            ty_base = {}
+        else:
+            gx, tx_base = plan_base(x, ox_base, {l[0] for l in links})
+            gy, ty_base = plan_base(y, oy_base, {l[1] for l in links})
+            gall = {**gx, **{("y",) + k: v for k, v in gy.items()}}
+        Ss = sorted({v[3] for v in gall.values()})
+        g_list = list(gall.items())
+        tx_keys = list(tx_base.keys())
+        ty_keys = list(ty_base.keys())
+        # Precompute (sig1, -sig2) for each key in tx_keys / ty_keys
+        tx_sigs = [(sig(k[0], k[1]), -sig(k[2], k[3])) for k in tx_keys]
+        ty_sigs = [(sig(k[0], k[1]), -sig(k[2], k[3])) for k in ty_keys]
+
+        for L in range(max(Lmin, 0), Lmax_low + 1):
+            hx = {id(t): _h(t, L + 1)[L] for t in x.terms}
+            hy = hx if auto else {id(u): _h(u, L + 1)[L] for u in y.terms}
+            if not any(v != 0 for v in hx.values()) or not any(v != 0 for v in hy.values()):
+                continue
             dL = np.zeros(L + 1)
             dL[L] = 4 * np.pi / (2 * L + 1)
             pref = 2 * np.pi * np.sqrt((2 * L + 1) / (4 * np.pi))
+            tx_L = {k: [(g, (pref * hx[id(t)]) * sp2) for g, t, sp2 in tx_base[k] if hx[id(t)] != 0]
+                    for k in tx_keys}
+            ty_L = {k: [(("y",) + g, (pref * hy[id(t)]) * sp2) for g, t, sp2 in ty_base[k] if hy[id(t)] != 0]
+                    for k in ty_keys}
+            Ms = list(range(0, L + 1)) if msym else list(range(-L, L + 1))
+
+            # Batch all M of this L into multi-m Wigner transforms
+            dm_jobs = [(dL, M, -S) for M in Ms for S in Ss]
+            dm_res = wigner.wig_many(dm_jobs, th)
+            dms = {}
+            idx_dm = 0
+            for M in Ms:
+                for S in Ss:
+                    dms[(M, S)] = dm_res[idx_dm]
+                    idx_dm += 1
+
+            g_jobs = [(wF1 * dms[(M, S)], M + s1, neg_s2)
+                      for M in Ms for _, (wF1, s1, neg_s2, S) in g_list]
+            g_res = wigner.wigc_many(g_jobs, th, lmax)
+            ng = len(g_list)
+            g_idx = {k: i for i, (k, _) in enumerate(g_list)}
+
+            p_jobs = []
+            for iM, M in enumerate(Ms):
+                base = iM * ng
+                for k, (s1k, ns2k) in zip(tx_keys, tx_sigs):
+                    items = tx_L[k]
+                    if not items:
+                        v = np.zeros(lmax + 1)
+                    else:
+                        g0, f0 = items[0]
+                        v = f0 * g_res[base + g_idx[g0]]
+                        for g1, f1 in items[1:]:
+                            v = v + f1 * g_res[base + g_idx[g1]]
+                    p_jobs.append((v, M + s1k, ns2k))
+                for k, (s1k, ns2k) in zip(ty_keys, ty_sigs):
+                    items = ty_L[k]
+                    if not items:
+                        v = np.zeros(lmax + 1)
+                    else:
+                        g0, f0 = items[0]
+                        v = f0 * g_res[base + g_idx[g0]]
+                        for g1, f1 in items[1:]:
+                            v = v + f1 * g_res[base + g_idx[g1]]
+                    p_jobs.append((v, M + s1k, ns2k))
+            p_res = wigner.wig_many(p_jobs, gam)
+            nxk, nyk = len(tx_keys), len(ty_keys)
+            nmk = nxk + nyk
+
+            # For the estimators met in practice (lensing x lensing and curl x curl, T/pol./GMV, auto and cross)
+            # the contribution of -M is that of M with a, b -> -a, -b (the conjugation that flips all spins);
+            # not for lensing x curl or general estimators.  With msym=None it is checked at every M of each
+            # non-vanishing row (L = 1 can only reject it) and used once two rows L >= 2 have passed.
             Q = {ab: np.zeros(len(gam), complex) for ab in dspin}
-            def dQ(M):
-                """The contribution of one M to Q_ab."""
-                def keys(est, orders):
-                    return {(c, i, c2, j) for _, X1, X2, _ in orders for c, l1 in K(est, X1) for i, *_ in l1
-                            for c2, l2 in K(est, X2) for j, *_ in l2}
-
-                def plan(est, orders, need):
-                    """The G transforms needed and, per key (c, i, c2, j), the list of (G key, factor h * spectrum)
-                    to sum: h_t depends only on L, so the terms are summed in the coefficients."""
-                    gj, terms = {}, {}
-                    for h, X1, X2, S in orders:
-                        for c, l1 in K(est, X1):
-                            for i, s1, _, F1 in l1:
-                                gk = (id(X1), c, i, X2.s, S)
-                                for c2, l2 in K(est, X2):
-                                    for j, s2, sp2, _ in l2:
-                                        key = (c, i, c2, j)
-                                        if key in need:
-                                            gj.setdefault(gk, (F1, M + s1, -X2.s, S))
-                                            terms.setdefault(key, []).append((gk, h * sp2))
-                    return gj, terms
-                ox = [(_h(t, L + 1)[L], A, B, t.S) for t in x.terms for A, B in ((t.A, t.B), (t.B, t.A))]
-                # for an auto spectrum both leg orders on the y side too (twice the sum, halved below): the y
-                # coefficients are then those of x, and their transforms the conjugates of the x ones
-                oy = ox if auto else [(_h(u, L + 1)[L], u.A, u.B, u.S) for u in y.terms]
-                kx = keys(x, ox)
-                ky = kx if auto else keys(y, oy)
-                # the contractions: x key (c, i, c2, j) with y key (c, i1, c2, j1) for (i, i1) in J_a, (j, j1) in J_b
-                links = [((c, i, c2, j), (c, i1, c2, j1), (a, b)) for (c, i, c2, j) in kx
-                         for a, pa in jpairs.items() for i0, i1 in pa if i0 == i
-                         for b, pb in jpairs.items() for j0, j1 in pb if j0 == j and (c, i1, c2, j1) in ky]
-                if auto:
-                    gall, tx = plan(x, ox, {l[0] for l in links} | {l[1] for l in links})
-                    ty = {}
-                else:
-                    gx, tx = plan(x, ox, {l[0] for l in links})
-                    gy, ty = plan(y, oy, {l[1] for l in links})
-                    gall = {**gx, **{("y",) + k: v for k, v in gy.items()}}
-                Ss = {v[3] for v in gall.values()}
-                dms = dict(zip(Ss, wigner.wig_many([(dL, M, -S) for S in Ss], th)))
-                gk = list(gall)
-                Gs = dict(zip(gk, wigner.wigc_many([(wth * gall[k][0] * dms[gall[k][3]], gall[k][1], gall[k][2])
-                                                  for k in gk], th, lmax)))
-                cx = {k: pref * sum(f * Gs[g] for g, f in v) for k, v in tx.items()}
-                cy = {k: pref * sum(f * Gs[("y",) + g] for g, f in v) for k, v in ty.items()}
-                jobs = [(v, M + sig(k[0], k[1]), -sig(k[2], k[3])) for k, v in list(cx.items()) + list(cy.items())]
-                res = wigner.wig_many(jobs, gam)
-                px = dict(zip(cx, res[:len(cx)]))
-                py = {k: np.conj(r) for k, r in zip(cx if auto else cy, res[:len(cx)] if auto else res[len(cx):])}
-                q = {ab: 0 for ab in dspin}
-                for kx, ky, ab in links:
-                    q[ab] = q[ab] + px[kx] * py[ky]
-                return {ab: v / 2 for ab, v in q.items()} if auto else q
-
-            # For the estimators met in practice (lensing and curl, T/pol./GMV, auto and cross) the contribution of
-            # -M is that of M with a, b -> -a, -b (the conjugation that flips all spins); not for general estimators.
-            # With msym=None it is checked at every M of each non-vanishing row (L = 1 can only reject it) and used
-            # once two rows L >= 2 have passed.
             if msym is None:
-                qs = {M: dQ(M) for M in range(-L, L + 1)}
+                qs = {}
+                for iM, M in enumerate(Ms):
+                    off = iM * nmk
+                    px = dict(zip(tx_keys, p_res[off:off + nxk]))
+                    py = ({k: np.conj(r) for k, r in px.items()} if auto
+                          else {k: np.conj(r) for k, r in zip(ty_keys, p_res[off + nxk:off + nmk])})
+                    qm = {ab: np.zeros(len(gam), complex) for ab in dspin}
+                    for k1, k2, ab in links:
+                        qm[ab] += px[k1] * py[k2]
+                    if auto:
+                        for ab in dspin:
+                            qm[ab] *= 0.5
+                    qs[M] = qm
                 sc = max(np.abs(v).max() for q in qs.values() for v in q.values())
                 ok = all(np.abs(qs[-M][ab] - qs[M][flip[ab]]).max() < 1e-6 * sc   # round-off ~1e-9; else O(1)
                          for M in range(1, L + 1) for ab in dspin)
-                q = {ab: sum(qs[M][ab] for M in qs) for ab in dspin}
+                for qm in qs.values():
+                    for ab in dspin:
+                        Q[ab] += qm[ab]
                 if sc > 0:                     # a row that vanishes (e.g. h_L = 0) decides nothing
                     if not ok:
                         msym = False
@@ -464,16 +582,25 @@ class FullSkyBiases:
                         n_ok += 1
                         msym = True if n_ok == 2 else None
             else:
-                q = {ab: 0 for ab in dspin}
-                for M in (range(0, L + 1) if msym else range(-L, L + 1)):
-                    qm = dQ(M)
-                    for ab in dspin:
-                        q[ab] = q[ab] + (qm[ab] + qm[flip[ab]] if msym and M > 0 else qm[ab])
-            for ab in dspin:
-                Q[ab] += q[ab]
-            for ab, (s1, s2, sgn) in dspin.items():
-                rows[L] += (sgn * 0.25 * lp * (lp + 1) * (2 * lp + 1) * 2 * np.pi / (2 * L + 1)
-                            * wigner.wigc(wg * Q[ab], gam, s1, s2, Lp))
+                for iM, M in enumerate(Ms):
+                    off = iM * nmk
+                    px = dict(zip(tx_keys, p_res[off:off + nxk]))
+                    py = ({k: np.conj(r) for k, r in px.items()} if auto
+                          else {k: np.conj(r) for k, r in zip(ty_keys, p_res[off + nxk:off + nmk])})
+                    fac_m = 0.5 if auto else 1.0
+                    if msym and M > 0:
+                        for k1, k2, ab in links:
+                            pr = fac_m * (px[k1] * py[k2])
+                            Q[ab] += pr
+                            Q[flip[ab]] += pr
+                    else:
+                        for k1, k2, ab in links:
+                            Q[ab] += fac_m * (px[k1] * py[k2])
+
+            w_res = wigner.wigc_many([(wg * Q[ab], s1, s2) for ab, (s1, s2, _) in dspin_items], gam, Lp)
+            pref_lp = 0.25 * lp * (lp + 1) * (2 * lp + 1) * 2 * np.pi / (2 * L + 1)
+            for (_, (_, _, sgn)), wv in zip(dspin_items, w_res):
+                rows[L] += sgn * pref_lp * wv
         rows[:, 0] = 0.0
         return (rows @ cl, rows) if matrix else rows @ cl
 
@@ -505,7 +632,17 @@ class FullSkyBiases:
         perpendicular spectra qualify, as i Cperp is real there)."""
         lmax = self.lmax
         Lmax = self.Lmax if Lmax is None else min(Lmax, self.Lmax)
-        Lp = len(clpp) - 1 if Lpmax is None else min(Lpmax, len(clpp) - 1)
+        Lp = lens_lmax(clpp, Lpmax, lmax)
+        if matrix and per_beta:
+            raise ValueError("per_beta cannot be combined with matrix=True")
+        if beta_max <= 0:
+            raise ValueError(f"beta_max must be positive, not {beta_max}")
+        if beta_hi is not None and beta_hi <= 0:
+            raise ValueError(f"beta_hi must be positive, not {beta_hi}")
+        if Lsplit is not None and Lsplit < 0:
+            raise ValueError(f"Lsplit must be non-negative, not {Lsplit}")
+        if rk is not None and rk <= 0:
+            raise ValueError(f"rk must be positive (or None), not {rk}")
         x, y = self.x, self.y
         cl = np.asarray(clpp, dtype=float)[:Lp + 1]
         ps = _pairs(x, y, self.Cg)
@@ -519,9 +656,9 @@ class FullSkyBiases:
         neg = (np.arange(ngrid) - pad) < 0
         over = xg > np.pi
         xg[over] = 2 * np.pi - xg[over]
-        tabs, psc, psy, ofs, comp = [], [], [], [], []
+        tab_jobs, psc, psy, ofs, comp = [], [], [], [], []
         for k in K:
-            ofs.append(len(tabs))
+            ofs.append(len(tab_jobs))
             c3 = [-1, -1, -1]
             for j, (c, lst) in enumerate(k.items):
                 c3[COMPS.index(c)] = j
@@ -530,16 +667,21 @@ class FullSkyBiases:
                         if np.abs(np.imag(spec)).max() > 1e-12 * np.abs(spec).max():
                             raise ValueError("N1u requires real kernel spectra")
                         spec = np.real(spec)
-                    T = wigner.wig(spec, xg, k.s, sy)
-                    T[neg] *= (-1) ** (k.s - sy)
-                    T[over] *= (-1) ** (k.s + sy)
-                    tabs.append(T)
+                    tab_jobs.append((spec, k.s, sy))
                     psc.append(k.s)
                     psy.append(sy)
             comp.append(c3)
-        if not tabs or not plist:                  # no kernels (e.g. a zero filter): N1 vanishes
+        if not tab_jobs or not plist:                  # no kernels (e.g. a zero filter): N1 vanishes
             out = np.zeros((Lmax + 1, Lp + 1)) if matrix else np.zeros(Lmax + 1)
-            return (out @ cl, out) if matrix else out
+            if matrix:
+                return out @ cl, out
+            if per_beta:
+                return out, np.zeros(0), np.zeros((0, Lmax + 1), complex)
+            return out
+        tabs = wigner.wig_many(tab_jobs, xg)
+        for T, s_c, s_y in zip(tabs, psc, psy):
+            T[neg] *= (-1) ** (s_c - s_y)
+            T[over] *= (-1) ** (s_c + s_y)
         tab = np.ascontiguousarray(tabs)
         iarr = lambda a: np.ascontiguousarray(a, dtype=np.int32)  # noqa: E731
         psc, psy, ofs, comp = iarr(psc), iarr(psy), iarr(ofs), iarr(comp)
@@ -550,7 +692,8 @@ class FullSkyBiases:
         # Gauss-Legendre separations: exact for the band 2 lmax of Xi times d^L, plus room for the band
         # ~ pi / (taper beta) added by the separation taper (otherwise it aliases into L near Lmax)
         two = Lsplit is not None and Lsplit < Lp
-        windows = [beta_max] + ([beta_hi or beta_max] if two else [])
+        b_hi = beta_max if beta_hi is None else beta_hi
+        windows = [beta_max] + ([b_hi] if two else [])
         if taper <= 0 and min(windows) < np.pi:
             raise ValueError("taper=0 (a sharp cut in the separation) is only allowed with beta_max = beta_hi = pi")
         bmax = max(windows)
@@ -570,7 +713,7 @@ class FullSkyBiases:
             passes = [(Lp, 0, np.inf, tapered(beta_max))]
         else:
             passes = [(Lsplit, 0, np.inf, tapered(beta_max)),
-                      (Lp, Lsplit + 1, np.inf if rk is None else rk, tapered(beta_hi or beta_max))]
+                      (Lp, Lsplit + 1, np.inf if rk is None else rk, tapered(b_hi))]
         if any(not np.any(p[3] > 0) for p in passes):
             raise ValueError("a pass has no separations with nonzero weight (beta_max or beta_hi too small)")
         lib = _clib()
@@ -579,6 +722,28 @@ class FullSkyBiases:
         groups = {}
         for it, (t, u) in enumerate(tpairs):
             groups.setdefault((t.S, u.S), []).append(it)
+        # Precompute canonical pair indices and signs for every term pair once outside the beta loop
+        pidx = {p: i for i, p in enumerate(plist)}
+        t_terms = []
+        unique_pairs = []
+        upair_idx = {}
+        for it, (t, _) in enumerate(tpairs):
+            A, B, C, D = ps.tidx[it]
+            ent = []
+            for (a1, c1), (a2, c2) in (((A, C), (B, D)), ((A, D), (B, C))):
+                p1, (cj1, sw1) = canon(a1, c1)
+                p2, (cj2, sw2) = canon(a2, c2)
+                i1, i2 = pidx[p1], pidx[p2]
+                if i1 > i2:
+                    i1, i2 = i2, i1
+                odd = (sw1 + sw2) % 2
+                pk = (i1, i2, odd)
+                if pk not in upair_idx:
+                    upair_idx[pk] = len(unique_pairs)
+                    unique_pairs.append(pk)
+                ent.append((upair_idx[pk], (-1.0) ** (cj1 + sw1 + cj2 + sw2)))
+            t_terms.append((it, (-1.0) ** t.S, ent[0], ent[1]))
+        npair = len(plist)
         Xi = np.zeros((len(tpairs), len(bth)) + ((Lp + 1,) if matrix else ()))
         tk = ts = tc_ = 0.0
         for Ls, Lfirst, rcap, bwt in passes:
@@ -591,7 +756,7 @@ class FullSkyBiases:
             wgt = np.where(mof == 0, 1.0, 2.0) * (lof >= Lfirst) * (1.0 if matrix else cl[lof])
             wodd = wgt * (1 - 2 * (mof % 2))
             if verbose:
-                print(f"N1u pass L' {Lfirst}..{Ls}: {len(plist)} kernel maps, {len(bth)} separations to "
+                print(f"N1u pass L' {Lfirst}..{Ls}: {npair} kernel maps, {len(bth)} separations to "
                       f"{np.degrees(bth[-1]):.1f} deg, {len(th)} rings, cap {np.degrees(min(rcap, np.pi)):.0f} deg",
                       flush=True)
             for ib, beta in enumerate(bth):
@@ -604,7 +769,7 @@ class FullSkyBiases:
                 mmax = int(min(Ls, mb, Ls * scap + margin))
                 nphi = ducc0.fft.good_size((mb + mmax) // 2 + 2) * 2
                 t0 = time.time()
-                F = np.empty((len(plist), nr, nphi))
+                F = np.empty((npair, nr, nphi))
                 wr = np.ascontiguousarray(w[:nr] * (2 * np.pi / nphi))
                 if np.isfinite(rcap):
                     # taper from the unclipped edge beta/2 + rcap, so that the weights are continuous in beta and rk
@@ -614,52 +779,49 @@ class FullSkyBiases:
                         wr *= th[:nr] <= tcap
                 lib.s_maps_r(ctypes.c_int(nr), P(th), P(wr), ctypes.c_int(nphi), ctypes.c_double(beta / 2),
                              ctypes.c_int(len(tab)), ctypes.c_long(ngrid), ctypes.c_double(dx), ctypes.c_int(pad),
-                             P(tab), P(psc, ip_), P(psy, ip_), P(ofs, ip_), P(comp, ip_), ctypes.c_int(len(plist)),
+                             P(tab), P(psc, ip_), P(psy, ip_), P(ofs, ip_), P(comp, ip_), ctypes.c_int(npair),
                              P(pa, ip_), P(pcc, ip_), P(F))
                 t1 = time.time()
                 geom = dict(theta=th[:nr], nphi=_U(np.full(nr, nphi)), phi0=np.zeros(nr),
                             ringstart=_U(np.arange(nr) * nphi))
                 na = len(_slice_m(Ls, mmax))
                 wg, wo, lo = wgt[:na], wodd[:na], lof[:na]
-                alm = {}
-                for q, p in enumerate(plist):
+                Ar = np.empty((npair, na))
+                Ai = np.empty((npair, na))
+                for q in range(npair):
                     a = ducc0.sht.adjoint_synthesis(map=F[q].reshape(1, -1), spin=0, lmax=Ls, mmax=mmax,
                                                     nthreads=config.NTHREADS, **geom)[0]
-                    alm[p] = (np.ascontiguousarray(a.real), np.ascontiguousarray(a.imag))
+                    Ar[q] = a.real
+                    Ai[q] = a.imag
                 del F
                 t2 = time.time()
-                wc, xc = {}, {}
-
-                def weighted(p, k, odd):
-                    key = (p, k, odd)
-                    if key not in wc:
-                        wc[key] = alm[p][k] * (wo if odd else wg)
-                    return wc[key]
-
-                def xs(p1, p2, k, odd):
-                    """sum over M >= 0 (weights 1, 2; times (-1)^M if odd) of the products of the Re (k=0) or
-                    Im (k=1) coefficient arrays of maps p1, p2: a number, or per L' in matrix mode."""
-                    key = (min(p1, p2), max(p1, p2), k, odd)
-                    if key not in xc:
-                        if matrix:
-                            v = np.bincount(lo, alm[p1][k] * weighted(p2, k, odd), Ls + 1)
-                            xc[key] = np.pad(v, (0, Lp - Ls))
-                        else:
-                            xc[key] = np.dot(alm[p1][k], weighted(p2, k, odd))
-                    return xc[key]
-
-                def jjs(a1, c1, a2, c2):
-                    """sum_L' C_L' sum_M (-1)^M S1_{L',-M} S2_{L'M} for S1 = S(a1, c1), S2 = S(a2, c2).  A map
-                    obtained from its representative by conjugation or by the swap n <-> n' has the coefficients
-                    of its imaginary part negated (each), and for the swap all coefficients times (-1)^M."""
-                    p1, (cj1, sw1) = canon(a1, c1)
-                    p2, (cj2, sw2) = canon(a2, c2)
-                    odd = (sw1 + sw2) % 2
-                    return xs(p1, p2, 0, odd) - (-1) ** (cj1 + sw1 + cj2 + sw2) * xs(p1, p2, 1, odd)
-
-                for it, (t, u) in enumerate(tpairs):
-                    A, B, C, D = ps.tidx[it]
-                    Xi[it, ib] += bwt[ib] * (-1) ** t.S * (jjs(A, C, B, D) + jjs(A, D, B, C))
+                bw_ib = bwt[ib]
+                wc_r, wc_i = {}, {}
+                w_arr = (wg, wo)
+                if not matrix:
+                    xr = np.empty(len(unique_pairs))
+                    xi = np.empty(len(unique_pairs))
+                    for iu, (i1, i2, odd) in enumerate(unique_pairs):
+                        wk = (i2, odd)
+                        if wk not in wc_r:
+                            wc_r[wk] = Ar[i2] * w_arr[odd]
+                            wc_i[wk] = Ai[i2] * w_arr[odd]
+                        xr[iu] = np.einsum("i,i->", Ar[i1], wc_r[wk])
+                        xi[iu] = np.einsum("i,i->", Ai[i1], wc_i[wk])
+                    for it, sS, (u1, s1), (u2, s2) in t_terms:
+                        Xi[it, ib] += bw_ib * sS * ((xr[u1] - s1 * xi[u1]) + (xr[u2] - s2 * xi[u2]))
+                else:
+                    xr = [None] * len(unique_pairs)
+                    xi = [None] * len(unique_pairs)
+                    for iu, (i1, i2, odd) in enumerate(unique_pairs):
+                        wk = (i2, odd)
+                        if wk not in wc_r:
+                            wc_r[wk] = Ar[i2] * w_arr[odd]
+                            wc_i[wk] = Ai[i2] * w_arr[odd]
+                        xr[iu] = np.bincount(lo, Ar[i1] * wc_r[wk], Ls + 1)
+                        xi[iu] = np.bincount(lo, Ai[i1] * wc_i[wk], Ls + 1)
+                    for it, sS, (u1, s1), (u2, s2) in t_terms:
+                        Xi[it, ib, :Ls + 1] += (bw_ib * sS) * ((xr[u1] - s1 * xi[u1]) + (xr[u2] - s2 * xi[u2]))
                 tk += t1 - t0
                 ts += t2 - t1
                 tc_ += time.time() - t2

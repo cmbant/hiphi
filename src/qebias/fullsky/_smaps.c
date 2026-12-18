@@ -11,6 +11,7 @@ PyMODINIT_FUNC PyInit__smaps(void) { return PyModule_Create(&smaps_module); }
 #include <math.h>
 #include <complex.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 static inline void geom(double sc, double cc, double st, double ct, double sp, double cp,
                         double *beta, double complex *ec, double complex *ey) {
@@ -60,15 +61,23 @@ void s_maps_r(int nring, const double *theta, const double *wr, int nphi, double
               double dx, int pad, const double *tab, const int *psc, const int *psy, const int *ofs,
               const int *comp, int npair, const int *pa, const int *pc_, double *F) {
     double sc = sin(tc), cc = cos(tc);
-    int nh = nphi / 2;
+    int nh = nphi / 2, nq = nh / 2 + 1;
+    double *sp_tab = (double *)malloc((size_t)nq * 2 * sizeof(double));
+    double *cp_tab = sp_tab + nq;
+    double dphi = 2 * M_PI / nphi;
+    for (int ip = 0; ip < nq; ip++) {
+        double phi = dphi * ip;
+        sp_tab[ip] = sin(phi);
+        cp_tab[ip] = cos(phi);
+    }
     #pragma omp parallel
     {
         double complex k1[nprof], k2[nprof];
         #pragma omp for schedule(dynamic, 4)
         for (int ir = 0; ir < nring; ir++) {
             double st = sin(theta[ir]), ct = cos(theta[ir]), w = -0.5 * wr[ir];
-            for (int ip = 0; ip <= nh / 2; ip++) {
-                double phi = 2 * M_PI * ip / nphi, sp = sin(phi), cp = cos(phi), b;
+            for (int ip = 0; ip < nq; ip++) {
+                double sp = sp_tab[ip], cp = cp_tab[ip], b;
                 double complex ec, ey;
                 geom(sc, cc, st, ct, sp, cp, &b, &ec, &ey);
                 profiles(b, ec, ey, nprof, ngrid, dx, pad, tab, psc, psy, k1);
@@ -94,4 +103,5 @@ void s_maps_r(int nring, const double *theta, const double *wr, int nphi, double
             }
         }
     }
+    free(sp_tab);
 }

@@ -39,7 +39,7 @@ def run(name):
     from qescov import nMatrixTT
     c = CONFIGS[name]
     lmin, lmax = c["lmin"], c["lmax"]
-    s = spectra.camb_spectra(3000)
+    s = spectra.camb_spectra(max(3000, 2 * lmax))
     k = lambda n: np.asarray(s[n][:2 * lmax + 1], dtype=float)  # noqa: E731
     l = np.arange(lmax + 1.0)
     sig = np.radians(c["fwhm"] / 60) / np.sqrt(8 * np.log(2))

@@ -58,9 +58,11 @@ class Term:
 
 
 class Estimator:
-    def __init__(self, terms, F):
-        """terms: list of Term; F: (lmax + 1, 3, 3) filter in the TEB basis."""
+    def __init__(self, terms, F, field=None):
+        """terms: list of Term; F: (lmax + 1, 3, 3) filter in the TEB basis; field: what it reconstructs (FIELDS, used
+        as the default for responses), or None for a general estimator."""
         self.terms = list(terms)
+        self.field = field
         self.F = np.asarray(F)
         self.lmax = len(self.F) - 1
         self.Fs = op_to_spin(self.F)
@@ -75,15 +77,154 @@ class Estimator:
         return out
 
 
+def lens_lmax(clpp, Lpmax, lmax):
+    """Largest lens multipole L' of an N1 calculation: Lpmax, or by default 2 lmax (every lens mode that couples two
+    CMB multipoles <= lmax).  C^phiphi must reach it: a shorter clpp raises rather than silently dropping lens modes."""
+    n = len(clpp) - 1
+    Lp = 2 * lmax if Lpmax is None else int(Lpmax)
+    if Lp < 0:
+        raise ValueError(f"Lpmax must be >= 0, not {Lpmax}")
+    if Lp > n:
+        what = f"Lpmax = {Lp}" if Lpmax is not None else f"2 lmax = {Lp}, the largest lens multipole coupling the CMB modes"
+        raise ValueError(f"clpp ends at L' = {n} < {what}: give C^phiphi to there (or a smaller Lpmax to truncate "
+                         "the lens modes deliberately)")
+    return Lp
+
+
 def conj_leg(s, cW):
     """Kernel spectra of the complex conjugate of a leg map: spin -s, components -c with (-1)^(c+s) conj."""
     return -s, {-c: (-1) ** (c + s) * np.conj(v) for c, v in cW.items()}
 
 
-def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None):
+# ---- fields an estimator can reconstruct ----------------------------------------------------------------------------
+# Lensing ("lens") and curl ("curl"): deflection grad phi (+ curl Omega), response non-perturbative in the lenses
+# (lensed gradient and perpendicular spectra).  Modulations: delta _sX(n) = m_s x(n) _sX(n), linear response with the
+# lensed spectra ("amp": amplitude modulation, m_s = 1; "tau": patchy screening X -> exp(-tau) X, m_s = -1; "rot":
+# polarization rotation Q + iU -> exp(2 i alpha)(Q + iU), m_{+-2} = +-2i).  "src": unresolved point sources (white
+# Poisson temperature), delta <T(n) T(n')> = S(n) delta(n, n').
+MODULATIONS = {"amp": {0: 1.0, 2: 1.0, -2: 1.0}, "tau": {0: -1.0, 2: -1.0, -2: -1.0}, "rot": {0: 0.0, 2: 2j, -2: -2j}}
+FIELDS = ("lens", "curl") + tuple(MODULATIONS) + ("src",)
+_TEB = {"T": 0, "E": 1, "B": 2}
+_P = [np.diag(np.eye(3)[i]) for i in range(3)]      # projectors on T, E, B (TEB basis)
+
+
+def field_pairs(fields="TEB", pairs=None):
+    """Set of pairs (a, b), a, b in 0, 1, 2 (T, E, B): the field a of the plain filtered leg Xbar_a and the field b
+    of the filtered map Xbar_b feeding the weighted leg (Cw Xbar_b).  fields "T", "EB" (polarization) or "TEB" take
+    every pair of those fields; pairs (a list, or a comma-separated string, of "TT", "TE", "EE", "EB", "TB", "BB")
+    selects Hu-Okamoto pairs instead, each pair XY meaning (X, Y) and (Y, X)."""
+    if pairs is None:
+        if fields not in ("T", "EB", "TEB"):
+            raise ValueError(f"fields must be 'T', 'EB' or 'TEB', not {fields!r}")
+        use = [i for i, c in enumerate("TEB") if c in fields]
+        return {(a, b) for a in use for b in use}
+    if isinstance(pairs, str):
+        pairs = [p.strip() for p in pairs.split(",") if p.strip()]
+    out = set()
+    for p in pairs:
+        q = str(p).upper()
+        if len(q) != 2 or any(c not in _TEB for c in q):
+            raise ValueError(f"pairs must be from TT, TE, EE, EB, TB, BB, not {p!r}")
+        a, b = _TEB[q[0]], _TEB[q[1]]
+        out |= {(a, b), (b, a)}
+    if not out:
+        raise ValueError("no pairs given")
+    return out
+
+
+def pairs_fields(pairs_set):
+    """The fields ("T", "E", "B" letters) used by a pair set."""
+    return "".join(c for i, c in enumerate("TEB") if any(i in p for p in pairs_set))
+
+
+def _real(v):
+    """Real array if v has no imaginary part (keeps the weights of the standard estimators real)."""
+    v = np.asarray(v)
+    return v.real.copy() if np.iscomplexobj(v) and not np.any(v.imag) else v
+
+
+def _check_field(field):
+    if field not in FIELDS:
+        raise ValueError(f"field must be one of {', '.join(FIELDS)}, not {field!r}")
+
+
+def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cperp=None):
+    """Quadratic estimator of `field` (see FIELDS: "lens", "curl", "amp", "tau", "rot", "src") from the pairs of
+    fields selected by fields / pairs (field_pairs), with weight spectra Cw ((lmax + 1, 3, 3), TEB basis) and filter F
+    ((lmax + 1, 3, 3); the inverse covariance for GMV-type estimators, diagonal for Hu-Okamoto ones):
+
+        lens:  xbar_LM = (a_L / 2) ([_1 V_+]_LM - [_-1 V_-]_LM),  a_L = sqrt(L(L+1)),  V_+- = <Xbar, eth^+- X^w>;
+        curl:  xbar_LM = -i (a_L / 2) ([_1 V_+]_LM + [_-1 V_-]_LM);
+        modulations:  xbar_LM = [<Xbar, m X^w>]_LM;    src:  xbar_LM = [Tbar^2]_LM (Cw is not used),
+
+    with <Xbar, Y> = Tbar Y_T + (1/2)[conj(_2 Pbar) _2 Y + conj(_-2 Pbar) _-2 Y] = Tbar Y_T + Ebar Y_E + Bbar Y_B and
+    X^w = Cw Xbar, both restricted to the selected pairs.  These are the maximum-likelihood (optimal) separable forms
+    when Cw is the response spectrum (the lensed gradient spectra for lensing, the lensed spectra otherwise) and F
+    the inverse covariance.  Cperp (lensing and curl): perpendicular gradient spectra added to the weights as in
+    FullSkyBiases (eth^+ and eth^- act on X^w with Cw + i Cperp and Cw - i Cperp, spin basis)."""
+    _check_field(field)
+    pr = field_pairs(fields, pairs)
+    Lmax = 2 * lmax if Lmax is None else Lmax
+    l = np.arange(lmax + 1.0)
+    if field == "src":
+        if pr != {(0, 0)}:
+            raise ValueError("the point-source estimator is temperature only (fields='T' or pairs='TT')")
+        h = np.ones(Lmax + 1)
+        est = Estimator([Term(Leg(0, {0: np.ones(lmax + 1)}), Leg(0, {0: np.ones(lmax + 1)}), h)], F)
+        est.field = field
+        return est
+    Cw = np.asarray(Cw)[:lmax + 1]
+    lens = field in ("lens", "curl")
+    if not lens and Cperp is not None and np.any(Cperp):
+        raise ValueError("Cperp only enters lensing and curl weights")
+    use_perp = lens and Cperp is not None and np.any(Cperp)
+    # group the plain-leg fields a by the set of fields b they pair with: one plain leg per group and spin
+    groups = {}
+    for a in range(3):
+        bs = frozenset(b for (aa, b) in pr if aa == a)
+        if bs:
+            groups.setdefault(bs, []).append(a)
+    aL = np.sqrt(np.arange(Lmax + 1.0) * np.arange(1, Lmax + 2.0))
+    terms = []
+    for bs, aset in groups.items():
+        Pa, Pb = sum(_P[a] for a in aset), sum(_P[b] for b in bs)
+        Sa = op_to_spin(Pa[None])[0]                         # plain leg: _sXbar restricted to the fields aset
+        # weighted leg X^w_s = sum_c W[l, s, c] Xbar_c from the fields bs (with +-i Cperp for eth^+-)
+        W0 = op_to_spin(Cw @ Pb)
+        Wsg = {1: W0, -1: W0}
+        if use_perp:
+            Wp = 1j * op_to_spin(np.asarray(Cperp)[:lmax + 1] @ Pb)
+            Wsg = {1: W0 + Wp, -1: W0 - Wp}
+        for s in COMPS:
+            js = COMPS.index(-s)
+            A = {c: _real(Sa[js, COMPS.index(c)] * np.ones(lmax + 1) * (1.0 if s == 0 else 0.5)) for c in COMPS
+                 if Sa[js, COMPS.index(c)] != 0}                # conj(_s Xbar^(aset)) = _-s Xbar^(aset)
+            if not A:
+                continue
+            if lens:
+                for sgn in (1, -1):
+                    h = (0.5 * aL if sgn == 1 else -0.5 * aL) if field == "lens" else -0.5j * aL
+                    # eth  sY = sqrt((l-s)(l+s+1)) (s+1)Y;   ethbar sY = -sqrt((l+s)(l-s+1)) (s-1)Y
+                    d = (np.sqrt(np.maximum((l - s) * (l + s + 1), 0)) if sgn == 1
+                         else -np.sqrt(np.maximum((l + s) * (l - s + 1), 0)))
+                    B = {c: _real(Wsg[sgn][:, COMPS.index(s), COMPS.index(c)] * d) for c in COMPS
+                         if np.any(Wsg[sgn][:, COMPS.index(s), COMPS.index(c)] != 0)}
+                    terms.append(Term(Leg(-s, A), Leg(s + sgn, B), h))     # B may be empty (zero weights)
+            else:
+                m = MODULATIONS[field][s]          # in h, so that the leg spectra stay real (fast N1 kernels)
+                B = {c: _real(W0[:, COMPS.index(s), COMPS.index(c)]) for c in COMPS
+                     if m != 0 and np.any(W0[:, COMPS.index(s), COMPS.index(c)] != 0)}
+                if m != 0:
+                    terms.append(Term(Leg(-s, A), Leg(s, B), _real(m * np.ones(Lmax + 1))))
+    est = Estimator(terms, F)
+    est.field = field
+    return est
+
+
+def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None, pairs=None):
     """Estimator of the lensing potential (curl=True: of the curl potential) from the fields in `fields`
-    ("T", "EB" = polarization, "TEB"), with weight spectra Cw ((lmax + 1, 3, 3), TEB basis; normally the gradient
-    spectra) and filter F:
+    ("T", "EB" = polarization, "TEB") or the Hu-Okamoto pairs `pairs`, with weight spectra Cw ((lmax + 1, 3, 3), TEB
+    basis; normally the gradient spectra) and filter F (see quadratic):
 
         xbar_LM = (a_L / 2) ([_1 V_+]_LM - [_-1 V_-]_LM),      a_L = sqrt(L(L+1)),
         V_+- = Tbar eth^+- T^w + (1/2) [conj(_2 Pbar) eth^+- _2 P^w + conj(_-2 Pbar) eth^+- _-2 P^w],   X^w = Cw Xbar,
@@ -95,36 +236,7 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None):
     Cperp: TEB matrix of perpendicular gradient spectra (spectra.matrices) to include in the weights, so that the
     weights match the non-perturbative response of FullSkyBiases(..., Cperp=Cperp): eth^+ and eth^- then act on
     X^w with Cw + i Cperp and Cw - i Cperp respectively (spin basis), for which N0 equals the response."""
-    if fields not in ("T", "EB", "TEB"):
-        raise ValueError(f"fields must be 'T', 'EB' or 'TEB', not {fields!r}")
-    Lmax = 2 * lmax if Lmax is None else Lmax
-    l = np.arange(lmax + 1.0)
-    Cw = np.asarray(Cw)[:lmax + 1]
-    tt, ee, bb, te = Cw[:, 0, 0], Cw[:, 1, 1], Cw[:, 2, 2], Cw[:, 0, 1]
-    useT, useP = "T" in fields, "E" in fields
-    one = np.ones(lmax + 1)
-    # spin components of X^w = Cw Xbar as combinations of the components of Xbar
-    Xw = {0: {0: tt * useT, 2: -0.5 * te * useP, -2: -0.5 * te * useP},
-          2: {2: 0.5 * (ee + bb), -2: 0.5 * (ee - bb), 0: -te * useT},
-          -2: {-2: 0.5 * (ee + bb), 2: 0.5 * (ee - bb), 0: -te * useT}}
-    Xws = {1: Xw, -1: Xw}
-    if Cperp is not None and np.any(Cperp):
-        # X^w_s = sum_a [cov_to_spin(C) diag(1, 1/2, 1/2)]_{s a} Xbar_a; the perpendicular part enters with +i (eth^+) and -i (eth^-)
-        mask = np.array([useT, useP, useP], float)
-        Cp = cov_to_spin(np.asarray(Cperp)[:lmax + 1] * mask[:, None] * mask[None, :]) * np.array([1, 0.5, 0.5])
-        Xws = {sg: {s: {a: Xw[s].get(a, 0) + sg * 1j * Cp[:, COMPS.index(s), COMPS.index(a)]
-                        for a in COMPS} for s in COMPS} for sg in (1, -1)}
-    aL = np.sqrt(np.arange(Lmax + 1.0) * np.arange(1, Lmax + 2.0))
-    terms = []
-    for sgn in (1, -1):
-        h = (0.5 * aL if sgn == 1 else -0.5 * aL) if not curl else -0.5j * aL
-        for s in ((0,) if useT else ()) + ((2, -2) if useP else ()):
-            # eth  sY = sqrt((l-s)(l+s+1)) (s+1)Y;   ethbar sY = -sqrt((l+s)(l-s+1)) (s-1)Y
-            d = np.sqrt(np.maximum((l - s) * (l + s + 1), 0)) if sgn == 1 else -np.sqrt(np.maximum((l + s) * (l - s + 1), 0))
-            A = Leg(-s, {-s: one * (1.0 if s == 0 else 0.5)})        # conj(_s Xbar(n)) = _-s Xbar(n)
-            B = Leg(s + sgn, {a: w * d for a, w in Xws[sgn][s].items() if np.any(w != 0)})
-            terms.append(Term(A, B, h))
-    return Estimator(terms, F)
+    return quadratic(lmax, Cw, F, "curl" if curl else "lens", fields, pairs, Lmax, Cperp)
 
 
 def lensing_TT(lmax, cl_weight, F, Lmax=None):

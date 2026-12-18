@@ -90,19 +90,28 @@ class FlatN2:
 
     Cresp: (lr + 1, 3, 3) TEB response spectra to any lr >= lmax (the intermediate momenta of f2 exceed the CMB
     multipoles; zero beyond lr); clpp: C^phiphi_L.  dl: lattice spacing; shift: a full-sky multipole l is the
-    flat-sky wavenumber |l| = l + shift (as FlatSkyBiases); qmax: largest lens mode (default min(lmax + 2000, len(clpp)
-    - 1)) and qmin: smallest (both applied to both lens modes; N2u can override qmin)."""
+    flat-sky wavenumber |l| = l + shift (as FlatSkyBiases); qmax: largest lens mode (default lmax + 2000;
+    clpp must reach it) and qmin: smallest (both applied to both lens modes; N2u can override qmin).
+    Accuracy of the defaults with nq = (32, 16) (temperature, 6 muK-arcmin, L = 100 to 2000, against qmax = 8900 and
+    128 radial nodes): 2e-4 of N2 at lmax 2000, 2e-3 at lmax 3000.  The radial nodes are uniform in sqrt(q) up to
+    qmax, so a larger qmax needs more of them: qmax = lmax + 3000 with nq = (64, 16) gives 2e-4 at lmax 3000 for
+    twice the cost (with 32 nodes it is worse than the default)."""
 
     def __init__(self, x, y, Cresp, clpp, dl=30.0, shift=0.5, qmax=None, nthreads=None, partition=4, qmin=2.0):
         self.x, self.y = x, y
         self.lmax = x.lmax
         Cresp = np.asarray(Cresp)
+        if len(Cresp) < self.lmax + 1:
+            raise ValueError(f"Cresp ends at {len(Cresp) - 1} < lmax = {self.lmax}")
         self.fb = FlatSkyBiases(x, y, np.zeros_like(Cresp[:self.lmax + 1]), Cresp[:self.lmax + 1], shift=shift)
         self.act = self.fb.act
         self.ca = [COMPS[i] for i in self.act]
         self.Cs = cov_to_spin(Cresp)[:, self.act][:, :, self.act]          # (lr + 1, na, na)
         self.clpp = np.asarray(clpp, dtype=float)
-        self.qmax = float(qmax or min(self.lmax + 2000.0, len(self.clpp) - 1 - shift))
+        self.qmax = float(self.lmax + 2000.0 if qmax is None else qmax)
+        if len(self.clpp) - 1 < self.qmax - shift:
+            raise ValueError(f"clpp ends at L = {len(self.clpp) - 1} < qmax = {self.qmax:g}, the largest lens mode (default "
+                             "lmax + 2000): give C^phiphi to there, or a smaller qmax")
         self.shift, self.dl = shift, dl
         self.partition = partition
         self.qmin = float(qmin)
@@ -371,56 +380,86 @@ class FlatN2:
         return ua[None, :, None, :] * F
 
     def _contract_X(self, gx, u1, u2, FA, FB):
-        """Compute [X1_00, X1_01+10, X1_11, X2_0, X2_1, X3_0, X3_1] of shape (7, na, na, npts) via fast matmul."""
-        # points first: (npts, na, na) stacks of small matrices for matmul
-        gT = np.moveaxis(gx, -1, 0)                      # (npts, na, na)
-        FAT = np.moveaxis(FA, -1, 1)                     # (2, npts, na, na)
-        FBT = np.moveaxis(FB, -1, 1)                     # (2, npts, na, na)
-        # GA[b, n, c, j] = sum_i FA[b, n, i, c] * gx[n, i, j]  ->  FA^T @ gx
-        GAT = np.matmul(np.swapaxes(FAT, -1, -2), gT[None])   # (2, npts, na, na): indices (b, n, c, j)
-        # X1[b, d, n, c, k] = sum_j GA[b, n, c, j] * FB[d, n, j, k]
-        X1_00 = np.matmul(GAT[0], FBT[0])                # (npts, na, na)
-        X1_01 = np.matmul(GAT[0], FBT[1]) + np.matmul(GAT[1], FBT[0])
-        X1_11 = np.matmul(GAT[1], FBT[1])
-        # X2[b, n, c, j] = GA[b, n, c, j] * u2[j, n]
-        u2T = u2.T[:, None, :]                           # (npts, 1, na)
-        X2 = GAT * u2T[None]                             # (2, npts, na, na)
-        # X3[d, n, i, k] = u1[i, n] * sum_j gx[n, i, j] * FB[d, n, j, k]
-        u1T = u1.T[:, :, None]                           # (npts, na, 1)
-        X3 = np.matmul(gT[None], FBT) * u1T[None]        # (2, npts, na, na)
-        # Stack to (7, npts, na, na) -> moveaxis -> (7, na, na, npts)
-        out = np.empty((7, gT.shape[0], gT.shape[1], gT.shape[2]), complex)
-        out[0] = X1_00
-        out[1] = X1_01
-        out[2] = X1_11
-        out[3:5] = X2
-        out[5:7] = X3
-        return np.moveaxis(out, 1, -1)
+        """Compute [X1_00, X1_01+10, X1_11, X2_0, X2_1, X3_0, X3_1] of shape (7, na, na, npts) via contiguous 1D ops."""
+        na, npts = gx.shape[0], gx.shape[2]
+        out = np.empty((7, na, na, npts), complex)
+        GA = np.empty((2, na, na, npts), complex)
+        # GA[b, c, j] = sum_i FA[b, i, c] * gx[i, j];  X2[b, c, j] = GA[b, c, j] * u2[j]
+        for b in range(2):
+            for c in range(na):
+                for j in range(na):
+                    v = FA[b, 0, c] * gx[0, j]
+                    for i in range(1, na):
+                        v = v + FA[b, i, c] * gx[i, j]
+                    GA[b, c, j] = v
+                    out[3 + b, c, j] = v * u2[j]
+        # X1[00, 01+10, 11, c, k] = sum_j GA[b, c, j] * FB[d, j, k]
+        for c in range(na):
+            for k in range(na):
+                g0, g1 = GA[0, c, 0], GA[1, c, 0]
+                f0, f1 = FB[0, 0, k], FB[1, 0, k]
+                z0 = g0 * f0
+                z1 = g0 * f1 + g1 * f0
+                z2 = g1 * f1
+                for j in range(1, na):
+                    g0, g1 = GA[0, c, j], GA[1, c, j]
+                    f0, f1 = FB[0, j, k], FB[1, j, k]
+                    z0 = z0 + g0 * f0
+                    z1 = z1 + g0 * f1 + g1 * f0
+                    z2 = z2 + g1 * f1
+                out[0, c, k] = z0
+                out[1, c, k] = z1
+                out[2, c, k] = z2
+        # X3[d, i, k] = u1[i] * sum_j gx[i, j] * FB[d, j, k]
+        for d in range(2):
+            for i in range(na):
+                for k in range(na):
+                    v = gx[i, 0] * FB[d, 0, k]
+                    for j in range(1, na):
+                        v = v + gx[i, j] * FB[d, j, k]
+                    out[5 + d, i, k] = v * u1[i]
+        return out
 
     def _contract_Y(self, gy, cu1, cu2, HA, HB):
-        """Compute [Y4_00, Y4_01+10, Y4_11, Y2_0, Y2_1, Y3_0, Y3_1] of shape (7, na, na, npts) via fast matmul."""
-        gT = np.moveaxis(gy, -1, 0)                      # (npts, na, na)  (c, k)
-        HAT = np.moveaxis(HA, -1, 1)                     # (2, npts, na, na) (i, c)
-        HBT = np.moveaxis(HB, -1, 1)                     # (2, npts, na, na) (j, k)
-        # HBy[d, n, c, j] = sum_k gy[n, c, k] * HB[d, n, j, k]  ->  gy @ HB^T
-        HByT = np.matmul(gT[None], np.swapaxes(HBT, -1, -2))  # (2, npts, na, na) (c, j)
-        # Y4[b, d, n, i, j] = sum_c HA[b, n, i, c] * HBy[d, n, c, j]
-        Y4_00 = np.matmul(HAT[0], HByT[0])
-        Y4_01 = np.matmul(HAT[0], HByT[1]) + np.matmul(HAT[1], HByT[0])
-        Y4_11 = np.matmul(HAT[1], HByT[1])
-        # Y2[d, n, c, j] = cu1[c, n] * HBy[d, n, c, j]
-        cu1T = cu1.T[:, :, None]
-        Y2 = HByT * cu1T[None]
-        # Y3[b, n, i, k] = (sum_c HA[b, n, i, c] * gy[n, c, k]) * cu2[k, n]
-        cu2T = cu2.T[:, None, :]
-        Y3 = np.matmul(HAT, gT[None]) * cu2T[None]
-        out = np.empty((7, gT.shape[0], gT.shape[1], gT.shape[2]), complex)
-        out[0] = Y4_00
-        out[1] = Y4_01
-        out[2] = Y4_11
-        out[3:5] = Y2
-        out[5:7] = Y3
-        return np.moveaxis(out, 1, -1)
+        """Compute [Y4_00, Y4_01+10, Y4_11, Y2_0, Y2_1, Y3_0, Y3_1] of shape (7, na, na, npts) via contiguous 1D ops."""
+        na, npts = gy.shape[0], gy.shape[2]
+        out = np.empty((7, na, na, npts), complex)
+        HBy = np.empty((2, na, na, npts), complex)
+        # HBy[d, c, j] = sum_k gy[c, k] * HB[d, j, k];  Y2[d, c, j] = cu1[c] * HBy[d, c, j]
+        for d in range(2):
+            for c in range(na):
+                for j in range(na):
+                    v = gy[c, 0] * HB[d, j, 0]
+                    for k in range(1, na):
+                        v = v + gy[c, k] * HB[d, j, k]
+                    HBy[d, c, j] = v
+                    out[3 + d, c, j] = cu1[c] * v
+        # Y4[00, 01+10, 11, i, j] = sum_c HA[b, i, c] * HBy[d, c, j]
+        for i in range(na):
+            for j in range(na):
+                h0, h1 = HA[0, i, 0], HA[1, i, 0]
+                b0, b1 = HBy[0, 0, j], HBy[1, 0, j]
+                z0 = h0 * b0
+                z1 = h0 * b1 + h1 * b0
+                z2 = h1 * b1
+                for c in range(1, na):
+                    h0, h1 = HA[0, i, c], HA[1, i, c]
+                    b0, b1 = HBy[0, c, j], HBy[1, c, j]
+                    z0 = z0 + h0 * b0
+                    z1 = z1 + h0 * b1 + h1 * b0
+                    z2 = z2 + h1 * b1
+                out[0, i, j] = z0
+                out[1, i, j] = z1
+                out[2, i, j] = z2
+        # Y3[b, i, k] = (sum_c HA[b, i, c] * gy[c, k]) * cu2[k]
+        for b in range(2):
+            for i in range(na):
+                for k in range(na):
+                    v = HA[b, i, 0] * gy[0, k]
+                    for c in range(1, na):
+                        v = v + HA[b, i, c] * gy[c, k]
+                    out[5 + b, i, k] = v * cu2[k]
+        return out
 
     def ring(self, L, q, P=None, Wh=None):
         """Sum over the lattice points s, t of the integrand at the lens mode q (without the measure); even in q.
@@ -541,7 +580,10 @@ class FlatN2:
                 can_idx = {pair: idx_p for idx_p, pair in enumerate(self.canon_pairs)}
                 W0, W1, W2 = Wh_full[0], Wh_full[1], Wh_full[2]
                 done_t = set()
-                rbuf = np.empty((4, n, n), complex)   # reusable 2D refl buffer for [x20, x21, x30, x31]
+                rbuf = self._buf_c.get(("refl", 4))
+                if rbuf is None:
+                    rbuf = np.empty((4, n, n), complex)
+                    self._buf_c[("refl", 4)] = rbuf
                 for p, (i, j) in enumerate(self.canon_pairs):
                     if p in done_t:
                         continue
@@ -622,6 +664,8 @@ class FlatN2:
 
     def ring_ref(self, L, q, P=None, Wh=None):
         """Reference (unreduced) ring for tests: the same value as ring with 16 na^2 FFTs."""
+        if not self.act:
+            return 0j
         P = P or self._prep(L)
         Wh = self.kernels(q)[0] if Wh is None else (Wh[0] if isinstance(Wh, tuple) else Wh)
         FA, HA = self._sides(P, q, 1)
@@ -655,6 +699,8 @@ class FlatN2:
 
     def ring_direct(self, L, q):
         """Brute-force double sum over the lattice points (small lattices only), with f2 from FlatN2.f2."""
+        if not self.act:
+            return 0j
         P = self._prep(L)
         l1, l2, gx, gy = P["l1"], P["l2"], P["gx"], P["gy"]
         q = np.asarray(q, float)
@@ -676,7 +722,12 @@ class FlatN2:
         quadrant: integrate one quadrant using also the reflection q_y -> -q_y, which holds for parity-even or
         parity-odd pairs of estimators of the same kind (e.g. lensing x lensing, curl x curl); None checks it at
         one q per L."""
-        Ls = np.atleast_1d(Ls).astype(int)
+        Ls = np.atleast_1d(Ls)
+        if Ls.size > 0 and np.issubdtype(Ls.dtype, np.floating) and not np.all(Ls == np.floor(Ls)):
+            raise ValueError("multipoles Ls must be integers")
+        Ls = Ls.astype(int)
+        if np.any(Ls < 0):
+            raise ValueError("multipoles Ls must be non-negative")
         if qmin is not None and float(qmin) != self.qmin:
             if not 0 <= float(qmin) < self.qmax:
                 raise ValueError(f"need 0 <= qmin < qmax, not qmin = {qmin}, qmax = {self.qmax}")

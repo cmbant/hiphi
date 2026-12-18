@@ -1,0 +1,98 @@
+"""Estimators of other fields (amplitude modulation / patchy tau, polarization rotation, point sources) and
+Hu-Okamoto pairs: their linear responses (and cross-responses, also of lensing estimators), N0 and lensing N1 against
+the dense brute-force reference of test_dense.py, where the modulations are applied at map level,
+delta _sX = m_s x _sX, and the source power as delta <T(n) T(n')> = S(n) delta(n, n')."""
+import numpy as np
+import pytest
+
+import test_dense as td
+from qebias import FullSkyBiases, Reconstruction, Experiment
+from qebias import estimators as E
+from qebias import maps as qm
+
+
+def field_matrices(dofs, Lp, field):
+    """Per lens-type DOF alpha (real Y_alpha), the first-order change of the sky covariance (src) or the operator
+    x -> m_s Y_alpha _sX (modulations), in the DOF basis."""
+    lmax = dofs.lmax
+    grid = qm.GLGrid(2 * lmax + Lp, max(lmax, Lp))
+    Y = td.harmonic_matrices(grid, lmax, (-2, 0, 2))
+    T, Eb, B = (dofs.full_basis(i) for i in range(3))
+    X = {0: T, 2: -(Eb + 1j * B), -2: -(Eb - 1j * B)}
+    flat = lambda a: a.reshape((lmax + 1) * (2 * lmax + 1), -1)  # noqa: E731
+    Xm = {s: Y[s] @ flat(X[s]) for s in X}
+    ana = {s: (np.conj(Y[s]) * grid.wpix[:, None]).T for s in X}
+    out = []
+    for _, phi in td.phi_dofs(Lp):
+        f = grid.synth(phi, 0)
+        if field == "src":
+            Tm = Xm[0].real
+            out.append((Tm * (f.real * grid.wpix)[:, None]).T @ Tm)
+            continue
+        m = E.MODULATIONS[field]
+        d = {s: (ana[s] @ (m[s] * f[:, None] * Xm[s])).reshape(lmax + 1, 2 * lmax + 1, -1) for s in X}
+        out.append(dofs.from_full([d[0], -0.5 * (d[2] + d[-2]), 0.5j * (d[2] - d[-2])]))
+    return np.array(out)
+
+
+def test_fields_dense(lmax=4, Lp=6, tol=1e-10):
+    rng = np.random.default_rng(11)
+    Ctot, Cw, Cf, Clen = (td.rand_teb(lmax, rng) for _ in range(4))
+    Fd = E.inverse_filter(Cf, 2, lmax, lmax, joint=False)
+    Fj = E.inverse_filter(Cf, 2, lmax, lmax, joint=True)
+    dense = td.Dense(lmax, Ctot, Clen, Lp)
+    C = dense.dofs.cov(Clen)
+    Rf = {"lens": dense.R}
+    for field in ("amp", "tau", "rot", "src"):
+        M = field_matrices(dense.dofs, Lp, field)
+        Rf[field] = M if field == "src" else M @ C + C @ np.transpose(M, (0, 2, 1))
+    ests = [E.quadratic(lmax, Cw, Fj, "amp"), E.quadratic(lmax, Cw, Fd, "tau", pairs="TT,TE,EE"),
+            E.quadratic(lmax, Cw, Fd, "rot", pairs="EB"), E.quadratic(lmax, Cw, Fj, "rot"),
+            E.quadratic(lmax, Cw, Fd, "src", "T"), E.lensing(lmax, Cw, Fd, pairs="EB"),
+            E.lensing(lmax, Cw, Fd, pairs="TE"), E.lensing(lmax, Cw, Fj, "TEB")]
+    lpp = np.arange(Lp + 1.0)
+    clpp = np.where(lpp > 0, 1.0 / (lpp + 1) ** 2, 0.0)
+    Ls = np.arange(1, min(dense.Lmax, Lp) + 1)
+    L = np.arange(1, dense.Lmax + 1)
+    for est in ests:
+        fb = FullSkyBiases(est, est, Ctot, Clen, Clen=Clen)
+        for field, R in Rf.items():
+            dense.R, keep = R, dense.R
+            Rd = td.m_stats(dense.response(est)[0], dense.Lmax)[0]
+            dense.R = keep
+            got = fb.response(est, field=field)
+            scale = max(np.abs(Rd[Ls]).max(), 1e-300)
+            if scale > 1e-10:           # zero by parity otherwise (e.g. rotation of a parity-even estimator)
+                assert np.abs(got[Ls] - Rd[Ls]).max() / scale < tol, (est.field, field)
+            else:
+                assert np.abs(got[Ls]).max() < 1e-10, (est.field, field)
+        dense.R = Rf["lens"]
+        N0d = td.m_stats(dense.N0u(est, est), dense.Lmax)[0]
+        N1d = td.m_stats(dense.N1u(est, est, clpp), dense.Lmax)[0]
+        assert np.abs(fb.N0u()[L] - N0d[L]).max() / np.abs(N0d[L]).max() < tol
+        assert np.abs(fb.N1u_exact(clpp, Lpmax=Lp)[L] - N1d[L]).max() / np.abs(N1d[L]).max() < tol
+
+
+def test_pairs_and_api(cmb):
+    """Pair parsing, lensing pairs summing to the full estimator, Reconstruction with other fields."""
+    assert E.field_pairs("TEB") == {(a, b) for a in range(3) for b in range(3)}
+    assert E.field_pairs(pairs="EB,TT") == {(1, 2), (2, 1), (0, 0)}
+    with pytest.raises(ValueError):
+        E.field_pairs(pairs="TX")
+    with pytest.raises(ValueError):
+        E.quadratic(10, np.zeros((11, 3, 3)), np.zeros((11, 3, 3)), "src", "TEB")
+    exp = Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=1000, lmax_P=1000)
+    rec = Reconstruction(exp, "T", field="tau", spec=cmb, Lmax=800)
+    assert rec.field == "tau" and rec.est.field == "tau"
+    R, N0 = rec.response(), rec.N0()
+    assert np.all(R[2:] > 0) and np.all(N0[2:] > 0)      # the tau estimator is oriented along tau
+    amp = Reconstruction(exp, "T", field="amp", spec=cmb, Lmax=800)
+    assert np.allclose(amp.response("tau")[2:], -amp.response()[2:], rtol=1e-12)   # tau = -amplitude
+    assert np.allclose(N0[2:], 1 / np.abs(R[2:]), rtol=1e-10)   # lensed-spectra weights are optimal
+    assert np.all(rec.primary_lensing()[2:] >= 0)
+    with pytest.raises(NotImplementedError):
+        rec.N2([100])
+    lens = Reconstruction(exp, field="lens", pairs="EB", spec=cmb, Lmax=800)
+    assert lens.lmax == 1000 and not np.any(lens.est.F[:, 0, 1])          # separately filtered
+    x = Reconstruction(exp, "T", field="src", spec=cmb, Lmax=800).cross(Reconstruction(exp, "T", spec=cmb, Lmax=800))
+    assert np.all(np.isfinite(x.N0()[2:]))

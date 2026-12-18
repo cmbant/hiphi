@@ -16,12 +16,13 @@ def _compile():
     so = os.path.join(config.cache_dir(), "qebias_smaps" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
     if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
         cc = os.environ.get("CC", "cc")
-        base = [cc, "-O3", "-shared", "-fPIC", src, "-o", so + ".tmp", "-lm"]
+        tmp = f"{so}.{os.getpid()}.tmp"
+        base = [cc, "-O3", "-shared", "-fPIC", src, "-o", tmp, "-lm"]
         try:
             subprocess.check_call(base[:2] + ["-march=native", "-fopenmp"] + base[2:])
         except (subprocess.CalledProcessError, OSError):
             subprocess.check_call(base)            # no OpenMP (e.g. Apple clang): single-threaded kernels
-        os.replace(so + ".tmp", so)
+        os.replace(tmp, so)
     return so
 
 

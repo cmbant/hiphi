@@ -66,8 +66,19 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
     if response not in ("grad", "unl", "len"):
         raise ValueError(f"response must be 'grad', 'unl' or 'len', not {response!r}")
     NP = NT if NP is None else NP
-    k = lambda n: np.asarray(spec[n])[:lmax + 1]  # noqa: E731
-    NT, NP = (np.broadcast_to(np.asarray(N, float)[:lmax + 1] if np.ndim(N) else N, (lmax + 1,)) for N in (NT, NP))
+    def k(n):
+        a = np.asarray(spec[n])
+        if len(a) < lmax + 1:
+            raise ValueError(f"spec[{n!r}] ends at {len(a) - 1} < lmax = {lmax}")
+        return a[:lmax + 1]
+    def _noise(N, name):
+        if np.ndim(N) == 0:
+            return np.broadcast_to(float(N), (lmax + 1,))
+        a = np.asarray(N, float)
+        if len(a) < lmax + 1:
+            raise ValueError(f"{name} ends at {len(a) - 1} < lmax = {lmax}")
+        return a[:lmax + 1]
+    NT, NP = _noise(NT, "NT"), _noise(NP, "NP")
     Ctot = teb_matrix(lmax, k("len_TT") + NT, k("len_EE") + NP, k("len_BB") + NP, k("len_TE"))
     if f"{response}_TT" not in spec:
         raise KeyError(f"the spectra have no {response}_TT (needed for response={response!r})")
@@ -81,6 +92,14 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
             if key in spec:
                 Cperp[:, i, j] = Cperp[:, j, i] = k(key)
     return Ctot, Cresp, Cperp
+
+
+# lens_output_margin used for the default (and extended) CAMB parameters: CAMB's default of 200 leaves the lensed BB
+# within lmax/2 of lmax wrong by up to 1-3% (lensed TT and gradient TT by 0.1%); 500 reduces this about threefold
+CAMB_MARGIN = 500
+# lensed spectra always come from a CAMB calculation accurate to at least this multipole (lensing moves power from
+# well above any given l, so a calculation stopping near the multipoles used is inaccurate there)
+CAMB_LMIN = 2500
 
 
 def camb_accurate_lmax(pars):
@@ -123,36 +142,46 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
 
     pars: a camb.CAMBparams (default: camb.set_params(**kw) with a Planck-like fiducial model, non-linear lensing).
     cache: store the result in config.cache_dir() keyed by lmax and the parameters given in kw (not with pars).
+    The lensed spectra come from a CAMB calculation accurate to at least max(lmax, CAMB_LMIN = 2500), with a lensing
+    margin of CAMB_MARGIN (and pars must allow that).
     full_sky: full-sky gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation of LCH; default: when
     available.  The result has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
     full-sky perpendicular spectra at l < 30 change by up to 50% without it (they are small there)."""
     import camb
+    has_full = camb_full_sky_available()
     if full_sky is None:
-        full_sky = camb_full_sky_available()
-    elif full_sky and not camb_full_sky_available():
+        full_sky = has_full
+    elif full_sky and not has_full:
         raise ValueError(f"full_sky=True needs CAMB >= 2.0.6 (installed: {camb.__version__})")
+    if pars is not None and kw:
+        raise ValueError(f"cannot pass both pars and CAMB parameter keywords ({', '.join(sorted(kw))})")
     fid = dict(H0=67.5, ombh2=0.022, omch2=0.122, mnu=0.06, tau=0.055, As=2.1e-9, ns=0.965)
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 5,
+                                                      "camb": camb.__version__, "fmt": 7,
                                                       "full": bool(full_sky)}.items()))
         fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         if os.path.exists(fn):
             with np.load(fn) as d:
                 return {k: bool(d[k]) if k == "full_sky" else d[k] for k in d.files}
     if pars is None:
-        pars = camb.set_params(**{**fid, **kw}, lmax=lmax, lens_potential_accuracy=lens_potential_accuracy)
+        pars = camb.set_params(**{**fid, **kw}, lmax=max(lmax, CAMB_LMIN), lens_potential_accuracy=lens_potential_accuracy,
+                               lens_output_margin=CAMB_MARGIN)
         pars.NonLinear = camb.model.NonLinear_both
         pars.Accuracy.AccurateBB = bool(full_sky)
-    elif camb_accurate_lmax(pars) < lmax:
-        raise ValueError(f"the CAMB parameters give accurate lensed spectra only to L = {camb_accurate_lmax(pars)} "
-                         f"(max_l = {pars.max_l} less lens_output_margin) < lmax = {lmax}: use "
-                         f"pars.set_for_lmax({lmax})")
+    else:
+        if not pars.DoLensing:
+            raise ValueError("pars.DoLensing must be True to compute lensed and lensing-potential spectra")
+        need = max(lmax, CAMB_LMIN)
+        if camb_accurate_lmax(pars) < need:
+            raise ValueError(f"the CAMB parameters give accurate lensed spectra only to L = {camb_accurate_lmax(pars)} "
+                             f"(max_l = {pars.max_l} less lens_output_margin) < max(lmax, CAMB_LMIN) = {need}: use "
+                             f"pars.set_for_lmax({need}, lens_output_margin={CAMB_MARGIN})")
     res = camb.get_results(pars)
     o = dict(lmax=lmax, CMB_unit="muK", raw_cl=True)
     unl, lens = res.get_unlensed_scalar_cls(**o), res.get_lensed_scalar_cls(**o)
-    grad = res.get_lensed_gradient_cls(**o, **({"full_sky": True} if full_sky else {}))
+    grad = res.get_lensed_gradient_cls(**o, **({"full_sky": bool(full_sky)} if has_full else {}))
     pp = res.get_lens_potential_cls(lmax=lmax, raw_cl=True)[:, 0]
     L = np.arange(lmax + 1.0)
     out = dict(unl_TT=unl[:, 0], unl_EE=unl[:, 1], unl_TE=unl[:, 3],

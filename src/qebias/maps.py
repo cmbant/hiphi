@@ -127,8 +127,11 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None):
 
     def leg_map(leg):
         if id(leg) not in cache:
-            a = sum(np.asarray(w)[:lmax + 1, None] * Xs[c] for c, w in leg.w.items())
-            cache[id(leg)] = grid.synth(a, leg.s)
+            if not leg.w:
+                cache[id(leg)] = np.zeros(grid.wpix.shape, complex)
+            else:
+                a = sum(np.asarray(w)[:lmax + 1, None] * Xs[c] for c, w in leg.w.items())
+                cache[id(leg)] = grid.synth(a, leg.s)
         return cache[id(leg)]
 
     # group terms sharing spin and h: one analysis per group
