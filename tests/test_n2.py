@@ -102,3 +102,61 @@ def test_n2_edge_cases(ests, cmb):
     mh = FlatN2(E["TEB"], E["TEB"], C, clpp, dl=40.0, qmax=900.0)
     a, b = mh.ring(100, q), mh.ring_ref(100, q)
     assert abs(a - b) < 1e-12 * abs(b)
+
+
+def _gg_from(C):
+    """Gradient-gradient columns that equal the TEB spectra C (the unlensed limit of the exact response)."""
+    TT, EE, BB, TE = C[:, 0, 0], C[:, 1, 1], C[:, 2, 2], C[:, 0, 1]
+    return np.stack([TT, TT] + [EE + BB] * 3 + [EE - BB] * 3 + [TE] * 4, 1)
+
+
+@pytest.fixture(scope="module")
+def exact_models(cmb):
+    lmax = 300
+    Ctot, Cg, clpp, est = setup(cmb, lmax)
+    from qebias import spectra
+    _, Cg_ext = spectra.matrices(cmb, 1500)
+
+    def make(fields, curl, gg, **kw):
+        e = est(fields, curl)
+        return FlatN2(e, e, Cg_ext, cmb["pp"], dl=40.0, qmax=900.0, gradgrad=gg, **kw)
+    return make, Cg_ext
+
+
+def test_gradgrad_reduces_to_grad(exact_models):
+    """With gradient-gradient columns equal to the gradient spectra the exact f2 is the gradient-spectrum form."""
+    make, Cg_ext = exact_models
+    from qebias.flatsky.n2 import gradgrad_frame
+    T = gradgrad_frame(_gg_from(Cg_ext))
+    ref = np.zeros_like(T)
+    ref[:, 0, 0] = Cg_ext
+    assert np.abs(T - ref).max() < 1e-14 * np.abs(Cg_ext).max()
+    a, b = make("TEB", False, _gg_from(Cg_ext)), make("TEB", False, None)
+    rng = np.random.default_rng(2)
+    l, q1 = rng.uniform(-300, 300, (2, 2, 7))
+    lp = rng.uniform(-300, 300, (2, 7))
+    fa, fb = a.f2(l, lp, q1, l - lp - q1), b.f2(l, lp, q1, l - lp - q1)
+    assert np.abs(fa - fb).max() < 1e-12 * np.abs(fb).max()
+    q = np.array([120.0, 70.0])
+    assert abs(a.ring(100, q) / b.ring(100, q) - 1) < 1e-12
+
+
+@pytest.mark.parametrize("fields,curl", [("T", False), ("EB", False), ("TEB", True)])
+def test_gradgrad_ring_vs_direct(exact_models, cmb, fields, curl):
+    """Exact f2 (CAMB gradient-gradient spectra): reduced and unreduced rings against the brute-force sum, f2
+    symmetric in the lens modes, and a per-cent-level change from the gradient-spectrum form."""
+    if "gradgrad" not in cmb:
+        pytest.skip("CAMB without get_lensed_gradient_gradient_cls")
+    make, _ = exact_models
+    m = make(fields, curl, cmb["gradgrad"])
+    q = np.array([120.0, 70.0])
+    f, r, d = m.ring(100, q), m.ring_ref(100, q), m.ring_direct(100, q)
+    assert abs(f - d) < 1e-11 * abs(d) and abs(r - d) < 1e-11 * abs(d)
+    rng = np.random.default_rng(1)
+    l, q1 = rng.uniform(-300, 300, (2, 2, 7))
+    lp = rng.uniform(-300, 300, (2, 7))
+    q2 = l - lp - q1
+    a, b = m.f2(l, lp, q1, q2), m.f2(l, lp, q2, q1)
+    assert np.abs(a - b).max() < 1e-12 * np.abs(a).max()
+    g = make(fields, curl, None).ring(100, q)
+    assert 1e-5 < abs(f / g - 1) < 0.05

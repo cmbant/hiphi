@@ -35,6 +35,17 @@ def test_reconstruction_options(cmb):
     # N2 with float multipoles and N2u keywords
     v = rT.N2(np.array([50.0]), dl=50.0, nq=(4, 8), quadrant=False, qmin=4.0)
     assert np.isfinite(v).all()
+    # f2: exact by default when the spectra have gradgrad, else the gradient-spectrum form
+    vg = rT.N2([50], dl=50.0, nq=(4, 8), f2="grad")
+    nogg = qb.Reconstruction(exp, "T", spec={k: v for k, v in cmb.items() if k != "gradgrad"})
+    assert np.allclose(nogg.N2([50], dl=50.0, nq=(4, 8)), vg, rtol=1e-12)
+    with pytest.raises(KeyError, match="gradgrad"):
+        nogg.N2([50], f2="exact")
+    with pytest.raises(ValueError, match="f2"):
+        rT.N2([50], f2="Grad")
+    if "gradgrad" in cmb:
+        ve = rT.N2([50], dl=50.0, nq=(4, 8))
+        assert 1e-6 < abs(ve[0] / vg[0] - 1) < 0.05
     with pytest.raises(ValueError):
         qb.norm_factor(10, "kap")
     with pytest.raises(ValueError):

@@ -9,7 +9,8 @@ Fast biases of CMB quadratic estimators with general separable weights, on the f
 * the second-order pair bias N2 (flat sky): the ring of two second-order links whose lens legs are contracted with
   each other;
 * the true (non-perturbative) response of any estimator, with the lensed gradient spectra and the perpendicular
-  gradient spectra of polarization (Lewis, Challinor & Hanson 2011), flat-sky or full-sky (CAMB >= 2.0.6), so that
+  gradient spectra of polarization (Lewis, Challinor & Hanson 2011), flat-sky or full-sky (CAMB >= 2.0.6, from
+  [CAMB PR 238](https://github.com/cmbant/CAMB/pull/238)), so that
   estimators are normalized by their actual response rather than by 1/N0.
 
 The full-sky N1 at all L costs about as much as a flat-sky calculation: the two estimator points are integrated over
@@ -43,8 +44,14 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 
 `Lmax` (the largest reconstruction multipole) defaults to 2 lmax. With lmax = 3000 the full-sky N1 at all L <= 3000
 takes about 0.5, 2 and 4 minutes for T, polarization and GMV on three threads (Table II of the note), and N2 at two
-multipoles 7, 28 and 53 s (default nq=(32, 16), dl=30). The example notebook `examples/biases.ipynb` computes N0, N1
+multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30). The example notebook `examples/biases.ipynb` computes N0, N1
 and N2 and plots them.
+
+N2 uses the exact second-order lensing response when the spectra include CAMB's lensed gradient-gradient spectra
+(`spec["gradgrad"]`, which `camb_spectra` adds with a CAMB that has `get_lensed_gradient_gradient_cls`, from
+[CAMB PR 238](https://github.com/cmbant/CAMB/pull/238)): the lens-averaged second-derivative tensor of the CMB
+correlations in place of the gradient spectra. `rec.N2(Ls, f2="grad")` uses the lensed gradient spectra instead
+(as before); for the SO-like example that changes N2 by up to 4% at 100 <= L <= 2000 (1-2% at most L) and is 1.2-1.5 times faster.
 
 `Reconstruction(exp, fields, curl=False, spec=None, Lmax=None, perp=True, weights=None, perp_weights=False,
 est=None, field=None, pairs=None)`: `spec` is a dict of spectra as returned by `spectra.camb_spectra` (or None for
@@ -116,7 +123,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky response and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
-| `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators |
+| `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the flat-sky N1 for comparison (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations |

@@ -200,6 +200,24 @@ class Reconstruction:
         r = lambda n: np.asarray(self.spec[f"grad_{n}"])[:lr + 1] if f"grad_{n}" in self.spec else None  # noqa: E731
         return teb_matrix(lr, r("TT"), r("EE"), r("BB"), r("TE"))
 
+    def _n2_gradgrad(self, f2, lr):
+        """Gradient-gradient spectra for FlatN2 to lr (f2 "exact"), or None for the gradient-spectrum form ("grad");
+        f2=None: "exact" when the spectra have gradgrad."""
+        if f2 is None:
+            f2 = "exact" if "gradgrad" in self.spec else "grad"
+        if f2 == "grad":
+            return None
+        if f2 != "exact":
+            raise ValueError(f"f2 must be 'exact' or 'grad', not {f2!r}")
+        if "gradgrad" not in self.spec:
+            raise KeyError("f2='exact' needs the gradient-gradient spectra (spec['gradgrad'], from a CAMB with "
+                           "get_lensed_gradient_gradient_cls)")
+        gg = np.asarray(self.spec["gradgrad"])
+        if len(gg) - 1 < lr:
+            raise ValueError(f"the gradient-gradient spectra end at {len(gg) - 1} < {lr}, the end of the response "
+                             "spectra used for N2")
+        return gg[:lr + 1]
+
     def cross(self, other):
         """CrossReconstruction of this estimator with another Reconstruction's (same spectra, lmax and Lmax)."""
         return CrossReconstruction(self, other)
@@ -229,17 +247,21 @@ class Reconstruction:
             f = np.where(R2 > 0, field_norm(L, norm, self.field) ** 2 / R2, 0.0)
         return np.real_if_close(n1 * f), np.real_if_close(mat * f[:, None])
 
-    def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), **kw):
+    def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), f2=None, **kw):
         """Second-order pair bias N2 (flat sky, FlatN2) at the multipoles Ls, normalized with the full-sky
-        response.  The response spectra must extend to about lmax + 2000 (spec_lmax).  kw: FlatN2 (shift, qmax,
-        nthreads, partition) or FlatN2.N2u (qmin, quadrant, verbose) arguments."""
+        response.  The response spectra must extend to about lmax + 2000 (spec_lmax).  f2: the second-order
+        response, "exact" (CAMB's lensed gradient-gradient spectra, spec["gradgrad"]; the default when present) or
+        "grad" (the lensed gradient spectra in its place).  kw: FlatN2 (shift, qmax, nthreads, partition) or
+        FlatN2.N2u (qmin, quadrant, verbose) arguments."""
         Ls = np.atleast_1d(Ls).astype(int)
         if np.any((Ls < 0) | (Ls > self.Lmax)):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
         if not _lensing_field(self.field):
             raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
         ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
-        m = FlatN2(self.est, self.est, self._n2_resp(kw.get("qmax")), self.clpp, dl=dl, **kw)
+        resp = self._n2_resp(kw.get("qmax"))
+        gg = self._n2_gradgrad(f2, len(resp) - 1)
+        m = FlatN2(self.est, self.est, resp, self.clpp, dl=dl, gradgrad=gg, **kw)
         return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)
 
 
@@ -318,7 +340,7 @@ class CrossReconstruction:
         f, n1 = self._normalize(res[0], L, norm)
         return n1, np.real_if_close(res[1] * f[:, None])
 
-    def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), **kw):
+    def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), f2=None, **kw):
         """N2 of the cross-spectrum (flat sky, FlatN2) at the multipoles Ls; arguments as Reconstruction.N2."""
         Ls = np.atleast_1d(Ls).astype(int)
         if np.any((Ls < 0) | (Ls > self.Lmax)):
@@ -326,5 +348,7 @@ class CrossReconstruction:
         if not (_lensing_field(self.a.field) and _lensing_field(self.b.field)):
             raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
         ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
-        m = FlatN2(self.a.est, self.b.est, self.a._n2_resp(kw.get("qmax")), self.a.clpp, dl=dl, **kw)
+        resp = self.a._n2_resp(kw.get("qmax"))
+        gg = self.a._n2_gradgrad(f2, len(resp) - 1)
+        m = FlatN2(self.a.est, self.b.est, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
         return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)[1]

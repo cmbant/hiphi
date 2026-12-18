@@ -15,7 +15,9 @@ component, with the response spectra C, e.g. lensed gradient spectra):
   f2^{bc}(l, l'; q1, q2) = sum_{S in {1, 2}} (-1)^|S| (q1.p_S)(q2.p_S) u_b(l) conj(u_b(p_S)) C^{bc}(p_S) u_c(p_S)
                            conj(u_c(l')),          p_S = l - sum_{k in S} q_k,
 which is the spin-basis form of the TEB response of qe.QE.fn (Lewis, Challinor & Hanson 2011 for the gradient
-spectra).
+spectra).  With the gradient-gradient spectra (gradgrad: CAMB's get_lensed_gradient_gradient_cls, flat sky) the
+exact second-order response replaces (q1.p_S)(q2.p_S) C(p_S) by q1_a q2_b H_ab(p_S), with H_ab the lens-averaged
+second-derivative tensor of the correlations (gradgrad_frame; p_a p_b C(p) without lensing), as qe.QE(f2="exact").
 
 Method (as the TEB code of lensing_bispectrum/code/n2p.py, N2PMat).  With l1 = L/2 + s, l3 = L/2 + t on a lattice of
 spacing dl, the second lens mode of both links is +-(d - q), d = s - t, and every subset term of f2 is (d - q)_beta
@@ -34,9 +36,8 @@ The integrand is symmetric in the two lens modes q and d - q, so the kernel is w
 a = |d - q| (partition=4): the lattice then carries mainly the larger lens mode, where C^pp varies slowly, and the
 quadrature in q the smaller one.  This leaves the integral unchanged and makes the q quadrature converge much
 faster.  Convergence (T, lmax 600, 5 muK-arcmin, L = 300 and 800): nq = (32, 16) agrees with (64, 16) and
-(32, 32) to 1e-4; the lattice spacing dl = 30 is within 0.2% of dl = 10 (0.5% at dl = 40).  Only the gradient
-response spectra enter (the perpendicular spectra and the second-order descendants of the full non-perturbative
-response are not included).
+(32, 32) to 1e-4; the lattice spacing dl = 30 is within 0.2% of dl = 10 (0.5% at dl = 40).  Every subset term
+stays linear in (d - q) with the exact tensor, so the method is the same.
 """
 import copy
 
@@ -44,7 +45,7 @@ import numpy as np
 import ducc0
 
 from .. import config
-from ..estimators import COMPS, cov_to_spin
+from ..estimators import COMPS, _U, cov_to_spin
 from .biases import NEG, FlatSkyBiases, _check_Ls, _refl2d, _spin_conj_sign
 
 
@@ -58,6 +59,59 @@ def _interp(a, t):
     return np.where(t <= n, v, 0.0)
 
 
+# Columns of CAMB's get_lensed_gradient_gradient_cls (flat sky): spin channels (u, v) of the remapped derivatives on
+# both legs, -> TT, TT, EE+BB (x3), EE-BB (x3), TE (x4) without lensing
+GRADGRAD_COLUMNS = ("TT_11", "TT_1m1", "PP_m1m1", "PP_m3m3", "PP_m1m3", "PPc_m11", "PPc_m13", "PPc_m33",
+                    "TE_m1m1", "TE_m11", "TE_m3m1", "TE_m31")
+
+
+def _rot(a):
+    """TQU rotation matrices by angle a (TEB -> TQU in the frame at angle a)."""
+    c, s = np.cos(2 * a), np.sin(2 * a)
+    R = np.zeros(np.shape(a) + (3, 3))
+    R[..., 0, 0] = 1
+    R[..., 1, 1] = R[..., 2, 2] = c
+    R[..., 1, 2] = s
+    R[..., 2, 1] = -s
+    return R
+
+
+def gradgrad_frame(gg):
+    """Lens-averaged second-derivative tensor of the CMB correlations, H_ab(p) / p^2, in the frame with p along x
+    (where the TQU basis is the TEB basis), from CAMB's flat-sky lensed gradient-gradient spectra gg ((lr + 1, 12),
+    columns GRADGRAD_COLUMNS, raw C_l): (lr + 1, 2, 2, 3, 3), real, symmetric in the vector indices a, b.  Without
+    lensing H_ab(p) = p_a p_b C^TQU(p), i.e. the table is C_l in its xx entry and zero in the others.
+
+    On the flat sky the channel (u, v) is the lensed generalized spectrum of the angular harmonic m = |v - u| of
+    the unlensed input k_a k_b rot(a_k)^T C_k rot(a_k) (with no unlensed B modes the EE+BB and EE-BB channels carry
+    the EE harmonics, and the B part of m = 2 is their half difference); summing the harmonics in the frame of p
+    gives the tensor."""
+    gg = np.asarray(gg, dtype=float)
+    if gg.ndim != 2 or gg.shape[1] != 12:
+        raise ValueError(f"gradgrad spectra must have shape (lr + 1, 12), not {gg.shape}")
+    c = gg.T
+    z = np.zeros(len(gg))
+    spec = {(0, "TT"): c[0], (2, "TT"): c[1],
+            (0, "EE"): 0.5 * (c[2] + c[3]), (2, "EE"): 0.5 * (c[4] + c[5]), (2, "BB"): 0.5 * (c[4] - c[5]),
+            (4, "EE"): c[6], (6, "EE"): c[7],
+            (0, "TE"): c[8], (2, "TE"): 0.5 * (c[9] + c[10]), (4, "TE"): c[11]}
+    # harmonics of khat_a khat_b rot(a)^T M_spec rot(a) = sum_m alpha_m e^{i m a}; in the frame a_p = 0
+    nphi = 32
+    a = 2 * np.pi * np.arange(nphi) / nphi
+    khat = np.stack([np.cos(a), np.sin(a)], -1)
+    ms = np.fft.fftfreq(nphi, 1 / nphi).astype(int)
+    out = np.zeros((len(gg), 2, 2, 3, 3))
+    for name, (i, j) in (("TT", (0, 0)), ("EE", (1, 1)), ("BB", (2, 2)), ("TE", (0, 1))):
+        M = np.zeros((3, 3))
+        M[i, j] = M[j, i] = 1
+        u = np.einsum("pa,pb,pij->pabij", khat, khat, _rot(a).transpose(0, 2, 1) @ M @ _rot(a))
+        coef = np.fft.fft(u, axis=0) / nphi
+        for k, m in enumerate(ms):
+            if np.max(np.abs(coef[k])) > 1e-12:
+                out += np.real(spec.get((abs(m), name), z)[:, None, None, None, None] * coef[k][None])
+    return out
+
+
 class FlatN2:
     """N2 pair bias of estimators x, y on the flat sky.
 
@@ -68,9 +122,12 @@ class FlatN2:
     Accuracy of the defaults with nq = (32, 16) (temperature, 6 muK-arcmin, L = 100 to 2000, against qmax = 8900 and
     128 radial nodes): 2e-4 of N2 at lmax 2000, 2e-3 at lmax 3000.  The radial nodes are uniform in sqrt(q) up to
     qmax, so a larger qmax needs more of them: qmax = lmax + 3000 with nq = (64, 16) gives 2e-4 at lmax 3000 for
-    twice the cost (with 32 nodes it is worse than the default)."""
+    twice the cost (with 32 nodes it is worse than the default).
+    gradgrad: CAMB's flat-sky lensed gradient-gradient spectra ((lr' + 1, 12), raw C_l, lr' >= lmax) for the exact
+    second-order response; None uses the response spectra Cresp in its place (gradient-spectrum approximation)."""
 
-    def __init__(self, x, y, Cresp, clpp, dl=30.0, shift=0.5, qmax=None, nthreads=None, partition=4, qmin=2.0):
+    def __init__(self, x, y, Cresp, clpp, dl=30.0, shift=0.5, qmax=None, nthreads=None, partition=4, qmin=2.0,
+                 gradgrad=None):
         self.x, self.y = x, y
         self.lmax = x.lmax
         Cresp = np.asarray(Cresp)
@@ -80,6 +137,15 @@ class FlatN2:
         self.act = self.fb.act
         self.ca = [COMPS[i] for i in self.act]
         self.Cs = cov_to_spin(Cresp)[:, self.act][:, :, self.act]          # (lr + 1, na, na)
+        self._Hs = None
+        if gradgrad is not None:
+            T = gradgrad_frame(gradgrad)
+            if len(T) < self.lmax + 1:
+                raise ValueError(f"gradgrad ends at {len(T) - 1} < lmax = {self.lmax}")
+            Hs = np.einsum("ij,labjk,mk->labim", _U, T, _U.conj())             # (lr + 1, 2, 2, 3, 3), spin basis
+            Hs = Hs[:, :, :, self.act][:, :, :, :, self.act]
+            # the xx, xy (= yx) and yy components as contiguous rows (lr + 1, 3 na^2) for fast interpolation
+            self._Hs = np.ascontiguousarray(np.stack([Hs[:, 0, 0], Hs[:, 0, 1], Hs[:, 1, 1]], 1).reshape(len(Hs), -1))
         self.clpp = np.asarray(clpp, dtype=float)
         self.qmax = float(self.lmax + 2000.0 if qmax is None else qmax)
         if len(self.clpp) - 1 < self.qmax - shift:
@@ -101,11 +167,19 @@ class FlatN2:
         na = len(self.act)
         sc = np.abs(self.Cs).max(initial=0.0)
         self.cs_herm = np.abs(self.Cs - np.conj(np.swapaxes(self.Cs, 1, 2))).max(initial=0.0) <= 1e-12 * sc
+        if self._Hs is not None:
+            H3 = self._Hs.reshape(len(self._Hs), 3, na, na)
+            sh = np.abs(H3).max(initial=0.0)
+            self.cs_herm = self.cs_herm and (
+                np.abs(H3 - np.conj(np.swapaxes(H3, 2, 3))).max(initial=0.0) <= 1e-12 * sh)
         if all(NEG[a] in self.act for a in self.act):
             self.neg_act = [self.act.index(NEG[a]) for a in self.act]
             Cs_flip = self.Cs[:, self.neg_act][:, :, self.neg_act]
             sc = np.max(np.abs(self.Cs), initial=0.0)
             self.cs_conj = (sc == 0.0) or (np.max(np.abs(Cs_flip - np.conj(self.Cs))) <= 1e-11 * sc)
+            if self._Hs is not None:
+                Hf = H3[:, :, self.neg_act][:, :, :, self.neg_act]
+                self.cs_conj = self.cs_conj and (sh == 0.0 or np.abs(Hf - np.conj(H3)).max() <= 1e-11 * sh)
         else:
             self.neg_act = None
             self.cs_conj = False
@@ -188,14 +262,52 @@ class FlatN2:
         u = self._u(px, py)
         return np.conj(u)[:, None] * C * u[None, :]
 
+    def _Htab(self, p):
+        """What _QH needs at the wavevectors p (2, npts), independent of the lens mode."""
+        if self._Hs is None:
+            return ("grad", p, self._M(*p))
+        r = np.hypot(*p)
+        pos = r > 0
+        rr = np.where(pos, r, 1.0)
+        c, s = np.where(pos, p[0] / rr, 1.0), np.where(pos, p[1] / rr, 0.0)
+        t = r - self.shift
+        n = len(self._Hs) - 1
+        tc = np.clip(t, 0, n)
+        i = np.minimum(np.floor(tc).astype(np.int64), max(n - 1, 0))
+        f = (tc - i)[:, None]
+        na = len(self.act)
+        T = (self._Hs[i] * (1 - f) + self._Hs[np.minimum(i + 1, n)] * f) * np.where(t <= n, r ** 2, 0.0)[:, None]
+        T = T.T.reshape(3, na, na, -1)                     # frame components xx, xy, yy
+        # fixed-frame tensor L_ab = R_aa' R_bb' T_a'b' (R: rotation by the angle of p), with the spin phases of p
+        cc, ss, cs = c * c, s * s, c * s
+        u = self._u(*p)
+        ph = np.conj(u)[:, None, :] * u[None, :, :]
+        L00 = (cc * T[0] - 2 * cs * T[1] + ss * T[2]) * ph
+        L11 = (ss * T[0] + 2 * cs * T[1] + cc * T[2]) * ph
+        L01 = (cs * (T[0] - T[2]) + (cc - ss) * T[1]) * ph
+        return ("exact", L00, L01, L11)
+
+    def _QH(self, tab, q):
+        """q_a H_ab(p) (b in the fixed frame; spin basis with the phases of p, as _M) for the lens mode q (a 2-vector
+        or (2, npts)), from _Htab(p): (2, na, na, npts).  With the gradient spectra H_ab(p) = p_a p_b C(p); with
+        gradgrad, the lens-averaged second-derivative tensor (gradgrad_frame)."""
+        q = np.asarray(q, float)
+        if q.ndim == 1:
+            q = q[:, None]
+        if tab[0] == "grad":
+            _, p, M = tab
+            return ((q[0] * p[0] + q[1] * p[1]) * p)[:, None, None, :] * M[None]
+        _, L00, L01, L11 = tab
+        return np.stack([q[0] * L00 + q[1] * L01, q[0] * L01 + q[1] * L11])
+
     def f2(self, l, lp, q1, q2):
         """f2^{bc}(l, l'; q1, q2) (vectors of shape (2, npts), q1 + q2 = l - l'), for tests: (na, na, npts)."""
         out = 0.0
         ul, ulp = self._u(*l), self._u(*lp)
         for S in ((), (0,), (1,), (0, 1)):
             p = l - sum((q1, q2)[k] for k in S) if S else l
-            fac = (-1.0) ** len(S) * (q1[0] * p[0] + q1[1] * p[1]) * (q2[0] * p[0] + q2[1] * p[1])
-            out = out + fac * ul[:, None] * self._M(*p) * np.conj(ulp)[None, :]
+            v = np.einsum("bn,bijn->ijn", q2, self._QH(self._Htab(p), q1))
+            out = out + (-1.0) ** len(S) * ul[:, None] * v * np.conj(ulp)[None, :]
         return out
 
     # ---- per-L set-up -----------------------------------------------------------------------------------------
@@ -218,7 +330,7 @@ class FlatN2:
         P = dict(idx=idx[keep], gx=gx_sym[..., keep], gy=gy[..., keep], auto=auto)
         l1 = np.array([p1["x"][keep], p1["y"][keep]])
         l2 = np.array([p2["x"][keep], p2["y"][keep]])
-        P.update(l1=l1, l2=l2, u1=self._u(*l1), u2=self._u(*l2), M1=self._M(*l1), M2=self._M(*l2))
+        P.update(l1=l1, l2=l2, u1=self._u(*l1), u2=self._u(*l2), M1=self._Htab(l1), M2=self._Htab(l2))
         sig_x = _spin_conj_sign(P["gx"], self.neg_act) if self.cs_conj else None
         sig_y = sig_x if auto else (_spin_conj_sign(P["gy"], self.neg_act) if self.cs_conj else None)
         P["sig_x"], P["sig_y"] = sig_x, sig_y
@@ -324,30 +436,20 @@ class FlatN2:
         """F_beta (s side) and H_beta (t side) of one link as (2, na, na, npts) arrays: link A (sgn = +1:
         f2(l1, l3; q, d - q)) or link B (sgn = -1: f2(l2, l4; -q, q - d)); l3, l4 run over the same points as l1, l2."""
         la, Ma, ua = (P["l1"], P["M1"], P["u1"]) if sgn > 0 else (P["l2"], P["M2"], P["u2"])
-        qx, qy = q
+        qv = np.asarray(q, float)[:, None]
         # s side: p = la (S = {}, +) and p = la - sgn q (S = {1}, -);  t side: p = lb + sgn q (S = {2}, -), p = lb (+)
-        F, H = 0.0, 0.0
-        for sign, p, M in ((1.0, la, Ma), (-1.0, la - sgn * np.asarray(q)[:, None], None)):
-            M = self._M(*p) if M is None else M
-            w = sign * (qx * p[0] + qy * p[1])
-            F = F + (w * p)[:, None, None, :] * M[None]
+        H0 = self._QH(Ma, q)
+        F = H0 - self._QH(self._Htab(la - sgn * qv), q)
         F = ua[None, :, None, :] * F
-        for sign, p, M in ((-1.0, la + sgn * np.asarray(q)[:, None], None), (1.0, la, Ma)):
-            M = self._M(*p) if M is None else M
-            w = sign * (qx * p[0] + qy * p[1])
-            H = H + (w * p)[:, None, None, :] * M[None]
+        H = H0 - self._QH(self._Htab(la + sgn * qv), q)
         H = H * np.conj(ua)[None, None, :, :]
         return F, H
 
     def _sides_F_only(self, P, q, sgn):
         """Only F_beta (s side) — skips HA, HB completely in auto-spectrum mode."""
         la, Ma, ua = (P["l1"], P["M1"], P["u1"]) if sgn > 0 else (P["l2"], P["M2"], P["u2"])
-        qx, qy = q
-        w0 = qx * la[0] + qy * la[1]
-        p1 = la - sgn * np.asarray(q)[:, None]
-        M1 = self._M(*p1)
-        w1 = -(qx * p1[0] + qy * p1[1])
-        F = (w0 * la)[:, None, None, :] * Ma[None] + (w1 * p1)[:, None, None, :] * M1[None]
+        p1 = la - sgn * np.asarray(q, float)[:, None]
+        F = self._QH(Ma, q) - self._QH(self._Htab(p1), q)
         return ua[None, :, None, :] * F
 
     def _contract_X(self, gx, u1, u2, FA, FB):

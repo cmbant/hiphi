@@ -138,7 +138,8 @@ def camb_full_sky_available():
 def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sky=None, **kw):
     """Spectra from CAMB (requires the camb package) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
     len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L)
-    and kk (C^kappakappa_L).
+    and kk (C^kappakappa_L), and, when CAMB provides them (get_lensed_gradient_gradient_cls), gradgrad: the flat-sky
+    lensed gradient-gradient spectra ((lmax + 1, 12), the exact second-order response used by FlatN2).
 
     pars: a camb.CAMBparams (default: camb.set_params(**kw) with a Planck-like fiducial model, non-linear lensing).
     cache: store the result in config.cache_dir() keyed by lmax and the parameters given in kw (not with pars).
@@ -159,7 +160,8 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 7,
+                                                      "camb": camb.__version__, "fmt": 8,
+                                                      "gg": hasattr(camb.CAMBdata, "get_lensed_gradient_gradient_cls"),
                                                       "full": bool(full_sky)}.items()))
         fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         if os.path.exists(fn):
@@ -189,6 +191,8 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
                grad_TT=grad[:, 0], grad_EE=grad[:, 1], grad_BB=grad[:, 2], grad_TE=grad[:, 4],
                **dict(zip(("perp_EB", "perp_TB"), _camb_perp(grad, camb.__version__))),
                pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4, full_sky=bool(full_sky))
+    if hasattr(res, "get_lensed_gradient_gradient_cls"):
+        out["gradgrad"] = res.get_lensed_gradient_gradient_cls(**o)
     if fn:
         tmp = f"{fn}.{os.getpid()}.tmp.npz"
         np.savez(tmp, **out)
