@@ -15,7 +15,7 @@ the flat sky is not used for it.  In the plane (L, L') of estimator and lens mul
                                       (low="wide") a second run with beta <= beta_wide [30 deg], rk = rk_wide [12 deg].
 
 The matrix comes from the same passes.  With low="wide" its elements for L' near twice the largest CMB multipole at
-low L are the least accurate (a few 1e-3 of the largest element of the row, from the truncation of the separation).
+low L are the least accurate (a few per cent of the largest element of the row, from the truncation of the separation).
 """
 import time
 import warnings
@@ -48,7 +48,7 @@ class LensingBiases:
         self.Lmax = self.full.Lmax
         self.same = x is y
         self._autos = [self.full] if self.same else [
-            FullSkyBiases(e, e, Ctot, Cresp, Lmax, Cperp=Cperp) for e in (x, y)]
+            FullSkyBiases(e, e, Ctot, Cresp, Lmax, Cperp=Cperp, Clen=Clen) for e in (x, y)]
         self.info = {}
 
     def response(self, est=None, curl=None, field=None):
@@ -80,7 +80,8 @@ class LensingBiases:
         Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
         if low not in ("exact", "wide"):
             raise ValueError("low must be 'exact' or 'wide'")
-        Lswitch = min(max(int(Lswitch), 2), Lmax)
+        use_low = int(Lswitch) > 2
+        Lswitch = min(int(Lswitch), Lmax) if use_low else 0
         info = self.info = {}
         t0 = time.time()
 
@@ -88,9 +89,9 @@ class LensingBiases:
             r = self.full.N1u(clpp, Lpmax=Lp, Lsplit=Lsplit, matrix=matrix, verbose=verbose, **{**kw, **k})
             return r[1] if matrix else r
 
-        if low == "exact" and Lswitch == Lmax and Lmax > 2:
-            # Every multipole 1..Lmax is covered by exact rows; skip the truncated upper pass
-            rlow = self.full.N1u_lowL(clpp, Lmax, Lpmax=Lp, matrix=True)[1]
+        if low == "exact" and use_low and Lswitch == Lmax:
+            # Every multipole 0..Lmax is covered by exact rows; skip the truncated upper pass
+            rlow = self.full.N1u_lowL(clpp, Lmax, Lpmax=Lp, matrix=True, Lmin=0)[1]
             info["t_low"] = time.time() - t0
             info["t_high"] = 0.0
             info["t_total"] = info["t_low"]
@@ -103,10 +104,10 @@ class LensingBiases:
                           "about 2000 / lmax, or check against a wider run", stacklevel=2)
         res = run(beta_max=beta_hi, rk=rk_hi, Lmax=Lmax)
         info["t_high"] = time.time() - t0
-        if Lswitch > 2:
+        if use_low:
             t1 = time.time()
             if low == "exact":
-                rlow = self.full.N1u_lowL(clpp, Lswitch, Lpmax=Lp, matrix=True)[1]
+                rlow = self.full.N1u_lowL(clpp, Lswitch, Lpmax=Lp, matrix=True, Lmin=0)[1]
                 if not matrix:
                     rlow = rlow @ clpp[:Lp + 1]
             else:
@@ -116,7 +117,7 @@ class LensingBiases:
             a, b = (rlow[Lswitch] @ cl, res[Lswitch] @ cl) if matrix else (rlow[Lswitch], res[Lswitch])
             m = complex(b / a - 1) if a != 0 else complex("nan")
             info["mismatch"] = m.real if m.imag == 0 else m        # complex only for a complex cross N1
-            res[1:Lswitch] = rlow[1:Lswitch]                       # the exact rows start at L = 1
+            res[:Lswitch] = rlow[:Lswitch]
         info["t_total"] = time.time() - t0
         if matrix:
             return res @ clpp[:Lp + 1], res

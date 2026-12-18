@@ -24,7 +24,7 @@ Hu-Okamoto estimators: pairs="TT,TE,EE,EB,TB" (a subset) with separately filtere
 import numpy as np
 
 from . import spectra as _spectra
-from .estimators import field_pairs, inverse_filter, pairs_fields, quadratic, FIELDS
+from .estimators import field_pairs, inverse_filter, pairs_fields, quadratic, teb_matrix, FIELDS
 from .flatsky import FlatSkyBiases, FlatN2
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
@@ -39,7 +39,8 @@ def _lensing_field(field):
 
 def field_norm(L, norm, field):
     """Square root of norm_factor for lensing and curl estimators, 1 for the other fields (left unscaled)."""
-    return np.sqrt(norm_factor(L, norm)) if _lensing_field(field) else np.ones_like(np.asarray(L, float))
+    nf = norm_factor(L, norm)
+    return np.sqrt(nf) if _lensing_field(field) else np.ones_like(nf)
 
 
 def norm_factor(L, norm):
@@ -96,7 +97,7 @@ class Reconstruction:
         self.lmax = lmax
         self.Lmax = 2 * lmax if Lmax is None else Lmax
         if spec is None:
-            ls = spec_lmax or max(self.Lmax, 2 * lmax, lmax + 2500)
+            ls = spec_lmax or (max(self.Lmax, 2 * lmax, lmax + 2500) if lensing_field else max(self.Lmax, 2 * lmax))
             if camb_pars is not None:
                 if not camb_pars.DoLensing:
                     raise ValueError("camb_pars.DoLensing must be True")
@@ -177,23 +178,27 @@ class Reconstruction:
         if _lensing_field(self.field):
             raise ValueError("for a lensing or curl estimator the primary term is the signal (or zero)")
         L = np.arange(self.Lmax + 1)
+        if len(self.clpp) - 1 < self.Lmax:
+            raise ValueError(f"clpp ends at L = {len(self.clpp) - 1} < Lmax = {self.Lmax}, needed for primary_lensing")
         Rp = self.full.response(field="lens")
-        cl = np.zeros(self.Lmax + 1)
-        n = min(len(self.clpp), self.Lmax + 1)
-        cl[:n] = self.clpp[:n]
-        return self._normalize(np.abs(Rp) ** 2 * cl, L, norm)
+        return self._normalize(np.abs(Rp) ** 2 * self.clpp[:self.Lmax + 1], L, norm)
 
     def _response(self):
         self.response()
         return self._R
 
-    def _n2_resp(self):
-        """Response spectra for N2, to the end of the spectra, which must reach lmax + N2_RESP_MARGIN."""
-        lr = len(self.spec["len_TT"]) - 1
-        if lr < self.lmax + N2_RESP_MARGIN:
-            raise ValueError(f"the response spectra end at {lr} < lmax + {N2_RESP_MARGIN} = {self.lmax + N2_RESP_MARGIN}, "
+    def _n2_resp(self, qmax=None):
+        """Response spectra for N2, to the end of the gradient spectra, which must reach lmax + margin."""
+        if "grad_TT" not in self.spec:
+            raise KeyError("the spectra have no grad_TT (needed for N2)")
+        gkeys = [f"grad_{n}" for n in ("TT", "EE", "BB", "TE") if f"grad_{n}" in self.spec]
+        lr = min(len(np.asarray(self.spec[k])) - 1 for k in gkeys)
+        margin = N2_RESP_MARGIN if qmax is None else min(N2_RESP_MARGIN, int(np.ceil(float(qmax))))
+        if lr < self.lmax + margin:
+            raise ValueError(f"the response spectra end at {lr} < lmax + {margin} = {self.lmax + margin}, "
                              "needed for N2 (spec_lmax)")
-        return _spectra.matrices(self.spec, lr)[1]
+        r = lambda n: np.asarray(self.spec[f"grad_{n}"])[:lr + 1] if f"grad_{n}" in self.spec else None  # noqa: E731
+        return teb_matrix(lr, r("TT"), r("EE"), r("BB"), r("TE"))
 
     def cross(self, other):
         """CrossReconstruction of this estimator with another Reconstruction's (same spectra, lmax and Lmax)."""
@@ -234,7 +239,7 @@ class Reconstruction:
         if not _lensing_field(self.field):
             raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
         ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
-        m = FlatN2(self.est, self.est, self._n2_resp(), self.clpp, dl=dl, **kw)
+        m = FlatN2(self.est, self.est, self._n2_resp(kw.get("qmax")), self.clpp, dl=dl, **kw)
         return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)
 
 
@@ -248,12 +253,19 @@ class CrossReconstruction:
         if a.lmax != b.lmax or a.Lmax != b.Lmax:
             raise ValueError(f"need equal lmax and Lmax, not ({a.lmax}, {a.Lmax}) and ({b.lmax}, {b.Lmax}); build both "
                              "estimators with the same lmax (e.g. pass est=)")
-        if a.spec is not b.spec and not all(np.array_equal(np.asarray(a.spec[k]), np.asarray(b.spec.get(k, [])))
-                                            for k in a.spec if k != "full_sky"):
-            raise ValueError("the two reconstructions must use the same spectra (pass spec=a.spec to the second)")
+        if a.spec is not b.spec:
+            keys_a = {k for k in a.spec if k != "full_sky"}
+            keys_b = {k for k in b.spec if k != "full_sky"}
+            if keys_a != keys_b or not all(np.array_equal(np.asarray(a.spec[k]), np.asarray(b.spec[k])) for k in keys_a):
+                raise ValueError("the two reconstructions must use the same spectra (pass spec=a.spec to the second)")
+        if not np.allclose(a.Ctot, b.Ctot, rtol=1e-12, atol=0.0):
+            raise ValueError("the two reconstructions must have the same observed covariance Ctot (same Experiment noise/beam)")
+        if (a.Cperp is None) != (b.Cperp is None) or (
+                a.Cperp is not None and not np.allclose(a.Cperp, b.Cperp, rtol=1e-12, atol=0.0)):
+            raise ValueError("the two reconstructions must have the same perp setting (Cperp)")
         self.a, self.b = a, b
         self.lmax, self.Lmax, self.spec = a.lmax, a.Lmax, a.spec
-        self._full = self._lb = None
+        self._full = self._lb = self._flat = None
 
     @property
     def full(self):
@@ -268,6 +280,22 @@ class CrossReconstruction:
             self._lb = LensingBiases(self.a.est, self.b.est, self.a.Ctot, self.a.Cresp, self.Lmax, Cperp=self.a.Cperp,
                                      Clen=self.a.Clen)
         return self._lb
+
+    @property
+    def flat(self):
+        if self._flat is None:
+            self._flat = FlatSkyBiases(self.a.est, self.b.est, self.a.Ctot, self.a.Cresp, Cperp=self.a.Cperp)
+        return self._flat
+
+    def primary_lensing(self, norm="kappa"):
+        """First-order primary lensing cross-spectrum (R^{a,phi}_L / R^a_L) conj(R^{b,phi}_L / R^b_L) C^phiphi_L
+        (L = 0..Lmax), in the normalization of each estimator."""
+        L = np.arange(self.Lmax + 1)
+        if len(self.a.clpp) - 1 < self.Lmax:
+            raise ValueError(f"clpp ends at L = {len(self.a.clpp) - 1} < Lmax = {self.Lmax}, needed for primary_lensing")
+        Ra = self.a.full.response(field="lens")
+        Rb = self.b.full.response(field="lens")
+        return self._normalize(Ra * np.conj(Rb) * self.a.clpp[:self.Lmax + 1], L, norm)[1]
 
     def _normalize(self, Nu, L, norm):
         RR = self.a._response()[L] * np.conj(self.b._response()[L])
@@ -298,5 +326,5 @@ class CrossReconstruction:
         if not (_lensing_field(self.a.field) and _lensing_field(self.b.field)):
             raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
         ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
-        m = FlatN2(self.a.est, self.b.est, self.a._n2_resp(), self.a.clpp, dl=dl, **kw)
+        m = FlatN2(self.a.est, self.b.est, self.a._n2_resp(kw.get("qmax")), self.a.clpp, dl=dl, **kw)
         return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)[1]

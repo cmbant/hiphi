@@ -154,14 +154,6 @@ class Grid:
         return ducc0.sht.adjoint_synthesis(map=m, spin=1, lmax=lmax, mmax=lmax if mmax is None else mmax,
                                            nthreads=config.NTHREADS, **self.geom)
 
-    def sub(self, nr):
-        """The first nr rings."""
-        g = object.__new__(Grid)
-        g.th, g.w, g.nphi, g.phi = self.th[:nr], self.w[:nr], self.nphi, self.phi
-        g.geom = dict(theta=g.th, nphi=_U(np.full(nr, g.nphi)), phi0=np.zeros(nr), ringstart=_U(np.arange(nr) * g.nphi))
-        g.pixw = self.pixw[:nr]
-        return g
-
     def analysis(self, f, lmax, mmax=None):
         """Coefficients int conj(Y_lm) f of a real scalar map (zero outside the grid)."""
         return ducc0.sht.adjoint_synthesis(map=(f * self.pixw).reshape(1, -1), spin=0, lmax=lmax,
@@ -209,11 +201,14 @@ class FullSkyBiases:
 
     def __init__(self, x, y, Ctot, Cresp, Lmax=None, Cperp=None, Clen=None):
         self.x, self.y = x, y
-        self.Clen = None if Clen is None else cov_to_spin(np.asarray(Clen)[:x.lmax + 1])
         if x.lmax != y.lmax:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
         self.lmax = x.lmax
         self.Lmax = 2 * self.lmax if Lmax is None else Lmax
+        for name, arr in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
+            if arr is not None and len(arr) < self.lmax + 1:
+                raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
+        self.Clen = None if Clen is None else cov_to_spin(np.asarray(Clen)[:self.lmax + 1])
         self.Ct, self.Cg = cov_to_spin(np.asarray(Ctot)[:self.lmax + 1]), cov_to_spin(np.asarray(Cresp)[:self.lmax + 1])
         if Cperp is not None and np.any(Cperp):
             # the lowering and raising kernels see C_par +/- i C_perp (spin basis); the sign is fixed by the flat-sky
@@ -647,7 +642,7 @@ class FullSkyBiases:
         cl = np.asarray(clpp, dtype=float)[:Lp + 1]
         ps = _pairs(x, y, self.Cg)
         legs, K, canon, plist, tpairs = ps.legs, ps.K, ps.canon, ps.plist, ps.tpairs
-        dx = np.pi / (os_ * lmax)
+        dx = np.pi / (os_ * max(lmax, 1))
         pad = 4
         ngrid = int(np.pi / dx) + 2 * pad + 2
         # tables on a uniform grid that runs a few points beyond 0 and pi, continued analytically:
@@ -737,11 +732,12 @@ class FullSkyBiases:
                 if i1 > i2:
                     i1, i2 = i2, i1
                 odd = (sw1 + sw2) % 2
-                pk = (i1, i2, odd)
+                s1 = 1 if (cj1 + sw1 + cj2 + sw2) % 2 == 0 else -1
+                pk = (i1, i2, odd, s1)
                 if pk not in upair_idx:
                     upair_idx[pk] = len(unique_pairs)
                     unique_pairs.append(pk)
-                ent.append((upair_idx[pk], (-1.0) ** (cj1 + sw1 + cj2 + sw2)))
+                ent.append(upair_idx[pk])
             t_terms.append((it, (-1.0) ** t.S, ent[0], ent[1]))
         npair = len(plist)
         Xi = np.zeros((len(tpairs), len(bth)) + ((Lp + 1,) if matrix else ()))
@@ -786,42 +782,33 @@ class FullSkyBiases:
                             ringstart=_U(np.arange(nr) * nphi))
                 na = len(_slice_m(Ls, mmax))
                 wg, wo, lo = wgt[:na], wodd[:na], lof[:na]
-                Ar = np.empty((npair, na))
-                Ai = np.empty((npair, na))
-                for q in range(npair):
-                    a = ducc0.sht.adjoint_synthesis(map=F[q].reshape(1, -1), spin=0, lmax=Ls, mmax=mmax,
-                                                    nthreads=config.NTHREADS, **geom)[0]
-                    Ar[q] = a.real
-                    Ai[q] = a.imag
+                A = ducc0.sht.adjoint_synthesis(map=F.reshape(npair, 1, -1), spin=0, lmax=Ls, mmax=mmax,
+                                                nthreads=config.NTHREADS, **geom)[:, 0, :]
                 del F
                 t2 = time.time()
                 bw_ib = bwt[ib]
-                wc_r, wc_i = {}, {}
+                wc = {}
                 w_arr = (wg, wo)
                 if not matrix:
-                    xr = np.empty(len(unique_pairs))
-                    xi = np.empty(len(unique_pairs))
-                    for iu, (i1, i2, odd) in enumerate(unique_pairs):
+                    xv = np.empty(len(unique_pairs))
+                    for iu, (i1, i2, odd, s1) in enumerate(unique_pairs):
                         wk = (i2, odd)
-                        if wk not in wc_r:
-                            wc_r[wk] = Ar[i2] * w_arr[odd]
-                            wc_i[wk] = Ai[i2] * w_arr[odd]
-                        xr[iu] = np.einsum("i,i->", Ar[i1], wc_r[wk])
-                        xi[iu] = np.einsum("i,i->", Ai[i1], wc_i[wk])
-                    for it, sS, (u1, s1), (u2, s2) in t_terms:
-                        Xi[it, ib] += bw_ib * sS * ((xr[u1] - s1 * xi[u1]) + (xr[u2] - s2 * xi[u2]))
+                        if wk not in wc:
+                            wc[wk] = A[i2] * w_arr[odd]
+                        xv[iu] = np.dot(A[i1], wc[wk]).real if s1 == 1 else np.vdot(A[i1], wc[wk]).real
+                    for it, sS, u1, u2 in t_terms:
+                        Xi[it, ib] += bw_ib * sS * (xv[u1] + xv[u2])
                 else:
-                    xr = [None] * len(unique_pairs)
-                    xi = [None] * len(unique_pairs)
-                    for iu, (i1, i2, odd) in enumerate(unique_pairs):
+                    xv = [None] * len(unique_pairs)
+                    for iu, (i1, i2, odd, s1) in enumerate(unique_pairs):
                         wk = (i2, odd)
-                        if wk not in wc_r:
-                            wc_r[wk] = Ar[i2] * w_arr[odd]
-                            wc_i[wk] = Ai[i2] * w_arr[odd]
-                        xr[iu] = np.bincount(lo, Ar[i1] * wc_r[wk], Ls + 1)
-                        xi[iu] = np.bincount(lo, Ai[i1] * wc_i[wk], Ls + 1)
-                    for it, sS, (u1, s1), (u2, s2) in t_terms:
-                        Xi[it, ib, :Ls + 1] += (bw_ib * sS) * ((xr[u1] - s1 * xi[u1]) + (xr[u2] - s2 * xi[u2]))
+                        if wk not in wc:
+                            wc[wk] = A[i2] * w_arr[odd]
+                        prod = (A[i1] * wc[wk]).real if s1 == 1 else (A[i1].real * wc[wk].real + A[i1].imag * wc[wk].imag)
+                        xv[iu] = np.bincount(lo, prod, Ls + 1)
+                    for it, sS, u1, u2 in t_terms:
+                        Xi[it, ib, :Ls + 1] += (bw_ib * sS) * (xv[u1] + xv[u2])
+                del A
                 tk += t1 - t0
                 ts += t2 - t1
                 tc_ += time.time() - t2

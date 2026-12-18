@@ -155,9 +155,9 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
 
         lens:  xbar_LM = (a_L / 2) ([_1 V_+]_LM - [_-1 V_-]_LM),  a_L = sqrt(L(L+1)),  V_+- = <Xbar, eth^+- X^w>;
         curl:  xbar_LM = -i (a_L / 2) ([_1 V_+]_LM + [_-1 V_-]_LM);
-        modulations:  xbar_LM = [<Xbar, m X^w>]_LM;    src:  xbar_LM = [Tbar^2]_LM (Cw is not used),
+        modulations:  xbar_LM = [<Xbar, m X^w>]_LM;    src:  xbar_LM = (1/2) [Tbar^2]_LM (Cw is not used),
 
-    with <Xbar, Y> = Tbar Y_T + (1/2)[conj(_2 Pbar) _2 Y + conj(_-2 Pbar) _-2 Y] = Tbar Y_T + Ebar Y_E + Bbar Y_B and
+    with <Xbar, Y> = Tbar Y_T + (1/2)[conj(_2 Pbar) _2 Y + conj(_-2 Pbar) _-2 Y] = Tbar Y_T + Qbar Q_Y + Ubar U_Y and
     X^w = Cw Xbar, both restricted to the selected pairs.  These are the maximum-likelihood (optimal) separable forms
     when Cw is the response spectrum (the lensed gradient spectra for lensing, the lensed spectra otherwise) and F
     the inverse covariance.  Cperp (lensing and curl): perpendicular gradient spectra added to the weights as in
@@ -166,18 +166,30 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
     pr = field_pairs(fields, pairs)
     Lmax = 2 * lmax if Lmax is None else Lmax
     l = np.arange(lmax + 1.0)
+    F = np.asarray(F)
+    if len(F) < lmax + 1:
+        raise ValueError(f"F ends at {len(F) - 1} < lmax = {lmax}")
     if field == "src":
         if pr != {(0, 0)}:
             raise ValueError("the point-source estimator is temperature only (fields='T' or pairs='TT')")
-        h = np.ones(Lmax + 1)
+        h = 0.5 * np.ones(Lmax + 1)
         est = Estimator([Term(Leg(0, {0: np.ones(lmax + 1)}), Leg(0, {0: np.ones(lmax + 1)}), h)], F)
         est.field = field
         return est
-    Cw = np.asarray(Cw)[:lmax + 1]
+    if field == "rot" and pr == {(0, 0)}:
+        raise ValueError("the polarization rotation estimator requires polarization (not fields='T' or pairs='TT')")
+    Cw = np.asarray(Cw)
+    if len(Cw) < lmax + 1:
+        raise ValueError(f"Cw ends at {len(Cw) - 1} < lmax = {lmax}")
+    Cw = Cw[:lmax + 1]
     lens = field in ("lens", "curl")
     if not lens and Cperp is not None and np.any(Cperp):
         raise ValueError("Cperp only enters lensing and curl weights")
     use_perp = lens and Cperp is not None and np.any(Cperp)
+    if use_perp:
+        Cperp = np.asarray(Cperp)
+        if len(Cperp) < lmax + 1:
+            raise ValueError(f"Cperp ends at {len(Cperp) - 1} < lmax = {lmax}")
     # group the plain-leg fields a by the set of fields b they pair with: one plain leg per group and spin
     groups = {}
     for a in range(3):

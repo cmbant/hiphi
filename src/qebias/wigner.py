@@ -38,7 +38,7 @@ def wig(cl, theta, s1, s2):
         if not np.any(cl.real):
             return 1j * wig(cl.imag, theta, s1, s2)
         return wig(cl.real, theta, s1, s2) + 1j * wig(cl.imag, theta, s1, s2)
-    if lmax_ok := (len(cl) - 1 < max(abs(s1), abs(s2))):
+    if len(cl) - 1 < max(abs(s1), abs(s2)):
         return np.zeros(theta.shape)
     # d^l_{s1 s2} = (-1)^(s1-s2) d^l_{s2 s1} = d^l_{-s2,-s1};  use m = |.| >= 0 as the ducc "m" and the other as spin
     if abs(s1) < abs(s2):

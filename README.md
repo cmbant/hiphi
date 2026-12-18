@@ -58,7 +58,9 @@ response to the field (with the lensed spectra), which is all that is needed for
 hypothesis; N0 and the lensing N1 (non-perturbative in the lenses, as for lensing) are as above, N2 is for lensing
 only. `rec.response(field)` gives cross-responses (e.g. the source response of a lensing estimator, for bias
 hardening) and `rec.primary_lensing()` the lensing bias |R^phi/R|^2 C^phiphi of a non-lensing estimator that adds to
-its N1. `pairs="TT,TE,EE,EB,TB"` (any subset) builds Hu-Okamoto estimators from separately filtered fields, each pair
+its N1 (`rec.cross(other).primary_lensing()` the corresponding cross-spectrum, e.g. tau x phi). The unnormalized
+estimators are maximum-likelihood scores (half of Tbar^2 for src), so with optimal weights the unnormalized N0 equals
+the response and the unnormalized cross-responses are symmetric. `pairs="TT,TE,EE,EB,TB"` (any subset) builds Hu-Okamoto estimators from separately filtered fields, each pair
 XY taking both orderings (EB: the plain B leg with the weighted E, and the plain E with the weighted B when the
 weights have C^BB).
 

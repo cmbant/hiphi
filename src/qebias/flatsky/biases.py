@@ -78,6 +78,9 @@ class FlatSkyBiases:
         if x.lmax != y.lmax:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
         self.lmax = x.lmax
+        for name, arr in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp)):
+            if arr is not None and len(arr) < self.lmax + 1:
+                raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
         pad = lambda a: np.concatenate([a, np.zeros((1,) + a.shape[1:], a.dtype)])  # noqa: E731
         self.Ct = pad(cov_to_spin(np.asarray(Ctot)[:self.lmax + 1]))
         self.Cg = pad(cov_to_spin(np.asarray(Cresp)[:self.lmax + 1]))

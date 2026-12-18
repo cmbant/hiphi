@@ -76,7 +76,7 @@ def test_flat_vs_qe(cmb, fields, joint, use_eb, use_tb):
     if not use_tb:
         Cp[:, 0, 2] = Cp[:, 2, 0] = 0
     q = QE(PExp("toy", 3.0, 3.0, lmin=30, lmax_T=lmax, lmax_P=lmax), fields=fields, nr=400, nphi=384,
-           spec={k: np.asarray(v) for k, v in cmb.items()})
+           spec={k: np.asarray(v) for k, v in cmb.items()}, f2="grad")
     q._perp = dict(PP_perp=(2 * np.asarray(cmb["perp_EB"]) if use_eb else np.zeros_like(cmb["perp_EB"])),
                    TP_perp=(np.asarray(cmb["perp_TB"]) if use_tb else np.zeros_like(cmb["perp_TB"])))
     from qebias import inverse_filter, lensing

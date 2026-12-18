@@ -190,5 +190,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
                **dict(zip(("perp_EB", "perp_TB"), _camb_perp(grad, camb.__version__))),
                pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4, full_sky=bool(full_sky))
     if fn:
-        np.savez(fn, **out)
+        tmp = f"{fn}.{os.getpid()}.tmp.npz"
+        np.savez(tmp, **out)
+        os.replace(tmp, fn)
     return out

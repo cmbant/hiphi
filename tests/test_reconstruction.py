@@ -108,6 +108,30 @@ def test_spectra_ranges_and_cross(cmb):
     assert np.allclose(x.N0()[L], ref.real, rtol=1e-12, atol=0)
     with pytest.raises(ValueError, match="same spectra"):
         rT.cross(qb.Reconstruction(exp, "EB", spec=dict(cmb, pp=2 * cmb["pp"]), Lmax=100))
+    # CrossReconstruction checks Ctot, Cperp, and symmetric spec keys; supports primary_lensing
+    exp2 = qb.Experiment(delta_T=20.0, fwhm=5.0, lmin=30, lmax_T=100, lmax_P=100)
+    with pytest.raises(ValueError, match="Ctot"):
+        rT.cross(qb.Reconstruction(exp2, "T", spec=cmb, Lmax=100))
+    with pytest.raises(ValueError, match="Cperp"):
+        rP.cross(qb.Reconstruction(exp, "EB", spec=cmb, Lmax=100, perp=False))
+    spec_noperp = {k: v for k, v in cmb.items() if not k.startswith("perp_")}
+    with pytest.raises(ValueError, match="same spectra"):
+        qb.Reconstruction(exp, "EB", spec=spec_noperp, Lmax=100).cross(rP)
+    r_tau = qb.Reconstruction(exp, "T", field="tau", spec=cmb, Lmax=100)
+    xtl = r_tau.cross(rT)
+    pl_tl = xtl.primary_lensing()
+    ref_tl = (r_tau.response("lens")[L] / r_tau.response()[L]) * cmb["pp"][L] * (L * (L + 1.0)) / 2
+    assert np.allclose(pl_tl[L], ref_tl.real, rtol=1e-12)
+    # primary_lensing rejects short clpp and invalid norm
+    with pytest.raises(ValueError, match="primary_lensing"):
+        qb.Reconstruction(exp, "T", field="tau", spec=dict(cmb, pp=cmb["pp"][:50]), Lmax=100).primary_lensing()
+    with pytest.raises(ValueError, match="norm"):
+        r_tau.N0(norm="bad")
+    # FlatSkyBiases and FullSkyBiases reject short Ctot / Cresp
+    with pytest.raises(ValueError, match="Ctot"):
+        qb.FlatSkyBiases(rT.est, rT.est, rT.Ctot[:50], rT.Cresp)
+    with pytest.raises(ValueError, match="Cresp"):
+        qb.FullSkyBiases(rT.est, rT.est, rT.Ctot, rT.Cresp[:50])
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         rT.hybrid.N1u(rT.clpp, Lswitch=2, Lmax=20)

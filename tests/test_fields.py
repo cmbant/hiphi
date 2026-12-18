@@ -96,3 +96,18 @@ def test_pairs_and_api(cmb):
     assert lens.lmax == 1000 and not np.any(lens.est.F[:, 0, 1])          # separately filtered
     x = Reconstruction(exp, "T", field="src", spec=cmb, Lmax=800).cross(Reconstruction(exp, "T", spec=cmb, Lmax=800))
     assert np.all(np.isfinite(x.N0()[2:]))
+    # src MLE normalization: N0u = R and symmetric unnormalized cross-responses with lensing
+    src = Reconstruction(exp, "T", field="src", spec=cmb, Lmax=800)
+    lensT = Reconstruction(exp, "T", spec=cmb, Lmax=800)
+    assert np.allclose(src.N0()[2:], 1 / np.abs(src.response()[2:]), rtol=1e-10)
+    assert np.allclose(src.response("lens")[2:], lensT.response("src")[2:], rtol=1e-10)
+    # rot requires polarization
+    with pytest.raises(ValueError):
+        Reconstruction(exp, "T", field="rot", spec=cmb, Lmax=800)
+    # L=0 exact N1 for spin-0 fields in LensingBiases (Lmax=0, Lmax<=Lswitch, Lmax>Lswitch)
+    exp_s = Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=120)
+    for Lmax_t in (0, 10, 50):
+        rt = Reconstruction(exp_s, field="rot", pairs="EB", spec=cmb, Lmax=Lmax_t)
+        exact0 = (rt.full.N1u_lowL(rt.clpp, 0, Lmin=0)[0] / abs(rt.response()[0]) ** 2).real
+        got0 = rt.N1()[0]
+        assert abs(got0 / exact0 - 1) < 1e-10, (Lmax_t, got0, exact0)

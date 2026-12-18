@@ -45,7 +45,7 @@ import ducc0
 
 from .. import config
 from ..estimators import COMPS, cov_to_spin
-from .biases import NEG, FlatSkyBiases
+from .biases import NEG, FlatSkyBiases, _check_Ls, _refl2d, _spin_conj_sign
 
 
 def _interp(a, t):
@@ -56,33 +56,6 @@ def _interp(a, t):
     f = tc - i
     v = a[i] * (1 - f) + a[np.minimum(i + 1, n)] * f
     return np.where(t <= n, v, 0.0)
-
-
-def _refl2d(a, out=None):
-    """Fast reflection a[..., -kx % n, -ky % n] along last two axes without np.roll."""
-    if out is None:
-        out = np.empty_like(a)
-    out[..., 0, 0] = a[..., 0, 0]
-    out[..., 0, 1:] = a[..., 0, :0:-1]
-    out[..., 1:, 0] = a[..., :0:-1, 0]
-    out[..., 1:, 1:] = a[..., :0:-1, :0:-1]
-    return out
-
-
-def _spin_conj_sign(G, neg_act, tol=1e-11):
-    """If G[neg_act][:, neg_act] == sigma * conj(G) with sigma in (+1, -1), return sigma; else None."""
-    if neg_act is None:
-        return None
-    Gc = np.conj(G)
-    Gf = G[neg_act][:, neg_act]
-    sc = np.max(np.abs(G), initial=0.0)
-    if sc == 0.0:
-        return 1
-    if np.max(np.abs(Gf - Gc)) <= tol * sc:
-        return 1
-    if np.max(np.abs(Gf + Gc)) <= tol * sc:
-        return -1
-    return None
 
 
 class FlatN2:
@@ -224,8 +197,6 @@ class FlatN2:
             fac = (-1.0) ** len(S) * (q1[0] * p[0] + q1[1] * p[1]) * (q2[0] * p[0] + q2[1] * p[1])
             out = out + fac * ul[:, None] * self._M(*p) * np.conj(ulp)[None, :]
         return out
-
-    # ---- per-L set-up -----------------------------------------------------------------------------------------
 
     # ---- per-L set-up -----------------------------------------------------------------------------------------
     def _prep(self, L):
@@ -722,12 +693,7 @@ class FlatN2:
         quadrant: integrate one quadrant using also the reflection q_y -> -q_y, which holds for parity-even or
         parity-odd pairs of estimators of the same kind (e.g. lensing x lensing, curl x curl); None checks it at
         one q per L."""
-        Ls = np.atleast_1d(Ls)
-        if Ls.size > 0 and np.issubdtype(Ls.dtype, np.floating) and not np.all(Ls == np.floor(Ls)):
-            raise ValueError("multipoles Ls must be integers")
-        Ls = Ls.astype(int)
-        if np.any(Ls < 0):
-            raise ValueError("multipoles Ls must be non-negative")
+        Ls = _check_Ls(Ls)
         if qmin is not None and float(qmin) != self.qmin:
             if not 0 <= float(qmin) < self.qmax:
                 raise ValueError(f"need 0 <= qmin < qmax, not qmin = {qmin}, qmax = {self.qmax}")
