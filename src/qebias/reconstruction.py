@@ -63,7 +63,7 @@ class Reconstruction:
         self.Lmax = 2 * lmax if Lmax is None else Lmax
         if spec is None:
             ls = spec_lmax or max(self.Lmax, lmax + 2500)
-            if camb_pars is not None and camb_pars.max_l < ls + _spectra.CAMB_MARGIN:
+            if camb_pars is not None and _spectra.camb_accurate_lmax(camb_pars) < ls:
                 camb_pars = camb_pars.copy()
                 camb_pars.set_for_lmax(ls)
             spec = _spectra.camb_spectra(ls, pars=camb_pars, **camb_kw)

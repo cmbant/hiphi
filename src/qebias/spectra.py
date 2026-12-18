@@ -83,7 +83,13 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
     return Ctot, Cresp, Cperp
 
 
-CAMB_MARGIN = 200   # CAMBparams.max_l >= lmax + CAMB_MARGIN, as set_params(lmax=...) and set_for_lmax(lmax) give
+def camb_accurate_lmax(pars):
+    """Largest multipole to which CAMB parameters give accurate lensed (and lensed gradient) spectra: max_l less
+    lens_output_margin (set_params(lmax=...) and set_for_lmax(lmax) make this lmax). CAMB returns lensed spectra to
+    max_l - (lens_output_margin - 50) and zeros above."""
+    if not pars.DoLensing:
+        return int(pars.max_l)
+    return int(pars.max_l) - int(getattr(pars, "lens_output_margin", 200))
 
 
 def _camb_perp(grad, version):
@@ -129,19 +135,20 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 4,
+                                                      "camb": camb.__version__, "fmt": 5,
                                                       "full": bool(full_sky)}.items()))
         fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         if os.path.exists(fn):
             with np.load(fn) as d:
                 return {k: bool(d[k]) if k == "full_sky" else d[k] for k in d.files}
     if pars is None:
-        pars = camb.set_params(**{**fid, **kw}, lmax=lmax + 500, lens_potential_accuracy=lens_potential_accuracy)
+        pars = camb.set_params(**{**fid, **kw}, lmax=lmax, lens_potential_accuracy=lens_potential_accuracy)
         pars.NonLinear = camb.model.NonLinear_both
         pars.Accuracy.AccurateBB = bool(full_sky)
-    elif pars.max_l < lmax + CAMB_MARGIN:
-        # CAMB's lensed (and gradient) spectra stop about 150 below max_l and lose accuracy near it
-        raise ValueError(f"pars.max_l = {pars.max_l} < lmax + {CAMB_MARGIN}: use pars.set_for_lmax(lmax)")
+    elif camb_accurate_lmax(pars) < lmax:
+        raise ValueError(f"the CAMB parameters give accurate lensed spectra only to L = {camb_accurate_lmax(pars)} "
+                         f"(max_l = {pars.max_l} less lens_output_margin) < lmax = {lmax}: use "
+                         f"pars.set_for_lmax({lmax})")
     res = camb.get_results(pars)
     o = dict(lmax=lmax, CMB_unit="muK", raw_cl=True)
     unl, lens = res.get_unlensed_scalar_cls(**o), res.get_lensed_scalar_cls(**o)
