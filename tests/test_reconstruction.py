@@ -165,3 +165,23 @@ def test_review_guards(cmb):
     assert es.quadratic(40, Cw, F, fields="T").lmax == 40
     with pytest.raises(NotImplementedError):
         qb.Reconstruction(exp, "T", spec=cmb, field="amp").flat.response([10])
+
+
+def test_hardening_and_lmax_cross(cmb):
+    """Bias hardening removes the response to the source fields; a cross-spectrum of estimators with different lmax
+    (the smaller padded) reduces to the auto-spectrum for the same estimator.  (Against plancklens ptt_bh_s the
+    hardened response and N0 agree to 3e-6, checked separately.)"""
+    from qebias.estimators import pad
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    r = qb.Reconstruction(exp, "T", spec=cmb, Lmax=400)
+    L = np.arange(2, 401)
+    for against in ("src", ("src", "amp")):
+        h = r.hardened(against)
+        for f in (against,) if isinstance(against, str) else against:
+            assert np.abs(h.response(f)[L]).max() < 1e-12 * np.abs(r.response(f)[L]).max()
+        assert np.all(h.N0()[L].real > r.N0()[L].real * (1 - 1e-10))
+    big = qb.Reconstruction(qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=400, lmax_P=400), "T", spec=cmb,
+                            Lmax=500, est=pad(r.est, 400))
+    x = r.cross(big)
+    assert x.lmax == 400 and x.Lmax == 400
+    assert np.abs(x.N0()[L] / r.N0()[L] - 1).max() < 1e-8         # (other quadrature nodes: rounding at low L)

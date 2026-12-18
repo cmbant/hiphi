@@ -24,7 +24,7 @@ Hu-Okamoto estimators: pairs="TT,TE,EE,EB,TB" (a subset) with separately filtere
 import numpy as np
 
 from . import spectra as _spectra
-from .estimators import field_pairs, inverse_filter, pairs_fields, quadratic, teb_matrix, FIELDS
+from .estimators import field_pairs, harden, inverse_filter, pad, pairs_fields, quadratic, teb_matrix, FIELDS
 from .flatsky import FlatSkyBiases, FlatN2
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
@@ -218,6 +218,38 @@ class Reconstruction:
                              "spectra used for N2")
         return gg[:lr + 1]
 
+    def hardened(self, against=("src",), source_fields=None):
+        """Bias-hardened reconstruction (Namikawa, Hanson & Takahashi 2013, generalized to any number of sources):
+        the estimator xbar - sum_j a^j_L sbar^j, with the quadratic estimators s^j of the fields `against` (e.g.
+        "src" for point sources, "amp" or "tau" for a modulation) built with the same filter, and a_L chosen so that
+        the response to every field in `against` vanishes.  source_fields: the fields of the source estimators
+        (default: temperature for "src", else those of this reconstruction).  Returns a Reconstruction of the
+        hardened estimator (normalized by its own true response; N0, N1 and the cross-responses then follow)."""
+        against = (against,) if isinstance(against, str) else tuple(against)
+        if self.field in against:
+            raise ValueError(f"cannot harden a {self.field!r} estimator against its own field")
+        srcs = []
+        for f in against:
+            fl = source_fields or ("T" if f == "src" else self.fields)
+            pr = None if (f == "src" or source_fields) else self.pairs
+            srcs.append(quadratic(self.lmax, self.Clen, self.est.F, field=f, fields=fl, pairs=pr, Lmax=self.Lmax))
+
+        def resp(e, k):
+            return FullSkyBiases(e, e, self.Ctot, self.Cresp, self.Lmax, Cperp=self.Cperp,
+                                 Clen=self.Clen).response(field=k)
+        Rx = np.array([resp(self.est, k) for k in against])                     # (k, L)
+        Rs = np.array([[resp(s, k) for k in against] for s in srcs])            # (j, k, L)
+        n = len(against)
+        a = np.zeros((n, self.Lmax + 1), complex)
+        for L in range(self.Lmax + 1):
+            M = Rs[:, :, L].T                                                   # M[k, j] = R^{s_j, k}
+            if np.linalg.matrix_rank(M) == n:
+                a[:, L] = np.linalg.solve(M, Rx[:, L])
+        a = np.real_if_close(a)
+        est = harden(self.est, srcs, a)
+        return Reconstruction(self.exp, self.fields, spec=self.spec, Lmax=self.Lmax, perp=self.Cperp is not None,
+                              est=est, field=self.field, pairs=self.pairs)
+
     def cross(self, other):
         """CrossReconstruction of this estimator with another Reconstruction's (same spectra, lmax and Lmax)."""
         return CrossReconstruction(self, other)
@@ -267,46 +299,49 @@ class Reconstruction:
 
 
 class CrossReconstruction:
-    """Biases of the cross-spectrum of two reconstructions a, b (Reconstruction objects with the same spectra, lmax
-    and Lmax), e.g. temperature x polarization, or lensing x curl.  Each estimator is normalized by its own true
+    """Biases of the cross-spectrum of two reconstructions a, b (Reconstruction objects with the same spectra and
+    noise; lmax and Lmax may differ: the cross-spectrum is to the smaller Lmax), e.g. temperature x polarization, or
+    lensing x curl.  Each estimator is normalized by its own true
     response, so the biases are N_L / (R^a_L conj(R^b_L)).  Usually made with a.cross(b)."""
 
     def __init__(self, a, b):
-        if a.lmax != b.lmax or a.Lmax != b.Lmax:
-            raise ValueError(f"need equal lmax and Lmax, not ({a.lmax}, {a.Lmax}) and ({b.lmax}, {b.Lmax}); build both "
-                             "estimators with the same lmax (e.g. pass est=)")
         if a.spec is not b.spec:
             keys_a = {k for k in a.spec if k != "full_sky"}
             keys_b = {k for k in b.spec if k != "full_sky"}
             if keys_a != keys_b or not all(np.array_equal(np.asarray(a.spec[k]), np.asarray(b.spec[k])) for k in keys_a):
                 raise ValueError("the two reconstructions must use the same spectra (pass spec=a.spec to the second)")
-        if not np.allclose(a.Ctot, b.Ctot, rtol=1e-12, atol=0.0):
+        n = min(a.lmax, b.lmax) + 1
+        if not np.allclose(a.Ctot[:n], b.Ctot[:n], rtol=1e-12, atol=0.0):
             raise ValueError("the two reconstructions must have the same observed covariance Ctot (same Experiment noise/beam)")
         if (a.Cperp is None) != (b.Cperp is None) or (
-                a.Cperp is not None and not np.allclose(a.Cperp, b.Cperp, rtol=1e-12, atol=0.0)):
+                a.Cperp is not None and not np.allclose(a.Cperp[:n], b.Cperp[:n], rtol=1e-12, atol=0.0)):
             raise ValueError("the two reconstructions must have the same perp setting (Cperp)")
         self.a, self.b = a, b
-        self.lmax, self.Lmax, self.spec = a.lmax, a.Lmax, a.spec
+        # different lmax: the estimator with the smaller one is padded with zeros (the same estimator), and the
+        # spectra matrices are those of the larger; the cross-spectrum is to the smaller Lmax
+        self.lmax, self.Lmax, self.spec = max(a.lmax, b.lmax), min(a.Lmax, b.Lmax), a.spec
+        self._m = a if a.lmax >= b.lmax else b
+        self.ea, self.eb = pad(a.est, self.lmax), pad(b.est, self.lmax)
         self._full = self._lb = self._flat = None
 
     @property
     def full(self):
         if self._full is None:
-            self._full = FullSkyBiases(self.a.est, self.b.est, self.a.Ctot, self.a.Cresp, self.Lmax, Cperp=self.a.Cperp,
-                                       Clen=self.a.Clen)
+            self._full = FullSkyBiases(self.ea, self.eb, self._m.Ctot, self._m.Cresp, self.Lmax, Cperp=self._m.Cperp,
+                                       Clen=self._m.Clen)
         return self._full
 
     @property
     def hybrid(self):
         if self._lb is None:
-            self._lb = LensingBiases(self.a.est, self.b.est, self.a.Ctot, self.a.Cresp, self.Lmax, Cperp=self.a.Cperp,
-                                     Clen=self.a.Clen)
+            self._lb = LensingBiases(self.ea, self.eb, self._m.Ctot, self._m.Cresp, self.Lmax, Cperp=self._m.Cperp,
+                                     Clen=self._m.Clen)
         return self._lb
 
     @property
     def flat(self):
         if self._flat is None:
-            self._flat = FlatSkyBiases(self.a.est, self.b.est, self.a.Ctot, self.a.Cresp, Cperp=self.a.Cperp,
+            self._flat = FlatSkyBiases(self.ea, self.eb, self._m.Ctot, self._m.Cresp, Cperp=self._m.Cperp,
                                        Lmax=self.Lmax)
         return self._flat
 
@@ -349,9 +384,9 @@ class CrossReconstruction:
         if not (_lensing_field(self.a.field) and _lensing_field(self.b.field)):
             raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
         ukw = {k: kw.pop(k) for k in ("qmin", "quadrant", "verbose") if k in kw}
-        resp = self.a._n2_resp(kw.get("qmax"))
-        gg = self.a._n2_gradgrad(f2, len(resp) - 1)
-        m = FlatN2(self.a.est, self.b.est, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
+        resp = self._m._n2_resp(kw.get("qmax"))
+        gg = self._m._n2_gradgrad(f2, len(resp) - 1)
+        m = FlatN2(self.ea, self.eb, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
         return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)[1]
 
 

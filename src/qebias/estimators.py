@@ -276,3 +276,34 @@ def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True):
         F[:, 0, 1] = F[:, 1, 0] = np.where(both, -te / det, 0.0)
         F[:, 2, 2] = np.where(okP, 1 / bb, 0.0)
     return np.nan_to_num(F, nan=0.0, posinf=0.0, neginf=0.0)       # vanishing spectra: mode not used
+
+
+def pad(est, lmax):
+    """The estimator est with its filter and leg weights padded with zeros to a larger lmax (the same estimator), e.g.
+    to cross it with an estimator of larger lmax."""
+    if lmax < est.lmax:
+        raise ValueError(f"cannot pad to lmax = {lmax} < est.lmax = {est.lmax}")
+    n = lmax + 1 - (est.lmax + 1)
+
+    def leg(g):
+        return Leg(g.s, {c: np.pad(np.asarray(w)[:est.lmax + 1], (0, n)) for c, w in g.w.items()})
+    F = np.concatenate([est.F, np.zeros((n, 3, 3))])
+    out = Estimator([Term(leg(t.A), leg(t.B), t.h) for t in est.terms], F, est.field)
+    if getattr(est, "standard", False):
+        out.standard = True
+    return out
+
+
+def harden(x, sources, coeffs):
+    """Bias-hardened estimator xbar - sum_j a^j_L sbar^j (unnormalized), for estimators sources[j] with the same
+    filter and lmax as x and coefficient arrays coeffs[j] = a^j_L (Reconstruction.hardened chooses them so that the
+    response to each source field vanishes).  A general separable estimator for the field of x."""
+    terms = list(x.terms)
+    for s, a in zip(sources, coeffs):
+        if s.lmax != x.lmax or not np.array_equal(s.F, x.F):
+            raise ValueError("the source estimators must have the filter and lmax of x")
+        a = np.asarray(a)
+        for t in s.terms:
+            h = np.asarray(t.h)[:len(a)]
+            terms.append(Term(t.A, t.B, -a[:len(h)] * h))
+    return Estimator(terms, x.F, x.field)

@@ -80,6 +80,13 @@ rot = qb.Reconstruction(exp, field="rot", pairs="EB", spec=rec.spec)
 R_src = rec.response("src")               # point-source response of the GMV lensing estimator
 ```
 
+**Bias hardening and crosses.** `rec.hardened("src")` (or `("src", "amp")`, any fields) is the bias-hardened
+reconstruction: the estimator minus the quadratic estimators of those fields with the same filter, weighted per L
+so that the response to each of them vanishes (Namikawa, Hanson & Takahashi 2013); it is a `Reconstruction` like any
+other (response, N0, N1, N2, crosses). For temperature source hardening the response and N0 agree with plancklens
+(`ptt_bh_s`) to 3e-6. `rec.cross(other)` also accepts estimators with different lmax (the one with the smaller lmax
+is padded with zeros, `estimators.pad`), giving the biases of their cross-spectrum to the smaller Lmax.
+
 **Iterative (partially delensed) reconstruction.** `spectra.CambLensing(lmax)` keeps a CAMB model and returns the
 spectra lensed by any residual lensing spectrum, `spectra(clpp_res)` (lensed, lensed-gradient and gradient-gradient
 spectra from CAMB with that C^phiphi; `pp` stays the full spectrum, `pp_res` is the residual).
