@@ -77,6 +77,8 @@ class LensingBiases:
         clpp = np.asarray(clpp, dtype=float)
         Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
         Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
+        if kw.pop("per_beta", False):
+            raise ValueError("per_beta is only available from FullSkyBiases.N1u")
         if low not in ("exact", "wide"):
             raise ValueError("low must be 'exact' or 'wide'")
         use_low = int(Lswitch) > 2

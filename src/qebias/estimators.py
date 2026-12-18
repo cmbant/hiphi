@@ -80,6 +80,8 @@ class Estimator:
 def lens_lmax(clpp, Lpmax, lmax):
     """Largest lens multipole L' of an N1 calculation: Lpmax, or by default 2 lmax (every lens mode that couples two
     CMB multipoles <= lmax).  C^phiphi must reach it: a shorter clpp raises rather than silently dropping lens modes."""
+    if np.ndim(clpp) != 1 or np.iscomplexobj(clpp):
+        raise ValueError("clpp must be a real one-dimensional array")
     n = len(clpp) - 1
     Lp = 2 * lmax if Lpmax is None else int(Lpmax)
     if Lp < 0:
@@ -169,12 +171,13 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
     F = np.asarray(F)
     if len(F) < lmax + 1:
         raise ValueError(f"F ends at {len(F) - 1} < lmax = {lmax}")
+    F = F[:lmax + 1]
     if field == "src":
         if pr != {(0, 0)}:
             raise ValueError("the point-source estimator is temperature only (fields='T' or pairs='TT')")
         h = 0.5 * np.ones(Lmax + 1)
-        est = Estimator([Term(Leg(0, {0: np.ones(lmax + 1)}), Leg(0, {0: np.ones(lmax + 1)}), h)], F)
-        est.field = field
+        est = Estimator([Term(Leg(0, {0: np.ones(lmax + 1)}), Leg(0, {0: np.ones(lmax + 1)}), h)], F, field)
+        est.standard = True
         return est
     if field == "rot" and pr == {(0, 0)}:
         raise ValueError("the polarization rotation estimator requires polarization (not fields='T' or pairs='TT')")
@@ -228,8 +231,8 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
                      if m != 0 and np.any(W0[:, COMPS.index(s), COMPS.index(c)] != 0)}
                 if m != 0:
                     terms.append(Term(Leg(-s, A), Leg(s, B), _real(m * np.ones(Lmax + 1))))
-    est = Estimator(terms, F)
-    est.field = field
+    est = Estimator(terms, F, field)
+    est.standard = True             # built here: the M <-> -M symmetry check of FullSkyBiases.N1u_lowL applies
     return est
 
 

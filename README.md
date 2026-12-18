@@ -122,7 +122,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `inverse_filter()`, `teb_matrix()` |
 | `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
-| `flatsky.FlatSkyBiases` | flat-sky response and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
+| `flatsky.FlatSkyBiases` | flat-sky response (lensing and curl) and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the flat-sky N1 for comparison (`N1u_flat`) |

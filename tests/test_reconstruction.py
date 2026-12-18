@@ -147,3 +147,21 @@ def test_spectra_ranges_and_cross(cmb):
         warnings.simplefilter("always")
         rT.hybrid.N1u(rT.clpp, Lswitch=2, Lmax=20)
     assert any("truncation angles" in str(m.message) for m in w)
+
+
+def test_review_guards(cmb):
+    """Structural zeros of the response, N1 with a smaller Lmax, and a filter longer than lmax."""
+    from qebias import estimators as es
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=2, lmax_T=40, lmax_P=40)
+    c = qb.Reconstruction(exp, "T", spec=cmb, curl=True)
+    assert c.response()[1] == 0 and np.all(c.N0()[[0, 1]] == 0)
+    r = qb.Reconstruction(exp, "T", spec=cmb, Lmax=90)
+    assert np.all(r.response()[81:] == 0) and np.all(r.N0()[81:] == 0)
+    n1 = r.N1(Lmax=6, Lswitch=10)
+    assert n1.shape == (7,)
+    assert np.allclose(n1[2:], r.N1(Lswitch=10)[2:7], rtol=1e-8)
+    F = np.broadcast_to(np.eye(3), (60, 3, 3))
+    Cw = es.teb_matrix(40, TT=np.ones(41))
+    assert es.quadratic(40, Cw, F, fields="T").lmax == 40
+    with pytest.raises(NotImplementedError):
+        qb.Reconstruction(exp, "T", spec=cmb, field="amp").flat.response([10])

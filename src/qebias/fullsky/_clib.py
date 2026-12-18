@@ -35,5 +35,6 @@ def lib():
         except ImportError:
             path = _compile()
         _LIB = ctypes.CDLL(path)
-        _LIB.s_maps_r.restype = None
+        for f in (_LIB.s_maps_r, _LIB.s_maps_r_flat, _LIB.s_maps_cart, _LIB.contract_cart):
+            f.restype = None
     return _LIB

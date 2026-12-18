@@ -18,6 +18,12 @@ from . import config
 _U = lambda *a: np.array(a, dtype=np.uint64)  # noqa: E731
 
 
+def gl_unit(n):
+    """Gauss-Legendre nodes (increasing) and weights on [-1, 1] (as numpy.polynomial.legendre.leggauss, faster)."""
+    th, w = gl_nodes(n)
+    return -np.cos(th), w
+
+
 def gl_nodes(n):
     """Gauss-Legendre colatitudes (increasing) and weights in cos(theta)."""
     th = ducc0.misc.GL_thetas(n)

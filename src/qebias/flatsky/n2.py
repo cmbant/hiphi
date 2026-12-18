@@ -44,7 +44,7 @@ import copy
 import numpy as np
 import ducc0
 
-from .. import config
+from .. import config, wigner
 from ..estimators import COMPS, _U, cov_to_spin
 from .biases import NEG, FlatSkyBiases, _check_Ls, _refl2d, _spin_conj_sign
 
@@ -808,7 +808,7 @@ class FlatN2:
         nr, nphi = nq
         if nphi % 4:
             raise ValueError("the angular node count must be a multiple of 4")
-        xg, wg = np.polynomial.legendre.leggauss(nr)
+        xg, wg = wigner.gl_unit(nr)
         a, b = np.sqrt(qmin), np.sqrt(self.qmax)
         tq = 0.5 * (b - a) * (xg + 1) + a
         rq, wr = tq ** 2, 0.5 * (b - a) * wg * 2 * tq ** 3

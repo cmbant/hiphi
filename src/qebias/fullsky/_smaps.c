@@ -269,7 +269,7 @@ void contract_cart(int N, double D, int npair, const double complex *H, int nqua
                     } else {
                         double complex *A = acc + (long)iq * nb;
                         if (i0 >= 0) A[i0] += (1 - f) * v;
-                        if (i0 + 1 <= Lp) A[i0 + 1] += f * v;
+                        if (i0 + 1 <= Lp && i0 + 1 >= 0) A[i0 + 1] += f * v;
                     }
                 }
             }

@@ -253,6 +253,9 @@ class FullSkyBiases:
             Jp, Jm = J_maps(kA, kB, th.shape)
             rm, rp = wigner.wigc(w * Jm, th, t.S, 1, self.Lmax), wigner.wigc(w * Jp, th, t.S, -1, self.Lmax)
             R += _h(t, self.Lmax + 1) * aL / 2 * 2 * np.pi * (1j * (rm + rp) if curl else rm - rp)
+        if curl:
+            R[1:2] = 0      # a curl dipole is a rigid rotation of the sky, which no estimator can see
+        R[2 * self.lmax + 1:] = 0
         return R
 
     def _mod_maps(self, s, cW, th):
@@ -288,6 +291,7 @@ class FullSkyBiases:
                     (WA, eA), (WC, eC) = kA[c], kC[c]
                     K = K + m[c] * WA * np.conj(eC) + np.conj(m[c]) * np.conj(WC) * eA
             R += _h(t, self.Lmax + 1) * 2 * np.pi * wigner.wigc(w * K, th, t.S, 0, self.Lmax)
+        R[2 * self.lmax + 1:] = 0
         return R
 
     def _xi(self, estA, A, estC, C, th):
@@ -307,6 +311,7 @@ class FullSkyBiases:
                       + self._xi(x, t.A, y, u.B, th) * self._xi(x, t.B, y, u.A, th))
                 out += (_h(t, self.Lmax + 1) * np.conj(_h(u, self.Lmax + 1)) * 2 * np.pi
                         * wigner.wigc(w * Xi, th, t.S, u.S, self.Lmax))
+        out[2 * self.lmax + 1:] = 0
         return out
 
     # ---- N1 ------------------------------------------------------------------------------
@@ -409,7 +414,8 @@ class FullSkyBiases:
         is one Wigner transform in theta_n and one in gamma, and the matrix row in L' is a spin-1 transform of Q.
         (The equivalent form with the scalar kernels S loses precision as (lmax / L')^2: Lap eta ~ l^2.)
         msym: use that the contribution of -M is that of M with all spins flipped (a, b -> -a, -b), halving the
-        cost; None (default) checks it at every M of the first two non-vanishing rows L >= 2 and uses it if it holds (it does for
+        cost; None (default) checks it, for estimators built by estimators.quadratic, at every M of the first two
+        non-vanishing rows L >= 2 and uses it if it holds (it does for
         lensing x lensing and curl x curl estimators, T, polarization and GMV, auto and cross; not for lensing x curl or general estimators)."""
         lmax = self.lmax
         Lp = lens_lmax(clpp, Lpmax, lmax)
@@ -442,6 +448,8 @@ class FullSkyBiases:
         flip = {(a, b): ("-+"[a == "-"], "-+"[b == "-"]) for a, b in dspin}
         lp = np.arange(Lp + 1.0)
         rows = np.zeros((Lmax_low + 1, Lp + 1), complex)
+        if msym is None and not (getattr(x, "standard", False) and getattr(y, "standard", False)):
+            msym = False    # general h_L: a symmetry seen in two rows need not hold in the others
         n_ok = 0
         auto = y is x
 
@@ -754,6 +762,7 @@ class FullSkyBiases:
             mtop = int(min(Ls, 2 * lmax * np.sin(min(bth[-1], np.pi) / 2) + margin))
             lof, mof = _l_of(Ls, mtop), _m_of(Ls, mtop)
             wgt = np.where(mof == 0, 1.0, 2.0) * (lof >= Lfirst) * (1.0 if matrix else cl[lof])
+            wgt[(lof == 0) | (lof > 2 * lmax)] = 0      # no lens monopole; nothing beyond the band
             wodd = wgt * (1 - 2 * (mof % 2))
             if verbose:
                 print(f"N1u pass L' {Lfirst}..{Ls}: {npair} kernel maps, {len(bth)} separations to "
@@ -844,6 +853,9 @@ class FullSkyBiases:
                         for ib in np.nonzero(X)[0]:
                             contrib[ib] += h * 2 * np.pi * bw[ib] * X[ib] * wigner.wigc(np.ones(1), bth[ib:ib + 1],
                                                                                     S1, S2, Lmax)
+        out[2 * lmax + 1:] = 0
+        if per_beta:
+            contrib[:, 2 * lmax + 1:] = 0
         if matrix:
             return out @ cl, out
         if per_beta:

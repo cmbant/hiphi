@@ -157,7 +157,7 @@ class Reconstruction:
     @property
     def flat(self):
         if self._flat is None:
-            self._flat = FlatSkyBiases(self.est, self.est, self.Ctot, self.Cresp, Cperp=self.Cperp)
+            self._flat = FlatSkyBiases(self.est, self.est, self.Ctot, self.Cresp, Cperp=self.Cperp, Lmax=self.Lmax)
         return self._flat
 
     # ---- normalized quantities -------------------------------------------------------------------------
@@ -237,8 +237,8 @@ class Reconstruction:
     def N1(self, norm="kappa", matrix=False, **kw):
         """N1 bias (full sky, LensingBiases.N1u), L = 0..Lmax; matrix=True also returns dN1_L / dC^phiphi_L'
         (in the same normalization for N1, per unit C^phiphi_L')."""
-        L = np.arange(self.Lmax + 1)
         res = self.hybrid.N1u(self.clpp, matrix=matrix, **kw)
+        L = np.arange(len(res[0] if matrix else res))
         if not matrix:
             return self._normalize(res, L, norm)
         n1, mat = res
@@ -306,7 +306,8 @@ class CrossReconstruction:
     @property
     def flat(self):
         if self._flat is None:
-            self._flat = FlatSkyBiases(self.a.est, self.b.est, self.a.Ctot, self.a.Cresp, Cperp=self.a.Cperp)
+            self._flat = FlatSkyBiases(self.a.est, self.b.est, self.a.Ctot, self.a.Cresp, Cperp=self.a.Cperp,
+                                       Lmax=self.Lmax)
         return self._flat
 
     def primary_lensing(self, norm="kappa"):
@@ -333,8 +334,8 @@ class CrossReconstruction:
 
     def N1(self, norm="kappa", matrix=False, **kw):
         """N1 of the cross-spectrum (full sky, LensingBiases.N1u); matrix=True also returns dN1_L / dC^phiphi_L'."""
-        L = np.arange(self.Lmax + 1)
         res = self.hybrid.N1u(self.a.clpp, matrix=matrix, **kw)
+        L = np.arange(len(res[0] if matrix else res))
         if not matrix:
             return self._normalize(res, L, norm)[1]
         f, n1 = self._normalize(res[0], L, norm)

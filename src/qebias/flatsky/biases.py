@@ -20,6 +20,7 @@ FFTs for (0, 0): 6 real FFTs for T, 12 complex for EB, 6 real + 24 complex for T
 with a general fallback for estimators without spin-conjugation symmetry.
 """
 import time
+import warnings
 
 import numpy as np
 from scipy.interpolate import CubicSpline
@@ -261,10 +262,18 @@ class FlatSkyBiases:
         n = 2 * int((self.lmax + 2 + self.shift) / dl) + 2
         return self._points(L, dl, n)
 
-    def response(self, Ls, est=None, curl=False, dl=4.0):
-        """Response of est (default x) to phi (or to the curl potential), at the integer multipoles Ls."""
+    def response(self, Ls, est=None, curl=None, dl=4.0):
+        """Response of est (default x) to phi (curl=False) or to the curl potential (curl=True), at the integer
+        multipoles Ls; curl=None: the response to the estimator's own field, which must be lensing or curl (the
+        responses to the other fields are only on the full sky, FullSkyBiases.response)."""
         Ls = _check_Ls(Ls)
         est = est or self.x
+        if curl is None:
+            field = getattr(est, "field", None) or "lens"
+            if field not in ("lens", "curl"):
+                raise NotImplementedError(f"the flat-sky response to {field!r} (use FullSkyBiases.response, or "
+                                          "curl=False for the response of this estimator to the lenses)")
+            curl = field == "curl"
         act = self.act if est is self.x or est is self.y else self._active(est)
         out = np.zeros(len(Ls), complex)
         for k, L in enumerate(Ls):
@@ -483,6 +492,10 @@ class FlatSkyBiases:
         Lswitch = max(int(Lswitch), 0)
         self.info = info = {}
         anchors = list(range(Lswitch, Lswitch + 16, 5)) if 0 < Lswitch <= Lmax else []
+        if self.lmax < 1000 and "beta_max" not in kw:
+            warnings.warn(f"the default truncation angles of FlatSkyBiases.N1u are for lmax >~ 2000, not lmax = "
+                          f"{self.lmax}: scale beta_max and rk up by about 2000 / lmax, or check against "
+                          "N1u_points", stacklevel=2)
         if Lswitch == 0 or Lswitch <= Lmax:
             res, mat, tci = twocentre.n1u(self, clpp, max([Lmax] + anchors), Lp, matrix=matrix, verbose=verbose,
                                           kernels=self._kernels, **kw)
@@ -497,13 +510,17 @@ class FlatSkyBiases:
             Ltop = max([len(Llo) - 1] + anchors)
             # sum |h_t h_u| carries the steep dependence on L (L(L+1) for lensing)
             from ..fullsky.biases import _h
-            scale = sum(np.abs(_h(t, Ltop + 1) * _h(u, Ltop + 1)) for t in self.x.terms for u in self.y.terms)
+            scale = sum((np.abs(_h(t, Ltop + 1) * _h(u, Ltop + 1)) for t in self.x.terms for u in self.y.terms),
+                        np.zeros(Ltop + 1))
             nodes = [0, 1, 3, 8, 18] if nodes is None else nodes
             nodes = {int(L) for L in nodes if 0 <= L < len(Llo) and scale[int(L)] > 0}
             if not anchors and scale[Llo[-1]] > 0:
                 nodes.add(int(Llo[-1]))                       # Lmax < Lswitch: the last multipole is a node
             anchors = [L for L in anchors if scale[L] > 0]
             kn = np.array(sorted(nodes) + anchors, dtype=int)
+            if len(kn) < 2:                                     # too few knots for a spline: every row directly
+                nodes = {int(L) for L in Llo if scale[L] > 0}
+                anchors, kn = [], np.array(sorted(nodes), dtype=int)
             pts = sorted(nodes)
             if matrix:
                 pv, pm = self.N1u_points(pts, clpp, dl=dl, Lpmax=Lp, matrix=True)
@@ -532,7 +549,11 @@ class FlatSkyBiases:
         if matrix:
             mat = mat[:Lmax + 1]
             res = mat @ cl
-        if np.abs(res.imag).max(initial=0) <= 1e-9 * np.abs(res).max(initial=0):
+        res = np.asarray(res, complex)
+        tiny = np.abs(res.imag).max(initial=0) <= 1e-9 * np.abs(res).max(initial=0)
+        if matrix:
+            tiny = tiny and np.abs(mat.imag).max(initial=0) <= 1e-9 * np.abs(mat).max(initial=0)
+        if tiny:
             res = res.real
             mat = mat.real if matrix else None
         return (res, mat) if matrix else res
