@@ -129,7 +129,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 3,
+                                                      "camb": camb.__version__, "fmt": 4,
                                                       "full": bool(full_sky)}.items()))
         fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         if os.path.exists(fn):
