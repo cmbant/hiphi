@@ -353,3 +353,37 @@ class CrossReconstruction:
         gg = self.a._n2_gradgrad(f2, len(resp) - 1)
         m = FlatN2(self.a.est, self.b.est, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
         return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)[1]
+
+
+def iterative_N0(exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, **rec_kw):
+    """Lensing reconstruction noise iterated on a partially delensed CMB, the usual estimate of the noise of
+    iterative (maximum a posteriori) lensing reconstruction: each step builds the estimator, its filter and response
+    from the CMB spectra lensed only by the residual lenses, C^phiphi_L (1 - W_L) with W_L = C^phiphi_L / (C^phiphi_L
+    + N0_L) the Wiener filter of the previous step's N0 (step 0 is the quadratic estimator).
+
+    exp, fields and rec_kw (perp, weights, joint, pairs, ...) as Reconstruction (lensing); camb: a
+    spectra.CambLensing for the CMB model (default: the fiducial model to spec_lmax, by default max(Lmax, 2 lmax,
+    lmax + 2500)).  Returns (N0s, rec): the n_iter + 1 normalized N0 (kappa normalization, L = 0..Lmax) and the
+    final Reconstruction, whose spectra (rec.spec) are the partially delensed ones (rec.spec["pp_res"] the residual
+    lensing spectrum, rec.spec["pp"] the full one)."""
+    if rec_kw.get("curl") or rec_kw.get("field", "lens") != "lens":
+        raise ValueError("iterative_N0 is for the lensing (gradient) estimator")
+    lmax = exp.lmax if fields != "T" else exp.lmax_T
+    Lmax = 2 * lmax if Lmax is None else Lmax
+    if camb is None:
+        camb = _spectra.CambLensing(spec_lmax or max(Lmax, 2 * lmax, lmax + 2500))
+    spec = camb.spectra(gradgrad=False)
+    clpp = np.asarray(spec["pp"], float)
+    L = np.arange(Lmax + 1)
+    N0s = []
+    for it in range(n_iter + 1):
+        rec = Reconstruction(exp, fields, spec=spec, Lmax=Lmax, **rec_kw)
+        N0s.append(rec.N0())
+        if it == n_iter:
+            break
+        n0 = rec.N0(norm="phi").real
+        with np.errstate(divide="ignore", invalid="ignore"):
+            W = np.where(n0 > 0, clpp[:Lmax + 1] / (clpp[:Lmax + 1] + n0), 0.0)
+        W[L < 2] = 0
+        spec = camb.spectra(clpp_res=clpp[:Lmax + 1] * (1 - W), gradgrad=False)
+    return N0s, rec

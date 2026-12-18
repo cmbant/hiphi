@@ -80,6 +80,23 @@ rot = qb.Reconstruction(exp, field="rot", pairs="EB", spec=rec.spec)
 R_src = rec.response("src")               # point-source response of the GMV lensing estimator
 ```
 
+**Iterative (partially delensed) reconstruction.** `spectra.CambLensing(lmax)` keeps a CAMB model and returns the
+spectra lensed by any residual lensing spectrum, `spectra(clpp_res)` (lensed, lensed-gradient and gradient-gradient
+spectra from CAMB with that C^phiphi; `pp` stays the full spectrum, `pp_res` is the residual).
+`qb.iterative_N0(exp, fields, n_iter=4)` iterates the usual estimate of the noise of iterative lensing
+reconstruction: each step rebuilds the estimator, filter and true response from the CMB lensed only by the residual
+C^phiphi (1 - W), W = C^phiphi / (C^phiphi + N0) of the previous step, and returns the N0 of each step and the last
+`Reconstruction` (whose response, N0 and other methods are then those of the delensed CMB):
+
+```python
+N0s, rec_it = qb.iterative_N0(exp, "EB", n_iter=3)      # N0s[0]: quadratic estimator; N0s[-1]: iterated
+```
+
+With the same (lensed rather than lensed-gradient) spectra in the response, the iterated N0 agrees with plancklens
+(`n0s.get_N0_iter`) to 1e-4 for temperature and polarization (1 muK-arcmin, 1 arcmin, lmax 3000); the
+lensed-gradient response used here changes the quadratic-estimator N0 by up to 3% for temperature and 1% for polarization. Four steps at lmax 3000
+take a few seconds.
+
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
 rather than truncating silently: N1 needs C^phiphi to 2 lmax (all lens modes coupling the CMB multipoles; pass
 `Lpmax` to truncate deliberately), N2 needs C^phiphi to its largest lens mode `qmax` (default lmax + 2000) and the
@@ -120,11 +137,11 @@ N_L / (R^x_L conj(R^y_L)).
 | module | contents |
 |---|---|
 | `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `inverse_filter()`, `teb_matrix()` |
-| `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6) |
+| `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()`, `CambLensing` (partially delensed spectra) (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky response (lensing and curl) and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
-| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum |
+| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `iterative_N0` for partially delensed (iterated) N0 |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the flat-sky N1 for comparison (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |

@@ -135,6 +135,84 @@ def camb_full_sky_available():
     return "full_sky" in inspect.signature(camb.CAMBdata.get_lensed_gradient_cls).parameters
 
 
+
+_FIDUCIAL = dict(H0=67.5, ombh2=0.022, omch2=0.122, mnu=0.06, tau=0.055, As=2.1e-9, ns=0.965)
+
+
+def _camb_pars(lmax, pars, lens_potential_accuracy, full_sky, kw):
+    """The CAMB parameters of camb_spectra (a copy of pars checked for the accuracy of the lensed spectra)."""
+    import camb
+    fid = _FIDUCIAL
+    if pars is None:
+        pars = camb.set_params(**{**fid, **kw}, lmax=max(lmax, CAMB_LMIN), lens_potential_accuracy=lens_potential_accuracy,
+                               lens_output_margin=CAMB_MARGIN)
+        pars.NonLinear = camb.model.NonLinear_both
+        pars.Accuracy.AccurateBB = bool(full_sky)
+        return pars
+    if not pars.DoLensing:
+        raise ValueError("pars.DoLensing must be True to compute lensed and lensing-potential spectra")
+    need = max(lmax, CAMB_LMIN)
+    if camb_accurate_lmax(pars) < need:
+        raise ValueError(f"the CAMB parameters give accurate lensed spectra only to L = {camb_accurate_lmax(pars)} "
+                         f"(max_l = {pars.max_l} less lens_output_margin) < max(lmax, CAMB_LMIN) = {need}: use "
+                         f"pars.set_for_lmax({need}, lens_output_margin={CAMB_MARGIN})")
+    return pars
+
+
+def _spectra_from_results(res, lmax, full_sky, clpp_res=None, gradgrad=True):
+    """The spectra dict of camb_spectra from CAMB results; clpp_res: C^phiphi_L of the lenses that remain in the CMB
+    (lensed, gradient and gradient-gradient spectra lensed by it; the full C^phiphi beyond its length)."""
+    import camb
+    has_full = camb_full_sky_available()
+    o = dict(lmax=lmax, CMB_unit="muK", raw_cl=True)
+    pp = res.get_lens_potential_cls(lmax=lmax, raw_cl=True)[:, 0]
+    unl = res.get_unlensed_scalar_cls(**o)
+    gk = {"full_sky": bool(full_sky)} if has_full else {}
+    if clpp_res is None:
+        lens = res.get_lensed_scalar_cls(**o)
+    else:
+        full = res.get_lens_potential_cls(raw_cl=True)[:, 0]
+        cr = np.asarray(clpp_res, float)[:len(full)]
+        if np.any(cr < 0):
+            raise ValueError("clpp_res must be non-negative")
+        cr = np.concatenate([cr, full[len(cr):]])
+        L = np.arange(len(cr), dtype=float)
+        gk["clpp"] = cr * (L * (L + 1)) ** 2 / (2 * np.pi)
+        lens = res.get_lensed_cls_with_spectrum(gk["clpp"], **o)
+    grad = res.get_lensed_gradient_cls(**o, **gk)
+    L = np.arange(lmax + 1.0)
+    out = dict(unl_TT=unl[:, 0], unl_EE=unl[:, 1], unl_TE=unl[:, 3],
+               len_TT=lens[:, 0], len_EE=lens[:, 1], len_BB=lens[:, 2], len_TE=lens[:, 3],
+               grad_TT=grad[:, 0], grad_EE=grad[:, 1], grad_BB=grad[:, 2], grad_TE=grad[:, 4],
+               **dict(zip(("perp_EB", "perp_TB"), _camb_perp(grad, camb.__version__))),
+               pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4, full_sky=bool(full_sky))
+    if clpp_res is not None:
+        out["pp_res"] = cr[:lmax + 1]
+    if gradgrad and hasattr(res, "get_lensed_gradient_gradient_cls"):
+        out["gradgrad"] = res.get_lensed_gradient_gradient_cls(**o, **({"clpp": gk["clpp"]} if "clpp" in gk else {}))
+    return out
+
+
+class CambLensing:
+    """A CAMB model kept to compute spectra with a modified lensing spectrum, e.g. of a partially delensed CMB:
+    spectra(clpp_res) is the dict of camb_spectra with the lensed, gradient and gradient-gradient spectra lensed by
+    the residual C^phiphi clpp_res (pp stays the full C^phiphi; pp_res is added).  Arguments as camb_spectra."""
+
+    def __init__(self, lmax, pars=None, lens_potential_accuracy=4, full_sky=None, **kw):
+        import camb
+        has_full = camb_full_sky_available()
+        self.full_sky = has_full if full_sky is None else bool(full_sky)
+        if self.full_sky and not has_full:
+            raise ValueError(f"full_sky=True needs CAMB >= 2.0.6 (installed: {camb.__version__})")
+        if pars is not None and kw:
+            raise ValueError(f"cannot pass both pars and CAMB parameter keywords ({', '.join(sorted(kw))})")
+        self.lmax = lmax
+        self.results = camb.get_results(_camb_pars(lmax, pars, lens_potential_accuracy, self.full_sky, kw))
+
+    def spectra(self, clpp_res=None, gradgrad=True):
+        """gradgrad=False skips the gradient-gradient spectra (only needed for N2)."""
+        return _spectra_from_results(self.results, self.lmax, self.full_sky, clpp_res, gradgrad)
+
 def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sky=None, **kw):
     """Spectra from CAMB (requires the camb package) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
     len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L)
@@ -156,7 +234,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
         raise ValueError(f"full_sky=True needs CAMB >= 2.0.6 (installed: {camb.__version__})")
     if pars is not None and kw:
         raise ValueError(f"cannot pass both pars and CAMB parameter keywords ({', '.join(sorted(kw))})")
-    fid = dict(H0=67.5, ombh2=0.022, omch2=0.122, mnu=0.06, tau=0.055, As=2.1e-9, ns=0.965)
+    fid = _FIDUCIAL
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
@@ -167,32 +245,8 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
         if os.path.exists(fn):
             with np.load(fn) as d:
                 return {k: bool(d[k]) if k == "full_sky" else d[k] for k in d.files}
-    if pars is None:
-        pars = camb.set_params(**{**fid, **kw}, lmax=max(lmax, CAMB_LMIN), lens_potential_accuracy=lens_potential_accuracy,
-                               lens_output_margin=CAMB_MARGIN)
-        pars.NonLinear = camb.model.NonLinear_both
-        pars.Accuracy.AccurateBB = bool(full_sky)
-    else:
-        if not pars.DoLensing:
-            raise ValueError("pars.DoLensing must be True to compute lensed and lensing-potential spectra")
-        need = max(lmax, CAMB_LMIN)
-        if camb_accurate_lmax(pars) < need:
-            raise ValueError(f"the CAMB parameters give accurate lensed spectra only to L = {camb_accurate_lmax(pars)} "
-                             f"(max_l = {pars.max_l} less lens_output_margin) < max(lmax, CAMB_LMIN) = {need}: use "
-                             f"pars.set_for_lmax({need}, lens_output_margin={CAMB_MARGIN})")
-    res = camb.get_results(pars)
-    o = dict(lmax=lmax, CMB_unit="muK", raw_cl=True)
-    unl, lens = res.get_unlensed_scalar_cls(**o), res.get_lensed_scalar_cls(**o)
-    grad = res.get_lensed_gradient_cls(**o, **({"full_sky": bool(full_sky)} if has_full else {}))
-    pp = res.get_lens_potential_cls(lmax=lmax, raw_cl=True)[:, 0]
-    L = np.arange(lmax + 1.0)
-    out = dict(unl_TT=unl[:, 0], unl_EE=unl[:, 1], unl_TE=unl[:, 3],
-               len_TT=lens[:, 0], len_EE=lens[:, 1], len_BB=lens[:, 2], len_TE=lens[:, 3],
-               grad_TT=grad[:, 0], grad_EE=grad[:, 1], grad_BB=grad[:, 2], grad_TE=grad[:, 4],
-               **dict(zip(("perp_EB", "perp_TB"), _camb_perp(grad, camb.__version__))),
-               pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4, full_sky=bool(full_sky))
-    if hasattr(res, "get_lensed_gradient_gradient_cls"):
-        out["gradgrad"] = res.get_lensed_gradient_gradient_cls(**o)
+    pars = _camb_pars(lmax, pars, lens_potential_accuracy, full_sky, kw)
+    out = _spectra_from_results(camb.get_results(pars), lmax, full_sky)
     if fn:
         tmp = f"{fn}.{os.getpid()}.tmp.npz"
         np.savez(tmp, **out)
