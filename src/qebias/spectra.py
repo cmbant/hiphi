@@ -213,6 +213,17 @@ class CambLensing:
         """gradgrad=False skips the gradient-gradient spectra (only needed for N2)."""
         return _spectra_from_results(self.results, self.lmax, self.full_sky, clpp_res, gradgrad)
 
+def _camb_build_id():
+    """Size and modification time of the loaded CAMB library, so that a rebuilt development CAMB with an unchanged
+    version number does not reuse cached spectra."""
+    try:
+        from camb import baseconfig
+        st = os.stat(baseconfig.CAMBL)
+        return f"{st.st_size}-{int(st.st_mtime)}"
+    except (ImportError, AttributeError, OSError):
+        return ""
+
+
 def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sky=None, **kw):
     """Spectra from CAMB (requires the camb package) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
     len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L)
@@ -220,7 +231,8 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
     lensed gradient-gradient spectra ((lmax + 1, 12), the exact second-order response used by FlatN2).
 
     pars: a camb.CAMBparams (default: camb.set_params(**kw) with a Planck-like fiducial model, non-linear lensing).
-    cache: store the result in config.cache_dir() keyed by lmax and the parameters given in kw (not with pars).
+    cache: store the result in config.cache_dir() keyed by lmax, the parameters given in kw (not with pars) and the
+    CAMB version and build.
     The lensed spectra come from a CAMB calculation accurate to at least max(lmax, CAMB_LMIN = 2500), with a lensing
     margin of CAMB_MARGIN (and pars must allow that).
     full_sky: full-sky gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation of LCH; default: when
@@ -240,11 +252,14 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
                                                       "camb": camb.__version__, "fmt": 8,
                                                       "gg": hasattr(camb.CAMBdata, "get_lensed_gradient_gradient_cls"),
-                                                      "full": bool(full_sky)}.items()))
+                                                      "full": bool(full_sky), "lib": _camb_build_id()}.items()))
         fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         if os.path.exists(fn):
-            with np.load(fn) as d:
-                return {k: bool(d[k]) if k == "full_sky" else d[k] for k in d.files}
+            try:
+                with np.load(fn) as d:
+                    return {k: bool(d[k]) if k == "full_sky" else d[k] for k in d.files}
+            except (OSError, ValueError, EOFError):        # unreadable cache file: recompute and replace it
+                pass
     pars = _camb_pars(lmax, pars, lens_potential_accuracy, full_sky, kw)
     out = _spectra_from_results(camb.get_results(pars), lmax, full_sky)
     if fn:

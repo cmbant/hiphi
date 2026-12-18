@@ -68,10 +68,13 @@ hypothesis; N0 and the lensing N1 (non-perturbative in the lenses, as for lensin
 only. `rec.response(field)` gives cross-responses (e.g. the source response of a lensing estimator, for bias
 hardening) and `rec.primary_lensing()` the lensing bias |R^phi/R|^2 C^phiphi of a non-lensing estimator that adds to
 its N1 (`rec.cross(other).primary_lensing()` the corresponding cross-spectrum, e.g. tau x phi). The unnormalized
-estimators are maximum-likelihood scores (half of Tbar^2 for src), so with optimal weights the unnormalized N0 equals
-the response and the unnormalized cross-responses are symmetric. `pairs="TT,TE,EE,EB,TB"` (any subset) builds Hu-Okamoto estimators from separately filtered fields, each pair
-XY taking both orderings (EB: the plain B leg with the weighted E, and the plain E with the weighted B when the
-weights have C^BB).
+estimators are maximum-likelihood scores (half of Tbar^2 for src), so with optimal weights (the joint inverse-covariance
+filter of the fields used, weights equal to the response spectra) the unnormalized N0 equals the response and the
+unnormalized cross-responses are symmetric. `pairs="TT,TE,EE,EB,TB"` (any subset) builds Hu-Okamoto estimators from
+separately filtered fields, each pair XY taking both orderings (EB: the plain B leg with the weighted E, and the plain
+E with the weighted B when the weights have C^BB); these are the conventional separable approximations (TE in
+particular is not the optimal TE-only estimator, which mixes the two orderings through C^TE), so for them N0 and the
+response differ, and the normalized N0 is N0u / R^2.
 
 ```python
 tau = qb.Reconstruction(exp, "TEB", field="tau", spec=rec.spec)
