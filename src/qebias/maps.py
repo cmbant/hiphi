@@ -116,36 +116,50 @@ def spin_components(est, tlm, elm, blm):
 def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None):
     """Unnormalized estimator xbar_LM of `est` (estimators.Estimator) for real sky fields with ducc0-layout coefficients
     tlm, elm, blm (lmax = est.lmax; unused fields may be zero arrays).  Pass `grid` (a GLGrid for band
-    2 lmax + Lmax) to reuse the geometry over many calls.
+    2 lmax + Lmax) to reuse the geometry over many calls.  `est` may also be a list of estimators with the same lmax
+    and filter (e.g. the lensing gradient and curl estimators): the leg maps and the transforms of identical leg
+    products are then shared, so the curl comes with the gradient at no extra cost, and a list is returned.
 
     Returns a complex array xbar[L, Lmax + M], L = 0..Lmax, M = -Lmax..Lmax (zero for |M| > L)."""
-    lmax = est.lmax
+    many = isinstance(est, (list, tuple))
+    ests = list(est) if many else [est]
+    lmax = ests[0].lmax
+    for e in ests[1:]:
+        if e.lmax != lmax or not np.array_equal(e.F[:lmax + 1], ests[0].F[:lmax + 1]):
+            raise ValueError("the estimators must have the same lmax and filter")
     Lmax = 2 * lmax if Lmax is None else Lmax
     grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax))
-    Xs = spin_components(est, tlm, elm, blm)
-    cache = {}
+    Xs = spin_components(ests[0], tlm, elm, blm)
+    maps_, coeffs = {}, {}
+
+    def leg_key(leg):
+        return (leg.s,) + tuple((c, np.asarray(w)[:lmax + 1].tobytes()) for c, w in sorted(leg.w.items()))
 
     def leg_map(leg):
-        if id(leg) not in cache:
+        k = leg_key(leg)
+        if k not in maps_:
             if not leg.w:
-                cache[id(leg)] = np.zeros(grid.wpix.shape, complex)
+                maps_[k] = np.zeros(grid.wpix.shape, complex)
             else:
                 a = sum(np.asarray(w)[:lmax + 1, None] * Xs[c] for c, w in leg.w.items())
-                cache[id(leg)] = grid.synth(a, leg.s)
-        return cache[id(leg)]
+                maps_[k] = grid.synth(a, leg.s)
+        return maps_[k]
 
-    # group terms sharing spin and h: one analysis per group
-    groups = {}
-    for t in est.terms:
-        h = np.asarray(t.h)[:Lmax + 1]
-        h = np.pad(h, (0, Lmax + 1 - len(h)))
-        key = (t.S, h.tobytes())
-        prod = leg_map(t.A) * leg_map(t.B)
-        if key in groups:
-            groups[key][1] += prod
-        else:
-            groups[key] = [h, prod]
-    out = np.zeros((Lmax + 1, 2 * Lmax + 1), complex)
-    for (S, _), (h, prod) in groups.items():
-        out += h[:, None] * grid.coeffs(prod, S, Lmax)
-    return out
+    # group terms sharing spin and h (one analysis per group); groups of different estimators with the same leg
+    # products share the analysis
+    work = {}
+    for ie, e in enumerate(ests):
+        groups = {}
+        for t in e.terms:
+            h = np.asarray(t.h)[:Lmax + 1]
+            h = np.pad(h, (0, Lmax + 1 - len(h)))
+            groups.setdefault((t.S, h.tobytes()), [h, []])[1].append(t)
+        for (S, _), (h, terms) in groups.items():
+            key = (S, tuple(sorted((leg_key(t.A), leg_key(t.B)) for t in terms)))
+            work.setdefault(key, [terms, []])[1].append((ie, h))
+    outs = [np.zeros((Lmax + 1, 2 * Lmax + 1), complex) for _ in ests]
+    for (S, _), (terms, uses) in work.items():
+        c = grid.coeffs(sum(leg_map(t.A) * leg_map(t.B) for t in terms), S, Lmax)
+        for ie, h in uses:
+            outs[ie] += h[:, None] * c
+    return outs if many else outs[0]

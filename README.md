@@ -126,7 +126,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the flat-sky N1 for comparison (`N1u_flat`) |
-| `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations |
+| `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
 ## Tests

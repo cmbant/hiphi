@@ -46,16 +46,19 @@ def test_vs_falafel(lmax=96, tol=1e-9):
     m2a = px.map2alm
     px.map2alm = lambda m, lm: m2a(enmap.enmap(np.ascontiguousarray(m.real), wcs) if np.iscomplexobj(m) else m, lm)
 
-    def check(fal, est):
-        ours = maps.qe_alm(est, *alms, Lmax=Lmax)[LO, Lmax + MO]
+    def check(fal, est, ours=None):
+        ours = (maps.qe_alm(est, *alms, Lmax=Lmax) if ours is None else ours)[LO, Lmax + MO]
         assert np.abs(fal - ours).max() < tol * np.abs(ours).max()
 
     ests = {"TT": dict(pairs="TT"), "TE": dict(pairs="TE"), "EE": dict(pairs="EE"), "EB": dict(pairs="EB"),
             "TB": dict(pairs="TB"), "mvpol": dict(fields="EB"), "mv": dict(fields="TEB")}
     fal = qe.qe_all(px, resp, Lmax, fTalm=pT, fEalm=pE, fBalm=pB, estimators=list(ests))
     for name, kw in ests.items():
-        check(fal[name][0], es.lensing(lmax, Cw, F, Lmax=Lmax, **kw))
-        check(fal[name][1], es.lensing(lmax, Cw, F, Lmax=Lmax, curl=True, **kw))
+        g, c = es.lensing(lmax, Cw, F, Lmax=Lmax, **kw), es.lensing(lmax, Cw, F, Lmax=Lmax, curl=True, **kw)
+        og, oc = maps.qe_alm([g, c], *alms, Lmax=Lmax)        # gradient and curl from shared transforms
+        check(fal[name][0], g, og)
+        check(fal[name][1], c, oc)
+    check(fal["TT"][0], es.lensing(lmax, Cw, F, Lmax=Lmax, pairs="TT"))
     check(qe.qe_mask(px, resp, Lmax, pT), es.quadratic(lmax, Cw, F, "amp", "T", Lmax=Lmax))
     check(qe.qe_source(px, Lmax, pT), es.quadratic(lmax, Cw, F, "src", "T", Lmax=Lmax))
     check(qe.qe_rot(px, resp, Lmax, pE, pB), es.quadratic(lmax, Cw, F, "rot", pairs="EB", Lmax=Lmax))
