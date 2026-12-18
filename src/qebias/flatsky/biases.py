@@ -215,26 +215,17 @@ class FlatSkyBiases:
             return v if cov is None else v * cov
 
         def epow(p, tag, s):
+            # (no recursion: a self-referencing closure would keep the cached arrays alive until a gc pass)
             c = ep_cache[tag]
             if s not in c:
                 if s == 0:
                     c[s] = np.ones(npts, complex)
-                elif s == 1:
-                    c[s] = p["e"]
-                elif s == -1:
-                    c[s] = np.conj(p["e"])
-                elif s == 2:
-                    e = p["e"]
-                    c[s] = e * e
-                elif s == -2:
-                    ec = epow(p, tag, -1)
-                    c[s] = ec * ec
-                elif s == 3:
-                    c[s] = epow(p, tag, 2) * p["e"]
-                elif s == -3:
-                    c[s] = epow(p, tag, -2) * epow(p, tag, -1)
                 else:
-                    c[s] = p["e"] ** s
+                    b = p["e"] if s > 0 else np.conj(p["e"])
+                    r = b
+                    for _ in range(abs(s) - 1):
+                        r = r * b
+                    c[s] = r
             return c[s]
 
         def W(leg, p, tag):

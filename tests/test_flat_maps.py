@@ -76,3 +76,26 @@ def test_qe_flat_list(n=32, lmax=50):
     joint = qe_flat(ests, T, E, B, box)
     for e_, j in zip(ests, joint):
         assert np.allclose(qe_flat(e_, T, E, B, box), j, rtol=0, atol=1e-13 * np.abs(j).max())
+
+
+def test_flat_no_reference_cycles():
+    """FlatSkyBiases.N0u and response leave no reference cycles, which would keep their large work arrays alive
+    until a garbage-collection pass (a recursive closure once grew the memory by ~200 MB per multipole)."""
+    import gc
+    import qebias as qb
+    lmax = 200
+    l = np.arange(lmax + 1.0)
+    Cw = es.teb_matrix(lmax, TT=1e3 / (l + 10) ** 1.5, EE=30 / (l + 20) ** 1.2, BB=1 / (l + 20))
+    F = np.broadcast_to(np.eye(3), (lmax + 1, 3, 3)).copy()
+    est = es.quadratic(lmax, Cw, F, fields="TEB")
+    fb = qb.FlatSkyBiases(est, est, Cw, Cw, Clen=Cw)
+    fb.N0u([50])
+    gc.collect()
+    gc.disable()
+    try:
+        fb.N0u([50])
+        fb.response([50])
+        fb.response([50], field="amp")
+        assert gc.collect() == 0
+    finally:
+        gc.enable()

@@ -23,11 +23,11 @@ from .estimators import FIELDS, Estimator, Leg, Term, inverse_filter, lensing, q
 from .flatsky import FlatN2, FlatSkyBiases
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases, l_nodes
-from .reconstruction import CrossReconstruction, Reconstruction, iterative_N0, norm_factor
+from .reconstruction import CrossReconstruction, IterativeLensing, Reconstruction, iterative_N0, norm_factor
 from .spectra import Experiment
 
 __version__ = "0.1.0"
 
 __all__ = ["FIELDS", "Estimator", "Leg", "Term", "lensing", "quadratic", "inverse_filter", "teb_matrix", "FullSkyBiases", "FlatSkyBiases",
-           "LensingBiases", "FlatN2", "Reconstruction", "CrossReconstruction", "iterative_N0", "Experiment", "norm_factor", "l_nodes",
+           "LensingBiases", "FlatN2", "Reconstruction", "CrossReconstruction", "IterativeLensing", "iterative_N0", "Experiment", "norm_factor", "l_nodes",
            "set_nthreads", "config", "estimators", "maps", "spectra", "wigner"]

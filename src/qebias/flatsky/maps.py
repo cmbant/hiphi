@@ -51,6 +51,55 @@ def spin_components(T, E, B):
             -2: -(np.asarray(E) - 1j * np.asarray(B))}
 
 
+def gaussian_teb(C, n, box, rng=None, shift=0.5):
+    """Fourier coefficients (T, E, B), (n, n) arrays in the module conventions, of a Gaussian realization on a
+    periodic box of side `box` radians of the TEB spectra C ((lmax + 1, 3, 3), e.g. Reconstruction.Ctot), zero above
+    lmax; rng: a numpy Generator or seed."""
+    rng = np.random.default_rng(rng)
+    C = np.asarray(C, float)
+    lx, ly = lgrid(n, box)
+    t = np.hypot(lx, ly) - shift
+    M = np.empty((n, n, 3, 3))
+    for i in range(3):
+        for j in range(i, 3):
+            M[..., i, j] = M[..., j, i] = _interp(np.append(C[:, i, j], 0.0), t, band=False) * (t < len(C) - 0.5)
+    w, v = np.linalg.eigh(M)
+    S = np.einsum("...ik,...k,...jk->...ij", v, np.sqrt(np.clip(w, 0, None)), v)      # symmetric square root
+    W = np.stack([np.fft.fft2(rng.normal(size=(n, n))) for _ in range(3)], axis=-1) * (box / n)   # <|W|^2> = box^2
+    X = np.einsum("...ij,...j->...i", S, W)
+    return X[..., 0], X[..., 1], X[..., 2]
+
+
+def annular_power(a, box, edges, b=None, shift=0.5):
+    """Band powers box^-2 <Re a conj(b)> (b = a by default) of Fourier arrays in annuli edges[i] <= |l| - shift <
+    edges[i + 1]: returns (mean multipole of each annulus, band power); annular_average gives the prediction from a
+    spectrum (e.g. FlatSkyBiases.N0u on a grid of multipoles)."""
+    n = np.shape(a)[0]
+    lx, ly = lgrid(n, box)
+    t = (np.hypot(lx, ly) - shift).ravel()
+    p = (np.asarray(a) * np.conj(a if b is None else b)).real.ravel() / box ** 2
+    k = np.digitize(t, edges) - 1
+    ok = (k >= 0) & (k < len(edges) - 1)
+    cnt = np.bincount(k[ok], minlength=len(edges) - 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return (np.bincount(k[ok], t[ok], len(edges) - 1) / cnt, np.bincount(k[ok], p[ok], len(edges) - 1) / cnt)
+
+
+def annular_average(spec, n, box, edges, shift=0.5):
+    """Band averages over the modes of the annuli of annular_power of a spectrum given at the multipoles 0, 1, ...
+    (linear interpolation in |l| - shift): the prediction for the band powers of annular_power."""
+    lx, ly = lgrid(n, box)
+    t = (np.hypot(lx, ly) - shift).ravel()
+    spec = np.asarray(spec)
+    v = np.interp(t, np.arange(len(spec)), spec.real) + (1j * np.interp(t, np.arange(len(spec)), spec.imag)
+                                                          if np.iscomplexobj(spec) else 0)
+    k = np.digitize(t, edges) - 1
+    ok = (k >= 0) & (k < len(edges) - 1)
+    cnt = np.bincount(k[ok], minlength=len(edges) - 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.bincount(k[ok], np.real(v[ok]), len(edges) - 1) / cnt
+
+
 def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None):
     """Unnormalized estimator xbar(L) of `est` for the Fourier coefficients T, E, B ((n, n) arrays, module docstring;
     unused fields may be zeros) of a box of side `box` radians.  `est` may be a list of estimators with the same

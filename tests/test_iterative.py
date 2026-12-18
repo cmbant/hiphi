@@ -28,3 +28,22 @@ def test_iterative_N0():
     r = [n[Li].real / N0s[0][Li].real for n in N0s]
     assert np.all(r[1] < 1) and np.all(r[2] <= r[1] + 1e-12) and r[2][:100].max() < 0.7
     assert "pp_res" in rec.spec and np.all(rec.spec["pp_res"][2:2001] < s0["pp"][2:2001])
+
+
+@pytest.mark.slow
+def test_iterative_N1():
+    """IterativeLensing.N1: residual-lens N1 below the quadratic-estimator N1, the matrix (derivative with respect
+    to the full C^phiphi at fixed W) contracts to the N1, and N1(clpp=..., flat=True) of Reconstruction."""
+    import warnings
+    c = spectra.CambLensing(3500)
+    exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=800, lmax_P=800)
+    it = qb.IterativeLensing(exp, "EB", n_iter=2, camb=c, Lmax=1000)
+    assert np.all(it.clpp_res[1001:] == it.clpp[1001:]) and np.all(it.clpp_res[2:1001] < it.clpp[2:1001])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)        # small-lmax truncation warning of the flat N1
+        n1, mat = it.N1(matrix=True, flat=True, beta_max=np.radians(16), rk=np.radians(12))
+        qe = it.steps[0].N1(flat=True, beta_max=np.radians(16), rk=np.radians(12)).real
+        full = it.N1(lenses="full", flat=True, beta_max=np.radians(16), rk=np.radians(12)).real
+    L = np.arange(30, 1001)
+    assert np.allclose(mat @ it.clpp[:mat.shape[1]], n1, rtol=1e-10, atol=1e-12 * np.abs(n1).max())
+    assert np.all(n1[L].real < full[L]) and np.all(n1[L].real < qe[L])
