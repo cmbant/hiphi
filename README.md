@@ -151,6 +151,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `iterative_N0` for partially delensed (iterated) N0 |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the flat-sky N1 for comparison (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms |
+| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`qe_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, lists of estimators share legs |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
 ## Tests
