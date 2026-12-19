@@ -24,6 +24,18 @@ from .wiener import WienerFilter, FIELDS, PerMode
 from .meanfield import mf_response_curved, mf_response_flat
 
 
+class _Tagged(np.ndarray):
+    """Wiener-filter solution tagged with the solver method, for warm starts."""
+
+    def __new__(cls, a, method):
+        out = np.asarray(a).view(cls)
+        out.method = method
+        return out
+
+    def __array_finalize__(self, obj):
+        self.method = getattr(obj, "method", None)
+
+
 @dataclass
 class MAPResult:
     """phi[i]: the estimate after iteration i (phi[0] the starting point); xwf, xbar: the Wiener-filtered unlensed CMB
@@ -35,7 +47,7 @@ class MAPResult:
     solver: object = None
 
     def normalized(self, W, step=-1):
-        """phi[step] / W (W per multipole L, e.g. IterativeLensing Ws[k]; zero where W = 0): an estimate with unit
+        """phi[step] / W (W per multipole L, e.g. IterativeLensing.W; zero where W = 0): an estimate with unit
         response, whose error power is the reconstruction noise."""
         return self.solver._per_L_divide(self.phi[step], W)
 
@@ -188,7 +200,12 @@ class MAPLensing:
     def evaluate(self, phi, d, u0=None, cg_tol=1e-6, maxiter=200):
         """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi."""
         st = self.op.deflection(phi)
-        xwf, xbar, u, info = self.wf.solve(st, d, u0=u0, tol=cg_tol, maxiter=maxiter, method=self.cg_method)
+        # at phi = 0 the whitened system is solved exactly by its preconditioner in one iteration
+        method = "whitened" if not np.any(phi) else self.cg_method
+        if u0 is not None and getattr(u0, "method", method) != method:
+            u0 = None
+        xwf, xbar, u, info = self.wf.solve(st, d, u0=u0, tol=cg_tol, maxiter=maxiter, method=method)
+        u = _Tagged(u, method)
         stg = st if self.opg is self.op else self.opg.deflection(phi)
         xb, xw = self.wf.unstack(xbar), self.wf.unstack(xwf)
         gqd, _ = self.opg.grad_qd(stg, xb, xw, self.Lmax)

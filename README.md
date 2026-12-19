@@ -182,6 +182,26 @@ qv, wq, Ku, S3u = k.pair_loops(v1, v2, rec.clpp)
 T2u = k.T2loop(v1, v2, rec.clpp)
 ```
 
+**Iterative (MAP) reconstruction from maps.** `qebias.iterative.MAPLensing` finds the maximum a posteriori lensing
+potential of T, E, B data on the full sky (packed alm) or a periodic flat box (`sky="flat"`, n x n Fourier grids in
+the `flatsky.maps` conventions). The lensing operator is exact (ducc0 spin synthesis with deflected angles on the
+sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradients (in data space preconditioned by
+the lensed covariance at high signal to noise, otherwise in the whitened unlensed frame), the posterior gradient is
+exact (with the geodesic correction on the sphere) and the mean field is the analytic isotropic linear response.
+It starts from the Wiener-filtered quadratic estimate and minimizes with L-BFGS:
+
+```python
+from qebias.iterative import MAPLensing
+mp = MAPLensing(exp, "EB", sky="flat", n=512, box=np.radians(15.0))   # lmax_unl = lmax + 500, Lmax = lmax
+res = mp.run(t, e, b, n_iter=10)          # res.phi[i]: estimate after iteration i; res.info: J, |g|, CG iterations
+it = qb.IterativeLensing(exp, "EB", n_iter=6)
+phi_hat = res.normalized(it.W)            # unit-response estimate; noise it.N0(norm="phi") (+ it.N1)
+```
+
+On a 15-degree box with 1 muK-arcmin, 1-arcmin noise and lmax 3000 (EB), ten iterations take about 30 s and the
+cross-correlation with the input matches the `IterativeLensing` prediction in every band.  The unlensed band
+`lmax_unl` must exceed the data band to model the power lensed into it (essential for temperature).
+
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
 rather than truncating silently: N1 needs C^phiphi to 2 lmax (all lens modes coupling the CMB multipoles; pass
 `Lpmax` to truncate deliberately), N2 needs C^phiphi to its largest lens mode `qmax` (default lmax + 2000) and the
@@ -231,6 +251,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
 | `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
+| `iterative` | map-level MAP lensing reconstruction (`MAPLensing`): exact lensing operators on the sphere and the flat sky (`CurvedLensingOp`, `FlatLensingOp`), Wiener filters, quadratic gradient, analytic mean-field response |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
 ## Tests
