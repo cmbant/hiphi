@@ -83,6 +83,11 @@ def test_flat_run_improves_on_qe(cmb):
     def rho(p):
         return np.sum(np.real(np.conj(p[s]) * phi[s])) / np.sqrt(np.sum(np.abs(p[s]) ** 2) * np.sum(np.abs(phi[s]) ** 2))
     assert rho(res.phi[-1]) > rho(res.phi[1]) + 0.02
+    # the B template correlates with the lensing B modes of the simulation (noise 1 muK-arcmin << lensing B)
+    bt, bl = res.b_template(), lensed[2]
+    sb = opsim.band_dat & (mp.op.t >= 100) & (mp.op.t < 1000)
+    r = np.sum(np.real(np.conj(bt[sb]) * bl[sb])) / np.sqrt(np.sum(np.abs(bt[sb]) ** 2) * np.sum(np.abs(bl[sb]) ** 2))
+    assert r > 0.8
 
 
 @pytest.mark.parametrize("sky", ["flat", "full"])

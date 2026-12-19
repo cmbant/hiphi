@@ -51,6 +51,15 @@ class MAPResult:
         response, whose error power is the reconstruction noise."""
         return self.solver._per_L_divide(self.phi[step], W)
 
+    def b_template(self, step=-1):
+        """Lensing B-mode template [D(phi) (0, E_WF, 0)]_B (packed coefficients or n x n grid to lmax of the data):
+        the Wiener-filtered unlensed E modes of the final solution lensed by phi[step] (default the final phi)."""
+        mp = self.solver
+        if "E" not in mp.fields:
+            raise ValueError("the B template needs polarization data (fields 'EB' or 'TEB')")
+        e = mp.wf.unstack(self.xwf)[1]
+        return mp.op.forward(mp.op.deflection(self.phi[step]), None, e, None)[2]
+
 
 class MAPLensing:
     """MAP lensing reconstruction for an Experiment `exp` and the used `fields` ("T", "EB" or "TEB").
