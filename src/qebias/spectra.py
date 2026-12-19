@@ -221,6 +221,9 @@ def _spectra_from_results(res, lmax, full_sky, clpp_res=None, gradgrad=True):
         out["pp_res"] = cr[:lmax + 1]
     if gradgrad and hasattr(res, "get_lensed_gradient_gradient_cls"):
         out["gradgrad"] = res.get_lensed_gradient_gradient_cls(**o, **({"clpp": gk["clpp"]} if "clpp" in gk else {}))
+    bad = [k for k, v in out.items() if isinstance(v, np.ndarray) and not np.all(np.isfinite(v))]
+    if bad:
+        raise ValueError(f"CAMB returned non-finite spectra ({', '.join(bad)}); check the parameters and accuracy")
     return out
 
 
@@ -243,6 +246,7 @@ class CambLensing:
     def spectra(self, clpp_res=None, gradgrad=True):
         """gradgrad=False skips the gradient-gradient spectra (only needed for N2)."""
         return _spectra_from_results(self.results, self.lmax, self.full_sky, clpp_res, gradgrad)
+
 
 def _camb_build_id():
     """Size and modification time of the loaded CAMB library, so that a rebuilt development CAMB with an unchanged

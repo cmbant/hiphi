@@ -3,6 +3,8 @@ at run time with the C compiler ($CC, default cc) into config.cache_dir()."""
 import ctypes
 import hashlib
 import os
+import platform
+import shlex
 import subprocess
 import sysconfig
 import threading
@@ -17,18 +19,36 @@ def _compile():
     here = os.path.dirname(os.path.abspath(__file__))
     src = os.path.join(here, "_smaps.c")
     cc = os.environ.get("CC", "cc")
-    with open(src, "rb") as f:          # keyed by the source and compiler: installs sharing the cache never collide
-        tag = hashlib.sha1(f.read() + cc.encode()).hexdigest()[:12]
+    # keyed by the source, the compiler and the CPU (built with -march=native): installs or machines sharing the cache
+    # (e.g. on a network file system) never load a library built for another instruction set
+    with open(src, "rb") as f:
+        tag = hashlib.sha1(f.read() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
     so = os.path.join(config.cache_dir(), f"qebias_smaps_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
     if not os.path.exists(so):
         tmp = f"{so}.{os.getpid()}.{threading.get_ident()}.tmp"
-        base = [cc, "-O3", "-shared", "-fPIC", src, "-o", tmp, "-lm"]
+        cmd = shlex.split(cc)
+        base = cmd + ["-O3", "-shared", "-fPIC", src, "-o", tmp, "-lm"]
         try:
-            subprocess.check_call(base[:2] + ["-march=native", "-fopenmp"] + base[2:])
+            subprocess.check_call(cmd + ["-O3", "-march=native", "-fopenmp"] + base[len(cmd) + 1:])
         except (subprocess.CalledProcessError, OSError):
             subprocess.check_call(base)            # no OpenMP (e.g. Apple clang): single-threaded kernels
         os.replace(tmp, so)
     return so
+
+
+def _cpu_id():
+    """Machine type and, on Linux, the CPU model and feature flags."""
+    out = platform.machine()
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith(("flags", "model name", "Features")):
+                    out += line
+                    if line.startswith(("flags", "Features")):
+                        break
+    except OSError:
+        out += platform.processor()
+    return out
 
 
 def lib():

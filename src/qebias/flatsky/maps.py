@@ -168,22 +168,26 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
             maps_[k] = ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=nt) / box ** 2
         return maps_[k]
 
+    def product(e_, tm):
+        if len(Xs) == 1:
+            return leg_map(e_, tm.A) * leg_map(e_, tm.B)
+        return 0.5 * (leg_map(e_, tm.A, 0) * leg_map(e_, tm.B, 1) + leg_map(e_, tm.A, 1) * leg_map(e_, tm.B, 0))
+
+    # terms with the same spin S and h are summed before one FFT; identical groups of different estimators share it
     outs = []
     for e_ in ests:
-        out = np.zeros((m, m), complex)
+        groups = {}
         for tm in e_.terms:
             h_arr = np.asarray(tm.h)[:Lmax + 1]
             if len(h_arr) == 0:
                 continue
-            k = (tm.S, leg_key(e_, tm.A), leg_key(e_, tm.B))
+            groups.setdefault((tm.S, h_arr.tobytes()), [h_arr, []])[1].append(tm)
+        out = np.zeros((m, m), complex)
+        for (S, _), (h_arr, terms) in groups.items():
+            k = (S, tuple(sorted((leg_key(e_, tm.A), leg_key(e_, tm.B)) for tm in terms)))
             if k not in prods:
-                if len(Xs) == 1:
-                    prod = leg_map(e_, tm.A) * leg_map(e_, tm.B)
-                else:
-                    prod = 0.5 * (leg_map(e_, tm.A, 0) * leg_map(e_, tm.B, 1)
-                                  + leg_map(e_, tm.A, 1) * leg_map(e_, tm.B, 0))
-                P = ducc0.fft.c2c(prod, axes=(0, 1), forward=True, nthreads=nt)
-                prods[k] = P * dx ** 2 * (1j ** tm.S) * np.conj(e) ** tm.S
+                P = ducc0.fft.c2c(sum(product(e_, tm) for tm in terms), axes=(0, 1), forward=True, nthreads=nt)
+                prods[k] = P * dx ** 2 * (1j ** S) * np.conj(e) ** S
             h = _interp(h_arr, t, band=False)
             out += np.where(t < len(h_arr) - 0.5, h, 0) * prods[k]
         outs.append(out[np.ix_(kin, kin)])
