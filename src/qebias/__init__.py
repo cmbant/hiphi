@@ -11,9 +11,10 @@ estimators).
   FlatSkyBiases   the same on the flat sky
   LensingBiases   driver: full-sky N1 at all L with truncations where harmless and exact rows at low L
   FlatN2          second-order pair bias N2 on the flat sky, for general estimators
-  flatsky.FlatKernels  flat-sky kernels of reconstruction-bispectrum biases (R, S, T0, pair_loops, T2loop)
-  Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0, N1, N2 and
-                  bispectrum kernels for an Experiment, with CAMB spectra computed when none are given
+  flatsky.FlatKernels  flat-sky kernels of reconstruction-bispectrum biases (R, S, T0, pair_kernels, T2, pair_loops,
+                       T2loop) and the second-order mean-squared power bias (N2_M)
+  Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0, N1, N2, N2_M
+                  and bispectrum kernels for an Experiment, with CAMB spectra computed when none are given
 
 All low-level bias classes (FullSkyBiases, FlatSkyBiases, LensingBiases, FlatN2) return unnormalized quantities: for
 estimators x, y with responses R^x, R^y (FullSkyBiases.response) the bias of the normalized cross spectrum is
@@ -25,11 +26,12 @@ from .estimators import FIELDS, Estimator, Leg, Term, inverse_filter, lensing, q
 from .flatsky import FlatN2, FlatSkyBiases
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases, l_nodes
-from .reconstruction import CrossReconstruction, IterativeLensing, Reconstruction, iterative_N0, norm_factor
+from .reconstruction import (CrossReconstruction, IterativeLensing, Reconstruction, field_norm, iterative_N0,
+                             norm_factor)
 from .spectra import Experiment
 
 __version__ = "0.1.0"
 
 __all__ = ["FIELDS", "Estimator", "Leg", "Term", "lensing", "quadratic", "inverse_filter", "teb_matrix", "FullSkyBiases", "FlatSkyBiases",
-           "LensingBiases", "FlatN2", "Reconstruction", "CrossReconstruction", "IterativeLensing", "iterative_N0", "Experiment", "norm_factor", "l_nodes",
+           "LensingBiases", "FlatN2", "Reconstruction", "CrossReconstruction", "IterativeLensing", "iterative_N0", "Experiment", "norm_factor", "field_norm", "l_nodes",
            "set_nthreads", "config", "estimators", "maps", "spectra", "wigner"]

@@ -6,8 +6,9 @@ Fast biases of CMB quadratic estimators with general separable weights, on the f
   for lensing and curl estimators from temperature, polarization or both (GMV) or Hu-Okamoto pairs, estimators of
   other fields (amplitude modulation or patchy tau, polarization rotation, point sources) with their lensing N1,
   cross spectra of two estimators, and any other estimator that is a sum of products of filtered spin-weighted maps;
-* the second-order pair bias N2 (flat sky): the ring of two second-order links whose lens legs are contracted with
-  each other;
+* the second-order biases N2 (pair bias, `FlatN2` / `rec.N2`) and N2_M (mean-squared bias, `FlatKernels.N2_M` /
+  `rec.N2_M`) on the flat sky: the ring of two second-order links whose lens legs are contracted with each other,
+  and the power spectrum of the second-order conditional mean;
 * the true (non-perturbative) response of any estimator, with the lensed gradient spectra and the perpendicular
   gradient spectra of polarization (Lewis, Challinor & Hanson 2011), flat-sky or full-sky (CAMB >= 2.0.6, from
   [CAMB PR 238](https://github.com/cmbant/CAMB/pull/238)), so that
@@ -159,19 +160,24 @@ multipoles L1, L2, L3 respectively) gives the flat-sky kernels of the biases of 
 On a triangle of multipoles `(L1, L2, L3)`, with `norm="kappa"` (default; `"phi"` or `"deflection"` also supported;
 non-lensing fields are left unscaled):
 `k.R(L1, L2, L3)` is the second-order mean response, `N^(2)_{x a b} = R C^{a' a}_{L2} C^{b' b}_{L3}` (for lens
-fields `kinds=(a', b')`, default `("lens", "lens")`; requires response spectra and `gradgrad` to `lmax + max(L2, L3)`,
-so non-lensing reconstructions may need a larger `spec_lmax`); `k.S(L1, L2, L3, field="lens")` is the first-order
-response of the pair cumulant, `N^(1)_{x y a} = S C^{field, a}_{L3}`; and `k.T0(L1, L2, L3)` is the Gaussian
-bispectrum of the reconstructions. `k.vectors(L1, L2, L3)` constructs wavevectors `(v1, v2, v3)` of lengths `L_i + shift`
+fields `kinds=(a', b')`, default `("lens", "lens")`; `L2` and `L3` may also be 1D arrays at fixed scalar `L1` for a
+single batched C/OpenMP call; requires response spectra and `gradgrad` to `lmax + max(L2, L3)`, so pass a larger
+`spec_lmax` whenever `max(L2, L3) > spec_lmax - lmax`); `k.S(L1, L2, L3, field="lens")` is the first-order
+response of the pair cumulant, `N^(1)_{x y a} = S C^{field, a}_{L3}`; `k.T0(L1, L2, L3)` is the Gaussian
+bispectrum of the reconstructions; `k.pair_kernels(L1, L2, L3, rec.clpp)` returns the normalized `(qv, wq, K, Q)`
+pair-loop kernels (`N^(2)_P = Q C^{kappa a}_{L3}`, `N^(3/2)_P = int_q K(q) B^{phi phi a}(q, -v3 - q, L3)`);
+`k.T2(L1, L2, L3, rec.clpp)` is the normalized coupled N1 triple cumulant `N^(1)_T`; and `k.N2_M(Ls, rec.clpp)`
+(also `rec.N2_M(Ls)`) is the second-order mean-squared power-spectrum bias `(1/2) int_q R2_x conj(R2_y) C^pp C^pp`.
+`k.vectors(L1, L2, L3)` constructs wavevectors `(v1, v2, v3)` of lengths `L_i + shift`
 summing to zero (`v1` along `+x`, `v2` in the upper half-plane, `v1 x v2 >= 0`): for parity-odd combinations (e.g. one
 or three curl/rotation legs) an odd permutation of `(L1, L2, L3)` reverses the triangle orientation and flips the sign
-of the kernel, and the curl potential is minus that of `lensing_bispectrum/code/qe.py`. By default `R`, `S` and `T0`
+of the kernel, and the curl potential is minus that of `lensing_bispectrum/code/qe.py`. By default `R`, `S`, `T0`,
+`pair_kernels`, `T2` and `N2_M`
 normalize with the grid response (`resp=` accepts a single 1D response array or `(R_x, R_y, R_z)` with optional `None`
 entries; vanishing responses, such as the full-sky temperature curl at `L = 1`, give `0.0`).
-`k.pair_loops(v1, v2, rec.clpp)` returns `(qv, wq, Ku, S3u)` (unnormalized off-diagonal N1 kernel `Ku(q)` and
-third-order pair term `S3u`; at `v2 = -v1`, `sum(wq * clpp_q * Ku)` is unnormalized flat-sky N1) and
-`k.T2loop(v1, v2, rec.clpp)` returns the unnormalized coupled N1-type triple-cumulant term; divide by the responses
-`R_x(L1) R_y(L2)` (and `R_z(L3)` for `T2loop`) and apply `field_norm` per leg to normalize. The default polar grid
+The unnormalized wavevector counterparts `k.pair_loops(v1, v2, rec.clpp)` (returning `(qv, wq, Ku, S3u)`),
+`k.T2loop(v1, v2, rec.clpp)` and `k.N2_Mu(Ls, rec.clpp)` are also exposed; divide by the responses `R_x(L1) R_y(L2)`
+(and `R_z(L3)` for `T2loop`) and apply `qb.field_norm` per leg to normalize. The default polar grid
 gives about 1%; `grid="cart", dl=...` converges smoothly as `dl^2`. All kernels use an OpenMP C backend.
 
 ```python
@@ -279,8 +285,8 @@ N_L / (R^x_L conj(R^y_L)).
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations) and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
-| `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response, first-order response of the pair cumulant, Gaussian triple cumulant (normalized on triangles), loop terms (`pair_loops`, `T2loop`) |
-| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |
+| `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response (`R`, scalar or batched in `(L2, L3)`), first-order response of the pair cumulant (`S`), Gaussian triple cumulant (`T0`), normalized and unnormalized loop terms (`pair_kernels` / `pair_loops`, `T2` / `T2loop`), and the second-order mean-squared power bias (`N2_M` / `N2_Mu`) |
+| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2 (pair), N2_M (mean-squared); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
 | `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |

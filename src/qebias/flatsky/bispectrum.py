@@ -44,6 +44,9 @@ normalization "kappa" (sqrt(L(L+1)) for "deflection", 1 for "phi" and for other 
   R(L1, L2, L3)  = n_x(L1) R2u(v1; -v2, -v3) / [R_x(L1) n_a(L2) n_b(L3)]     N^(2)_{xhat a' b'} = R C^{a a'}_{L2} C^{b b'}_{L3}
   S(L1, L2, L3)  = n_x(L1) n_y(L2) Su(v1, v2) / [R_x(L1) R_y(L2) n_f(L3)]    N^(1)_{xhat yhat a} = S C^{field, a}_{L3}
   T0(L1, L2, L3) = n_x n_y n_z T0u(v1, v2) / (R_x R_y R_z)                   N^(0)_{xhat yhat zhat}
+  T2(L1, L2, L3) = n_x n_y n_z T2loop(v1, v2) / (R_x R_y R_z)                N^(1)_{T, xhat yhat zhat}
+  pair_kernels(L1, L2, L3, clpp)  normalized (qv, wq, K, Q) from pair_loops  N^(2)_P = Q C^{kappa a}_{L3}
+  N2_M(Ls, clpp)                  second-order mean-squared power bias       (1/2) int_q R2_x conj(R2_y) C^pp C^pp
 
 (qe.kappa_R, kappa_S, kappa_T0 for kappa estimators; there shift = 0 and n = L^2/2).  For parity-odd combinations
 (e.g. one or three curl/rotation legs), an odd permutation of (L1, L2, L3) reverses the orientation of `vectors` and
@@ -61,7 +64,7 @@ import ctypes
 import numpy as np
 
 from .. import config
-from ..estimators import COMPS, MODULATIONS, _U, cov_to_spin
+from ..estimators import COMPS, MODULATIONS, _U, cov_to_spin, lens_lmax
 from ._clib import EstDataC, SpecDataC, lib as _bispec_lib
 from .n2 import gradgrad_frame
 
@@ -807,11 +810,28 @@ class FlatKernels:
     def R(self, L1, L2, L3, norm="kappa", kinds=("lens", "lens")):
         """Second-order mean-response kernel of x at L1 for the lens fields kinds = (a, b) at L2, L3 (dimensionless
         for lensing/curl estimators in the same normalization): N^(2)_{xhat a' b'} = R C^{a a'}_{L2} C^{b b'}_{L3}
-        (qe.kappa_R; fields in the normalization norm, "kappa" for lensing and curl).  Returns 0.0 if the normalizing
-        response at L1 vanishes; parity-odd combinations flip sign under L2 <-> L3 (orientation of `vectors`)."""
-        self._check_L((L1, L2, L3), (self.x, None, None))
+        (qe.kappa_R; fields in the normalization norm, "kappa" for lensing and curl).  L1 is a scalar multipole; L2
+        and L3 may be scalars (returning a scalar) or 1D arrays of equal length (evaluated in a single batched C
+        call via R2u, returning a 1D array).  Returns 0.0 (or zeros) if the normalizing response at L1 vanishes;
+        parity-odd combinations flip sign under L2 <-> L3 (orientation of `vectors`)."""
+        if np.ndim(L1) != 0:
+            raise ValueError("L1 must be a scalar multipole (L2 and L3 may be 1D arrays)")
         _check_kinds(kinds, ("lens", "curl"))
-        need = self.lmax + max(L2, L3)
+        scalar = np.ndim(L2) == 0 and np.ndim(L3) == 0
+        if scalar:
+            self._check_L((L1, L2, L3), (self.x, None, None))
+            need = self.lmax + max(L2, L3)
+        else:
+            L2, L3 = np.broadcast_arrays(np.asarray(L2, float), np.asarray(L3, float))
+            if L2.ndim != 1:
+                raise ValueError("L2 and L3 must be scalars or 1D arrays")
+            self._check_L((L1,), (self.x,))
+            if len(L2) == 0:
+                return np.zeros(0, float)
+            if not (np.all(np.isfinite(L2)) and np.all(np.isfinite(L3))):
+                raise ValueError("multipoles must be finite")
+            self._check_L((float(np.min(L2)), float(np.min(L3))), (None, None))
+            need = self.lmax + max(float(np.max(L2)), float(np.max(L3)))
         for name, n in (("response spectra (Cresp)", len(self.Cg) - 1),
                         ("gradgrad", None if self.Ht is None else len(self.Ht) - 1)):
             if n is not None and n < need:
@@ -819,10 +839,11 @@ class FlatKernels:
         denom = self._norm(0, self.x, L1)
         v1, v2, v3 = self.vectors(L1, L2, L3)
         if denom == 0:
-            return 0.0
+            return 0.0 if scalar else np.zeros(len(L2), float)
         r2 = self.R2u(v1, -v2, -v3, kinds=kinds)
         n = _fnorm(L1, norm, self.x.field) / (_fnorm(L2, norm, kinds[0]) * _fnorm(L3, norm, kinds[1]))
-        return _real(n * r2 / denom)
+        val = n * r2 / denom
+        return _real(val) if scalar else _real_arr(val)
 
     def S(self, L1, L2, L3, norm="kappa", field="lens"):
         """First-order kernel of the pair cumulant: N^(1)_{xhat yhat a} = S C^{field, a}_{L3} (qe.kappa_S).  Returns
@@ -850,10 +871,112 @@ class FlatKernels:
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
         return _real(n * t0 / denom)
 
+    def pair_kernels(self, L1, L2, L3, clpp, norm="kappa", nq=(32, 24), qmin=2.0, kinds=("lens", "lens"), q=None):
+        """Normalized third-order pair-loop kernels on the triangle (L1, L2, L3) (estimators x at L1, y at L2, third
+        leg L3; wrapper around pair_loops): returns (qv, wq, K, Q) where
+
+          K(q) = n_x(L1) n_y(L2) Ku(q) / [R_x(L1) R_y(L2)],          N^(3/2)_P = int_q K(q) B^{phi phi a}(q, -v3 - q, L3),
+          Q    = n_x(L1) n_y(L2) S3u / [R_x(L1) R_y(L2) n_lens(L3)], N^(2)_P   = Q C^{kappa a}_{L3}  (norm="kappa"),
+
+        with v1, v2, v3 = vectors(L1, L2, L3) so that the two internal lens modes have wavevectors q and -v3 - q
+        (K stays in phi normalization on the internal lens legs, so sum(wq * clpp_q * K) = N1 in the power-spectrum
+        limit v2 = -v1).  Returns zeros if a normalizing response vanishes (pass resp= for the full-sky responses,
+        whose zeros the grid response lacks); parity-odd combinations flip sign under
+        odd permutations of (L1, L2, L3)."""
+        self._check_L((L1, L2, L3), (self.x, self.y, None))
+        _check_kinds(kinds, tuple(_FIELD_CODE))
+        v1, v2, v3 = self.vectors(L1, L2, L3)
+        denom = self._norm(0, self.x, L1) * self._norm(1, self.y, L2)
+        if denom == 0:
+            qv, wq = self.qgrid(nq, qmin) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
+            return qv, wq, np.zeros(len(qv), float), 0.0
+        qv, wq, Ku, S3u = self.pair_loops(v1, v2, clpp, nq=nq, qmin=qmin, kinds=kinds, q=q)
+        nxy = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field)
+        K = _real_arr(nxy * Ku / denom)
+        Q = _real(nxy / _fnorm(L3, norm, "lens") * S3u / denom)
+        return qv, wq, K, Q
+
+    def T2(self, L1, L2, L3, clpp, norm="kappa", nq=(40, 32), qmin=2.0, q=None):
+        """Normalized coupled first-order (N1-type) triple cumulant N^(1)_T of estimators x, y, z on the triangle
+        (L1, L2, L3) (wrapper around T2loop, parallel to T0).  Returns 0.0 if a normalizing response vanishes;
+        parity-odd combinations flip sign under odd permutations of (L1, L2, L3)."""
+        self._check_L((L1, L2, L3), (self.x, self.y, self.z))
+        v1, v2, v3 = self.vectors(L1, L2, L3)
+        denom = self._norm(0, self.x, L1) * self._norm(1, self.y, L2) * self._norm(2, self.z, L3)
+        if denom == 0:
+            return 0.0
+        t2 = self.T2loop(v1, v2, clpp, nq=nq, qmin=qmin, q=q)
+        n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
+        return _real(n * t2 / denom)
+
+    # ---- second-order mean-squared power-spectrum bias N^(2)_M ----------------------------------------------------
+    def N2_Mu(self, Ls, clpp, nq=(40, 32), qmin=2.0, qmax=None):
+        """Unnormalized second-order mean-squared power-spectrum bias of estimators x and y at the multipoles Ls
+        (flat sky; the counterpart of FlatN2.N2u, lensing_bispectrum.tex Eq. (B6)):
+
+          N^(2)u_{M,xy}(L) = (1/2) int_q R2u_x(L; q, L - q) conj(R2u_y(L; q, L - q)) C^phiphi_q C^phiphi_|L - q|.
+
+        Uses the symmetry q <-> L - q with the partition of unity |L - q|^4 / (|q|^4 + |L - q|^4) on the log-polar
+        grid qgrid(nq, qmin, qmax) so that only the peak at q ~ 0 needs fine resolution (qmax defaults to 2 lmax;
+        clpp must reach qmax).  R2u reads the response spectra to lmax + qmax and treats them as zero beyond their
+        end (as FlatN2; the lens modes that reach there carry negligible weight).  Divide by R_x(L) conj(R_y(L)) and
+        apply field_norm per leg to normalize (or call N2_M)."""
+        Ls = np.atleast_1d(np.asarray(Ls, float))
+        if Ls.ndim != 1:
+            raise ValueError("Ls must be a 1D sequence of multipoles")
+        if np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
+            raise ValueError("multipoles Ls must be finite and non-negative")
+        clpp = np.asarray(clpp, float)
+        qm = lens_lmax(clpp, qmax, self.lmax)
+        if not 0 < float(qmin) < float(qm):
+            raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qm}")
+        if len(Ls) == 0:
+            return np.zeros(0, float)
+        qv, wq = self.qgrid(nq, qmin=float(qmin), qmax=float(qm))
+        qn = np.hypot(qv[:, 0], qv[:, 1])
+        cl_q = _interp(clpp, qn - self.shift)
+        qn4 = qn ** 4
+        out = np.zeros(len(Ls), complex)
+        same = self.y is self.x
+        for i, L in enumerate(Ls):
+            Lv = np.array([float(L) + self.shift, 0.0])
+            d = np.hypot(Lv[0] - qv[:, 0], -qv[:, 1])
+            d4 = d ** 4
+            w_pou = d4 / np.maximum(qn4 + d4, 1e-300)
+            cl_d = _interp(clpp, d - self.shift)
+            rx = self.R2u(Lv, qv, est=self.x)
+            ry = rx if same else self.R2u(Lv, qv, est=self.y)
+            out[i] = np.sum(w_pou * wq * rx * np.conj(ry) * cl_q * cl_d)
+        return _real_arr(out)
+
+    def N2_M(self, Ls, clpp, norm="kappa", nq=(40, 32), qmin=2.0, qmax=None):
+        """Normalized second-order mean-squared power-spectrum bias N^(2)_M of estimators x and y at the multipoles
+        Ls (flat sky; returns 0 where L < 1 or a normalizing response vanishes: the grid response does not vanish
+        where the full-sky one does, e.g. temperature curl at L = 1, so pass resp= or use Reconstruction.N2_M)."""
+        Ls = np.atleast_1d(np.asarray(Ls, float))
+        if Ls.ndim != 1:
+            raise ValueError("Ls must be a 1D sequence of multipoles")
+        if np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
+            raise ValueError("multipoles Ls must be finite and non-negative")
+        pos = Ls >= 1
+        if np.any(pos):
+            self._check_L((float(np.max(Ls[pos])), float(np.max(Ls[pos]))), (self.x, self.y))
+        out = np.zeros(len(Ls), complex)
+        if not np.any(pos):
+            return out.real
+        Lp = Ls[pos]
+        nu = self.N2_Mu(Lp, clpp, nq=nq, qmin=qmin, qmax=qmax)
+        den = np.array([self._norm(0, self.x, L) * np.conj(self._norm(1, self.y, L)) for L in Lp])
+        nf = _fnorm(Lp, norm, self.x.field) * _fnorm(Lp, norm, self.y.field)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out[pos] = np.where(np.abs(den) > 0, nf * nu / np.where(np.abs(den) > 0, den, 1.0), 0.0)
+        return _real_arr(out)
+
 
 def _fnorm(L, norm, field):
     from ..reconstruction import field_norm
-    return float(field_norm(L, norm, field))
+    v = field_norm(L, norm, field)
+    return float(v) if np.ndim(L) == 0 else v
 
 
 def _real(z):
@@ -861,13 +984,36 @@ def _real(z):
     return z.real if abs(z.imag) <= 1e-8 * abs(z) else z
 
 
+def _real_arr(z):
+    z = np.asarray(z)
+    if not np.iscomplexobj(z):
+        return z
+    sc = float(np.max(np.abs(z), initial=0.0))
+    return z.real.copy() if (sc == 0.0 or float(np.max(np.abs(z.imag), initial=0.0)) <= 1e-8 * sc) else z
+
+
 def triangle(L1, L2, L3):
-    """Wavevectors with lengths L1, L2, L3 summing to zero (v1 along x, v2 in the upper half plane)."""
-    if min(L1, L2, L3) <= 0 or max(L1, L2, L3) > 0.5 * (L1 + L2 + L3) * (1 + 1e-12):
-        raise ValueError(f"({L1}, {L2}, {L3}) is not a triangle")
-    c = (L3 ** 2 - L1 ** 2 - L2 ** 2) / (2 * L1 * L2)
-    c = np.clip(c, -1, 1)
-    s = np.sqrt(1 - c ** 2)
+    """Wavevectors with lengths L1, L2, L3 summing to zero (v1 along x, v2 in the upper half plane).  With scalar
+    L1 and 1D arrays L2, L3, returns v1 of shape (2,) and v2, v3 of shape (n, 2)."""
+    if np.ndim(L2) == 0 and np.ndim(L3) == 0:
+        if min(L1, L2, L3) <= 0 or max(L1, L2, L3) > 0.5 * (L1 + L2 + L3) * (1 + 1e-12):
+            raise ValueError(f"({L1}, {L2}, {L3}) is not a triangle")
+        c = (L3 ** 2 - L1 ** 2 - L2 ** 2) / (2 * L1 * L2)
+        c = np.clip(c, -1, 1)
+        s = np.sqrt(1 - c ** 2)
+        v1 = np.array([L1, 0.0])
+        v2 = L2 * np.array([c, s])
+        return v1, v2, -v1 - v2
+    L2, L3 = np.broadcast_arrays(np.asarray(L2, float), np.asarray(L3, float))
+    if np.ndim(L1) != 0 or L2.ndim != 1:
+        raise ValueError("triangle expects scalar L1 and scalar or 1D arrays L2, L3")
+    L1 = float(L1)
+    bad = (L1 <= 0) | (L2 <= 0) | (L3 <= 0) | (np.maximum(L1, np.maximum(L2, L3)) > 0.5 * (L1 + L2 + L3) * (1 + 1e-12))
+    if np.any(bad):
+        i = int(np.flatnonzero(bad)[0])
+        raise ValueError(f"({L1}, {L2[i]}, {L3[i]}) is not a triangle")
+    c = np.clip((L3 ** 2 - L1 ** 2 - L2 ** 2) / (2 * L1 * L2), -1.0, 1.0)
+    s = np.sqrt(1.0 - c ** 2)
     v1 = np.array([L1, 0.0])
-    v2 = L2 * np.array([c, s])
-    return v1, v2, -v1 - v2
+    v2 = np.column_stack([L2 * c, L2 * s])
+    return v1, v2, -v1[None, :] - v2

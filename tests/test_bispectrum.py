@@ -184,3 +184,117 @@ def test_review_bugfixes_and_c_rounding(cmb):
     assert np.isclose(km.R2u(v1, -v2, -v3, ("lens", "curl")), r2_ref, rtol=1e-12)
     assert np.isclose(km.Su(v1, v2, "curl"), su_ref, rtol=1e-13)
     assert np.isclose(km.T0u(v1, v2), t0_ref, rtol=1e-13)
+
+
+def test_R_batched(cmb):
+    """Vectorized FlatKernels.R(L1, L2s, L3s) matches scalar R to round-off for lensing, curl, exact and grad f2."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=400, lmax_P=400)
+    f2_mode = "exact" if "gradgrad" in cmb else "grad"
+    rk = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=600, perp=False)
+    ro = qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=600, perp=False)
+    L1 = 250.0
+    L2s = np.array([150.0, 200.0, 250.0, 350.0])
+    L3s = np.array([200.0, 300.0, 250.0, 200.0])
+    for rec, kinds in ((rk, ("lens", "lens")), (rk, ("curl", "lens")), (ro, ("lens", "lens"))):
+        for f2 in (f2_mode, "grad"):
+            k = rec.bispectrum(f2=f2, nr=48, nphi=32)
+            batch = k.R(L1, L2s, L3s, kinds=kinds)
+            scalar = np.array([k.R(L1, a, b, kinds=kinds) for a, b in zip(L2s, L3s)])
+            assert batch.shape == L2s.shape
+            assert np.allclose(batch, scalar, rtol=1e-12, atol=1e-14)
+            # single-element array and empty array
+            assert np.allclose(k.R(L1, L2s[:1], L3s[:1], kinds=kinds), scalar[:1], rtol=1e-12)
+            assert len(k.R(L1, [], [], kinds=kinds)) == 0
+    # zero response returns zeros
+    rCurlT = qb.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=400)
+    kc = rCurlT.bispectrum(f2="grad", nr=32, nphi=24, resp=rCurlT.response())
+    z = kc.R(1.0, np.array([200.0, 250.0]), np.array([200.0, 250.0]))
+    assert z.shape == (2,) and np.all(z == 0.0)
+    # validation guards
+    k = rk.bispectrum(f2="grad", nr=32, nphi=24)
+    with pytest.raises(ValueError, match="scalar"):
+        k.R(np.array([200.0, 250.0]), L2s[:2], L3s[:2])
+    with pytest.raises(ValueError, match="triangle"):
+        k.R(250.0, np.array([200.0, 10.0]), np.array([200.0, 10.0]))
+
+
+def test_pair_kernels_and_T2(cmb):
+    """Normalized triangle wrappers pair_kernels and T2 match manual normalization via qb.field_norm, handle zero
+    responses, and obey curl parity."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    rk = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=500, perp=False)
+    ro = qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=500, perp=False)
+    k = ro.bispectrum(rk, rk, f2="grad", nr=48, nphi=32)
+    L1, L2, L3 = 200, 150, 250
+    v1, v2, v3 = k.vectors(L1, L2, L3)
+    qv, wq, K, Q = k.pair_kernels(L1, L2, L3, cmb["pp"], nq=(12, 8))
+    _, _, Ku, S3u = k.pair_loops(v1, v2, cmb["pp"], nq=(12, 8))
+    R1, R2, R3 = k.R_of(k.x, L1), k.R_of(k.y, L2), k.R_of(k.z, L3)
+    n1, n2, n3 = (qb.field_norm(L, "kappa", f) for L, f in ((L1, "curl"), (L2, "lens"), (L3, "lens")))
+    assert np.allclose(K, (n1 * n2 * Ku / (R1 * R2)).real, rtol=1e-13)
+    assert np.isclose(Q, (n1 * n2 / n3 * S3u / (R1 * R2)).real, rtol=1e-13)
+    t2 = k.T2(L1, L2, L3, cmb["pp"], nq=(10, 8))
+    t2_ref = (n1 * n2 * n3 * k.T2loop(v1, v2, cmb["pp"], nq=(10, 8)) / (R1 * R2 * R3)).real
+    assert np.isclose(t2, t2_ref, rtol=1e-13)
+    # parity-odd curl T2 flips sign when L2 <-> L3 (reversed triangle orientation)
+    t2_swap = k.T2(L1, L3, L2, cmb["pp"], nq=(10, 8))
+    assert np.isclose(t2_swap, -t2, rtol=3e-2)
+    # zero response (T curl at L=1) returns zeros
+    rCurlT = qb.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=400)
+    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=400)
+    kc = rCurlT.bispectrum(rT, rT, f2="grad", nr=32, nphi=24, resp=(rCurlT.response(), rT.response(), rT.response()))
+    _, _, Kz, Qz = kc.pair_kernels(1, 200, 200, cmb["pp"], nq=(8, 6))
+    assert np.all(Kz == 0.0) and Qz == 0.0
+    assert kc.T2(1, 200, 200, cmb["pp"], nq=(8, 6)) == 0.0
+
+
+def test_N2_M(cmb):
+    """Second-order mean-squared power bias N2_M: positivity, Cauchy-Schwarz, lens x curl parity, zero-response
+    handling, and Reconstruction / CrossReconstruction wrappers."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    f2_mode = "exact" if "gradgrad" in cmb else "grad"
+    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=500, perp=False)
+    rEB = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=500, perp=False)
+    rCurl = qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=500, perp=False)
+    rCurlT = qb.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=500, perp=False)
+    Ls = [0, 150, 300]
+    mT = rT.N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
+    mEB = rEB.N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
+    mO = rCurl.N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
+    assert mT[0] == 0.0 and mEB[0] == 0.0 and mO[0] == 0.0
+    assert np.all(mT[1:] > 0) and np.all(mEB[1:] > 0) and np.all(mO[1:] > 0)
+    # CrossReconstruction: T x EB obeys Cauchy-Schwarz; EB lens x EB curl vanishes by parity
+    mX = rT.cross(rEB).N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
+    assert mX[0] == 0.0 and np.all(np.abs(mX[1:]) <= np.sqrt(mT[1:] * mEB[1:]) * (1 + 1e-12))
+    mLO = rEB.cross(rCurl).N2_M([150, 300], f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
+    assert np.all(np.abs(mLO) < 1e-12 * np.sqrt(mEB[1:] * mO[1:]))
+    # T curl at L=1 has vanishing full-sky response -> 0
+    mCT = rCurlT.N2_M([0, 1, 200], f2="grad", nq=(12, 8), nr=32, nphi=24)
+    assert mCT[0] == 0.0 and mCT[1] == 0.0 and mCT[2] > 0
+    # Validation
+    k = rT.bispectrum(f2="grad", nr=32, nphi=24)
+    with pytest.raises(ValueError, match="clpp"):
+        k.N2_M([150], cmb["pp"][:100])
+    with pytest.raises(ValueError, match="Lmax"):
+        rT.N2_M([600], f2="grad", nq=(8, 6), nr=32, nphi=24)
+
+
+def test_N2_M_brute(cmb):
+    """N2_Mu (partition of unity on the log-polar grid) against a plain Cartesian sum of (1/2)|R2u|^2 C C."""
+    from qebias.flatsky.bispectrum import _interp
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
+    pp = cmb["pp"]
+    for fields, curl in (("T", False), ("EB", True)):
+        k = qb.Reconstruction(exp, fields, curl=curl, spec=cmb, Lmax=400, perp=False).bispectrum(f2="grad", nr=32,
+                                                                                                  nphi=24)
+        L = 120.0
+        Lv = np.array([L + k.shift, 0.0])
+        h, qm = 2.0, 400.0
+        g = np.arange(-qm + h / 2, qm, h)
+        q = np.stack(np.meshgrid(g, g, indexing="ij"), -1).reshape(-1, 2)
+        qn = np.hypot(*q.T)
+        q, qn = q[qn < qm], qn[qn < qm]
+        d = np.hypot(Lv[0] - q[:, 0], q[:, 1])
+        brute = 0.5 * np.sum(np.abs(k.R2u(Lv, q)) ** 2 * _interp(pp, qn - k.shift) * _interp(pp, d - k.shift)) * h * h \
+            / (2 * np.pi) ** 2
+        assert np.isclose(k.N2_Mu([L], pp, qmax=qm)[0], brute, rtol=3e-3), fields

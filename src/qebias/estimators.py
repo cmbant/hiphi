@@ -160,7 +160,9 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
         modulations:  xbar_LM = [<Xbar, m X^w>]_LM;    src:  xbar_LM = (1/2) [Tbar^2]_LM (Cw is not used),
 
     with <Xbar, Y> = Tbar Y_T + (1/2)[conj(_2 Pbar) _2 Y + conj(_-2 Pbar) _-2 Y] = Tbar Y_T + Qbar Q_Y + Ubar U_Y and
-    X^w = Cw Xbar, both restricted to the selected pairs.  These are the maximum-likelihood (optimal) separable forms
+    X^w = Cw Xbar, both restricted to the selected pairs.  A curl potential Omega deflects by (-d_y Omega, d_x Omega)
+    in the flat-sky limit (minus the convention of lensing_bispectrum/code/qe.py, whose curl estimator therefore has
+    the opposite sign).  These are the maximum-likelihood (optimal) separable forms
     when Cw is the response spectrum (the lensed gradient spectra for lensing, the lensed spectra otherwise) and F
     the inverse covariance.  Cperp (lensing and curl): perpendicular gradient spectra added to the weights as in
     FullSkyBiases (eth^+ and eth^- act on X^w with Cw + i Cperp and Cw - i Cperp, spin basis)."""

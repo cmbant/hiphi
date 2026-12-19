@@ -335,8 +335,9 @@ class Reconstruction:
         return np.real_if_close(n1 * f), np.real_if_close(mat * f[:, None])
 
     def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), f2=None, **kw):
-        """Second-order pair bias N2 (flat sky, FlatN2) at the multipoles Ls, normalized with the flat-sky
-        response at the same multipoles (equal to the full-sky one to about 1e-4 above L ~ 100).  The response spectra must extend to about lmax + 2000 (spec_lmax).  f2: the second-order
+        """Second-order pair bias N^(2)_P (flat sky, FlatN2) at the multipoles Ls, normalized with the flat-sky
+        response at the same multipoles (equal to the full-sky one to about 1e-4 above L ~ 100); see N2_M for the
+        second-order mean-squared bias N^(2)_M.  The response spectra must extend to about lmax + 2000 (spec_lmax).  f2: the second-order
         response, "exact" (CAMB's lensed gradient-gradient spectra, spec["gradgrad"]; the default when present) or
         "grad" (the lensed gradient spectra in its place).  kw: FlatN2 (shift, qmax, nthreads, partition) or
         FlatN2.N2u (qmin, quadrant, verbose) arguments.  The flat sky misses the curvature of the sky at low L (at
@@ -354,18 +355,35 @@ class Reconstruction:
         return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.flat.response(Ls), self.flat.response(Ls), Ls, norm,
                                self.field, self.field, self._response()[Ls])
 
+    def N2_M(self, Ls, norm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
+        """Second-order mean-squared power-spectrum bias N^(2)_M (flat sky, FlatKernels.N2_M) at the multipoles Ls:
+        (1/2) int_q |R2(L; q, L - q)|^2 C^phiphi_q C^phiphi_|L - q| (the counterpart of the pair bias N2 = N^(2)_P,
+        lensing_bispectrum.tex Eq. (B6)).  Normalized with the kernel-grid response (cancelling quadrature error)
+        and zeroed where the full-sky response vanishes.  The response spectra must extend to about lmax + 2000
+        (spec_lmax).  f2: "exact" (spec["gradgrad"], default when present) or "grad"; kw: FlatKernels grid options
+        (shift, grid, nr, nphi, dl, edge, nthreads, resp)."""
+        Ls = _check_Ls(Ls)
+        if np.any(Ls > self.Lmax):
+            raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
+        self._n2_resp(qmax)
+        k = self.bispectrum(f2=f2, **kw)
+        out = k.N2_M(Ls, self.clpp, norm=norm, nq=nq, qmin=qmin, qmax=qmax)
+        return np.where(np.abs(self._response()[Ls]) > 0, out, 0.0)
+
 
     def bispectrum(self, y=None, z=None, f2=None, resp=None, **kw):
         """Flat-sky kernels of the bispectrum biases of this estimator (at L1) with the reconstructions y (at L2)
         and z (at L3) (default y = self, z = y; the same spectra and noise): flatsky.bispectrum.FlatKernels with
-        this reconstruction's spectra, whose methods R, S and T0 give the normalized kernels on a triangle of
-        multipoles (R2u, Su, T0u, pair_loops and T2loop at wavevectors for the unnormalized ones).  f2: the
-        second-order response for R and pair_loops S3u, "exact" (spec["gradgrad"], default when present) or "grad".
+        this reconstruction's spectra, whose methods R, S, T0, pair_kernels and T2 give the normalized kernels on a
+        triangle of multipoles (R2u, Su, T0u, pair_loops and T2loop at wavevectors for the unnormalized ones, and
+        N2_M / N2_Mu for the second-order mean-squared power bias).  f2: the
+        second-order response for R, pair_loops S3u and N2_M, "exact" (spec["gradgrad"], default when present) or "grad".
         resp: optional normalizing responses, either one 1D array indexed by L (e.g. rec.response()) or a 3-tuple
         (R_x, R_y, R_z) with None entries falling back to this grid's response; default: the responses on the kernel
-        grid.  Note that R(L1, L2, L3) needs response spectra (and gradgrad) to lmax + max(L2, L3): non-lensing
-        reconstructions default spec_lmax to max(Lmax, 2 lmax), so pass a larger spec_lmax when evaluating R beyond
-        max(L2, L3) = lmax.  kw: FlatKernels grid options (shift, grid, nr, nphi, dl, edge, nthreads)."""
+        grid.  Note that R(L1, L2, L3) needs response spectra (and gradgrad) to lmax + max(L2, L3): pass a larger
+        spec_lmax whenever max(L2, L3) exceeds spec_lmax - lmax (by default max(Lmax, 2 lmax, lmax + 2500) - lmax
+        for lensing, or max(Lmax, 2 lmax) - lmax for other fields).  kw: FlatKernels grid options (shift, grid, nr,
+        nphi, dl, edge, nthreads)."""
         from .flatsky.bispectrum import FlatKernels
         y = self if y is None else y
         z = y if z is None else z
@@ -475,7 +493,8 @@ class CrossReconstruction:
         return n1, np.real_if_close(res[1] * f[:, None])
 
     def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), f2=None, **kw):
-        """N2 of the cross-spectrum (flat sky, FlatN2) at the multipoles Ls; arguments as Reconstruction.N2."""
+        """N2 (pair bias N^(2)_P) of the cross-spectrum (flat sky, FlatN2) at the multipoles Ls; arguments as
+        Reconstruction.N2 (see N2_M for the mean-squared bias)."""
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
@@ -487,6 +506,18 @@ class CrossReconstruction:
         m = FlatN2(self.ea, self.eb, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
         return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.a.flat.response(Ls), self.b.flat.response(Ls), Ls, norm,
                                self.a.field, self.b.field, self.a._response()[Ls] * self.b._response()[Ls])
+
+    def N2_M(self, Ls, norm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
+        """Second-order mean-squared bias N^(2)_M of the cross-spectrum (flat sky, FlatKernels.N2_M) at the
+        multipoles Ls; arguments as Reconstruction.N2_M."""
+        Ls = _check_Ls(Ls)
+        if np.any(Ls > self.Lmax):
+            raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
+        self._m._n2_resp(qmax)
+        k = self.a.bispectrum(self.b, f2=f2, **kw)
+        out = k.N2_M(Ls, self.a.clpp, norm=norm, nq=nq, qmin=qmin, qmax=qmax)
+        RR = self.a._response()[Ls] * self.b._response()[Ls]
+        return np.where(np.abs(RR) > 0, out, 0.0)
 
 
 class IterativeLensing:
