@@ -317,6 +317,17 @@ class Reconstruction:
         L = np.arange(self.Lmax + 1)
         return self._normalize(self.full.N0u(), L, norm)
 
+    def RDN0(self, cl_data, norm="kappa"):
+        """Semi-analytic realization-dependent N0, L = 0..Lmax: 2 N0[Chat, C] - N0[C, C] with N0[A, B] the Gaussian
+        noise with one pair of legs contracted with A and the other with B, i.e. N0[Chat] - N0[Chat - C] (N0 is
+        bilinear in the observed spectra).  cl_data: the measured total spectra Chat of the data maps that enter the
+        estimator (beam-deconvolved signal plus noise, as maps.alm_power of tlm, elm, blm), a dict with any of TT, EE,
+        BB, TE, TB, EB or an (lmax + 1, 3, 3) TEB matrix; C is the model total spectrum (self.Ctot).  Subtracting it
+        from the data power spectrum removes N0 to first order in Chat - C (the isotropic part of the Monte Carlo
+        RDN0 with simulations of spectrum C); equal to N0 for Chat = C."""
+        L = np.arange(self.Lmax + 1)
+        return self._normalize(_rdn0u(self.est, self.est, self.Ctot, cl_data, self.Cresp, self.Lmax), L, norm)
+
     def N1(self, norm="kappa", matrix=False, clpp=None, flat=False, **kw):
         """N1 bias (full sky, LensingBiases.N1u), L = 0..Lmax; matrix=True also returns dN1_L / dC^phiphi_L'
         (in the same normalization for N1, per unit C^phiphi_L').  clpp: the lensing spectrum in the trispectrum
@@ -423,6 +434,38 @@ def _check_compatible(a, b):
         raise ValueError("the two reconstructions must have the same perp setting (Cperp)")
 
 
+def _data_cov(cl, lmax):
+    """(lmax + 1, 3, 3) TEB matrix of measured spectra: an array of that shape (or longer), or a dict with any of
+    TT, EE, BB, TE, TB, EB (missing ones zero)."""
+    if isinstance(cl, dict):
+        bad = set(cl) - {"TT", "EE", "BB", "TE", "TB", "EB"}
+        if bad:
+            raise ValueError(f"unknown spectra {sorted(bad)} (expected TT, EE, BB, TE, TB, EB)")
+        M = np.zeros((lmax + 1, 3, 3))
+        for (i, j), k in (((0, 0), "TT"), ((1, 1), "EE"), ((2, 2), "BB"), ((0, 1), "TE"), ((0, 2), "TB"),
+                          ((1, 2), "EB")):
+            if k in cl:
+                c = np.asarray(cl[k], float)
+                if c.ndim != 1 or len(c) < lmax + 1:
+                    raise ValueError(f"cl_data[{k!r}] must be one-dimensional to at least lmax = {lmax}")
+                M[:, i, j] = M[:, j, i] = c[:lmax + 1]
+        return M
+    M = np.asarray(cl)
+    if M.ndim != 3 or M.shape[1:] != (3, 3) or len(M) < lmax + 1:
+        raise ValueError(f"cl_data must be a dict of spectra or an (lmax + 1, 3, 3) TEB matrix to lmax = {lmax}")
+    return M[:lmax + 1]
+
+
+def _rdn0u(x, y, Ctot, cl_data, Cresp, Lmax):
+    """Unnormalized semi-analytic RDN0 = N0u[Chat] - N0u[Chat - C] (N0u is bilinear in the observed spectra)."""
+    lmax = x.lmax
+    Ch = _data_cov(cl_data, lmax)
+    C = np.asarray(Ctot)[:lmax + 1]
+    n_d = FullSkyBiases(x, y, Ch, Cresp, Lmax).N0u()
+    n_dd = FullSkyBiases(x, y, Ch - C, Cresp, Lmax).N0u()
+    return n_d - n_dd
+
+
 class CrossReconstruction:
     """Biases of the cross-spectrum of two reconstructions a, b (Reconstruction objects with the same spectra and
     noise; lmax and Lmax may differ: the cross-spectrum is to the smaller Lmax), e.g. temperature x polarization, or
@@ -480,6 +523,11 @@ class CrossReconstruction:
         """Gaussian noise cross-spectrum of the two normalized estimators, L = 0..Lmax."""
         L = np.arange(self.Lmax + 1)
         return self._normalize(self.full.N0u(), L, norm)[1]
+
+    def RDN0(self, cl_data, norm="kappa"):
+        """Semi-analytic realization-dependent N0 of the cross-spectrum (Reconstruction.RDN0), L = 0..Lmax."""
+        L = np.arange(self.Lmax + 1)
+        return self._normalize(_rdn0u(self.ea, self.eb, self._m.Ctot, cl_data, self._m.Cresp, self.Lmax), L, norm)[1]
 
     def N1(self, norm="kappa", matrix=False, clpp=None, flat=False, **kw):
         """N1 of the cross-spectrum (full sky, LensingBiases.N1u); matrix=True also returns dN1_L / dC^phiphi_L';

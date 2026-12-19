@@ -211,3 +211,30 @@ def test_hardening_and_lmax_cross(cmb):
     LK = np.arange(2, 201)
     assert np.abs(h_K.response("src")[LK]).max() < 1e-12 * np.abs(r_K.response("src")[LK]).max()
     assert np.abs(h_K.response("amp")[LK]).max() < 1e-12 * np.abs(r_K.response("amp")[LK]).max()
+
+
+def test_rdn0(cmb):
+    """Semi-analytic RDN0: N0 for Chat = C, (1 + 2 eps) N0 for Chat = (1 + eps) C (bilinearity), cross-spectra and
+    input checks."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
+    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=150)
+    rP = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=150)
+    L = np.arange(2, 151)
+    for r in (rT, rP):
+        n0 = r.N0()
+        assert np.allclose(r.RDN0(r.Ctot)[L], n0[L], rtol=1e-12)
+        d = {"TT": 1.1 * r.Ctot[:, 0, 0], "EE": 1.1 * r.Ctot[:, 1, 1], "BB": 1.1 * r.Ctot[:, 2, 2],
+             "TE": 1.1 * r.Ctot[:, 0, 1]}
+        assert np.allclose(r.RDN0(d)[L], 1.2 * n0[L], rtol=1e-12)
+    x = rT.cross(rP)
+    assert np.allclose(x.RDN0(rT.Ctot)[L], x.N0()[L], rtol=1e-10, atol=1e-12 * np.abs(x.N0()[L]).max())
+    # measured EB (and TB) cross-spectra are accepted
+    tb = dict(TT=rP.Ctot[:, 0, 0], EE=rP.Ctot[:, 1, 1], BB=rP.Ctot[:, 2, 2], TE=rP.Ctot[:, 0, 1],
+              EB=0.05 * np.sqrt(rP.Ctot[:, 1, 1] * rP.Ctot[:, 2, 2]))
+    assert np.all(np.isfinite(rP.RDN0(tb)[L]))
+    with pytest.raises(ValueError, match="unknown"):
+        rT.RDN0({"tt": rT.Ctot[:, 0, 0]})
+    with pytest.raises(ValueError, match="lmax"):
+        rT.RDN0({"TT": rT.Ctot[:100, 0, 0]})
+    with pytest.raises(ValueError):
+        rT.RDN0(rT.Ctot[:100])
