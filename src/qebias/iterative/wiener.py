@@ -114,7 +114,7 @@ class WienerFilter:
 
     def solve(self, st, d, u0=None, tol=1e-6, maxiter=100):
         """X_WF (unl space), Xbar (dat space), u and info for the stacked data d at the deflection state st.  tol: relative
-        residual of the whitened system; u0: starting guess (e.g. the previous solution)."""
+        preconditioned residual |M r| / |M b| of the whitened system; u0: starting guess (e.g. the previous solution)."""
         op, fields = self.op, self.fields
         t0 = time.time()
         S, Ninv, M = self.S, self.Ninv, self.M
@@ -123,13 +123,16 @@ class WienerFilter:
             return u + S(_apply_D(op, st, Ninv(_apply_D(op, st, S(u), fields)), fields, adjoint=True))
 
         b = S(_apply_D(op, st, Ninv(d), fields, adjoint=True))
-        bnorm = np.sqrt(_dot(op, b, b))
+        # stop on the preconditioned residual |M r| / |M b| (~ relative error of u): the plain residual is dominated
+        # by the modes of high signal to noise and leaves the others inaccurate
+        Mb = M(b)
+        bnorm = np.sqrt(_dot(op, Mb, Mb))
         u = np.zeros_like(b) if u0 is None else np.array(u0, complex)
         r = b - A(u) if u0 is not None else b.copy()
-        res = [np.sqrt(_dot(op, r, r)) / bnorm if bnorm > 0 else 0.0]
+        z = M(r)
+        res = [np.sqrt(_dot(op, z, z)) / bnorm if bnorm > 0 else 0.0]
         it = 0
         if res[-1] > tol:
-            z = M(r)
             p = z.copy()
             rz = _dot(op, r, z)
             for it in range(1, maxiter + 1):
@@ -137,10 +140,10 @@ class WienerFilter:
                 alpha = rz / _dot(op, p, Ap)
                 u += alpha * p
                 r -= alpha * Ap
-                res.append(np.sqrt(_dot(op, r, r)) / bnorm)
+                z = M(r)
+                res.append(np.sqrt(_dot(op, z, z)) / bnorm)
                 if res[-1] < tol:
                     break
-                z = M(r)
                 rz_new = _dot(op, r, z)
                 p = z + (rz_new / rz) * p
                 rz = rz_new

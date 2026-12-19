@@ -101,7 +101,7 @@ def mf_response_curved(C, F, Lmax, fields="TEB", ntheta=None):
     T2 = T2_curved(C, F, Lmax, fields, ntheta)
     x = es.lensing(ld, C[:ld + 1], F, fields, Lmax=Lmax)
     RF = np.zeros(Lmax + 1)
-    r = np.asarray(FullSkyBiases(x, x, C[:ld + 1], C).response())[:Lmax + 1]
+    r = np.real(np.asarray(FullSkyBiases(x, x, C[:ld + 1], C).response()))[:Lmax + 1]
     RF[:len(r)] = r
     return T2 - RF, T2, RF
 
