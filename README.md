@@ -212,18 +212,28 @@ noise = fm.gaussian_teb(qb.teb_matrix(mp.lmax, TT=NT, EE=NP, BB=NP), n, box, rng
 t, e, b = [x + y for x, y in zip(lensed, noise)]
 
 res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
-it = qb.IterativeLensing(exp, "TEB", n_iter=6, Lmax=mp.Lmax)
+it = qb.IterativeLensing(exp, "TEB", n_iter=6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
 kappa_hat = res.normalized(it.W, norm="kappa")   # unit-response kappa; noise it.N0() + it.N1() (or norm="phi")
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 ```
 
-On a 15-degree box with 1 muK-arcmin, 1-arcmin noise and lmax 3000, setup takes ~1–3 s and eight iterations take ~19 s
-for EB, ~3 s for T and ~45 s for TEB on three threads. Averaged over five such simulations, the squared cross-correlation
-with the input matches the `IterativeLensing` prediction C^pp / (C^pp + N0 + N1) to within 0.01 in bands above L = 100
-(the iterative N1 matters: without it the prediction is 3-4% high at L > 700 for polarization); on the full sky
-(5 muK-arcmin, lmax 1500) the same holds above L = 100, with both the QE and the MAP estimate about 0.015 below their
-models at 30 < L < 100. The unlensed band `lmax_unl` must exceed the data band to model the power lensed into it (essential for
-temperature); unused fields may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`).
+On the full sky (`sky="full"`, the default), the same calls take packed `alm` arrays (`maps.gaussian_alm`,
+`CurvedLensingOp` for lensed simulations, and `maps.alm_power(kappa_hat)` to compare against
+`it.N0(norm="kappa") + it.N1(norm="kappa")`; pass `Lmax_delens=mp.Lmax` to `IterativeLensing` whenever
+`mp.Lmax < 2 * mp.lmax` so both delens the same range of L). Note that `res.b_template()` is built from the same
+B map used to reconstruct `phi`, so subtracting it from that map carries the usual internal-delensing bias.
+
+On a 15-degree box with 1 muK-arcmin, 1-arcmin noise and lmax 3000, setup takes ~1–3 s and a full 8-iteration `run()`
+takes ~23 s for EB (~19 s for the 8 L-BFGS steps), ~3 s for T and ~57 s for TEB (~47 s for the 8 L-BFGS steps) on
+three threads. Averaged over five such simulations, the squared cross-correlation with the input matches the
+`IterativeLensing` prediction C^pp / (C^pp + N0 + N1) to within 0.01 in bands above L = 100 (the iterative N1 matters:
+without it the prediction is 3–4% high at L > 700 for polarization); the same holds on the full sky (5 muK-arcmin,
+lmax 1500), where apparent 0.01–0.02 departures at L < 100 in 3- or 5-seed averages are sample variance (the
+C^phiphi ~ L^-4 weighting leaves few effective modes in the lowest bands) and vanish in larger QE ensembles (30 flat
+seeds: 0.954 ± 0.005 vs 0.955 at 30–100; 9 full-sky seeds: 0.785 ± 0.005 vs 0.784). The unlensed band
+`lmax_unl` must exceed the data band to model the power lensed into it (essential for temperature); unused fields are
+ignored and may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`), and `cg_maxiter` adjusts the CG iteration
+limit of `run()`.
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
 rather than truncating silently: N1 needs C^phiphi to 2 lmax (all lens modes coupling the CMB multipoles; pass

@@ -170,3 +170,47 @@ def test_solver_edge_cases_and_helpers(cmb):
     exp_inf = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=500, lmax_P=500, N_T=NT)
     mp_inf = MAPLensing(exp_inf, "T", spec=cmb, Lmax=500, lmax_unl=600, sky="flat", n=32, box=np.radians(6.0), nthreads=2)
     assert mp_inf.cg_method == "data"
+
+    # 5. Unused fields with smaller lmax are ignored by data() / qe_start() / run()
+    exp_u = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=2, lmax_T=10, lmax_P=20)
+    mp_u = MAPLensing(exp_u, "EB", spec=cmb, Lmax=20, lmax_unl=28, sky="full", nthreads=1)
+    t_small = maps.gaussian_alm(qb.spectra.matrices(cmb, 10)[0], rng=8)[0]
+    _, e20, b20 = maps.gaussian_alm(qb.spectra.matrices(cmb, 20)[0], rng=9)
+    res_u = mp_u.run(t_small, e20, b20, n_iter=1, cg_maxiter=150)
+    assert np.all(np.isfinite(res_u.phi[-1]))
+
+    # 6. Zero-padded custom N_T / N_P falls back to smooth positive extrapolation for delens Q_unl
+    NTz = np.zeros(51)
+    NTz[10:21] = qb.spectra.white_noise(1.0, 1.0, 20)[10:21]
+    NPz = np.zeros(51)
+    NPz[10:21] = qb.spectra.white_noise(1.4, 1.0, 20)[10:21]
+    exp_z = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=10, lmax_T=20, lmax_P=20, N_T=NTz, N_P=NPz)
+    mp_z = MAPLensing(exp_z, "TEB", spec=cmb, Lmax=20, lmax_unl=30, sky="full", cg_method="delens", nthreads=1)
+    assert mp_z.wf.Q_unl.table[2, 2, 2] > 0 and mp_z.wf.Q_unl.table[25, 2, 2] > 0
+
+    # 7. spec with len_* only to lmax (shorter than lmax_unl) works cleanly
+    sp_short = {k: (v[:21].copy() if (isinstance(v, np.ndarray) and k.startswith("len_")) else v)
+                for k, v in cmb.items()}
+    mp_sh = MAPLensing(exp_u, "EB", spec=sp_short, Lmax=20, lmax_unl=30, sky="full", nthreads=1)
+    assert mp_sh.lmax_unl == 30
+
+    # 8. run() accepts cg_maxiter and emits RuntimeWarning mentioning cg_maxiter when CG misses cg_tol
+    exp_w = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=2, lmax_T=20, lmax_P=20)
+    mp_w = MAPLensing(exp_w, "EB", spec=cmb, Lmax=20, lmax_unl=28, sky="full", cg_method="delens", nthreads=1)
+    with warnings.catch_warnings(record=True) as w2:
+        warnings.simplefilter("always")
+        mp_w.run(e=e20, b=b20, n_iter=0, init="qe", cg_tol=1e-12, cg_maxiter=1)
+    assert any("cg_maxiter" in str(x.message) for x in w2)
+
+    # 9. Curved-sky delens single_prec preconditioner (tol=1e-6) agrees with float64 data-space solve
+    mp_sp = MAPLensing(qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=4, lmin_P=8, lmax_T=20, lmax_P=24), "TEB",
+                       spec=cmb, Lmax=20, lmax_unl=32, sky="full", nthreads=1)
+    t24, e24, b24 = maps.gaussian_alm(qb.spectra.matrices(cmb, 24)[0], rng=10)
+    d24 = mp_sp.data(t24, e24, b24)
+    l20, m20 = maps.packed_index(20)
+    phi20 = np.sqrt(np.asarray(cmb["pp"])[l20]) * (np.random.default_rng(10).standard_normal(len(l20)) + 0j)
+    st20 = mp_sp.op.deflection(phi20)
+    a_ref = mp_sp.wf.solve(st20, d24, tol=1e-10, maxiter=200, method="data")
+    a_sp = mp_sp.wf.solve(st20, d24, tol=1e-6, maxiter=200, method="delens")
+    assert a_ref[3]["converged"] and a_sp[3]["converged"]
+    assert np.abs(a_sp[1] - a_ref[1]).max() < 1e-4 * np.abs(a_ref[1]).max()

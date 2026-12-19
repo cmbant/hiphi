@@ -96,15 +96,19 @@ class PerMode:
         return out
 
 
-def _apply_D(op, st, x, fields, adjoint=False, weight=None, epsilon=None):
+def _apply_D(op, st, x, fields, adjoint=False, weight=None, epsilon=None, single_prec=False):
     args = [None, None, None]
     for k, i in enumerate(FIELDS[fields]):
         args[i] = x[k]
     fn = op.adjoint if adjoint else op.forward
-    if weight is not None or epsilon is not None:
-        out = fn(st, *args, weight=weight, epsilon=epsilon)
-    else:
-        out = fn(st, *args)
+    kw = {}
+    if weight is not None:
+        kw["weight"] = weight
+    if epsilon is not None:
+        kw["epsilon"] = epsilon
+    if single_prec:
+        kw["single_prec"] = True
+    out = fn(st, *args, **kw) if kw else fn(st, *args)
     return np.stack([out[i] for i in FIELDS[fields]])
 
 
@@ -231,11 +235,12 @@ class WienerFilter:
                 J = op.jacobian(st)
                 Q = self.Q_unl
                 eps_p = self.prec_epsilon
+                sp = getattr(op, "single_prec_ok", False) and tol >= 1e-6     # float32 preconditioner transforms (sphere)
 
                 def M(r):
                     rm = r * mask
-                    y = _apply_D(op, st, rm, fields, adjoint=True, weight=J, epsilon=eps_p)
-                    return _apply_D(op, st, Q(y), fields, weight=J, epsilon=eps_p) * mask
+                    y = _apply_D(op, st, rm, fields, adjoint=True, weight=J, epsilon=eps_p, single_prec=sp)
+                    return _apply_D(op, st, Q(y), fields, weight=J, epsilon=eps_p, single_prec=sp) * mask
 
             def A(x):
                 return _apply_D(op, st, C(_apply_D(op, st, x, fields, adjoint=True)), fields) * mask + N(x)

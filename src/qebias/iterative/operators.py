@@ -81,6 +81,8 @@ class CurvedLensingOp:
     band: the Gauss-Legendre grid integrates band-limited products to `band` exactly (default lmax_unl + lmax_dat,
     so that D(0) is the identity on l <= min(lmax_dat, lmax_unl)); epsilon: accuracy of the non-uniform transforms."""
 
+    single_prec_ok = True     # forward / adjoint accept single_prec=True (float32 transforms, for preconditioners)
+
     def __init__(self, lmax_dat, lmax_unl=None, band=None, epsilon=1e-7, nthreads=None):
         self.lmax_dat = int(lmax_dat)
         self.lmax_unl = self.lmax_dat if lmax_unl is None else int(lmax_unl)
@@ -142,66 +144,128 @@ class CurvedLensingOp:
         return J
 
     # ---- transforms -----------------------------------------------------------------------------------------------
-    def _synth_gen(self, alm, spin, lmax, st, epsilon=None):
+    def _synth_gen(self, alm, spin, lmax, st, epsilon=None, single_prec=False):
         eps = self.epsilon if epsilon is None else float(epsilon)
-        alm = np.atleast_2d(np.asarray(alm, complex))
+        cdtype = np.complex64 if single_prec else np.complex128
+        alm = np.atleast_2d(np.ascontiguousarray(alm, cdtype))
         if spin == 0:
             return synthesis_general(alm=alm, spin=0, lmax=lmax, loc=st["loc"], epsilon=eps,
                                      nthreads=self.nthreads)[0]
         qu = synthesis_general(alm=alm, spin=spin, lmax=lmax, loc=st["loc"], epsilon=eps,
                                nthreads=self.nthreads)
-        p = np.ascontiguousarray(qu[0] + 1j * qu[1])
-        ducc0.misc.lensing_rotate(p, st["gamma"], spin, self.nthreads)
+        p = np.empty(qu.shape[1], cdtype)
+        p.real = qu[0]
+        p.imag = qu[1]
+        gam = st.get("_gamma32") if single_prec else st["gamma"]
+        if single_prec and gam is None:
+            gam = st["_gamma32"] = np.ascontiguousarray(st["gamma"], np.float32)
+        ducc0.misc.lensing_rotate(p, gam, spin, self.nthreads)
         return p
 
-    def _adj_gen(self, m, spin, lmax, st, epsilon=None):
+    def _adj_gen(self, m, spin, lmax, st, epsilon=None, single_prec=False):
         eps = self.epsilon if epsilon is None else float(epsilon)
+        rdtype = np.float32 if single_prec else np.float64
+        cdtype = np.complex64 if single_prec else np.complex128
         if spin == 0:
-            return adjoint_synthesis_general(map=np.ascontiguousarray(m.real)[None], spin=0, lmax=lmax, loc=st["loc"],
-                                             epsilon=eps, nthreads=self.nthreads)[0]
-        p = np.ascontiguousarray(m, complex)
-        ducc0.misc.lensing_rotate(p, st["gamma"], -spin, self.nthreads)
-        qu = np.ascontiguousarray(np.stack([p.real, p.imag]))
+            return adjoint_synthesis_general(map=np.ascontiguousarray(m.real, rdtype)[None], spin=0, lmax=lmax,
+                                             loc=st["loc"], epsilon=eps, nthreads=self.nthreads)[0]
+        p = np.ascontiguousarray(m, cdtype)
+        gam = st.get("_gamma32") if single_prec else st["gamma"]
+        if single_prec and gam is None:
+            gam = st["_gamma32"] = np.ascontiguousarray(st["gamma"], np.float32)
+        ducc0.misc.lensing_rotate(p, gam, -spin, self.nthreads)
+        qu = np.empty((2, p.size), rdtype)
+        qu[0] = p.real
+        qu[1] = p.imag
         return adjoint_synthesis_general(map=qu, spin=spin, lmax=lmax, loc=st["loc"], epsilon=eps,
                                          nthreads=self.nthreads)
 
-    def _synth(self, alm, spin, lmax):
-        alm = np.atleast_2d(np.asarray(alm, complex))
+    def _synth(self, alm, spin, lmax, single_prec=False):
+        cdtype = np.complex64 if single_prec else np.complex128
+        alm = np.atleast_2d(np.ascontiguousarray(alm, cdtype))
         out = ducc0.sht.synthesis(alm=alm, spin=spin, lmax=lmax, nthreads=self.nthreads, **self._geom)
-        return out[0] if spin == 0 else out[0] + 1j * out[1]
+        if spin == 0:
+            return out[0]
+        p = np.empty(out.shape[1], cdtype)
+        p.real = out[0]
+        p.imag = out[1]
+        return p
 
-    def _adj(self, m, spin, lmax, weight=None):
-        w = self.grid.wpix if weight is None else self.grid.wpix * weight
-        mm = (m.real * w)[None] if spin == 0 else np.ascontiguousarray(np.stack([m.real * w, m.imag * w]))
-        out = ducc0.sht.adjoint_synthesis(map=mm, spin=spin, lmax=lmax, nthreads=self.nthreads, **self._geom)
-        return out[0] if spin == 0 else out
+    def _pix_weight(self, st, weight, single_prec):
+        if weight is None:
+            if not single_prec:
+                return self.grid.wpix
+            if not hasattr(self, "_wpix32"):
+                self._wpix32 = np.ascontiguousarray(self.grid.wpix, np.float32)
+            return self._wpix32
+        if weight is st.get("_J"):
+            key = "_wJ32" if single_prec else "_wJ"
+            w = st.get(key)
+            if w is None:
+                w = self.grid.wpix * weight
+                if single_prec:
+                    w = np.ascontiguousarray(w, np.float32)
+                st[key] = w
+            return w
+        w = self.grid.wpix * weight
+        return np.ascontiguousarray(w, np.float32) if single_prec else w
 
-    def forward(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None):
+    def _adj(self, m, spin, lmax, weight=None, single_prec=False, inplace=False, st=None):
+        rdtype = np.float32 if single_prec else np.float64
+        w = self._pix_weight(st, weight, single_prec) if st is not None else (
+            np.asarray(self.grid.wpix if weight is None else self.grid.wpix * weight, rdtype))
+        if spin == 0:
+            if inplace and m.dtype == rdtype:
+                m *= w
+                mm = m[None]
+            else:
+                mm = np.ascontiguousarray(m.real * w, rdtype)[None]
+            return ducc0.sht.adjoint_synthesis(map=mm, spin=0, lmax=lmax, nthreads=self.nthreads, **self._geom)[0]
+        if inplace and m.dtype == (np.complex64 if single_prec else np.complex128):
+            m *= w
+            qu = np.empty((2, m.size), rdtype)
+            qu[0] = m.real
+            qu[1] = m.imag
+        else:
+            qu = np.empty((2, m.size), rdtype)
+            np.multiply(m.real, w, out=qu[0])
+            np.multiply(m.imag, w, out=qu[1])
+        return ducc0.sht.adjoint_synthesis(map=qu, spin=spin, lmax=lmax, nthreads=self.nthreads, **self._geom)
+
+    def forward(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False):
         """D(phi) (T, E, B): unlensed packed coefficients to lmax_unl (or None) -> lensed coefficients to lmax_dat
         (None where the input is None; B is produced from E and B).  Optional real-space pixel `weight` (e.g.
         Jacobian) multiplies the deflected map before projection."""
         lu, ld = self.lmax_unl, self.lmax_dat
-        t = None if tlm is None else self._adj(self._synth_gen(_cut(tlm, lu), 0, lu, st, epsilon), 0, ld, weight)
+        t = None
+        if tlm is not None:
+            m = self._synth_gen(_cut(tlm, lu), 0, lu, st, epsilon, single_prec=single_prec)
+            t = np.asarray(self._adj(m, 0, ld, weight, single_prec=single_prec, inplace=True, st=st), np.complex128)
         if elm is None and blm is None:
             return t, None, None
         e = np.zeros_like(_cut(elm if elm is not None else blm, lu)) if elm is None else _cut(elm, lu)
         b = np.zeros_like(e) if blm is None else _cut(blm, lu)
-        p = self._synth_gen(np.stack([e, b]), 2, lu, st, epsilon)
-        eb = self._adj(p, 2, ld, weight)
-        return t, eb[0], eb[1]
+        p = self._synth_gen(np.stack([e, b]), 2, lu, st, epsilon, single_prec=single_prec)
+        eb = self._adj(p, 2, ld, weight, single_prec=single_prec, inplace=True, st=st)
+        return t, np.asarray(eb[0], np.complex128), np.asarray(eb[1], np.complex128)
 
-    def adjoint(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None):
+    def adjoint(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False):
         """D(phi)^T: lensed-frame packed coefficients to lmax_dat -> unlensed-frame coefficients to lmax_unl."""
         lu, ld = self.lmax_unl, self.lmax_dat
-        w = self.grid.wpix if weight is None else self.grid.wpix * weight
-        t = None if tlm is None else self._adj_gen(self._synth(_cut(tlm, ld), 0, ld) * w, 0, lu, st, epsilon)
+        w = self._pix_weight(st, weight, single_prec)
+        t = None
+        if tlm is not None:
+            m = self._synth(_cut(tlm, ld), 0, ld, single_prec=single_prec)
+            m *= w
+            t = np.asarray(self._adj_gen(m, 0, lu, st, epsilon, single_prec=single_prec), np.complex128)
         if elm is None and blm is None:
             return t, None, None
         e = np.zeros_like(_cut(elm if elm is not None else blm, ld)) if elm is None else _cut(elm, ld)
         b = np.zeros_like(e) if blm is None else _cut(blm, ld)
-        p = self._synth(np.stack([e, b]), 2, ld) * w
-        eb = self._adj_gen(p, 2, lu, st, epsilon)
-        return t, eb[0], eb[1]
+        p = self._synth(np.stack([e, b]), 2, ld, single_prec=single_prec)
+        p *= w
+        eb = self._adj_gen(p, 2, lu, st, epsilon, single_prec=single_prec)
+        return t, np.asarray(eb[0], np.complex128), np.asarray(eb[1], np.complex128)
 
 
     # ---- helpers shared with the Wiener filter ------------------------------------------------------------------

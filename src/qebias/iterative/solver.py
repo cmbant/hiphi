@@ -76,7 +76,7 @@ class MAPResult:
 class MAPLensing:
     """MAP lensing reconstruction for an Experiment `exp` and the used `fields` ("T", "EB" or "TEB").
 
-    spec: spectra dict (spectra.camb_spectra; unl_*, len_* and pp to lmax_unl and Lmax; grad_* also used by qe_start
+    spec: spectra dict (spectra.camb_spectra; unl_* to lmax_unl, len_* to lmax and pp to Lmax; grad_* also used by qe_start
     when present, falling back to len_* otherwise); Lmax: largest multipole of phi (default lmax of the data; the sky
     should contain little lensing power above it, since lensing B modes of unmodelled lens modes are otherwise
     attributed to phi <= Lmax and the MAP can become worse than its quadratic start);
@@ -116,7 +116,10 @@ class MAPLensing:
             raise ValueError(f"need lmax <= lmax_unl <= {nspec} and Lmax <= {nspec}")
         self.exp, self.fields, self.sky, self.mf = exp, fields, sky, mf
         self.nthreads = nthreads or config.NTHREADS
-        self.C = _spectra.matrices(spec, lu, response="unl")[1]
+        self.C = _spectra.teb_matrix(lu, np.asarray(spec["unl_TT"], float)[:lu + 1],
+                                     np.asarray(spec["unl_EE"], float)[:lu + 1],
+                                     np.asarray(spec["unl_BB"], float)[:lu + 1] if "unl_BB" in spec else np.zeros(lu + 1),
+                                     np.asarray(spec["unl_TE"], float)[:lu + 1])
         NT, NP = exp.noise(ld, fields=fields)
         l = np.arange(ld + 1)
         Ninv = np.zeros((ld + 1, 3, 3))
@@ -186,18 +189,19 @@ class MAPLensing:
         if cg_method not in ("data", "delens", "whitened"):
             raise ValueError("cg_method must be 'auto', 'data', 'delens' or 'whitened'")
         self.cg_method = cg_method
-        # Noise spectrum on 0..lmax_unl for method="delens" (uses exact exp.noise when available)
+        # Noise spectrum on 0..lmax_unl for method="delens" (uses exact exp.noise when finite and positive on l >= 2)
         N_unl = None
         if ((not used_T or exp.N_T is None or len(exp.N_T) > lu)
                 and (not used_P or exp.N_P is None or len(exp.N_P) > lu)):
             NT_u, NP_u = exp.noise(lu, fields=fields)
-            N_unl = np.zeros((lu + 1, 3, 3))
-            if used_T:
-                N_unl[:, 0, 0] = NT_u
-            if used_P:
-                N_unl[:, 1, 1] = N_unl[:, 2, 2] = NP_u
-            if not np.all(np.isfinite(N_unl)):
-                N_unl = None
+            ok_T = (not used_T) or (np.all(np.isfinite(NT_u[2:])) and np.all(NT_u[2:] > 0))
+            ok_P = (not used_P) or (np.all(np.isfinite(NP_u[2:])) and np.all(NP_u[2:] > 0))
+            if ok_T and ok_P:
+                N_unl = np.zeros((lu + 1, 3, 3))
+                if used_T:
+                    N_unl[2:, 0, 0] = NT_u[2:]
+                if used_P:
+                    N_unl[2:, 1, 1] = N_unl[2:, 2, 2] = NP_u[2:]
         self.wf = WienerFilter(self.op, self.C, Ninv, fields, Clen=Clen, N_unl=N_unl)
 
     # ---- helpers ------------------------------------------------------------------------------------------------
@@ -244,25 +248,29 @@ class MAPLensing:
         cpp = np.asarray(self.spec["pp"], float)[:len(R)]
         with np.errstate(divide="ignore", invalid="ignore"):
             f = np.where((R != 0) & (cpp + N0 > 0), cpp / (cpp + N0) / np.where(R != 0, R, 1.0), 0.0)
+        used = FIELDS[self.fields]
+        maps_ = tuple(a if i in used else None for i, a in enumerate((t, e, b)))
         if self.sky == "full":
             from ..maps import packed_from_full, qe_alm
-            xb = packed_from_full(qe_alm(rec, t, e, b, Lmax=self.Lmax))
+            xb = packed_from_full(qe_alm(rec, *maps_, Lmax=self.Lmax))
             phi = xb * f[self._lidx]
         else:
             from ..flatsky.maps import qe_flat
-            xb = qe_flat(rec, t, e, b, self.op.box, Lmax=self.Lmax)
+            xb = qe_flat(rec, *maps_, self.op.box, Lmax=self.Lmax)
             phi = xb * _interp(f, self.op.t, band=True)
         return np.where(self.keep, phi, 0)
 
     def data(self, t=None, e=None, b=None):
         """Stacked data of the used fields (packed coefficients to >= lmax, or n x n Fourier grids of real fields),
-        band-limited; unused fields may be None."""
-        maps_ = (t, e, b)
-        for i in FIELDS[self.fields]:
-            if maps_[i] is None:
+        band-limited; unused fields are ignored and may be None."""
+        used = FIELDS[self.fields]
+        raw = (t, e, b)
+        for i in used:
+            if raw[i] is None:
                 raise ValueError(f"fields={self.fields!r} needs the {'TEB'[i]} data")
-            if not np.all(np.isfinite(maps_[i])):
+            if not np.all(np.isfinite(raw[i])):
                 raise ValueError(f"the {'TEB'[i]} data are not finite")
+        maps_ = tuple(raw[i] if i in used else None for i in range(3))
         if self.sky == "full":
             from ..maps import truncate_alm
             return self.wf.stack(*(None if a is None else truncate_alm(np.asarray(a), self.lmax) for a in maps_))
@@ -290,16 +298,17 @@ class MAPLensing:
         J = 0.5 * sum(self.op.dot(a, b) for a, b in zip(d, xbar)) + 0.5 * self.dot(phi, A)
         return J, A - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info)
 
-    def run(self, t=None, e=None, b=None, n_iter=10, init="qe", cg_tol=1e-6, lbfgs_m=6, grad_tol=1e-3,
-            max_backtrack=8, verbose=False):
-        """MAP estimate from the data (t, e, b) (unused fields may be None).  init: "qe" starts from the Wiener-filtered
-        quadratic estimate with lensed spectra (qe_start), "newton" from the first quasi-Newton step H0 g(0) of the
-        posterior with unlensed covariance (a poor estimator where lensing B modes exceed the noise), "zero" at
-        phi = 0.  Returns a MAPResult."""
+    def run(self, t=None, e=None, b=None, n_iter=10, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
+            grad_tol=1e-3, max_backtrack=8, verbose=False):
+        """MAP estimate from the data (t, e, b) (unused fields are ignored and may be None).  init: "qe" starts from
+        the Wiener-filtered quadratic estimate with lensed spectra (qe_start), "newton" from the first quasi-Newton
+        step H0 g(0) of the posterior with unlensed covariance (a poor estimator where lensing B modes exceed the
+        noise), "zero" at phi = 0.  cg_tol, cg_maxiter: tolerance and iteration limit of the Wiener-filter CG solver.
+        Returns a MAPResult."""
         d = self.data(t, e, b)
         phi = self._zero_phi()
         t0 = time.time()
-        J, G, aux = self.evaluate(phi, d, cg_tol=cg_tol)
+        J, G, aux = self.evaluate(phi, d, cg_tol=cg_tol, maxiter=cg_maxiter)
         gn = np.sqrt(self.dot(G, self.H0inv * G))
         info = [dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=0.0,
                      seconds=time.time() - t0)]
@@ -308,7 +317,7 @@ class MAPLensing:
         if init in ("qe", "newton"):
             phi = self.qe_start(t, e, b) if init == "qe" else -self.H0inv * G
             # Do not warm-start phi_1 from phi=0 (xbar_B(0) = B/N_P overshoots the delensed residual)
-            J, G, aux = self.evaluate(phi, d, u0=None, cg_tol=cg_tol)
+            J, G, aux = self.evaluate(phi, d, u0=None, cg_tol=cg_tol, maxiter=cg_maxiter)
             gn = np.sqrt(self.dot(G, self.H0inv * G))
             info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=1.0,
                              seconds=time.time() - t0))
@@ -341,7 +350,8 @@ class MAPLensing:
                     step = 1.0
                     for _ in range(max_backtrack):
                         phi_new = phi + step * p
-                        J_new, G_new, aux_new = self.evaluate(phi_new, d, u0=aux["u"], cg_tol=cg_tol)
+                        J_new, G_new, aux_new = self.evaluate(phi_new, d, u0=aux["u"], cg_tol=cg_tol,
+                                                              maxiter=cg_maxiter)
                         if J_new <= J + 1e-4 * step * slope:
                             accepted = True
                             break
@@ -375,6 +385,6 @@ class MAPLensing:
         bad = sum(not i["cg_converged"] for i in info)
         if bad:
             warnings.warn(f"MAPLensing.run: the Wiener filter did not reach cg_tol in {bad} of {len(info)} accepted "
-                          "evaluations (J and its gradient are then inaccurate); raise maxiter or use cg_method='auto'",
-                          RuntimeWarning, stacklevel=2)
+                          "evaluations (J and its gradient are then inaccurate); raise cg_maxiter or use "
+                          "cg_method='auto'", RuntimeWarning, stacklevel=2)
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self)
