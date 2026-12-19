@@ -1,5 +1,5 @@
 """
-Maximum a posteriori (MAP) lensing reconstruction (qebias/dev/iterative_map_plan.md): minimizes
+Maximum a posteriori (MAP) lensing reconstruction (method note, "Iterative reconstruction from maps"): minimizes
 
     J(phi) = (1/2) d^T Cov(phi)^-1 d + (1/2) ln det Cov(phi) + (1/2) phi^T Cpp^-1 phi,   Cov = D(phi) C D(phi)^T + N,
 

@@ -239,6 +239,12 @@ def test_pair_kernels_and_T2(cmb):
     # parity-odd curl T2 flips sign when L2 <-> L3 (reversed triangle orientation)
     t2_swap = k.T2(L1, L3, L2, cmb["pp"], nq=(10, 8))
     assert np.isclose(t2_swap, -t2, rtol=3e-2)
+    # qmax: the same as passing the lens-mode grid explicitly
+    qg = k.qgrid((8, 6), 2.0, 400.0)
+    assert np.allclose(k.pair_kernels(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=400.0)[2],
+                       k.pair_kernels(L1, L2, L3, cmb["pp"], q=qg)[2], rtol=1e-14)
+    assert np.isclose(k.T2(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=400.0), k.T2(L1, L2, L3, cmb["pp"], q=qg), rtol=1e-14)
+    assert np.max(np.hypot(*k.pair_kernels(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=400.0)[0].T)) < 400.0
     # zero response (T curl at L=1) returns zeros
     rCurlT = qb.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=400)
     rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=400)

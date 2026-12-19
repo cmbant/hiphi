@@ -276,3 +276,31 @@ def test_rdn0(cmb):
         rT.RDN0({"TT": rT.Ctot[:100, 0, 0]})
     with pytest.raises(ValueError):
         rT.RDN0(rT.Ctot[:100])
+
+
+def test_mc_rdn0(cmb):
+    """Monte Carlo RDN0 (maps.mc_rdn0) agrees with the semi-analytic RDN0 for data with 1.3 times the model spectra,
+    for an auto- and a cross-spectrum, within the simulation noise."""
+    from qebias import maps
+    exp = qb.Experiment(delta_T=40.0, fwhm=5.0, lmin=2, lmax_T=120, lmax_P=120)
+    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
+    rP = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=100)
+    d = maps.gaussian_alm(1.3 * rT.Ctot, rng=5)
+    cl = {k: maps.alm_power(d[i], d[j]).real for k, (i, j) in
+          {"TT": (0, 0), "EE": (1, 1), "BB": (2, 2), "TE": (0, 1)}.items()}
+    sims = [(maps.gaussian_alm(rT.Ctot, rng=100 + 2 * i), maps.gaussian_alm(rT.Ctot, rng=101 + 2 * i))
+            for i in range(8)]
+    x = rT.cross(rP)
+    for r in (rT, rP, x):
+        m, e = maps.mc_rdn0(r, d, sims)
+        an = r.RDN0(cl)
+        for a, b in ((2, 40), (40, 101)):
+            w = 2 * np.arange(a, b) + 1
+            err = np.sqrt(np.sum((w * e[a:b]) ** 2))
+            assert abs(np.sum(w * (m[a:b] - an[a:b]))) < 4 * err
+            if r is not x:
+                assert err < 0.03 * np.sum(w * an[a:b])
+    with pytest.raises(ValueError, match="pairs"):
+        maps.mc_rdn0(rT, d, [sims[0][0]])
+    with pytest.raises(ValueError, match="at least one"):
+        maps.mc_rdn0(rT, d, [])

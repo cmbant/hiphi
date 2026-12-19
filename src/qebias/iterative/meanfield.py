@@ -1,5 +1,5 @@
 """
-Mean field of the MAP lensing posterior (qebias/dev/iterative_map_plan.md, Sec. 2.4).
+Mean field of the MAP lensing posterior (method note, "Iterative reconstruction from maps").
 
 The posterior gradient contains g^MF(phi) = grad (1/2) ln det Cov(phi), Cov = D(phi) C D(phi)^T + N.  On the full sky
 (or a periodic box) with isotropic noise it vanishes at phi = 0, and to linear order in phi

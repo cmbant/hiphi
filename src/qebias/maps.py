@@ -423,3 +423,42 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         for ie, h in uses:
             outs[ie] += h[:, None] * c
     return outs if many else outs[0]
+
+
+def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None):
+    """Monte Carlo realization-dependent N0 of a reconstruction power spectrum, 4 <C[d, S]> - 2 <C[S, S']>, where
+    C[X, Y] is the power (for rec = a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X
+    and Y (qe_alm with fields2).  rec: a Reconstruction or CrossReconstruction; data: the data (tlm, elm, blm);
+    sims: an iterable of pairs (S, S') of independent simulations (tlm, elm, blm) with the model spectra (e.g.
+    gaussian_alm(rec.Ctot), or lensed simulations with independent lenses).  Each pair gives
+    2 (C[d, S] + C[d, S']) - 2 C[S, S'].  Returns the mean over pairs and its standard error, L = 0..Lmax, in the
+    normalization norm; the semi-analytic counterpart is rec.RDN0 of the measured data spectra."""
+    cross = hasattr(rec, "ea") and hasattr(rec, "a")
+    a, b = (rec.a, rec.b) if cross else (rec, rec)
+    Lmax = rec.Lmax
+    lmax = max(a.lmax, b.lmax)
+    if grid is None:
+        grid = GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads)
+    shared = (a.lmax == b.lmax and np.array_equal(a.est.F[:a.lmax + 1], b.est.F[:b.lmax + 1]))
+
+    def power(X, Y):
+        if a is b:
+            xa = xb = qe_alm(a, *X, Lmax=Lmax, grid=grid, fields2=Y)
+        elif shared:
+            xa, xb = qe_alm([a, b], *X, Lmax=Lmax, grid=grid, fields2=Y)
+        else:
+            xa = qe_alm(a, *X, Lmax=Lmax, grid=grid, fields2=Y)
+            xb = qe_alm(b, *X, Lmax=Lmax, grid=grid, fields2=Y)
+        return alm_power(a.normalize(xa, norm), b.normalize(xb, norm))
+
+    est = []
+    for pair in sims:
+        if len(pair) != 2:
+            raise ValueError("sims must be pairs (S, S') of simulations, each (tlm, elm, blm)")
+        S1, S2 = pair
+        est.append(2 * (power(data, S1) + power(data, S2)) - 2 * power(S1, S2))
+    if not est:
+        raise ValueError("need at least one pair of simulations")
+    est = np.array(est)
+    err = est.std(0, ddof=1) / np.sqrt(len(est)) if len(est) > 1 else np.full(est.shape[1], np.nan)
+    return est.mean(0), err

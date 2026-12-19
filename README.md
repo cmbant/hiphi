@@ -161,7 +161,8 @@ from the measured total spectra `Chat` of the data maps entering the estimator (
 replaces `rec.Ctot` as the simulation spectra); it equals `rec.N0()` for `Chat = rec.Ctot`
 and removes N0 to first order in the mismatch between the data and model spectra (also `CrossReconstruction.RDN0`,
 and `FlatSkyBiases.RDN0u` on the flat sky).
-The Monte Carlo version, `4 <|x[d, S]|^2> - 2 <|x[S, S']|^2>` over simulations `S, S'`, uses `fields2`.
+The Monte Carlo version, `4 <|x[d, S]|^2> - 2 <|x[S, S']|^2>` over simulations `S, S'`, uses `fields2`:
+`maps.mc_rdn0(rec, d, [(S1, S2), ...])` returns it and its error (also for `rec.cross(other)`).
 
 **Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions, at
 multipoles L1, L2, L3 respectively) gives the flat-sky kernels of the biases of reconstruction bispectra
@@ -297,7 +298,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response (`R`, scalar or batched in `(L2, L3)`), first-order response of the pair cumulant (`S`), Gaussian triple cumulant (`T0`), normalized and unnormalized loop terms (`pair_kernels` / `pair_loops`, `T2` / `T2loop`), and the second-order mean-squared power bias (`N2_M` / `N2_Mu`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
-| `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
+| `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
 | `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
 | `iterative` | map-level MAP lensing reconstruction (`MAPLensing`): exact lensing operators on the sphere and the flat sky (`CurvedLensingOp`, `FlatLensingOp`), Wiener filters, quadratic gradient, analytic mean-field response |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |

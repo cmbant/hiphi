@@ -1,5 +1,5 @@
 """
-Wiener filter of lensed CMB data at fixed lensing potential (qebias/dev/iterative_map_plan.md, Sec. 2.2).
+Wiener filter of lensed CMB data at fixed lensing potential (method note, "Iterative reconstruction from maps").
 
 With data d = D(phi) X + n, X ~ N(0, C) (unlensed, or partially delensed, CMB to lmax_unl) and isotropic noise of
 inverse spectrum Ninv (zero outside the multipole cuts and for unused fields), the Wiener-filtered unlensed CMB and the

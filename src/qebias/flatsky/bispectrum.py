@@ -1206,7 +1206,8 @@ class FlatKernels:
         for i in range(0, len(self.lv), m):
             yield slice(i, i + m)
 
-    def pair_loops(self, L1, L2, clpp, nq=(32, 24), qmin=2.0, chunk=200000, kinds=("lens", "lens"), q=None):
+    def pair_loops(self, L1, L2, clpp, nq=(32, 24), qmin=2.0, chunk=200000, kinds=("lens", "lens"), q=None,
+                   qmax=None):
         """Terms of the pair cumulant <xbar(L1) ybar(L2)>_CMB,c with no isotropic link, to third order in the lenses
         (unnormalized; L1, L2 wavevectors, L3 = -L1 - L2; qe.pair_loops for x = y = phi):
 
@@ -1215,16 +1216,16 @@ class FlatKernels:
               S3u = 4 int_q C^phiphi_q int_l G_x(l, L1 - l) f(L1 - l, l') G_y(l', L2 - l') f2(L2 - l', l; -q, -L3),
 
         l' = q - L1 + l.  clpp: C^phiphi indexed by multipole (interpolated at |q| - shift).  Returns the lens modes
-        q of qgrid(nq, qmin) (or q = (modes, weights)), their weights, Ku(q) and S3u; divide by R_x(L1) R_y(L2) (and
-        apply field_norm per lensing/curl leg: n_x(L1) n_y(L2) for Ku, n_x(L1) n_y(L2) / n_lens(L3) for S3u) to
-        normalize.  kinds: the fields of the two first-order links of Ku ("lens", "curl", ...; S3u is always for
-        lensing).  chunk: retained for API compatibility (unused by the C/OpenMP kernel).  At L2 = -L1,
-        int_q Ku C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra should reach
-        lmax + max|q| + |L3| for S3u (zero beyond)."""
+        q of qgrid(nq, qmin, qmax) (or q = (modes, weights)), their weights, Ku(q) and S3u; divide by R_x(L1)
+        R_y(L2) (and apply field_norm per lensing/curl leg: n_x(L1) n_y(L2) for Ku, n_x(L1) n_y(L2) / n_lens(L3) for
+        S3u) to normalize.  kinds: the fields of the two first-order links of Ku ("lens", "curl", ...; S3u is always
+        for lensing).  chunk: retained for API compatibility (unused by the C/OpenMP kernel).  At L2 = -L1, int_q Ku
+        C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra should reach lmax + max|q| + |L3| for
+        S3u (zero beyond)."""
         _check_kinds(kinds, tuple(_FIELD_CODE))
         k0, k1 = self._field_code(kinds[0]), self._field_code(kinds[1])
         L1, L2 = self._vec(L1), self._vec(L2)
-        qv, wq = self.qgrid(nq, qmin) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
+        qv, wq = self.qgrid(nq, qmin, qmax) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
         qv_c = np.ascontiguousarray(qv, dtype=np.float64)
         nq_ = len(qv_c)
         act = self._active(self.x, self.y)
@@ -1312,15 +1313,16 @@ class FlatKernels:
             ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
         return complex(re.value, im.value)
 
-    def T2loop(self, L1, L2, clpp, nq=(40, 32), qmin=2.0, chunk=400000, q=None):
+    def T2loop(self, L1, L2, clpp, nq=(40, 32), qmin=2.0, chunk=400000, q=None, qmax=None):
         """Coupled first-order (N1-type) term of the triple cumulant <xbar(L1) ybar(L2) zbar(L3)>, L3 = -L1 - L2
         (unnormalized; qe.T2loop): rings of the three estimators with one isotropic link and two first-order links
         whose lens modes are contracted with C^phiphi, summed over the estimator with the two lens links.  Divide by
-        R_x(L1) R_y(L2) R_z(L3) and multiply by field_norm per lensing/curl leg to normalize.  chunk: retained for
-        API compatibility (unused by the C/OpenMP kernel)."""
+        R_x(L1) R_y(L2) R_z(L3) and multiply by field_norm per lensing/curl leg to normalize.  Lens modes as
+        pair_loops (qgrid(nq, qmin, qmax), default qmax 2 lmax, or q).  chunk: retained for API compatibility (unused
+        by the C/OpenMP kernel)."""
         L1, L2 = self._vec(L1), self._vec(L2)
         L3 = -L1 - L2
-        qv, wq = self.qgrid(nq, qmin) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
+        qv, wq = self.qgrid(nq, qmin, qmax) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
         wq = wq * _interp(np.asarray(clpp, float), self._t(qv))
         x, y, z = self.x, self.y, self.z
         return sum(self._ring110(a, b, c, e, qv, wq, chunk) for a, b, c, e in
@@ -1422,7 +1424,8 @@ class FlatKernels:
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
         return _real(n * t0 / denom)
 
-    def pair_kernels(self, L1, L2, L3, clpp, norm="kappa", nq=(32, 24), qmin=2.0, kinds=("lens", "lens"), q=None):
+    def pair_kernels(self, L1, L2, L3, clpp, norm="kappa", nq=(32, 24), qmin=2.0, kinds=("lens", "lens"), q=None,
+                     qmax=None):
         """Normalized third-order pair-loop kernels on the triangle (L1, L2, L3) (estimators x at L1, y at L2, third
         leg L3; wrapper around pair_loops): returns (qv, wq, K, Q) where
 
@@ -1439,15 +1442,16 @@ class FlatKernels:
         v1, v2, v3 = self.vectors(L1, L2, L3)
         denom = self._norm(0, self.x, L1) * self._norm(1, self.y, L2)
         if denom == 0:
-            qv, wq = self.qgrid(nq, qmin) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
+            qv, wq = (self.qgrid(nq, qmin, qmax) if q is None
+                      else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float)))
             return qv, wq, np.zeros(len(qv), float), 0.0
-        qv, wq, Ku, S3u = self.pair_loops(v1, v2, clpp, nq=nq, qmin=qmin, kinds=kinds, q=q)
+        qv, wq, Ku, S3u = self.pair_loops(v1, v2, clpp, nq=nq, qmin=qmin, kinds=kinds, q=q, qmax=qmax)
         nxy = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field)
         K = _real_arr(nxy * Ku / denom)
         Q = _real(nxy / _fnorm(L3, norm, "lens") * S3u / denom)
         return qv, wq, K, Q
 
-    def T2(self, L1, L2, L3, clpp, norm="kappa", nq=(40, 32), qmin=2.0, q=None):
+    def T2(self, L1, L2, L3, clpp, norm="kappa", nq=(40, 32), qmin=2.0, q=None, qmax=None):
         """Normalized coupled first-order (N1-type) triple cumulant N^(1)_T of estimators x, y, z on the triangle
         (L1, L2, L3) (wrapper around T2loop, parallel to T0).  Returns 0.0 if a normalizing response vanishes;
         parity-odd combinations flip sign under odd permutations of (L1, L2, L3)."""
@@ -1456,7 +1460,7 @@ class FlatKernels:
         denom = self._norm(0, self.x, L1) * self._norm(1, self.y, L2) * self._norm(2, self.z, L3)
         if denom == 0:
             return 0.0
-        t2 = self.T2loop(v1, v2, clpp, nq=nq, qmin=qmin, q=q)
+        t2 = self.T2loop(v1, v2, clpp, nq=nq, qmin=qmin, q=q, qmax=qmax)
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
         return _real(n * t2 / denom)
 

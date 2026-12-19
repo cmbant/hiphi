@@ -1,5 +1,6 @@
 """
-Lensing operators for map-level iterative (maximum a posteriori) lensing reconstruction (qebias/dev/iterative_map_plan.md).
+Lensing operators for map-level iterative (maximum a posteriori) lensing reconstruction (method note, "Iterative
+reconstruction from maps").
 
 D(phi) maps unlensed harmonic coefficients (to lmax_unl) to the harmonic coefficients of the lensed sky (to lmax_dat),
 X~(n) = X(n') with n' the point reached from n along the deflection alpha = grad phi + curl part; D^T is its exact
