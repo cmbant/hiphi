@@ -185,9 +185,10 @@ T2u = k.T2loop(v1, v2, rec.clpp)
 **Iterative (MAP) reconstruction from maps.** `qebias.iterative.MAPLensing` finds the maximum a posteriori lensing
 potential of T, E, B data on the full sky (packed alm) or a periodic flat box (`sky="flat"`, n x n Fourier grids in
 the `flatsky.maps` conventions). The lensing operator is exact (ducc0 spin synthesis with deflected angles on the
-sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradients (`cg_method="auto"` selects the
-Jacobian-weighted delensing preconditioner `"delens"` in data space for TEB and high-S/N EB, `"data"` with isotropic
-`(C_lensed + N)^-1` for high-S/N T, and `"whitened"` in the unlensed frame at low/moderate S/N at the cut), the
+sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradients (`cg_method="auto"`: when the
+largest C_lensed / N at the cut of the used T or E data exceeds 30, the Jacobian-weighted delensing preconditioner
+`"delens"` in data space if polarization is used, or `"data"` with isotropic `(C_lensed + N)^-1` for T alone;
+otherwise `"whitened"` in the unlensed frame), the
 posterior gradient is exact (with the geodesic correction on the sphere) and the mean field is the analytic isotropic
 linear response (`mf="analytic"`, or `"none"`). It starts from the Wiener-filtered quadratic estimate (`init="qe"`,
 or `"newton"` / `"zero"`) and minimizes with L-BFGS:
@@ -217,9 +218,11 @@ b_tmpl = res.b_template()                        # lensing B-mode template [D(ph
 ```
 
 On a 15-degree box with 1 muK-arcmin, 1-arcmin noise and lmax 3000, setup takes ~1–3 s and eight iterations take ~19 s
-for EB, ~3 s for T and ~45 s for TEB on three threads. The cross-correlation with the input matches the
-`IterativeLensing` prediction C^pp / (C^pp + N0 + N1) to about 1% in every band (the iterative N1 matters: without it
-the prediction is 3-4% high at L > 700 for polarization). The unlensed band `lmax_unl` must exceed the data band to model the power lensed into it (essential for
+for EB, ~3 s for T and ~45 s for TEB on three threads. Averaged over five such simulations, the squared cross-correlation
+with the input matches the `IterativeLensing` prediction C^pp / (C^pp + N0 + N1) to within 0.01 in bands above L = 100
+(the iterative N1 matters: without it the prediction is 3-4% high at L > 700 for polarization); on the full sky
+(5 muK-arcmin, lmax 1500) the same holds above L = 100, with both the QE and the MAP estimate about 0.015 below their
+models at 30 < L < 100. The unlensed band `lmax_unl` must exceed the data band to model the power lensed into it (essential for
 temperature); unused fields may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`).
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early

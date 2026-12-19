@@ -75,16 +75,23 @@ class MAPLensing:
     """MAP lensing reconstruction for an Experiment `exp` and the used `fields` ("T", "EB" or "TEB").
 
     spec: spectra dict (spectra.camb_spectra; unl_*, len_* and pp to lmax_unl and Lmax; grad_* also used by qe_start
-    when present, falling back to len_* otherwise); Lmax: largest multipole of phi (default lmax of the data);
+    when present, falling back to len_* otherwise); Lmax: largest multipole of phi (default lmax of the data; the sky
+    should contain little lensing power above it, since lensing B modes of unmodelled lens modes are otherwise
+    attributed to phi <= Lmax and the MAP can become worse than its quadratic start);
     lmax_unl: band of the unlensed CMB (default lmax + 500, within the spectra); sky: "full", or "flat" with n (pixels
     per side) and box (side in radians); mf: "analytic" (default) or "none"; band: band of the grid of the lensing
     operator (Gauss-Legendre on the sphere, the FFT grid of the NUFFT on the flat sky; default lmax + lmax_unl + Lmax,
     which keeps the remapped field free of aliasing into the data band; J and its gradient always use the same grid, so
     smaller values stay self-consistent but approximate D); cg_method: Wiener-filter solver, "delens" (data-space
-    Cov Xbar = d with the Jacobian-weighted delensing preconditioner M_J = M_|J| D Q_unl D^T M_|J|, fast for TEB and
-    high-S/N EB), "data" (Cov Xbar = d preconditioned by isotropic (C_lensed + N)^-1; fast for T), "whitened" (unlensed
-    frame; fast for polarization at low S/N) or "auto" (default: "delens" for TEB and high-S/N EB, "data" for high-S/N
-    T, "whitened" at low S/N)."""
+    Cov Xbar = d with the Jacobian-weighted delensing preconditioner M_J = M_|J| D Q_unl D^T M_|J|, fast for
+    polarization at high S/N), "data" (Cov Xbar = d preconditioned by isotropic (C_lensed + N)^-1; fast for T),
+    "whitened" (unlensed frame; fast at low or moderate S/N at the cut) or "auto" (default: if the largest C_lensed / N
+    at the last observed multipole of the used T or E data exceeds 30, "delens" when polarization is used and "data"
+    for T alone; otherwise "whitened").
+
+    The objective minimized (J in run().info) is the surrogate (1/2) <d, Xbar> + (1/2) <phi, (R^MF + 1/C^pp) phi>,
+    whose gradient is the posterior gradient with the mean field linearized about phi = 0; the linearization (and the
+    initial Hessian, from phi = 0 with no lensing B modes) degrades for polarization at very high S/N and low lmax."""
 
     def __init__(self, exp, fields="EB", spec=None, Lmax=None, lmax_unl=None, sky="full", n=None, box=None,
                  mf="analytic", epsilon=1e-7, band=None, nthreads=None, cg_method="auto"):
@@ -363,4 +370,9 @@ class MAPLensing:
                     print(f"iter {it + 1}: J = {J:.10e}, |g| = {gn / g0:.3e}, step = {step}, cg = {aux['cg']['iters']}")
                 if gn <= grad_tol * g0:
                     break
+        bad = sum(not i["cg_converged"] for i in info)
+        if bad:
+            warnings.warn(f"MAPLensing.run: the Wiener filter did not reach cg_tol in {bad} of {len(info)} accepted "
+                          "evaluations (J and its gradient are then inaccurate); raise maxiter or use cg_method='auto'",
+                          RuntimeWarning, stacklevel=2)
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self)
