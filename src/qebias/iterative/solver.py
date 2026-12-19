@@ -18,7 +18,9 @@ import numpy as np
 
 from .. import config
 from .. import spectra as _spectra
+from ..flatsky.maps import _interp
 from ..maps import packed_index
+from ..reconstruction import norm_factor
 from .operators import CurvedLensingOp, FlatLensingOp
 from .wiener import WienerFilter, FIELDS, PerMode
 from .meanfield import mf_response_curved, mf_response_flat
@@ -38,18 +40,26 @@ class _Tagged(np.ndarray):
 
 @dataclass
 class MAPResult:
-    """phi[i]: the estimate after iteration i (phi[0] = 0; with init "qe" or "newton" phi[1] is the starting point); xwf, xbar: the Wiener-filtered unlensed CMB
-    and the filtered lensed residual at the final phi (stacked used fields); info: per-iteration diagnostics."""
+    """Result of MAPLensing.run:
+      phi: list of estimates at each iteration (phi[0] = 0; with init="qe" or "newton", phi[1] is the starting point
+        and phi[2:] are the L-BFGS iterates; with init="zero", phi[1:] are the L-BFGS iterates);
+      xwf, xbar: final Wiener-filtered unlensed CMB and inverse-variance-filtered lensed residual (stacked used
+        fields; unpack to (T, E, B) with solver.wf.unstack);
+      info: per-iteration dicts with keys J, gnorm, cg, cg_converged, step, seconds."""
     phi: list
     xwf: np.ndarray
     xbar: np.ndarray
     info: list = field(default_factory=list)
     solver: object = None
 
-    def normalized(self, W, step=-1):
+    def normalized(self, W, step=-1, norm="phi"):
         """phi[step] / W (W per multipole L, e.g. IterativeLensing.W; zero where W = 0): an estimate with unit
-        response, whose error power is the reconstruction noise."""
-        return self.solver._per_L_divide(self.phi[step], W)
+        response, whose error power is the reconstruction noise.  norm: "phi" (default), "kappa" (times L(L+1)/2,
+        comparable to IterativeLensing.N0 / N1 defaults) or "deflection" (times sqrt(L(L+1)))."""
+        out = self.solver._per_L_divide(self.phi[step], W)
+        if norm != "phi":
+            out = out * self.solver._norm_scale(norm)
+        return out
 
     def b_template(self, step=-1):
         """Lensing B-mode template [D(phi) (0, E_WF, 0)]_B (packed coefficients or n x n grid to lmax of the data):
@@ -64,15 +74,17 @@ class MAPResult:
 class MAPLensing:
     """MAP lensing reconstruction for an Experiment `exp` and the used `fields` ("T", "EB" or "TEB").
 
-    spec: spectra dict (spectra.camb_spectra; unl_* and pp to lmax_unl and Lmax); Lmax: largest multipole of phi
-    (default lmax of the data); lmax_unl: band of the unlensed CMB (default lmax + 500, within the spectra); sky:
-    "full", or "flat" with n (pixels per side) and box (side in radians); mf: "analytic" (default) or "none"; band:
-    band of the grid of the lensing operator (Gauss-Legendre on the sphere, the FFT grid of the NUFFT on the flat
-    sky; default lmax + lmax_unl + Lmax, which keeps the remapped field free of aliasing into the data band; J and
-    its gradient always use the same grid, so smaller values stay self-consistent but approximate D); cg_method:
-    Wiener-filter solver, "data" (Cov Xbar = d preconditioned by the lensed covariance; best at high signal to noise
-    at the data cut), "whitened" (unlensed frame; best for polarization near noise-dominated cuts) or "auto"
-    (default: "data" when C^lensed / N > 30 at the cut of the T or E data)."""
+    spec: spectra dict (spectra.camb_spectra; unl_*, len_* and pp to lmax_unl and Lmax; grad_* also used by qe_start
+    when present, falling back to len_* otherwise); Lmax: largest multipole of phi (default lmax of the data);
+    lmax_unl: band of the unlensed CMB (default lmax + 500, within the spectra); sky: "full", or "flat" with n (pixels
+    per side) and box (side in radians); mf: "analytic" (default) or "none"; band: band of the grid of the lensing
+    operator (Gauss-Legendre on the sphere, the FFT grid of the NUFFT on the flat sky; default lmax + lmax_unl + Lmax,
+    which keeps the remapped field free of aliasing into the data band; J and its gradient always use the same grid, so
+    smaller values stay self-consistent but approximate D); cg_method: Wiener-filter solver, "delens" (data-space
+    Cov Xbar = d with the Jacobian-weighted delensing preconditioner M_J = M_|J| D Q_unl D^T M_|J|, fast for TEB and
+    high-S/N EB), "data" (Cov Xbar = d preconditioned by isotropic (C_lensed + N)^-1; fast for T), "whitened" (unlensed
+    frame; fast for polarization at low S/N) or "auto" (default: "delens" for TEB and high-S/N EB, "data" for high-S/N
+    T, "whitened" at low S/N)."""
 
     def __init__(self, exp, fields="EB", spec=None, Lmax=None, lmax_unl=None, sky="full", n=None, box=None,
                  mf="analytic", epsilon=1e-7, band=None, nthreads=None, cg_method="auto"):
@@ -84,7 +96,8 @@ class MAPLensing:
         self.lmax = max(exp.lmax_T if used_T else 0, exp.lmax_P if used_P else 0)
         ld = self.lmax
         if spec is None:
-            spec = _spectra.camb_spectra(max(ld + 2500, 2 * ld))
+            ls_need = max(ld + 2500, 2 * ld, int(Lmax or 0), int(lmax_unl or 0))
+            spec = _spectra.camb_spectra(ls_need)
         self.spec = spec
         nspec = min(len(spec["unl_TT"]), len(spec["pp"])) - 1
         self.lmax_unl = int(lmax_unl) if lmax_unl is not None else min(ld + 500, nspec)
@@ -99,10 +112,10 @@ class MAPLensing:
         l = np.arange(ld + 1)
         Ninv = np.zeros((ld + 1, 3, 3))
         if used_T:
-            ok = (l >= max(exp.lmin, 2)) & (l <= exp.lmax_T)
+            ok = (l >= max(exp.lmin, 2)) & (l <= exp.lmax_T) & np.isfinite(NT) & (NT > 0)
             Ninv[ok, 0, 0] = 1 / NT[ok]
         if used_P:
-            ok = (l >= max(exp.lmin_pol, 2)) & (l <= exp.lmax_P)
+            ok = (l >= max(exp.lmin_pol, 2)) & (l <= exp.lmax_P) & np.isfinite(NP) & (NP > 0)
             Ninv[ok, 1, 1] = Ninv[ok, 2, 2] = 1 / NP[ok]
         self.Ninv = Ninv
         idx = list(FIELDS[fields])
@@ -111,7 +124,8 @@ class MAPLensing:
             Ni, Cl = Ninv[i][np.ix_(idx, idx)], self.C[i][np.ix_(idx, idx)]
             F0[i][np.ix_(idx, idx)] = Ni @ np.linalg.inv(np.eye(len(idx)) + Cl @ Ni)
         self.F0 = F0
-        clpp = np.asarray(spec["pp"], float)[:Lmax + 1]
+        clpp = np.asarray(spec["pp"], float)[:Lmax + 1].copy()
+        clpp[0] = 0.0                                              # monopole has no deflection
         if band is None:
             band = ld + lu + Lmax
         if sky == "full":
@@ -126,10 +140,10 @@ class MAPLensing:
             if n is None or box is None:
                 raise ValueError("sky='flat' needs n and box")
             self.op = FlatLensingOp(n, box, ld, lu, band=band, epsilon=epsilon, nthreads=self.nthreads)
-            Rmf, _, RF = mf_response_flat(self.op, self.C, F0, fields)
+            Rmf, _, RF = mf_response_flat(self.op, self.C, F0, fields, Ninv=Ninv)
             t = self.op.t
-            cpp_t = np.interp(t, np.arange(Lmax + 1), clpp, right=0.0)
-            keep = self.op.band_phi(Lmax) & (t >= 1.5) & (cpp_t > 0)
+            cpp_t = _interp(clpp, t, band=True)
+            keep = self.op.band_phi(Lmax) & (t >= 0.5) & (cpp_t > 0)
             clpp_mode = cpp_t
             per = lambda a: np.where(keep, a, 0.0)                         # noqa: E731
             self.dot = lambda a, b: self.op.dot(a, b)                      # noqa: E731
@@ -141,18 +155,41 @@ class MAPLensing:
         self.RF = per(RF)
         self.Rmf = per(Rmf) if mf == "analytic" else np.zeros_like(self.prior)
         self.H0inv = np.where(keep, 1.0 / (self.RF + self.prior + ~keep), 0.0)
-        # Wiener-filter solver: data space (preconditioned by the lensed covariance) when the signal to noise at the
-        # data cut is high, where the whitened system is ill-conditioned; otherwise the whitened unlensed-frame system
-        Clen = _spectra.matrices(spec, ld)[0]
+        # Wiener-filter solver selection:
+        #   - High S/N at the data cut (snr > 30): "delens" for polarization (TEB / high-S/N EB), "data" for T.
+        #   - Moderate/low S/N at the cut: "whitened" (unlensed frame; no B unknowns when C^BB = 0).
+        Clen = _spectra.matrices(spec, ld, response="len")[0]
         if cg_method == "auto":
-            snr = [Clen[exp.lmax_T, 0, 0] * Ninv[exp.lmax_T, 0, 0]] if used_T else []
-            snr += [Clen[exp.lmax_P, 1, 1] * Ninv[exp.lmax_P, 1, 1]] if used_P else []
-            snr = max(snr)
-            cg_method = "data" if snr > 30 else "whitened"
-        if cg_method not in ("data", "whitened"):
-            raise ValueError("cg_method must be 'auto', 'data' or 'whitened'")
+            snrs = []
+            if used_T:
+                nz = np.flatnonzero(Ninv[:, 0, 0] > 0)
+                if len(nz):
+                    snrs.append(Clen[nz[-1], 0, 0] * Ninv[nz[-1], 0, 0])
+            if used_P:
+                nz = np.flatnonzero(Ninv[:, 1, 1] > 0)
+                if len(nz):
+                    snrs.append(Clen[nz[-1], 1, 1] * Ninv[nz[-1], 1, 1])
+            snr = max(snrs) if snrs else 0.0
+            if snr > 30:
+                cg_method = "delens" if used_P else "data"
+            else:
+                cg_method = "whitened"
+        if cg_method not in ("data", "delens", "whitened"):
+            raise ValueError("cg_method must be 'auto', 'data', 'delens' or 'whitened'")
         self.cg_method = cg_method
-        self.wf = WienerFilter(self.op, self.C, Ninv, fields, Clen=Clen)
+        # Noise spectrum on 0..lmax_unl for method="delens" (uses exact exp.noise when available)
+        N_unl = None
+        if ((not used_T or exp.N_T is None or len(exp.N_T) > lu)
+                and (not used_P or exp.N_P is None or len(exp.N_P) > lu)):
+            NT_u, NP_u = exp.noise(lu, fields=fields)
+            N_unl = np.zeros((lu + 1, 3, 3))
+            if used_T:
+                N_unl[:, 0, 0] = NT_u
+            if used_P:
+                N_unl[:, 1, 1] = N_unl[:, 2, 2] = NP_u
+            if not np.all(np.isfinite(N_unl)):
+                N_unl = None
+        self.wf = WienerFilter(self.op, self.C, Ninv, fields, Clen=Clen, N_unl=N_unl)
 
     # ---- helpers ------------------------------------------------------------------------------------------------
     def _zero_phi(self):
@@ -165,15 +202,28 @@ class MAPLensing:
             w[:min(len(W), self.Lmax + 1)] = W[:self.Lmax + 1]
             w = w[self._lidx]
         else:
-            w = np.interp(self.op.t, np.arange(len(W)), W, right=0.0)
+            w = _interp(W, self.op.t, band=True)
         return np.where(w != 0, phi / np.where(w != 0, w, 1.0), 0)
+
+    def _norm_scale(self, norm):
+        L = self._lidx.astype(float) if self.sky == "full" else np.maximum(self.op.t, 0.0)
+        return np.sqrt(norm_factor(L, norm))
 
     @property
     def rec0(self):
-        """Reconstruction (quadratic estimator with the lensed spectra and gradient weights) used by qe_start."""
+        """Reconstruction (quadratic estimator with the lensed spectra and gradient weights, falling back to lensed
+        weights when grad_* is absent from spec) used by qe_start."""
         if getattr(self, "_rec0", None) is None:
             from ..reconstruction import Reconstruction
-            self._rec0 = Reconstruction(self.exp, self.fields, spec=self.spec, Lmax=self.Lmax)
+            if "grad_TT" in self.spec:
+                self._rec0 = Reconstruction(self.exp, self.fields, spec=self.spec, Lmax=self.Lmax)
+            else:
+                sp = dict(self.spec)
+                for k in ("TT", "EE", "BB", "TE"):
+                    if f"len_{k}" in sp:
+                        sp[f"grad_{k}"] = sp[f"len_{k}"]
+                self._rec0 = Reconstruction(self.exp, self.fields, spec=sp, Lmax=self.Lmax,
+                                            weights="len", perp=False)
         return self._rec0
 
     def qe_start(self, t=None, e=None, b=None):
@@ -192,7 +242,7 @@ class MAPLensing:
         else:
             from ..flatsky.maps import qe_flat
             xb = qe_flat(rec, t, e, b, self.op.box, Lmax=self.Lmax)
-            phi = xb * np.interp(self.op.t, np.arange(len(f)), f, right=0.0)
+            phi = xb * _interp(f, self.op.t, band=True)
         return np.where(self.keep, phi, 0)
 
     def data(self, t=None, e=None, b=None):
@@ -212,12 +262,18 @@ class MAPLensing:
     def evaluate(self, phi, d, u0=None, cg_tol=1e-6, maxiter=200):
         """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi."""
         st = self.op.deflection(phi)
-        # at phi = 0 the whitened system is solved exactly by its preconditioner in one iteration
-        method = "whitened" if not np.any(phi) else self.cg_method
-        if u0 is not None and getattr(u0, "method", method) != method:
-            u0 = None
-        xwf, xbar, u, info = self.wf.solve(st, d, u0=u0, tol=cg_tol, maxiter=maxiter, method=method)
-        u = _Tagged(u, method)
+        if not np.any(phi):
+            # Exact analytic solution at phi = 0 (D(0) = I): avoids O(epsilon * S/N) error amplification
+            xwf, xbar = self.wf.solve_zero(d)
+            u = _Tagged(xbar, "data")
+            info = dict(iters=0, residuals=[0.0], converged=True, seconds=0.0)
+        else:
+            method = self.cg_method
+            space = "whitened" if method == "whitened" else "data"
+            if u0 is not None and getattr(u0, "method", space) != space:
+                u0 = None
+            xwf, xbar, u, info = self.wf.solve(st, d, u0=u0, tol=cg_tol, maxiter=maxiter, method=method)
+            u = _Tagged(u, space)
         xb, xw = self.wf.unstack(xbar), self.wf.unstack(xwf)
         gqd, _ = self.op.grad_qd(st, xb, xw, self.Lmax)
         gqd = np.where(self.keep, gqd, 0)
@@ -235,72 +291,76 @@ class MAPLensing:
         phi = self._zero_phi()
         t0 = time.time()
         J, G, aux = self.evaluate(phi, d, cg_tol=cg_tol)
-        info = [dict(J=J, gnorm=np.sqrt(self.dot(G, self.H0inv * G)), cg=aux["cg"]["iters"], step=0.0,
+        gn = np.sqrt(self.dot(G, self.H0inv * G))
+        info = [dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=0.0,
                      seconds=time.time() - t0)]
-        g0 = info[0]["gnorm"]
+        g0 = gn
         phis = [phi]
         if init in ("qe", "newton"):
             phi = self.qe_start(t, e, b) if init == "qe" else -self.H0inv * G
-            J, G, aux = self.evaluate(phi, d, u0=aux["u"], cg_tol=cg_tol)
-            info.append(dict(J=J, gnorm=np.sqrt(self.dot(G, self.H0inv * G)), cg=aux["cg"]["iters"], step=1.0,
+            # Do not warm-start phi_1 from phi=0 (xbar_B(0) = B/N_P overshoots the delensed residual)
+            J, G, aux = self.evaluate(phi, d, u0=None, cg_tol=cg_tol)
+            gn = np.sqrt(self.dot(G, self.H0inv * G))
+            info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=1.0,
                              seconds=time.time() - t0))
             phis.append(phi)
         elif init != "zero":
             raise ValueError("init must be 'qe', 'newton' or 'zero'")
         S, Y = [], []
-        for it in range(n_iter):
-            # two-loop recursion
-            q = G.copy()
-            alphas = []
-            for s, y in zip(reversed(S), reversed(Y)):
-                rho = 1.0 / self.dot(y, s)
-                a = rho * self.dot(s, q)
-                q = q - a * y
-                alphas.append((a, rho, s, y))
-            r = self.H0inv * q
-            for a, rho, s, y in reversed(alphas):
-                bta = rho * self.dot(y, r)
-                r = r + (a - bta) * s
-            p = -r
-            slope = self.dot(G, p)
-            if slope >= 0:                                  # not a descent direction: reset
-                S, Y = [], []
-                p = -self.H0inv * G
+        if g0 > 0 and gn > grad_tol * g0:
+            for it in range(n_iter):
+                # two-loop recursion
+                q = G.copy()
+                alphas = []
+                for s, y in zip(reversed(S), reversed(Y)):
+                    rho = 1.0 / self.dot(y, s)
+                    a = rho * self.dot(s, q)
+                    q = q - a * y
+                    alphas.append((a, rho, s, y))
+                r = self.H0inv * q
+                for a, rho, s, y in reversed(alphas):
+                    bta = rho * self.dot(y, r)
+                    r = r + (a - bta) * s
+                p = -r
                 slope = self.dot(G, p)
-            accepted = False
-            for attempt in range(2):
-                step = 1.0
-                for _ in range(max_backtrack):
-                    phi_new = phi + step * p
-                    J_new, G_new, aux_new = self.evaluate(phi_new, d, u0=aux["u"], cg_tol=cg_tol)
-                    if J_new <= J + 1e-4 * step * slope:
-                        accepted = True
+                if slope >= 0:                              # not a descent direction: reset
+                    S, Y = [], []
+                    p = -self.H0inv * G
+                    slope = self.dot(G, p)
+                accepted = False
+                for attempt in range(2):
+                    step = 1.0
+                    for _ in range(max_backtrack):
+                        phi_new = phi + step * p
+                        J_new, G_new, aux_new = self.evaluate(phi_new, d, u0=aux["u"], cg_tol=cg_tol)
+                        if J_new <= J + 1e-4 * step * slope:
+                            accepted = True
+                            break
+                        step *= 0.5
+                    if accepted or not S:
                         break
-                    step *= 0.5
-                if accepted or not S:
+                    S, Y = [], []                           # line search failed: restart from the H0 step
+                    p = -self.H0inv * G
+                    slope = self.dot(G, p)
+                if not accepted:
+                    warnings.warn("MAPLensing.run: line search failed (inaccurate Wiener filter? check info['cg'] and "
+                                  "cg_tol, or lower lmax_unl); stopping", RuntimeWarning, stacklevel=2)
                     break
-                S, Y = [], []                               # line search failed: restart from the H0 step
-                p = -self.H0inv * G
-                slope = self.dot(G, p)
-            if not accepted:
-                warnings.warn("MAPLensing.run: line search failed (inaccurate Wiener filter? check info['cg'] and "
-                              "cg_tol, or lower lmax_unl); stopping", RuntimeWarning, stacklevel=2)
-                break
-            s_, y_ = phi_new - phi, G_new - G
-            sy = self.dot(s_, y_)
-            if sy > 1e-10 * np.sqrt(self.dot(s_, s_) * self.dot(y_, y_)):
-                S.append(s_)
-                Y.append(y_)
-                if len(S) > lbfgs_m:
-                    S.pop(0)
-                    Y.pop(0)
-            phi, J, G, aux = phi_new, J_new, G_new, aux_new
-            phis.append(phi)
-            gn = np.sqrt(self.dot(G, self.H0inv * G))
-            info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=step,
-                             seconds=time.time() - t0))
-            if verbose:
-                print(f"iter {it + 1}: J = {J:.10e}, |g| = {gn / g0:.3e}, step = {step}, cg = {aux['cg']['iters']}")
-            if gn < grad_tol * g0:
-                break
+                s_, y_ = phi_new - phi, G_new - G
+                sy = self.dot(s_, y_)
+                if sy > 1e-10 * np.sqrt(self.dot(s_, s_) * self.dot(y_, y_)):
+                    S.append(s_)
+                    Y.append(y_)
+                    if len(S) > lbfgs_m:
+                        S.pop(0)
+                        Y.pop(0)
+                phi, J, G, aux = phi_new, J_new, G_new, aux_new
+                phis.append(phi)
+                gn = np.sqrt(self.dot(G, self.H0inv * G))
+                info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=step,
+                                 seconds=time.time() - t0))
+                if verbose:
+                    print(f"iter {it + 1}: J = {J:.10e}, |g| = {gn / g0:.3e}, step = {step}, cg = {aux['cg']['iters']}")
+                if gn <= grad_tol * g0:
+                    break
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self)

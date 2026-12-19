@@ -84,3 +84,38 @@ def test_flat_identity_adjoint_direct():
         direct = np.einsum("kl,pkl->p", X[0], np.exp(1j * (pts[:, 0, None, None] * op.lx
                                                           + pts[:, 1, None, None] * op.ly))) / box ** 2
         assert np.abs(op._u2nu(X[0], st) - direct).max() < 1e-10 * np.abs(direct).max()
+
+
+def test_operator_edge_cases_and_weighted_adjoint(curved):
+    # olm with larger lmax than plm is not silently truncated; lphi=0 and Lmax=0 do not crash ducc0
+    plm_s, olm_l = ralm(8, 1e-4), ralm(20, 1e-4)
+    st1 = curved.deflection(plm_s, olm_l)
+    l20, _ = maps.packed_index(20)
+    plm_pad = np.zeros(len(olm_l), complex)
+    plm_pad[l20 <= 8] = plm_s
+    st2 = curved.deflection(plm_pad, olm_l)
+    assert np.abs(st1["loc"] - st2["loc"]).max() < 1e-12
+    st0 = curved.deflection(np.array([0.0 + 0j]))
+    assert np.all(st0["d1"] == 0)
+    X = [ralm(36, 10), ralm(36, 1), ralm(36, .3)]
+    Z = [ralm(24, 5), ralm(24, 2), ralm(24, 1)]
+    gp0, gc0 = curved.grad_qd(st0, Z, X, Lmax=0)
+    assert gp0.shape == (1,) and gp0[0] == 0 and gc0[0] == 0
+    # Weighted (Jacobian) adjoint identity: <M_J D X, Z> == <X, D^T M_J Z>
+    J = curved.jacobian(st1)
+    DX = curved.forward(st1, *X, weight=J)
+    DtZ = curved.adjoint(st1, *Z, weight=J)
+    lhs = sum(alm_dot(a, b) for a, b in zip(DX, Z))
+    rhs = sum(alm_dot(a, b) for a, b in zip(X, DtZ))
+    assert abs(lhs - rhs) < 1e-10 * abs(lhs)
+    # Flat weighted adjoint identity
+    n, box = 24, np.radians(20.0)
+    op = FlatLensingOp(n, box, lmax_dat=180, lmax_unl=250, epsilon=1e-12, nthreads=1)
+    rf = lambda s, b: np.where(b, np.fft.fft2(rng.standard_normal((n, n))) * s, 0)
+    Xf = [rf(1.0, op.band_unl) for _ in range(3)]
+    Zf = [rf(1.0, op.band_dat) for _ in range(3)]
+    stf = op.deflection(rf(3e-9, op.band_phi(180)))
+    Jf = op.jacobian(stf)
+    lhs_f = sum(flat_dot(a, b, box) for a, b in zip(op.forward(stf, *Xf, weight=Jf), Zf))
+    rhs_f = sum(flat_dot(a, b, box) for a, b in zip(Xf, op.adjoint(stf, *Zf, weight=Jf)))
+    assert abs(lhs_f - rhs_f) < 1e-10 * abs(lhs_f)

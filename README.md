@@ -185,22 +185,42 @@ T2u = k.T2loop(v1, v2, rec.clpp)
 **Iterative (MAP) reconstruction from maps.** `qebias.iterative.MAPLensing` finds the maximum a posteriori lensing
 potential of T, E, B data on the full sky (packed alm) or a periodic flat box (`sky="flat"`, n x n Fourier grids in
 the `flatsky.maps` conventions). The lensing operator is exact (ducc0 spin synthesis with deflected angles on the
-sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradients (in data space preconditioned by
-the lensed covariance at high signal to noise, otherwise in the whitened unlensed frame), the posterior gradient is
-exact (with the geodesic correction on the sphere) and the mean field is the analytic isotropic linear response.
-It starts from the Wiener-filtered quadratic estimate and minimizes with L-BFGS:
+sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradients (`cg_method="auto"` selects the
+Jacobian-weighted delensing preconditioner `"delens"` in data space for TEB and high-S/N EB, `"data"` with isotropic
+`(C_lensed + N)^-1` for high-S/N T, and `"whitened"` in the unlensed frame at low/moderate S/N at the cut), the
+posterior gradient is exact (with the geodesic correction on the sphere) and the mean field is the analytic isotropic
+linear response (`mf="analytic"`, or `"none"`). It starts from the Wiener-filtered quadratic estimate (`init="qe"`,
+or `"newton"` / `"zero"`) and minimizes with L-BFGS:
 
 ```python
+import numpy as np, qebias as qb
+from qebias.flatsky import maps as fm
 from qebias.iterative import MAPLensing
-mp = MAPLensing(exp, "EB", sky="flat", n=512, box=np.radians(15.0))   # lmax_unl = lmax + 500, Lmax = lmax
-res = mp.run(t, e, b, n_iter=10)          # res.phi[i]: estimate after iteration i; res.info: J, |g|, CG iterations
-it = qb.IterativeLensing(exp, "EB", n_iter=6)
-phi_hat = res.normalized(it.W)            # unit-response estimate; noise it.N0(norm="phi") (+ it.N1)
+
+exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=3000, lmax_P=3000)
+n, box = 512, np.radians(15.0)
+mp = MAPLensing(exp, "TEB", sky="flat", n=n, box=box)                 # lmax_unl = lmax + 500, Lmax = lmax
+# Lensed simulation + noise (for accurate simulations lens CMB to higher l with a separate FlatLensingOp)
+spec = mp.spec
+T0, E0, B0 = fm.gaussian_teb(qb.spectra.matrices(spec, mp.lmax_unl, response="unl")[1], n, box, rng=1)
+Cp = np.zeros((mp.Lmax + 1, 3, 3)); Cp[:, 0, 0] = spec["pp"][:mp.Lmax + 1]
+phi_in = fm.gaussian_teb(Cp, n, box, rng=2)[0]
+lensed = mp.op.forward(mp.op.deflection(phi_in), T0, E0, B0)
+NT, NP = exp.noise(mp.lmax)
+noise = fm.gaussian_teb(qb.teb_matrix(mp.lmax, TT=NT, EE=NP, BB=NP), n, box, rng=3)
+t, e, b = [x + y for x, y in zip(lensed, noise)]
+
+res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
+it = qb.IterativeLensing(exp, "TEB", n_iter=6, Lmax=mp.Lmax)
+kappa_hat = res.normalized(it.W, norm="kappa")   # unit-response kappa; noise it.N0() + it.N1() (or norm="phi")
+b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 ```
 
-On a 15-degree box with 1 muK-arcmin, 1-arcmin noise and lmax 3000 (EB), ten iterations take about 30 s and the
-cross-correlation with the input matches the `IterativeLensing` prediction in every band.  The unlensed band
-`lmax_unl` must exceed the data band to model the power lensed into it (essential for temperature).
+On a 15-degree box with 1 muK-arcmin, 1-arcmin noise and lmax 3000, setup takes ~1–3 s and eight iterations take ~19 s
+for EB, ~3 s for T and ~45 s for TEB on three threads. The cross-correlation with the input matches the
+`IterativeLensing` prediction C^pp / (C^pp + N0 + N1) to about 1% in every band (the iterative N1 matters: without it
+the prediction is 3-4% high at L > 700 for polarization). The unlensed band `lmax_unl` must exceed the data band to model the power lensed into it (essential for
+temperature); unused fields may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`).
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
 rather than truncating silently: N1 needs C^phiphi to 2 lmax (all lens modes coupling the CMB multipoles; pass

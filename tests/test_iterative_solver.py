@@ -27,7 +27,8 @@ def _fd_check(mp, phi, d, rng, h=1e-3):
     return (Jp - Jm) / (2 * h), mp.dot(G, delta)
 
 
-@pytest.mark.parametrize("fields,method", [("T", "whitened"), ("EB", "whitened"), ("T", "data"), ("TEB", "data")])
+@pytest.mark.parametrize("fields,method", [("T", "whitened"), ("EB", "whitened"), ("T", "data"),
+                                           ("TEB", "data"), ("TEB", "delens"), ("EB", "delens")])
 def test_flat_objective_gradient(cmb, fields, method):
     rng = np.random.default_rng(3)
     ld, lu, n, box = 800, 800, 48, np.radians(6.0)
@@ -92,7 +93,8 @@ def test_flat_run_improves_on_qe(cmb):
 
 @pytest.mark.parametrize("sky", ["flat", "full"])
 def test_wiener_methods_agree(cmb, sky):
-    """Data-space and whitened Wiener filters give the same solution with lmax_unl > lmax_dat and high S/N."""
+    """Data-space, delensing-preconditioned and whitened Wiener filters give the same solution with
+    lmax_unl > lmax_dat and high S/N."""
     rng = np.random.default_rng(5)
     if sky == "flat":
         ld, lu, n, box = 1500, 1800, 64, np.radians(4.0)
@@ -107,10 +109,64 @@ def test_wiener_methods_agree(cmb, sky):
         d = mp.data(*maps.gaussian_alm(qb.spectra.matrices(cmb, ld)[0], rng=rng))
         l = maps.packed_index(ld)[0]
         phi = np.sqrt(np.asarray(cmb["pp"])[l]) * (rng.standard_normal(len(l)) + 0j)
-    assert mp.cg_method == "data"
+    assert mp.cg_method == "delens"
     st = mp.op.deflection(phi)
     a = mp.wf.solve(st, d, tol=1e-9, maxiter=3000, method="data")
     b = mp.wf.solve(st, d, tol=1e-9, maxiter=3000, method="whitened")
-    assert a[3]["converged"] and b[3]["converged"]
-    for x, y in zip(a[:2], b[:2]):
-        assert np.abs(x - y).max() < 1e-5 * np.abs(y).max()
+    c = mp.wf.solve(st, d, tol=1e-9, maxiter=3000, method="delens")
+    assert a[3]["converged"] and b[3]["converged"] and c[3]["converged"]
+    for other in (a, c):
+        for x, y in zip(other[:2], b[:2]):
+            assert np.abs(x - y).max() < 1e-5 * np.abs(y).max()
+
+
+def test_solver_edge_cases_and_helpers(cmb):
+    """Edge cases: flat L=2/Lmax interpolation, L=1 consistency, minimal spec without grad_*, already-converged QE /
+    zero data (no warnings), custom N_T=inf auto selection, and normalized(norm='kappa') / b_template()."""
+    import warnings
+    # 1. Flat-sky interpolation at 1.5 <= t < 2.0 and Lmax < t < Lmax + 0.5
+    box, n = 2 * np.pi / 2.1, 128
+    exp = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=10, lmax_T=100, lmax_P=100)
+    mp = MAPLensing(exp, "T", spec=cmb, Lmax=100, lmax_unl=120, sky="flat", n=n, box=box, nthreads=2)
+    assert np.isclose(mp.prior[1, 0], 1.0 / cmb["pp"][2], rtol=1e-12)
+    top = (mp.op.t > 100.0) & (mp.op.t < 100.5) & ~mp.op.nyq
+    assert np.any(top) and np.all(mp.keep[top])
+    W = np.zeros(101)
+    W[2:] = 0.5
+    from qebias.iterative.solver import MAPResult
+    res_mock = MAPResult(phi=[np.ones((n, n), complex) * mp.keep], xwf=None, xbar=None, solver=mp)
+    norm_phi = res_mock.normalized(W)
+    assert np.isclose(norm_phi[1, 0], 2.0) and np.allclose(norm_phi[top], 2.0)
+    norm_kap = res_mock.normalized(W, norm="kappa")
+    assert np.isclose(norm_kap[1, 0], 2.0 * mp.op.t[1, 0] * (mp.op.t[1, 0] + 1) / 2)
+
+    # 2. Minimal spec without grad_* works with init='qe', and already-converged QE / zero data emit no warning
+    spec_min = {k: v for k, v in cmb.items() if not k.startswith("grad") and not k.startswith("perp")}
+    exp_s = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=10, lmax_T=40, lmax_P=40)
+    mp_s = MAPLensing(exp_s, "EB", spec=spec_min, Lmax=40, lmax_unl=50, sky="full", nthreads=1)
+    t, e, b = maps.gaussian_alm(qb.spectra.matrices(cmb, 40)[0], rng=7)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        res = mp_s.run(e=e, b=b, n_iter=2, init="qe")
+        z = np.zeros_like(e)
+        res_z = mp_s.run(e=z, b=z, n_iter=2, init="zero")
+    assert not w
+    assert all(set(r.keys()) == set(res.info[0].keys()) for r in res.info)
+    assert len(res_z.phi) == 1
+    bt = res.b_template()
+    assert bt.shape == b.shape and np.all(np.isfinite(bt))
+
+    # 3. L=1 consistency when pp[1] > 0
+    spec1 = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in cmb.items()}
+    spec1["pp"][1] = spec1["pp"][2]
+    mp_c = MAPLensing(exp_s, "T", spec=spec1, Lmax=40, lmax_unl=50, sky="full", nthreads=1)
+    mp_f = MAPLensing(exp_s, "T", spec=spec1, Lmax=40, lmax_unl=50, sky="flat", n=64, box=2 * np.pi / 1.5, nthreads=1)
+    assert np.any(mp_c.keep[maps.packed_index(40)[0] == 1])
+    assert np.any(mp_f.keep[(mp_f.op.t >= 0.5) & (mp_f.op.t < 1.5)])
+
+    # 4. Custom N_T with inf at lmax_T still picks 'data' when interior S/N is high
+    NT = qb.spectra.white_noise(1.0, 1.0, 500)
+    NT[500] = np.inf
+    exp_inf = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=500, lmax_P=500, N_T=NT)
+    mp_inf = MAPLensing(exp_inf, "T", spec=cmb, Lmax=500, lmax_unl=600, sky="flat", n=32, box=np.radians(6.0), nthreads=2)
+    assert mp_inf.cg_method == "data"

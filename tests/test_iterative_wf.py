@@ -209,3 +209,82 @@ def test_mean_field_flat_dense():
             v[(-i) % n, (-j) % n] = np.conj(ph) * box / np.sqrt(2)
             tot += 0.5 * (np.linalg.slogdet(A(h * v))[1] - 2 * ld0 + np.linalg.slogdet(A(-h * v))[1]) / h ** 2
         assert abs(Rmf[i, j] / (tot / 2) - 1) < 1e-3
+
+
+def test_wiener_delens_and_equilibrated_pinv():
+    # Dynamic range > 1e12 between T and B or 1/f N_T and white N_P must not be zeroed by pinv
+    ld, lu = 20, 28
+    l = np.arange(lu + 1.0)
+    TT = 1e4 / (l + 1.0) ** 2
+    EE = 1.0 / (l + 10.0) ** 2
+    C = es.teb_matrix(lu, TT=TT, EE=EE, BB=np.zeros_like(TT), TE=0.3 * np.sqrt(TT * EE))
+    C[:2] = 0
+    Clen = C.copy()
+    Clen[2:, 2, 2] = 1e-10
+    Ninv = np.zeros((ld + 1, 3, 3))
+    Ninv[2:, 0, 0] = 1.0 / 1e-8
+    Ninv[2:, 1, 1] = Ninv[2:, 2, 2] = 1.0 / 1e-11
+    op = CurvedLensingOp(ld, lu, epsilon=1e-12, nthreads=1)
+    wf = WienerFilter(op, C, Ninv, "TEB", Clen=Clen)
+    assert np.isclose(wf.P.table[2, 2, 2], 1.0 / (Clen[2, 2, 2] + 1e-11), rtol=1e-6)
+    Ninv_1f = Ninv.copy()
+    Ninv_1f[2, 0, 0] = 1e-14
+    Ninv_1f[2, 1, 1] = Ninv_1f[2, 2, 2] = 1.0
+    wf_1f = WienerFilter(op, C, Ninv_1f, "TEB", Clen=Clen)
+    assert np.isclose(wf_1f.N.table[2, 0, 0], 1e14, rtol=1e-6)
+    # Delens method agrees with data and whitened, and masks unmasked u0 on cut modes
+    C2, Ninv2 = spectra(lu, ld, cbb=0.0)
+    Ninv2[:4, 0, 0] = 0
+    Ninv2[15:, 0, 0] = 0
+    Clen2 = C2.copy()
+    Clen2[2:, 2, 2] = 0.05 * C2[2:, 1, 1]
+    wf2 = WienerFilter(op, C2, Ninv2, "TEB", Clen=Clen2)
+    d = wf2.stack(*[ralm(ld, 1.0) for _ in range(3)])
+    st = op.deflection(ralm(ld, 1e-3))
+    a = wf2.solve(st, d, tol=1e-10, maxiter=300, method="data")
+    b = wf2.solve(st, d, tol=1e-10, maxiter=300, method="delens")
+    u_dirty = wf2.stack(*[ralm(ld, 5.0, lmin=0) for _ in range(3)])
+    c = wf2.solve(st, d, u0=u_dirty, tol=1e-10, maxiter=300, method="delens")
+    assert a[3]["converged"] and b[3]["converged"] and c[3]["converged"]
+    for x, y in zip(a[:2], b[:2]):
+        assert np.abs(x - y).max() < 1e-7 * np.abs(y).max()
+    for x, y in zip(a[:2], c[:2]):
+        assert np.abs(x - y).max() < 1e-7 * np.abs(y).max()
+
+
+def test_mean_field_flat_asymmetric_boundary_dense():
+    """Flat MF with Ninv passed stays exact against dense slogdet across a TEB cut discontinuity (lmin_P != lmin)."""
+    n, box = 8, 2 * np.pi / 100.0
+    l = np.arange(361.0)
+    TT, EE = 1e3 / (l + 10.0) ** 2, 30.0 / (l + 10.0) ** 2
+    C = es.teb_matrix(360, TT=TT, EE=EE, BB=np.zeros_like(TT), TE=0.9 * np.sqrt(TT * EE))
+    C[:2] = 0
+    Ninv = np.zeros((321, 3, 3))
+    Ninv[80:301, 0, 0] = 1.0 / (0.05 * TT[80:301])
+    Ninv[141:301, 1, 1] = Ninv[141:301, 2, 2] = 1.0 / (0.05 * EE[141:301])
+    op = FlatLensingOp(n, box, 320, 360, band=320 + 360 + 1200, epsilon=1e-13, nthreads=1)
+    wf = WienerFilter(op, C, Ninv, "TEB")
+    basis, seen = [], set()
+    for i in range(n):
+        for j in range(n):
+            if not op.band_unl[i, j] or (i, j) == (0, 0) or ((-i) % n, (-j) % n) in seen:
+                continue
+            seen.add((i, j))
+            for f in range(3):
+                for ph in (1, 1j):
+                    v = np.zeros((3, n, n), complex)
+                    v[f, i, j] = ph * box / np.sqrt(2)
+                    v[f, (-i) % n, (-j) % n] = np.conj(ph) * box / np.sqrt(2)
+                    basis.append(v)
+    A = _dense_A(op, wf, "TEB", lambda a, b: flat_dot(a, b, box), basis)
+    ld0 = np.linalg.slogdet(A(np.zeros((n, n), complex)))[1]
+    Rmf = mf_response_flat(op, C, inv_cov(C, Ninv, "TEB"), "TEB", Ninv=Ninv)[0]
+    h = 3e-9
+    for i, j in ((1, 0), (1, 1)):
+        tot = 0.0
+        for ph in (1, 1j):
+            v = np.zeros((n, n), complex)
+            v[i, j] = ph * box / np.sqrt(2)
+            v[(-i) % n, (-j) % n] = np.conj(ph) * box / np.sqrt(2)
+            tot += 0.5 * (np.linalg.slogdet(A(h * v))[1] - 2 * ld0 + np.linalg.slogdet(A(-h * v))[1]) / h ** 2
+        assert abs(Rmf[i, j] / (tot / 2) - 1) < 1e-3
