@@ -61,6 +61,16 @@ def field_norm(L, norm, field):
     return np.sqrt(nf) if _lensing_field(field) else np.ones_like(nf)
 
 
+def _flat_normalize(Nu, Ra, Rb, L, norm, fa, fb):
+    """Nu / (Ra conj(Rb)) times the field normalizations: a flat-sky bias normalized by the flat-sky responses at the
+    same multipoles (the ratio in which the curvature of the sky largely cancels at low L)."""
+    RR = np.asarray(Ra) * np.conj(np.asarray(Rb))
+    nf = field_norm(L, norm, fa) * field_norm(L, norm, fb)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = np.where(np.abs(RR) > 0, Nu * nf / np.where(np.abs(RR) > 0, RR, 1.0), 0.0)
+    return np.real_if_close(out)
+
+
 def norm_factor(L, norm):
     """Factor converting a power spectrum of phi (or the curl potential) to the normalization `norm`:
     "phi" (1), "kappa" ([L(L+1)]^2/4, also for omega), "deflection" (L(L+1))."""
@@ -110,6 +120,7 @@ class Reconstruction:
             raise ValueError("pass either spec or CAMB parameters (camb_pars / keywords), not both")
         if est is not None:
             lmax = est.lmax
+            used = "TEB"
         else:
             lmax = max(exp.lmax_T if "T" in used else 0, exp.lmax_P if ("E" in used or "B" in used) else 0)
         self.lmax = lmax
@@ -120,7 +131,7 @@ class Reconstruction:
         self.spec = spec
         if lmax > len(spec["len_TT"]) - 1:
             raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < lmax = {lmax}")
-        NT, NP = exp.noise(lmax)
+        NT, NP = exp.noise(lmax, fields=used)
         self.Ctot, self.Cresp, Cperp = _spectra.matrices(spec, lmax, NT, NP, perp=True)
         self.Clen = _spectra.matrices(spec, lmax, response="len")[1]
         self.Cperp = Cperp if perp else None
@@ -197,6 +208,8 @@ class Reconstruction:
         first axis is L = 0..): xbar_LM / R_L, times L(L+1)/2 for norm="kappa" (sqrt(L(L+1)) for "deflection") for
         lensing and curl; zero where R_L = 0.  Its power spectrum (maps.alm_power) has the mean N0(norm) + signal."""
         xbar = np.asarray(xbar)
+        if xbar.ndim < 1 or xbar.shape[0] == 0:
+            raise ValueError("xbar must have at least one multipole along axis 0")
         L = np.arange(xbar.shape[0])
         if L[-1] > self.Lmax:
             raise ValueError(f"xbar extends to L = {L[-1]} > Lmax = {self.Lmax}")
@@ -321,11 +334,13 @@ class Reconstruction:
         return np.real_if_close(n1 * f), np.real_if_close(mat * f[:, None])
 
     def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), f2=None, **kw):
-        """Second-order pair bias N2 (flat sky, FlatN2) at the multipoles Ls, normalized with the full-sky
-        response.  The response spectra must extend to about lmax + 2000 (spec_lmax).  f2: the second-order
+        """Second-order pair bias N2 (flat sky, FlatN2) at the multipoles Ls, normalized with the flat-sky
+        response at the same multipoles (equal to the full-sky one to about 1e-4 above L ~ 100).  The response spectra must extend to about lmax + 2000 (spec_lmax).  f2: the second-order
         response, "exact" (CAMB's lensed gradient-gradient spectra, spec["gradgrad"]; the default when present) or
         "grad" (the lensed gradient spectra in its place).  kw: FlatN2 (shift, qmax, nthreads, partition) or
-        FlatN2.N2u (qmin, quadrant, verbose) arguments."""
+        FlatN2.N2u (qmin, quadrant, verbose) arguments.  The flat sky misses the curvature of the sky at low L (at
+        L = 1 the flat-sky response is 1.7 (T) to 35 (EB) times the full-sky one for lmax = 150, which is why the
+        normalization is flat sky too), so N2 at L below about 10 is only indicative."""
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
@@ -335,7 +350,8 @@ class Reconstruction:
         resp = self._n2_resp(kw.get("qmax"))
         gg = self._n2_gradgrad(f2, len(resp) - 1)
         m = FlatN2(self.est, self.est, resp, self.clpp, dl=dl, gradgrad=gg, **kw)
-        return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)
+        return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.flat.response(Ls), self.flat.response(Ls), Ls, norm,
+                               self.field, self.field)
 
 
     def bispectrum(self, y=None, z=None, f2=None, resp=None, **kw):
@@ -349,6 +365,9 @@ class Reconstruction:
         from .flatsky.bispectrum import FlatKernels
         y = self if y is None else y
         z = y if z is None else z
+        for r in (y, z):
+            if r is not self:
+                _check_compatible(self, r)
         lmax = max(r.lmax for r in (self, y, z))
         ests = [pad(r.est, lmax) for r in (self, y, z)]
         rec = max((self, y, z), key=lambda r: r.lmax)
@@ -362,6 +381,21 @@ class Reconstruction:
                            resp=resp, **kw)
 
 
+def _check_compatible(a, b):
+    """Two reconstructions must share the spectra, the observed covariance and the perp setting."""
+    if a.spec is not b.spec:
+        keys_a = {k for k in a.spec if k != "full_sky"}
+        keys_b = {k for k in b.spec if k != "full_sky"}
+        if keys_a != keys_b or not all(np.array_equal(np.asarray(a.spec[k]), np.asarray(b.spec[k])) for k in keys_a):
+            raise ValueError("the two reconstructions must use the same spectra (pass spec=a.spec to the second)")
+    n = min(a.lmax, b.lmax) + 1
+    if not np.allclose(a.Ctot[:n], b.Ctot[:n], rtol=1e-12, atol=0.0):
+        raise ValueError("the two reconstructions must have the same observed covariance Ctot (same Experiment noise/beam)")
+    if (a.Cperp is None) != (b.Cperp is None) or (
+            a.Cperp is not None and not np.allclose(a.Cperp[:n], b.Cperp[:n], rtol=1e-12, atol=0.0)):
+        raise ValueError("the two reconstructions must have the same perp setting (Cperp)")
+
+
 class CrossReconstruction:
     """Biases of the cross-spectrum of two reconstructions a, b (Reconstruction objects with the same spectra and
     noise; lmax and Lmax may differ: the cross-spectrum is to the smaller Lmax), e.g. temperature x polarization, or
@@ -369,17 +403,7 @@ class CrossReconstruction:
     response, so the biases are N_L / (R^a_L conj(R^b_L)).  Usually made with a.cross(b)."""
 
     def __init__(self, a, b):
-        if a.spec is not b.spec:
-            keys_a = {k for k in a.spec if k != "full_sky"}
-            keys_b = {k for k in b.spec if k != "full_sky"}
-            if keys_a != keys_b or not all(np.array_equal(np.asarray(a.spec[k]), np.asarray(b.spec[k])) for k in keys_a):
-                raise ValueError("the two reconstructions must use the same spectra (pass spec=a.spec to the second)")
-        n = min(a.lmax, b.lmax) + 1
-        if not np.allclose(a.Ctot[:n], b.Ctot[:n], rtol=1e-12, atol=0.0):
-            raise ValueError("the two reconstructions must have the same observed covariance Ctot (same Experiment noise/beam)")
-        if (a.Cperp is None) != (b.Cperp is None) or (
-                a.Cperp is not None and not np.allclose(a.Cperp[:n], b.Cperp[:n], rtol=1e-12, atol=0.0)):
-            raise ValueError("the two reconstructions must have the same perp setting (Cperp)")
+        _check_compatible(a, b)
         self.a, self.b = a, b
         # different lmax: the estimator with the smaller one is padded with zeros (the same estimator), and the
         # spectra matrices are those of the larger; the cross-spectrum is to the smaller Lmax
@@ -452,7 +476,8 @@ class CrossReconstruction:
         resp = self._m._n2_resp(kw.get("qmax"))
         gg = self._m._n2_gradgrad(f2, len(resp) - 1)
         m = FlatN2(self.ea, self.eb, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
-        return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)[1]
+        return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.a.flat.response(Ls), self.b.flat.response(Ls), Ls, norm,
+                               self.a.field, self.b.field)
 
 
 class IterativeLensing:
@@ -550,7 +575,8 @@ class IterativeLensing:
         if lenses not in ("residual", "full"):
             raise ValueError(f"lenses must be 'residual' or 'full', not {lenses!r}")
         cl = self._clpp_res(step) if lenses == "residual" else self.clpp
-        kw["Lmax"] = min(int(kw.get("Lmax", self.Lmax)), self.Lmax)
+        Lmax_kw = kw.get("Lmax")
+        kw["Lmax"] = self.Lmax if Lmax_kw is None else min(int(Lmax_kw), self.Lmax)
         res = self.steps[step].N1(norm=norm, matrix=matrix, clpp=cl, flat=flat, **kw)
         if not matrix or lenses == "full":
             return res

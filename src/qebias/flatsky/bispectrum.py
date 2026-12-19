@@ -72,14 +72,15 @@ def _dot(a, b):
 
 
 def _interp(a, t):
-    """Linear interpolation of the spectrum a (index = multipole) at t, zero outside [0, len(a) - 1]."""
+    """Linear interpolation of the spectrum a (index = multipole) at t, continued by the end values over one cell
+    (t in [-1, 0) and (n, n + 1], n = len(a) - 1: the half cells about the end multipoles), zero beyond."""
     a = np.asarray(a)
     n = len(a) - 1
     tc = np.clip(t, 0, n)
     i = np.minimum(np.floor(tc).astype(np.int64), max(n - 1, 0))
     f = tc - i
     v = a[i] * (1 - f) + a[np.minimum(i + 1, n)] * f
-    return np.where((t >= 0) & (t <= n), v, 0.0)
+    return np.where((t >= -1) & (t <= n + 1), v, 0.0)
 
 
 def _band(a, t, width=1.0):
@@ -108,15 +109,26 @@ class FlatKernels:
     gradient-spectrum approximation).  shift: |l| = l + shift; grid: "polar" (nr radial Gauss-Legendre points in
     panels, nphi angles) or "cart" (cells of side dl, default lmax / 250); edge: smoothing width of the band edges
     (default 1 for polar, dl for cart).
-    resp: optional responses (R_x, R_y, R_z) indexed by multipole (None entries: this grid's response) used by the
+    The second-order response f2 has no perpendicular-gradient term in the gradient form (gradgrad=None), while the
+    first-order f and the responses include Cperp when given.  An estimator without a field (field=None) is
+    normalized by its lensing response and not rescaled by norm.
+    resp: optional responses (R_x, R_y, R_z) (or one array for all three) indexed by multipole (None entries: this grid's response) used by the
     normalized kernels R, S and T0; by default they use the response on this grid, like qe.py, which cancels most
     of the quadrature error."""
 
     def __init__(self, x, y=None, z=None, *, Ctot, Cresp, Cperp=None, Clen=None, gradgrad=None, shift=0.5, nr=384,
                  nphi=256, resp=None, grid="polar", dl=None, edge=None):
         self.x, self.y, self.z = x, y or x, z or y or x
-        self.resp = None if resp is None else tuple(resp)
+        if resp is not None:
+            if np.ndim(resp) == 1 and np.size(resp) > 3:
+                resp = (resp,) * 3                     # one response array for x = y = z
+            resp = tuple(resp)
+            if len(resp) != 3:
+                raise ValueError("resp must be (R_x, R_y, R_z) (arrays indexed by L, or None) or one array")
+        self.resp = resp
         self._Rc = {}
+        if (edge is not None and not edge > 0) or (dl is not None and not dl > 0) or not (nr > 0 and nphi > 0):
+            raise ValueError("edge, dl, nr and nphi must be positive")
         lm = {e.lmax for e in (self.x, self.y, self.z)}
         if len(lm) != 1:
             raise ValueError("the estimators must have the same lmax (pad them with estimators.pad)")
@@ -167,7 +179,10 @@ class FlatKernels:
         return out
 
     def _rmax(self):
-        return max(self._edges()) + self.shift
+        e = self._edges()
+        if not e:
+            raise ValueError("the estimators have no nonzero leg weights")
+        return max(e) + self.shift
 
     def _radial(self, nr):
         h = self.edge / 2
@@ -284,6 +299,8 @@ class FlatKernels:
     def f2(self, l1, l2, q1, q2, kinds=("lens", "lens")):
         """Second-order response f2^{bb'}(l1, l2; q1, q2) of <X_b(l1) X_b'(l2)> (q1 + q2 = l1 + l2); kinds: "lens"
         or "curl" for each lens mode."""
+        if any(k not in ("lens", "curl") for k in kinds):
+            raise ValueError(f"kinds must be 'lens' or 'curl', not {kinds}")
         vs = [q if k == "lens" else np.stack([-q[..., 1], q[..., 0]], -1) for q, k in zip((q1, q2), kinds)]
         l3 = -l2                      # pair form: f2^{bb'}(l1, l2) = f2conj^{b,-b'}(l1, -l2)
         ul = np.exp(-1j * _ang(l1)[..., None] * _B)
@@ -357,11 +374,103 @@ class FlatKernels:
         return 2 * np.einsum("nij,npq,nip,njq,n->", Gx, Gy, self.pair(self.Ct, l), self.pair(self.Ct, L - l), self.w)
 
 
+    # ---- loop terms (third order in the lenses) ---------------------------------------------------------------
+    def qgrid(self, nq=(32, 24), qmin=2.0, qmax=None):
+        """Log-polar grid of lens modes q: nq = (radial Gauss-Legendre points in ln q, angles) from qmin to qmax
+        (default 2 lmax).  Returns the modes (n, 2) and weights w, int d^2q/(2 pi)^2 F(q) = sum(w F)."""
+        x, w = np.polynomial.legendre.leggauss(int(nq[0]))
+        a, b = np.log(qmin), np.log(2 * self.lmax if qmax is None else qmax)
+        r = np.exp(0.5 * (b - a) * (x + 1) + a)
+        wr = 0.5 * (b - a) * w * r
+        th = (np.arange(int(nq[1])) + 0.5) * 2 * np.pi / int(nq[1])
+        R, TH = np.meshgrid(r, th, indexing="ij")
+        qv = np.stack([R * np.cos(TH), R * np.sin(TH)], -1).reshape(-1, 2)
+        return qv, (np.outer(wr * r, np.full(int(nq[1]), 2 * np.pi / int(nq[1]))) / (2 * np.pi) ** 2).ravel()
+
+    def _chunks(self, nq, chunk):
+        m = max(1, int(chunk) // nq)
+        for i in range(0, len(self.lv), m):
+            yield slice(i, i + m)
+
+    def pair_loops(self, L1, L2, clpp, nq=(32, 24), qmin=2.0, chunk=200000, kinds=("lens", "lens"), q=None):
+        """Terms of the pair cumulant <xbar(L1) ybar(L2)>_CMB,c with no isotropic link, to third order in the lenses
+        (unnormalized; L1, L2 wavevectors, L3 = -L1 - L2; qe.pair_loops for x = y = phi):
+
+          2 Tr[G_x D1 G_y D1] = int_q Ku(q) phi(q) phi(L1 + L2 - q)             (the kernel of N1 off the diagonal),
+          4 Tr[G_x D1 G_y D2] -> S3u phi(-L3), the lens of D1 contracted with one lens of D2:
+              S3u = 4 int_q C^phiphi_q int_l G_x(l, L1 - l) f(L1 - l, l') G_y(l', L2 - l') f2(L2 - l', l; -q, -L3),
+
+        l' = q - L1 + l.  clpp: C^phiphi indexed by multipole (interpolated at |q| - shift).  Returns the lens modes
+        q of qgrid(nq, qmin) (or q = (modes, weights)), their weights, Ku(q) and S3u; divide by R_x(L1) R_y(L2) to
+        normalize.  kinds: the fields of the two first-order links of Ku ("lens", "curl", ...; S3u is always for
+        lensing).  At L2 = -L1, int_q Ku C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra
+        should reach lmax + max|q| + |L3| for S3u (zero beyond)."""
+        L1, L2 = self._vec(L1), self._vec(L2)
+        L3 = -L1 - L2
+        qv, wq = self.qgrid(nq, qmin) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
+        nq_ = len(qv)
+        K, S = np.zeros(nq_, complex), np.zeros(nq_, complex)
+        for sl in self._chunks(nq_, chunk):
+            l = self.lv[sl]
+            k = len(l)
+            Gx = self.G(self.x, l, L1 - l) * self.w[sl, None, None]
+            la = np.repeat(l, nq_, axis=0)
+            qq = np.tile(qv, (k, 1))
+            lb = qq - L1 + la
+            H = np.einsum("nij,njp,npr->nri", np.repeat(Gx, nq_, axis=0), self.f(L1 - la, lb, kinds[0]),
+                          self.G(self.y, lb, L2 - lb), optimize=True)
+            K += np.einsum("nri,nri->n", H, self.f(L2 - lb, la, kinds[1])).reshape(k, nq_).sum(0)
+            S += np.einsum("nri,nri->n", H, self.f2(L2 - lb, la, -qq, np.broadcast_to(-L3, qq.shape))
+                           ).reshape(k, nq_).sum(0)
+        cl = _interp(np.asarray(clpp, float), self._t(qv))
+        return qv, wq, 2 * K, 4 * np.sum(wq * cl * S)
+
+    def _ring110(self, L1, L2, L3, ests, qv, wq, chunk):
+        """Isotropic link between estimators 2 and 3; estimator 1 has first-order links to both, with lens modes q
+        and -q (legs: 1 (l, L1 - l); 2 (l', L2 - l'); 3 (l' - L2, -L1 - l'); l' = q - l)."""
+        e1, e2, e3 = ests
+        nq_ = len(qv)
+        tot = 0.0
+        for sl in self._chunks(nq_, chunk):
+            l = self.lv[sl]
+            k = len(l)
+            G1 = self.G(e1, l, L1 - l) * self.w[sl, None, None]
+            la = np.repeat(l, nq_, axis=0)
+            lb = np.tile(qv, (k, 1)) - la
+            H = np.einsum("npq,nqr,nrs->nps", self.G(e2, lb, L2 - lb), self.pair(self.Ct, L2 - lb),
+                          self.G(e3, lb - L2, -L1 - lb), optimize=True)
+            v = np.einsum("nij,nps,nip,njs->n", np.repeat(G1, nq_, axis=0), H, self.f(la, lb), self.f(L1 - la, -L1 - lb),
+                          optimize=True)
+            tot += np.sum(v.reshape(k, nq_) * wq)
+        return 8 * tot
+
+    def T2loop(self, L1, L2, clpp, nq=(40, 32), qmin=2.0, chunk=400000, q=None):
+        """Coupled first-order (N1-type) term of the triple cumulant <xbar(L1) ybar(L2) zbar(L3)>, L3 = -L1 - L2
+        (unnormalized; qe.T2loop): rings of the three estimators with one isotropic link and two first-order links
+        whose lens modes are contracted with C^phiphi, summed over the estimator with the two lens links."""
+        L1, L2 = self._vec(L1), self._vec(L2)
+        L3 = -L1 - L2
+        qv, wq = self.qgrid(nq, qmin) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
+        wq = wq * _interp(np.asarray(clpp, float), self._t(qv))
+        x, y, z = self.x, self.y, self.z
+        return sum(self._ring110(a, b, c, e, qv, wq, chunk) for a, b, c, e in
+                   ((L1, L2, L3, (x, y, z)), (L2, L1, L3, (y, x, z)), (L3, L2, L1, (z, y, x))))
+
     # ---- normalized kernels on triangles of multipoles ------------------------------------------------------------
     def vectors(self, L1, L2, L3):
         """Wavevectors of lengths L_i + shift summing to zero for the multipoles L1, L2, L3 (triangle)."""
         s = self.shift
         return triangle(L1 + s, L2 + s, L3 + s)
+
+    def _check_L(self, Ls, ests):
+        """Multipoles of the kernels: 1 <= L, and within the estimator's h_L where it is normalized."""
+        for L, e in zip(Ls, ests):
+            if L < 1:
+                raise ValueError(f"the multipoles must be >= 1, not {L}")
+            if e is not None and self.resp is None:
+                Lh = max((len(np.atleast_1d(t_.h)) - 1 for t_ in e.terms), default=-1)
+                if L > Lh:
+                    raise ValueError(f"L = {L} is beyond the estimator's Lmax = {Lh}")
 
     def R_of(self, est, L):
         """Response of est to its own field at the multipole L on this grid (the default normalization)."""
@@ -373,6 +482,8 @@ class FlatKernels:
     def _norm(self, i, est, L):
         if self.resp is not None and self.resp[i] is not None:
             r = np.asarray(self.resp[i])
+            if L > len(r) - 1:
+                raise ValueError(f"resp[{i}] ends at L = {len(r) - 1} < {L}")
             return np.interp(L, np.arange(len(r)), r.real) + 1j * np.interp(L, np.arange(len(r)), np.imag(r))
         return self.R_of(est, L)
 
@@ -380,6 +491,15 @@ class FlatKernels:
         """Dimensionless second-order kernel of x at L1: <xhat(L1)> contains (1/2) int R a(L2) b(L3) for the fields
         kinds = (a, b) at L2, L3, so the bispectrum bias is N^(2)_{xhat a' b'} = R C^{a a'}_{L2} C^{b b'}_{L3}
         (qe.kappa_R; fields in the normalization norm, "kappa" for lensing and curl)."""
+        self._check_L((L1, L2, L3), (self.x, None, None))
+        for k_ in kinds:
+            if k_ not in ("lens", "curl"):
+                raise ValueError(f"kinds must be 'lens' or 'curl', not {k_!r}")
+        need = self.lmax + max(L2, L3)
+        for name, n in (("response spectra (Cresp)", len(self.Cg) - 1),
+                        ("gradgrad", None if self.Ht is None else len(self.Ht) - 1)):
+            if n is not None and n < need:
+                raise ValueError(f"the {name} end at {n} < lmax + max(L2, L3) = {need}, reached by f2")
         v1, v2, v3 = self.vectors(L1, L2, L3)
         r2 = self.R2u(v1, -v2, -v3, kinds=kinds)
         n = _fnorm(L1, norm, self.x.field) / (_fnorm(L2, norm, kinds[0]) * _fnorm(L3, norm, kinds[1]))
@@ -387,6 +507,7 @@ class FlatKernels:
 
     def S(self, L1, L2, L3, norm="kappa", field="lens"):
         """First-order kernel of the pair cumulant: N^(1)_{xhat yhat a} = S C^{field, a}_{L3} (qe.kappa_S)."""
+        self._check_L((L1, L2, L3), (self.x, self.y, None))
         v1, v2, v3 = self.vectors(L1, L2, L3)
         su = self.Su(v1, v2, field)
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) / _fnorm(L3, norm, field)
@@ -394,6 +515,7 @@ class FlatKernels:
 
     def T0(self, L1, L2, L3, norm="kappa"):
         """Gaussian (N^(0)) bispectrum of the normalized estimators x, y, z at L1, L2, L3 (qe.kappa_T0)."""
+        self._check_L((L1, L2, L3), (self.x, self.y, self.z))
         v1, v2, v3 = self.vectors(L1, L2, L3)
         t0 = self.T0u(v1, v2)
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
@@ -412,6 +534,8 @@ def _real(z):
 
 def triangle(L1, L2, L3):
     """Wavevectors with lengths L1, L2, L3 summing to zero (v1 along x, v2 in the upper half plane)."""
+    if min(L1, L2, L3) <= 0 or max(L1, L2, L3) > 0.5 * (L1 + L2 + L3) * (1 + 1e-12):
+        raise ValueError(f"({L1}, {L2}, {L3}) is not a triangle")
     c = (L3 ** 2 - L1 ** 2 - L2 ** 2) / (2 * L1 * L2)
     c = np.clip(c, -1, 1)
     s = np.sqrt(1 - c ** 2)

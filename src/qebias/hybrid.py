@@ -96,13 +96,16 @@ class LensingBiases:
             r = self.full.N1u(clpp, Lpmax=Lp, Lsplit=Lsplit, matrix=matrix, verbose=verbose, **{**kw, **k})
             return r[1] if matrix else r
 
-        if low == "exact" and use_low and Lswitch == Lmax:
-            # Every multipole 0..Lmax is covered by exact rows; skip the truncated upper pass
-            rlow = self.full.N1u_lowL(clpp, Lmax, Lpmax=Lp, matrix=True, Lmin=0)[1]
+        if use_low and Lswitch == Lmax:
+            # Every multipole 0..Lmax is covered by the low-L tier; skip the truncated upper pass
+            if low == "exact":
+                rlow = self.full.N1u_lowL(clpp, Lmax, Lpmax=Lp, matrix=True, Lmin=0)[1]
+                res = rlow if matrix else rlow @ clpp[:Lp + 1]
+            else:
+                res = run(beta_max=beta_wide, rk=rk_wide, Lmax=Lmax)
             info["t_low"] = time.time() - t0
             info["t_high"] = 0.0
             info["t_total"] = info["t_low"]
-            res = rlow if matrix else rlow @ clpp[:Lp + 1]
             return (res @ clpp[:Lp + 1], res) if matrix else res
 
         if self.full.lmax < 1000 and beta_hi == DEFAULT_BETA_HI:
@@ -140,26 +143,34 @@ class LensingBiases:
         clpp = np.asarray(clpp, dtype=float)
         Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
         Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
+        sw = int(Lswitch)
         t0 = time.time()
-        res = self.flat.N1u(clpp, matrix=matrix, Lmax=Lmax, Lpmax=Lp, **kw)
+        if sw > 2 and Lmax <= sw:
+            # Every multipole 0..Lmax is covered by exact full-sky rows; skip the flat-sky pass
+            rlow = self.full.N1u_lowL(clpp, Lmax, Lpmax=Lp, matrix=matrix, Lmin=0)
+            self.info = {"t_flat": 0.0, "t_low": time.time() - t0, "t_total": time.time() - t0}
+            return (np.real_if_close(rlow[0]), np.real_if_close(rlow[1])) if matrix else np.real_if_close(rlow)
+        fkw = dict(kw)
+        if sw >= 30:
+            fkw["Lswitch"] = 0    # L < 30 are replaced by exact full-sky rows below; skip flat N1u_points
+        res = self.flat.N1u(clpp, matrix=matrix, Lmax=Lmax, Lpmax=Lp, **fkw)
         info = self.info = {"t_flat": time.time() - t0}
-        if int(Lswitch) <= 2:
+        if sw <= 2:
             return res
-        Lswitch = min(int(Lswitch), Lmax)
         t1 = time.time()
-        rlow = self.full.N1u_lowL(clpp, Lswitch, Lpmax=Lp, matrix=matrix, Lmin=0)
+        rlow = self.full.N1u_lowL(clpp, sw, Lpmax=Lp, matrix=matrix, Lmin=0)
         info["t_low"] = time.time() - t1
         cl = clpp[:Lp + 1]
         if matrix:
             mat, mlow = res[1], rlow[1]
-            a, b = mlow[Lswitch] @ cl, mat[Lswitch] @ cl
+            a, b = mlow[sw] @ cl, mat[sw] @ cl
             mat = np.array(mat, dtype=np.result_type(mat, mlow))
-            mat[:Lswitch] = mlow[:Lswitch]
+            mat[:sw] = mlow[:sw]
             out = (np.real_if_close(mat @ cl), np.real_if_close(mat))
         else:
-            a, b = rlow[Lswitch], res[Lswitch]
+            a, b = rlow[sw], res[sw]
             res = np.array(res, dtype=np.result_type(res, rlow))
-            res[:Lswitch] = rlow[:Lswitch]
+            res[:sw] = rlow[:sw]
             out = np.real_if_close(res)
         m = complex(b / a - 1) if a != 0 else complex("nan")
         info["mismatch"] = m.real if m.imag == 0 else m

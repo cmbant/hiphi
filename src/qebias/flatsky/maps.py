@@ -108,13 +108,19 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
     Returns xbar on the same (n, n) Fourier grid, zero for |L| >= Lmax + 0.5 + shift (default: the estimator's
     Lmax, the length of its h_L)."""
     many = isinstance(est, (list, tuple))
-    ests = [getattr(e, "est", e) for e in (est if many else [est])]
+    raw = list(est) if many else [est]
+    ests = [getattr(e, "est", e) for e in raw]
     if not ests:
         return []
     lmax = ests[0].lmax
     if any(e.lmax != lmax for e in ests):
         raise ValueError("the estimators must have the same lmax")
-    Lmax = max(len(np.atleast_1d(t.h)) - 1 for e in ests for t in e.terms) if Lmax is None else int(Lmax)
+    if Lmax is None:
+        Lmax = max(r.Lmax if hasattr(r, "est") and hasattr(r, "Lmax")
+                   else max((len(np.atleast_1d(t.h)) - 1 for t in e.terms), default=0)
+                   for r, e in zip(raw, ests))
+    else:
+        Lmax = int(Lmax)
     nt = nthreads or config.NTHREADS
     skies = [(T, E, B)]
     if fields2 is not None:

@@ -66,7 +66,8 @@ foregrounds; each replaces the white noise of its field). Temperature uses lmin.
 lmin_P..lmax_P (`lmin_P` defaults to `lmin`); l < 2 is never used.
 
 **Your own spectra.** `spec` is a dict of raw C_l from l = 0 (not D_l), in the units of the noise (muK^2 for
-`Experiment` depths in muK-arcmin): `len_TT`, `len_EE`, `len_BB`, `len_TE` (observed, with the noise added),
+`Experiment` depths in muK-arcmin): `len_TT`, `len_EE`, `len_BB`, `len_TE` (noiseless lensed CMB spectra; the
+`Experiment` noise is added automatically),
 `grad_TT`, `grad_EE`, `grad_BB`, `grad_TE` (lensed gradient spectra, the non-perturbative response; unlensed spectra
 give the leading-order one), optionally `perp_EB`, `perp_TB` (perpendicular gradient spectra, with the sign
 convention of the `spectra` module docstring, minus those of Lewis, Challinor & Hanson App. C), `unl_*` for
@@ -123,7 +124,8 @@ The reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2
 does not cut the delensing short; `camb=` (a `CambLensing`), `camb_pars=` or CAMB keywords choose the model.
 `qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` takes `clpp=` (the lensing spectrum
 in the trispectrum) and `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L < 30 come
-from the exact full-sky rows, as the flat sky is 24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10):
+from the exact full-sky rows, as the unnormalized flat-sky N1 — or N1u_flat normalized by the full-sky response — is
+24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10):
 
 ```python
 it = qb.IterativeLensing(exp, "EB", n_iter=4)
@@ -148,6 +150,20 @@ from qebias import maps
 grid = maps.GLGrid(2 * rec.lmax + rec.Lmax, rec.Lmax)     # reuse the geometry over simulations
 k = rec.normalize(maps.qe_alm(rec, *maps.gaussian_alm(rec.Ctot, rng=1), grid=grid), "kappa")
 ratio = maps.alm_power(k) / rec.N0()                     # one Gaussian simulation: 1 within the noise
+```
+
+**Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions) gives the
+flat-sky kernels of the biases of reconstruction bispectra (`flatsky.bispectrum.FlatKernels`), for any estimators.
+On a triangle of multipoles, in the normalization "kappa" for lensing:
+`k.R(L1, L2, L3)` is the second-order mean response, N^(2)_{x a b} = R C^{kappa a}_{L2} C^{kappa b}_{L3}; `k.S(L1, L2, L3)` the
+first-order response of the pair cumulant, N^(1)_{x y a} = S C^{kappa a}_{L3}; and `k.T0(L1, L2, L3)` the Gaussian
+bispectrum of the reconstructions.  `k.pair_loops` (the off-diagonal N1 kernel and the third-order pair term) and
+`k.T2loop` (the coupled N1-type term of the triple cumulant) take wavevectors.  The default polar grid gives about
+1%; `grid="cart", dl=...` converges smoothly as dl^2.
+
+```python
+k = rec.bispectrum()                    # exact second-order response when the spectra have gradgrad
+print(k.R(300, 200, 400), k.S(300, 200, 400), k.T0(300, 200, 400))
 ```
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
@@ -190,10 +206,11 @@ N_L / (R^x_L conj(R^y_L)).
 | module | contents |
 |---|---|
 | `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `inverse_filter()`, `teb_matrix()` |
-| `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()`, `CambLensing` (partially delensed spectra) (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6) |
+| `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6), `CambLensing` (partially delensed spectra) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations) and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
+| `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response, first-order response of the pair cumulant, Gaussian triple cumulant (normalized on triangles), loop terms (`pair_loops`, `T2loop`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |

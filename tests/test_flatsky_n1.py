@@ -110,6 +110,7 @@ def _n1u_unreduced(fb, Ls, clpp, dl=5.0, Lpmax=None, matrix=False, Lp_dense=40, 
         g = np.bincount(ring, r.real, len(Lr)) + 1j * np.bincount(ring, r.imag, len(Lr))
         gi = CubicSpline(rad, g)(Lc) if len(Lr) > 1 else g
         mat[iL] = -norm * 2 * np.pi * Lc ** 3 / dl ** 2 * gi
+        mat[iL, 0] = 0.0
         out[iL] = mat[iL] @ cl
     return (out, mat) if matrix else out
 

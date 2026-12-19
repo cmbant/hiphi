@@ -102,3 +102,29 @@ def test_reconstruction_normalize_and_wrappers():
     assert len(rec.N1(flat=True, Lmax=rec.Lmax + 50, Lswitch=0)) == rec.Lmax + 1
     with pytest.raises(ValueError, match="integers"):
         rec.N2([50.7])
+
+
+def test_noise_fields_and_alm_power_slices():
+    NT = qb.spectra.white_noise(6.0, 1.4, 300)
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmax_T=300, lmax_P=200, N_T=NT, N_P=NT[:201])
+    nT, nP = exp.noise(300, fields="T")
+    assert np.array_equal(nT, NT) and len(nP) == 301
+    with pytest.raises(ValueError, match="noise"):
+        exp.noise(300)
+    a = maps.full_from_packed(maps.gaussian_alm(np.ones((21, 3, 3)) * np.eye(3), rng=0)[0], 20)
+    assert np.allclose(maps.alm_power(a[:10]), maps.alm_power(a)[:10])
+
+
+@pytest.mark.parametrize("field,pairs,zero", [("rot", "EE", (0, 1)), ("amp", "EB", (0,)), ("rot", "TE", (0,))])
+def test_parity_forbidden_low_L_responses(field, pairs, zero, lmax=30):
+    """Responses that vanish by parity at L = 0, 1 are exactly zero (not quadrature roundoff, which made the
+    normalized N0 huge)."""
+    from qebias.fullsky import FullSkyBiases
+    Cw, _ = _toy(lmax)
+    F = np.linalg.inv(Cw[2:] + 0.1 * np.eye(3) * Cw[2:, :1, :1])
+    F = np.concatenate([np.zeros((2, 3, 3)), F])
+    est = es.quadratic(lmax, Cw, F, field, "TEB", pairs)
+    R = FullSkyBiases(est, est, Cw + 0.1 * np.eye(3) * Cw[:, :1, :1], Cw, 2 * lmax, Clen=Cw).response(field=field)
+    for L in zero:
+        assert R[L] == 0
+    assert abs(R[2]) > 0

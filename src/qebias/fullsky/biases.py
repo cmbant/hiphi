@@ -278,6 +278,14 @@ class FullSkyBiases:
             raise ValueError(f"the response to {field} needs the lensed spectra: FullSkyBiases(..., Clen=...)")
         th, w = self._beta_nodes()
         R = np.zeros(self.Lmax + 1, complex)
+        # Exact harmonic evaluation for S = 0 terms at L = 0, 1 (avoids quadrature roundoff leaving nonzero
+        # ~1e-12 values at parity-forbidden L = 0, 1 such as amp/tau EB, TB and rot TE, EE, BB).
+        r0_l = np.zeros(self.lmax + 1, complex)
+        r0_abs = 0.0
+        r1_d = np.zeros(self.lmax + 1, complex)
+        r1_o = np.zeros(self.lmax, complex)
+        r1_abs = 0.0
+        has_s0 = False
         for t in est.terms:
             cA = est.cW(t.A)
             sC, cC = conj_leg(t.B.s, est.cW(t.B))
@@ -292,7 +300,61 @@ class FullSkyBiases:
                 for c in kA.keys() & kC.keys():
                     (WA, eA), (WC, eC) = kA[c], kC[c]
                     K = K + m[c] * WA * np.conj(eC) + np.conj(m[c]) * np.conj(WC) * eA
-            R += _h(t, self.Lmax + 1) * 2 * np.pi * wigner.wigc(w * K, th, t.S, 0, self.Lmax)
+            ht = _h(t, self.Lmax + 1)
+            contrib = ht * 2 * np.pi * wigner.wigc(w * K, th, t.S, 0, self.Lmax)
+            if t.S == 0 and t.A.s == sC:
+                has_s0 = True
+                contrib[:min(2, self.Lmax + 1)] = 0.0
+                h0 = ht[0]
+                h1 = ht[1] if self.Lmax >= 1 else 0.0
+                s = t.A.s
+                lmax = self.lmax
+                if h0 != 0 or h1 != 0:
+                    def _acc(a, b, c, coef):
+                        nonlocal r0_abs, r1_abs
+                        lm = max(abs(s), abs(c))
+                        if lm > lmax:
+                            return
+                        if h0 != 0:
+                            idx = np.arange(lm, lmax + 1)
+                            v0 = (h0 * coef) * (2 * idx + 1) / (4 * np.pi) * a[idx] * np.conj(b[idx])
+                            r0_l[idx] += v0
+                            r0_abs += float(np.sum(np.abs(v0)))
+                        if h1 != 0:
+                            i1 = np.arange(max(1, lm), lmax + 1)
+                            if len(i1):
+                                v1d = ((h1 * coef) * (2 * i1 + 1) / (4 * np.pi)
+                                       * (s * c) / (i1 * (i1 + 1.0)) * a[i1] * np.conj(b[i1]))
+                                r1_d[i1] += v1d
+                                r1_abs += float(np.sum(np.abs(v1d)))
+                            i2 = np.arange(lm, lmax)
+                            if len(i2):
+                                lp = i2 + 1.0
+                                fac = np.sqrt((lp * lp - s * s) * (lp * lp - c * c)) / (4 * np.pi * lp)
+                                v1o = (h1 * coef) * fac * (a[i2] * np.conj(b[i2 + 1]) + a[i2 + 1] * np.conj(b[i2]))
+                                r1_o[i2] += v1o
+                                r1_abs += float(np.sum(np.abs(v1o)))
+                    if field == "src":
+                        if 0 in cA and 0 in cC:
+                            _acc(cA[0], cC[0], 0, 1.0)
+                    else:
+                        mv = MODULATIONS[field]
+                        for ic, c in enumerate(COMPS):
+                            eA = sum((v * self.Clen[:, COMPS.index(b), ic] for b, v in cA.items()),
+                                     np.zeros(lmax + 1, complex))
+                            eC = sum((v * self.Clen[:, COMPS.index(b), ic] for b, v in cC.items()),
+                                     np.zeros(lmax + 1, complex))
+                            wA = cA.get(c, np.zeros(lmax + 1))
+                            wC = cC.get(c, np.zeros(lmax + 1))
+                            _acc(wA, eC, c, mv[c])
+                            _acc(eA, wC, c, np.conj(mv[c]))
+            R += contrib
+        if has_s0:
+            v0_tot = np.sum(r0_l)
+            R[0] += 0.0 if abs(v0_tot) <= 1e-13 * r0_abs else v0_tot
+            if self.Lmax >= 1:
+                v1_tot = np.sum(r1_d) + np.sum(r1_o)
+                R[1] += 0.0 if abs(v1_tot) <= 1e-13 * r1_abs else v1_tot
         R[2 * self.lmax + 1:] = 0
         return R
 

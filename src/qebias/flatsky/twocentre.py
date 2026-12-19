@@ -191,7 +191,8 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=np.radians(8.0), Lsplit=100, rk=np.radians(
     histogram; the scalar pass contracts the samples with the transposed operation applied to C^phiphi, so that
     N1u = matrix @ clpp to rounding error for any C^phiphi, including one cut off below 2 lmax."""
     lmax = fb.lmax
-    cl = np.asarray(clpp, float)[:Lp + 1]
+    cl = np.asarray(clpp, float)[:Lp + 1].copy()
+    cl[0] = 0.0                                              # a lens monopole does not deflect
     info = {}
     T0 = time.time()
     xmax = max(beta_max + rk, R_low + beta_max / 2) + 0.01
@@ -255,6 +256,7 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=np.radians(8.0), Lsplit=100, rk=np.radians(
     mtop = int(Llow * R_low + margin)
     Jtab = jn_upto(mtop, np.outer(Lps + fb.shift, rr)).transpose(0, 2, 1).copy()   # (m, r, L')
     wl = (2 * (Lps + fb.shift)) / (4 * np.pi) * (1 - whi(Lps)) * (1.0 if matrix else cl[:Llow + 1])
+    wl[0] = 0.0
     # ---- high L': Cartesian cap -------------------------------------------------------------------------------
     Kh = max(2 * lmax, Lp) + Lp + 2 + ring_fac * np.pi / (cap_taper * rk)
     Dh = 2 * np.pi / Kh
@@ -436,6 +438,7 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=np.radians(8.0), Lsplit=100, rk=np.radians(
         # Smooth each group's real histogram Xhg (n_beta, Lh+1) directly in L' (avoiding FFT cross-scale roundoff
         # across the large dynamic range of Xhg and C^phiphi) before the beta -> L Hankel transform
         whi_lp = whi(np.arange(Lp + 1.0))
+        whi_lp[0] = 0.0
         kern_rev = np.ascontiguousarray(kern[::-1])
         nb = len(bth)
         smh_buf = np.empty((nb, Lp + 1))

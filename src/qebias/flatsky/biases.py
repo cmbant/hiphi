@@ -617,7 +617,8 @@ class FlatSkyBiases:
         Ls = _check_Ls(Ls)
         clpp = np.asarray(clpp, dtype=float)
         Lp = lens_lmax(clpp, Lpmax, self.lmax)
-        cl = clpp[:Lp + 1]
+        cl = clpp[:Lp + 1].copy()
+        cl[0] = 0.0                  # a lens monopole does not deflect
         out = np.zeros(len(Ls), complex)
         mat = np.zeros((len(Ls), Lp + 1), complex)
         na = len(self.act)
@@ -890,6 +891,7 @@ class FlatSkyBiases:
                 g = np.bincount(ring, r.real, len(Lr)) + 1j * np.bincount(ring, r.imag, len(Lr))
                 gi = CubicSpline(rad, g)(Lc) if len(Lr) > 1 else g
                 mat[iL] = -norm * 2 * np.pi * Lc ** 3 / dl ** 2 * gi
+                mat[iL, 0] = 0.0
                 out[iL] = mat[iL] @ cl
         if matrix:
             return out, mat

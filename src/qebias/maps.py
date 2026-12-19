@@ -58,7 +58,8 @@ def truncate_alm(alm, lmax):
     """Packed real-field coefficients cut to a smaller lmax (e.g. simulated skies to the estimator's lmax)."""
     alm = np.asarray(alm)
     lin = alm_lmax(alm)
-    if lmax > lin:
+    lmax = int(lmax)
+    if lmax < 0 or lmax > lin:
         raise ValueError(f"cannot truncate coefficients of lmax = {lin} to lmax = {lmax}")
     l, m = packed_index(lin)
     return alm[l <= lmax]
@@ -67,6 +68,9 @@ def truncate_alm(alm, lmax):
 def packed_from_full(a):
     """Full coefficients a[l, lmax + m] of a real field -> packed real-field coefficients (m >= 0).  For a field that
     need not be real use realfield_split."""
+    a = np.asarray(a)
+    if a.ndim != 2 or a.shape[0] == 0 or a.shape[1] != 2 * a.shape[0] - 1:
+        raise ValueError(f"expected full coefficients of shape (lmax + 1, 2 lmax + 1), not {a.shape}")
     lmax = a.shape[0] - 1
     l, m = packed_index(lmax)
     return a[l, lmax + m]
@@ -80,8 +84,12 @@ def alm_power(a, b=None):
     if a.shape != b.shape:
         raise ValueError(f"the two coefficient arrays differ in shape, {a.shape} and {b.shape}")
     if a.ndim == 2:
+        if a.shape[0] == 0 or a.shape[1] % 2 == 0 or a.shape[1] < 2 * a.shape[0] - 1:
+            raise ValueError(f"expected full coefficients a[l, lmax + m] (odd width >= 2 L + 1), not {a.shape}")
         lmax = a.shape[0] - 1
         return np.real_if_close(np.sum(a * np.conj(b), axis=1) / (2 * np.arange(lmax + 1) + 1))
+    if a.ndim != 1:
+        raise ValueError(f"expected 1D packed or 2D full coefficients, not shape {a.shape}")
     lmax = alm_lmax(a)
     l, m = packed_index(lmax)
     w = np.where(m == 0, 1.0, 2.0)
@@ -93,6 +101,8 @@ def gaussian_alm(C, lmax=None, rng=None):
     matrices C (e.g. Reconstruction.Ctot for the observed, noisy sky; a non-negative definite matrix per l)."""
     C = np.asarray(C, dtype=float)
     lmax = len(C) - 1 if lmax is None else int(lmax)
+    if lmax < 0 or lmax >= len(C):
+        raise ValueError(f"lmax = {lmax} out of range for C of length {len(C)}")
     rng = np.random.default_rng(rng)
     w, v = np.linalg.eigh(C[:lmax + 1])
     sq = np.einsum("lab,lb,lcb->lac", v, np.sqrt(np.clip(w, 0, None)), v)      # symmetric square roots
@@ -202,17 +212,23 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     M = -Lmax..Lmax (zero for |M| > L); divide by the response (Reconstruction.normalize) for the normalized field,
     and alm_power gives power spectra."""
     many = isinstance(est, (list, tuple))
-    ests = [getattr(e, "est", e) for e in (est if many else [est])]
+    raw = list(est) if many else [est]
+    ests = [getattr(e, "est", e) for e in raw]
     if not ests:
         return []
     lmax = ests[0].lmax
     for e in ests[1:]:
         if e.lmax != lmax or not np.array_equal(e.F[:lmax + 1], ests[0].F[:lmax + 1]):
             raise ValueError("the estimators must have the same lmax and filter (call qe_alm for each filter)")
-    Lmax = max(len(np.atleast_1d(t.h)) - 1 for e in ests for t in e.terms) if Lmax is None else int(Lmax)
-    if grid is not None and (grid.band < 2 * lmax + Lmax or grid.mmax < max(lmax, Lmax)):
-        raise ValueError(f"grid must be a GLGrid(band >= 2 lmax + Lmax = {2 * lmax + Lmax}, mmax >= {max(lmax, Lmax)}),"
-                         f" not GLGrid({grid.band}, {grid.mmax}): the products would alias")
+    if Lmax is None:
+        Lmax = max(r.Lmax if hasattr(r, "est") and hasattr(r, "Lmax")
+                   else max((len(np.atleast_1d(t.h)) - 1 for t in e.terms), default=0)
+                   for r, e in zip(raw, ests))
+    else:
+        Lmax = int(Lmax)
+    if grid is not None and grid.band < 2 * lmax + Lmax:      # (nphi >= band + 1 by construction)
+        raise ValueError(f"grid must be a GLGrid(band >= 2 lmax + Lmax = {2 * lmax + Lmax}), not GLGrid({grid.band}):"
+                         " the products would alias")
     grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads)
     Xs = [spin_components(ests[0], tlm, elm, blm)]
     if fields2 is not None:

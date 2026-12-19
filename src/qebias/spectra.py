@@ -74,17 +74,28 @@ class Experiment:
     def lmin_pol(self):
         return self.lmin if self.lmin_P is None else self.lmin_P
 
-    def noise(self, lmax=None):
-        """(N_T, N_P) to lmax (default the largest multipole used)."""
-        lmax = self.lmax if lmax is None else lmax
+    def noise(self, lmax=None, fields=None):
+        """(N_T, N_P) to lmax (default the largest multipole used).  When `fields` is given (a subset of "T", "E",
+        "B"), custom noise spectra need only cover the used field's own cut (lmax_T or lmax_P); unused multipoles
+        beyond it are padded with zeros."""
+        lmax_out = self.lmax if lmax is None else int(lmax)
+        use_T = fields is None or "T" in fields
+        use_P = fields is None or ("E" in fields or "B" in fields)
+        reqs = ((self.lmax_T if (lmax is None or fields is not None) else lmax_out) if use_T else -1,
+                (self.lmax_P if (lmax is None or fields is not None) else lmax_out) if use_P else -1)
         out = []
-        for N, d in ((self.N_T, self.delta_T), (self.N_P, self.delta_P)):
+        for N, d, req in ((self.N_T, self.delta_T, reqs[0]), (self.N_P, self.delta_P, reqs[1])):
+            req = min(req, lmax_out)
             if N is None:
-                out.append(white_noise(d, self.fwhm, lmax))
-            elif len(N) < lmax + 1:
-                raise ValueError(f"the noise spectrum ends at l = {len(N) - 1} < lmax = {lmax}")
+                out.append(white_noise(d, self.fwhm, lmax_out))
+            elif req < 0:
+                n = min(len(N), lmax_out + 1)
+                out.append(np.pad(np.array(N[:n]), (0, lmax_out + 1 - n)))
+            elif len(N) < req + 1:
+                raise ValueError(f"the noise spectrum ends at l = {len(N) - 1} < lmax = {req}")
             else:
-                out.append(np.array(N[:lmax + 1]))
+                n = min(len(N), lmax_out + 1)
+                out.append(np.pad(np.array(N[:n]), (0, lmax_out + 1 - n)))
         return tuple(out)
 
 
