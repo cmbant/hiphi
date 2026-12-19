@@ -359,18 +359,26 @@ class Reconstruction:
         """Flat-sky kernels of the bispectrum biases of this estimator (at L1) with the reconstructions y (at L2)
         and z (at L3) (default y = self, z = y; the same spectra and noise): flatsky.bispectrum.FlatKernels with
         this reconstruction's spectra, whose methods R, S and T0 give the normalized kernels on a triangle of
-        multipoles (R2u, Su, T0u at wavevectors for the unnormalized ones).  f2: the second-order response for R,
-        "exact" (spec["gradgrad"], default when present) or "grad".  resp: optional normalizing responses (R_x,
-        R_y, R_z) indexed by L (e.g. rec.response()); default: the responses on the kernel grid.  kw: FlatKernels grid
-        options (shift, grid, nr, nphi, dl, edge)."""
+        multipoles (R2u, Su, T0u, pair_loops and T2loop at wavevectors for the unnormalized ones).  f2: the
+        second-order response for R and pair_loops S3u, "exact" (spec["gradgrad"], default when present) or "grad".
+        resp: optional normalizing responses, either one 1D array indexed by L (e.g. rec.response()) or a 3-tuple
+        (R_x, R_y, R_z) with None entries falling back to this grid's response; default: the responses on the kernel
+        grid.  Note that R(L1, L2, L3) needs response spectra (and gradgrad) to lmax + max(L2, L3): non-lensing
+        reconstructions default spec_lmax to max(Lmax, 2 lmax), so pass a larger spec_lmax when evaluating R beyond
+        max(L2, L3) = lmax.  kw: FlatKernels grid options (shift, grid, nr, nphi, dl, edge, nthreads)."""
         from .flatsky.bispectrum import FlatKernels
         y = self if y is None else y
         z = y if z is None else z
-        for r in (y, z):
-            if r is not self:
-                _check_compatible(self, r)
+        for a, b in ((self, y), (self, z), (y, z)):
+            if a is not b:
+                _check_compatible(a, b)
         lmax = max(r.lmax for r in (self, y, z))
-        ests = [pad(r.est, lmax) for r in (self, y, z)]
+        padded = {}
+        ests = []
+        for r in (self, y, z):
+            if id(r) not in padded:
+                padded[id(r)] = r.est if r.lmax == lmax else pad(r.est, lmax)
+            ests.append(padded[id(r)])
         rec = max((self, y, z), key=lambda r: r.lmax)
         lr = min(len(np.asarray(self.spec[k])) - 1 for k in self.spec if k.startswith("grad_"))
         if lr < lmax:

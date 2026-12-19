@@ -128,3 +128,43 @@ def test_parity_forbidden_low_L_responses(field, pairs, zero, lmax=30):
     for L in zero:
         assert R[L] == 0
     assert abs(R[2]) > 0
+
+
+def test_qe_alm_packed_and_conjugate_exact(lmax=30, Lmax=40):
+    """Packed-layout filtering and conjugate-leg / V_- = conj(V_+) SHT halving in maps.qe_alm agree to rounding with
+    the direct full-layout spin_components + GLGrid.synth/coeffs evaluation (including perp_weights, curl, fields2,
+    and a general complex estimator)."""
+    Cw, _ = _toy(lmax)
+    Ctot = Cw + 0.1 * np.eye(3) * Cw[:, :1, :1]
+    F = es.inverse_filter(Ctot, 2, lmax, lmax, joint=True)
+    Cperp = np.zeros_like(Cw)
+    Cperp[:, 1, 2] = Cperp[:, 2, 1] = 0.05 * Cw[:, 1, 1]
+    Cperp[:, 0, 2] = Cperp[:, 2, 0] = 0.05 * Cw[:, 0, 1]
+    grid = maps.GLGrid(2 * lmax + Lmax, Lmax)
+    sky1 = maps.gaussian_alm(Ctot, rng=31)
+    sky2 = maps.gaussian_alm(Ctot, rng=32)
+
+    def ref_qe(e, s1, s2=None):
+        Xs = [maps.spin_components(e, *s1)] + ([maps.spin_components(e, *s2)] if s2 is not None else [])
+        def lmap(leg, i=0):
+            if not leg.w:
+                return np.zeros(grid.wpix.shape, complex)
+            return grid.synth(sum(np.asarray(w)[:lmax + 1, None] * Xs[i][c] for c, w in leg.w.items()), leg.s)
+        out = np.zeros((Lmax + 1, 2 * Lmax + 1), complex)
+        for t in e.terms:
+            h = np.pad(np.asarray(t.h)[:Lmax + 1], (0, max(0, Lmax + 1 - len(t.h))))
+            p = lmap(t.A) * lmap(t.B) if len(Xs) == 1 else 0.5 * (lmap(t.A, 0) * lmap(t.B, 1) + lmap(t.A, 1) * lmap(t.B, 0))
+            out += h[:, None] * grid.coeffs(p, t.S, Lmax)
+        return out
+
+    est_lens = es.quadratic(lmax, Cw, F, "lens", "TEB", Lmax=Lmax, Cperp=Cperp)
+    est_curl = es.quadratic(lmax, Cw, F, "curl", "TEB", Lmax=Lmax, Cperp=Cperp)
+    est_tau = es.quadratic(lmax, Cw, F, "tau", "TEB", Lmax=Lmax)
+    est_rot = es.quadratic(lmax, Cw, F, "rot", "EB", Lmax=Lmax)
+    for e, s2 in ((est_lens, None), (est_curl, None), (est_tau, None), (est_rot, None), (est_lens, sky2)):
+        got = maps.qe_alm(e, *sky1, Lmax=Lmax, grid=grid, fields2=s2)
+        ref = ref_qe(e, sky1, s2)
+        assert np.allclose(got, ref, rtol=0, atol=1e-13 * np.abs(ref).max())
+    both = maps.qe_alm([est_lens, est_curl], *sky1, Lmax=Lmax, grid=grid)
+    assert np.allclose(both[0], ref_qe(est_lens, sky1), rtol=0, atol=1e-13 * np.abs(both[0]).max())
+    assert np.allclose(both[1], ref_qe(est_curl, sky1), rtol=0, atol=1e-13 * np.abs(both[1]).max())

@@ -109,3 +109,75 @@ def test_T2loop_symmetry(kern):
     a = k.T2loop(v1, v2, rec.clpp, nq=(12, 8))
     b = k.T2loop(v2, v1, rec.clpp, nq=(12, 8))
     assert np.isclose(a, b, rtol=3e-2)
+
+
+def test_review_bugfixes_and_c_rounding(cmb):
+    """Regression tests for resp= parsing, _check_L with resp, zero response handling, pair_loops S3 with
+    non-lensing kinds, y-z compatibility check, R_of sharing, and C-kernel rounding identity vs NumPy."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=300, perp=True)
+    rEB = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=400, perp=True)
+    rTEB = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=500, perp=True)
+    rCurl = qb.Reconstruction(exp, "EB", field="curl", spec=cmb, Lmax=300, perp=True)
+
+    # 1. resp=(Rx, None, None), unequal-length (Rx, Ry, Rz), and length-3 1D array
+    k1 = rT.bispectrum(rEB, rTEB, nr=32, nphi=24, f2="grad", resp=(rT.response(), None, None))
+    assert k1.resp[0] is not None and k1.resp[1] is None and k1.resp[2] is None
+    assert np.isfinite(k1.T0(200, 150, 250))
+    k2 = rT.bispectrum(rEB, rTEB, nr=32, nphi=24, f2="grad", resp=(rT.response(), rEB.response(), rTEB.response()))
+    assert [len(r) for r in k2.resp] == [301, 401, 501]
+    k3 = rT.bispectrum(nr=32, nphi=24, f2="grad", resp=np.array([0.0, 1.0, 2.0]))
+    assert all(isinstance(r, np.ndarray) and len(r) == 3 for r in k3.resp)
+
+    # 2. _check_L enforces estimator Lmax even when resp is longer
+    r_short = qb.Reconstruction(exp, "T", spec=cmb, Lmax=150, perp=True)
+    ks = r_short.bispectrum(nr=32, nphi=24, f2="grad", resp=rT.response())
+    with pytest.raises(ValueError, match="Lmax"):
+        ks.T0(151, 100, 100)
+
+    # 3. pair_loops S3u stays lensing when kinds[0] != "lens"
+    kt = rTEB.bispectrum(nr=32, nphi=24, f2="grad")
+    v1, v2, _ = kt.vectors(200, 150, 250)
+    q_pts = np.array([[80.0, 30.0], [-40.0, 110.0]])
+    _, _, _, s3_ll = kt.pair_loops(v1, v2, cmb["pp"], q=(q_pts, np.ones(2)), kinds=("lens", "lens"))
+    _, _, _, s3_cl = kt.pair_loops(v1, v2, cmb["pp"], q=(q_pts, np.ones(2)), kinds=("curl", "lens"))
+    assert np.isclose(s3_cl, s3_ll, rtol=1e-14)
+
+    # 4. Zero normalizing response (curl at L=1 with full-sky resp) returns 0 cleanly
+    kc = rCurl.bispectrum(nr=32, nphi=24, f2="grad", resp=rCurl.response())
+    assert kc.R(1, 200, 200) == 0.0 and kc.S(1, 200, 200, field="curl") == 0.0 and kc.T0(1, 200, 200) == 0.0
+
+    # 5. y-z compatibility checked when self.lmax < min(y.lmax, z.lmax)
+    NT_a = qb.spectra.white_noise(6.0, 1.4, 200)
+    NT_b = NT_a.copy()
+    NT_b[101:] *= 5.0
+    r_lo = qb.Reconstruction(qb.Experiment(6.0, 1.4, lmin=30, lmax_T=100, lmax_P=100, N_T=NT_a[:101]),
+                             "T", spec=cmb, perp=False)
+    r_ya = qb.Reconstruction(qb.Experiment(6.0, 1.4, lmin=30, lmax_T=200, lmax_P=200, N_T=NT_a),
+                             "T", spec=cmb, perp=False)
+    r_zb = qb.Reconstruction(qb.Experiment(6.0, 1.4, lmin=30, lmax_T=200, lmax_P=200, N_T=NT_b),
+                             "T", spec=cmb, perp=False)
+    with pytest.raises(ValueError, match="covariance"):
+        r_lo.bispectrum(r_ya, r_zb, nr=32, nphi=24, f2="grad")
+
+    # 6. Shared Estimator identity & R_of caching for rec.bispectrum()
+    kd = rT.bispectrum(nr=32, nphi=24, f2="grad")
+    assert kd.x is kd.y is kd.z
+    kd.T0(200, 200, 200)
+    assert len(kd._Rc) == 1
+
+    # 7. C kernels match direct NumPy reference to rounding (exact f2 + Cperp + 3 distinct estimators)
+    f2_mode = "exact" if "gradgrad" in cmb else "grad"
+    km = rCurl.bispectrum(rEB, rTEB, nr=20, nphi=16, f2=f2_mode)
+    v1, v2, v3 = km.vectors(200, 150, 250)
+    l = km.lv
+    Gxw = km.G(km.x, l, v1 - l) * km.w[:, None, None]
+    r2_ref = np.einsum("nij,nij->", Gxw, km.f2(l, v1 - l, -v2[None], -v3[None], ("lens", "curl")))
+    su_ref = 4 * np.einsum("nij,npq,nip,njq->", Gxw, km.G(km.y, -l, v2 + l),
+                           km.pair(km.Ct, l), km.f(v1 - l, v2 + l, "curl"))
+    t0_ref = 8 * np.einsum("nij,npq,nrs,nip,nqr,nsj->", Gxw, km.G(km.y, -l, v2 + l),
+                           km.G(km.z, -v2 - l, v3 + v2 + l),
+                           km.pair(km.Ct, l), km.pair(km.Ct, v2 + l), km.pair(km.Ct, l - v1), optimize=True)
+    assert np.isclose(km.R2u(v1, -v2, -v3, ("lens", "curl")), r2_ref, rtol=1e-12)
+    assert np.isclose(km.Su(v1, v2, "curl"), su_ref, rtol=1e-13)
+    assert np.isclose(km.T0u(v1, v2), t0_ref, rtol=1e-13)

@@ -138,14 +138,41 @@ class FlatN2:
         self.ca = [COMPS[i] for i in self.act]
         self.Cs = cov_to_spin(Cresp)[:, self.act][:, :, self.act]          # (lr + 1, na, na)
         self._Hs = None
+        self._Hs_u = None
         if gradgrad is not None:
             T = gradgrad_frame(gradgrad)
             if len(T) < self.lmax + 1:
                 raise ValueError(f"gradgrad ends at {len(T) - 1} < lmax = {self.lmax}")
             Hs = np.einsum("ij,labjk,mk->labim", _U, T, _U.conj())             # (lr + 1, 2, 2, 3, 3), spin basis
             Hs = Hs[:, :, :, self.act][:, :, :, :, self.act]
-            # the xx, xy (= yx) and yy components as contiguous rows (lr + 1, 3 na^2) for fast interpolation
+            # the xx, xy (= yx) and yy components as contiguous rows (lr + 1, 3 na^2)
             self._Hs = np.ascontiguousarray(np.stack([Hs[:, 0, 0], Hs[:, 0, 1], Hs[:, 1, 1]], 1).reshape(len(Hs), -1))
+            # De-duplicate real/imaginary parts across the 3 na^2 columns (up to sign, dropping ~zero columns),
+            # and group identical/conjugate (i, j) spin pairs so _Htab only rotates unique pairs:
+            # 3/12/27 complex columns -> 2/5/10 unique float64 columns and 1/2/4 unique (i, j) pairs for T/EB/TEB
+            sc_h = float(np.max(np.abs(self._Hs))) if self._Hs.size else 0.0
+            tol_h = 1e-13 * sc_h
+            na = len(self.act)
+            basis = []
+            def add_part(part):
+                if np.max(np.abs(part)) <= tol_h:
+                    return None
+                for bidx, b in enumerate(basis):
+                    if np.max(np.abs(part - b)) <= tol_h:
+                        return (bidx, 1.0)
+                    if np.max(np.abs(part + b)) <= tol_h:
+                        return (bidx, -1.0)
+                basis.append(part.copy())
+                return (len(basis) - 1, 1.0)
+            H3 = self._Hs.reshape(len(Hs), 3, na, na)
+            # For each (i, j), record the basis spec of (T0, T1, T2) as ((re_spec, im_spec) x 3)
+            self._Hs_pairs = []
+            for i in range(na):
+                for j in range(na):
+                    specs = tuple((add_part(H3[:, a, i, j].real), add_part(H3[:, a, i, j].imag)) for a in range(3))
+                    self._Hs_pairs.append((i, j, specs))
+            self._Hs_u = np.ascontiguousarray(np.column_stack(basis) if basis else np.zeros((len(Hs), 0), float),
+                                              dtype=float)
         self.clpp = np.asarray(clpp, dtype=float)
         self.qmax = float(self.lmax + 2000.0 if qmax is None else qmax)
         if len(self.clpp) - 1 < self.qmax - shift:
@@ -274,17 +301,72 @@ class FlatN2:
         n = len(self._Hs) - 1
         tc = np.clip(t, 0, n)
         i = np.minimum(np.floor(tc).astype(np.int64), max(n - 1, 0))
-        f = (tc - i)[:, None]
+        f = tc - i
+        sc = np.where(t <= n, r ** 2, 0.0)
+        w0 = ((1.0 - f) * sc)[:, None]
+        w1 = (f * sc)[:, None]
         na = len(self.act)
-        T = (self._Hs[i] * (1 - f) + self._Hs[np.minimum(i + 1, n)] * f) * np.where(t <= n, r ** 2, 0.0)[:, None]
-        T = T.T.reshape(3, na, na, -1)                     # frame components xx, xy, yy
-        # fixed-frame tensor L_ab = R_aa' R_bb' T_a'b' (R: rotation by the angle of p), with the spin phases of p
+        npts = len(r)
+        if self._Hs_u.shape[1]:
+            U = (self._Hs_u[i] * w0 + self._Hs_u[np.minimum(i + 1, n)] * w1).T    # (n_uniq, npts) float64
+        else:
+            U = np.empty((0, npts), float)
         cc, ss, cs = c * c, s * s, c * s
-        u = self._u(*p)
-        ph = np.conj(u)[:, None, :] * u[None, :, :]
-        L00 = (cc * T[0] - 2 * cs * T[1] + ss * T[2]) * ph
-        L11 = (ss * T[0] + 2 * cs * T[1] + cc * T[2]) * ph
-        L01 = (cs * (T[0] - T[2]) + (cc - ss) * T[1]) * ph
+        c2, s2 = cc - ss, 2.0 * cs
+        L00 = np.zeros((na, na, npts), np.complex128)
+        L01 = np.zeros((na, na, npts), np.complex128)
+        L11 = np.zeros((na, na, npts), np.complex128)
+        u = self._u(*p) if any(b != 0 for b in self.ca) else None
+        done = {}   # (i, j) -> (L00_ij, L01_ij, L11_ij)
+
+        def get_t(spec):
+            re_s, im_s = spec
+            vr = None if re_s is None else (U[re_s[0]] if re_s[1] > 0 else -U[re_s[0]])
+            vi = None if im_s is None else (U[im_s[0]] if im_s[1] > 0 else -U[im_s[0]])
+            if vr is None and vi is None:
+                return None
+            if vi is None:
+                return vr
+            if vr is None:
+                return 1j * vi
+            return vr + 1j * vi
+
+        for ii, jj, specs in self._Hs_pairs:
+            # Reuse Hermitian partner (j, i) = conj(i, j) or spin-conjugate partner (ni, nj) = conj(i, j)
+            if self.cs_herm and (jj, ii) in done:
+                a0, a1, a2 = done[(jj, ii)]
+                L00[ii, jj] = np.conj(a0)
+                L01[ii, jj] = np.conj(a1)
+                L11[ii, jj] = np.conj(a2)
+                done[(ii, jj)] = (L00[ii, jj], L01[ii, jj], L11[ii, jj])
+                continue
+            if self.cs_conj and (self.neg_act[ii], self.neg_act[jj]) in done:
+                a0, a1, a2 = done[(self.neg_act[ii], self.neg_act[jj])]
+                L00[ii, jj] = np.conj(a0)
+                L01[ii, jj] = np.conj(a1)
+                L11[ii, jj] = np.conj(a2)
+                done[(ii, jj)] = (L00[ii, jj], L01[ii, jj], L11[ii, jj])
+                continue
+            t0, t1, t2 = get_t(specs[0]), get_t(specs[1]), get_t(specs[2])
+            if t0 is None and t1 is None and t2 is None:
+                continue
+            r00 = (0.0 if t0 is None else cc * t0) + (0.0 if t2 is None else ss * t2)
+            r11 = (0.0 if t0 is None else ss * t0) + (0.0 if t2 is None else cc * t2)
+            r01 = 0.0 if (t0 is None and t2 is None) else cs * ((0.0 if t0 is None else t0) - (0.0 if t2 is None else t2))
+            if t1 is not None:
+                s2t1 = s2 * t1
+                r00 = r00 - s2t1
+                r11 = r11 + s2t1
+                r01 = r01 + c2 * t1
+            if u is not None and ii != jj:
+                ph = np.conj(u[ii]) * u[jj]
+                r00 = r00 * ph
+                r01 = r01 * ph
+                r11 = r11 * ph
+            L00[ii, jj] = r00
+            L01[ii, jj] = r01
+            L11[ii, jj] = r11
+            done[(ii, jj)] = (r00, r01, r11)
         return ("exact", L00, L01, L11)
 
     def _QH(self, tab, q):

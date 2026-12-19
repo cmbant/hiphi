@@ -11,7 +11,8 @@ Follows only the definitions of the `estimators` module docstring:
 
 Coefficient layouts
   * Input fields: real-field coefficients in the ducc0/healpy layout (m >= 0, index m (2 lmax + 1 - m) / 2 + l).
-  * Internally, and for the output, "full" complex arrays a[l, lmax + m] over all m = -lmax..lmax (zero for |m| > l);
+  * Internally, filtering and synthesis stay in the packed m >= 0 real-field split (g, c) with a = g + i c;
+    the output is the "full" complex array xbar[L, Lmax + M] over all M = -Lmax..Lmax (zero for |M| > L);
     no real-field symmetry is assumed (xbar of a general estimator with complex weights need not be a real field).
 
 Quadrature: Gauss-Legendre rings with nring = band // 2 + 1 and nphi > band, band = 2 lmax + Lmax, integrate all the
@@ -134,36 +135,61 @@ class GLGrid:
         self.wpix = np.repeat(ducc0.misc.GL_weights(self.nring, self.nphi), self.nphi)
         self.nthreads = nthreads or config.NTHREADS
 
+    def synth_packed(self, g, c, s, lmax):
+        """Complex spin-s map f(n) = sum_lm (g_lm + i c_lm) sY_lm(n) from packed real-field coefficients g, c
+        (either may be None for zero)."""
+        has_g = g is not None and np.any(g)
+        has_c = c is not None and np.any(c)
+        if not has_g and not has_c:
+            return np.zeros(self.wpix.shape, complex)
+        kw = dict(lmax=lmax, nthreads=self.nthreads, **self.geom)
+        if s == 0:
+            if not has_c:
+                return ducc0.sht.synthesis(alm=np.ascontiguousarray(g, complex)[None, :], spin=0, **kw)[0]
+            if not has_g:
+                return 1j * ducc0.sht.synthesis(alm=np.ascontiguousarray(c, complex)[None, :], spin=0, **kw)[0]
+            return (ducc0.sht.synthesis(alm=np.ascontiguousarray(g, complex)[None, :], spin=0, **kw)[0]
+                    + 1j * ducc0.sht.synthesis(alm=np.ascontiguousarray(c, complex)[None, :], spin=0, **kw)[0])
+        k = abs(s)
+        if lmax < k:
+            return np.zeros(self.wpix.shape, complex)
+        g_ = np.zeros_like(c, complex) if not has_g else np.asarray(g, complex)
+        c_ = np.zeros_like(g, complex) if not has_c else np.asarray(c, complex)
+        if s > 0:   # Q + iU = -sum (G + iC) sY
+            QU = ducc0.sht.synthesis(alm=np.stack([-g_, -c_]), spin=k, **kw)
+            return QU[0] + 1j * QU[1]
+        sg = (-1.0) ** k       # Q - iU = -(-1)^k sum (G - iC) (-k)Y
+        QU = ducc0.sht.synthesis(alm=np.stack([-sg * g_, sg * c_]), spin=k, **kw)
+        return QU[0] - 1j * QU[1]
+
     def synth(self, a, s):
         """Complex spin-s map f(n) = sum_lm a_lm sY_lm(n) from full coefficients a[l, lmax + m]."""
         lmax = a.shape[0] - 1
         g, c = realfield_split(a, lmax)
-        kw = dict(lmax=lmax, nthreads=self.nthreads, **self.geom)
-        if s == 0:
-            return (ducc0.sht.synthesis(alm=g[None, :], spin=0, **kw)[0]
-                    + 1j * ducc0.sht.synthesis(alm=c[None, :], spin=0, **kw)[0])
-        k = abs(s)
-        if lmax < k:
-            return np.zeros(self.wpix.shape, complex)
-        if s > 0:   # Q + iU = -sum (G + iC) sY
-            QU = ducc0.sht.synthesis(alm=np.stack([-g, -c]), spin=k, **kw)
-            return QU[0] + 1j * QU[1]
-        sg = (-1.0) ** k       # Q - iU = -(-1)^k sum (G - iC) (-k)Y
-        QU = ducc0.sht.synthesis(alm=np.stack([-sg * g, sg * c]), spin=k, **kw)
-        return QU[0] - 1j * QU[1]
+        return self.synth_packed(g, c, s, lmax)
 
     def coeffs(self, f, s, lmax):
         """Full spin-s coefficients int d^2n conj(sY_lm(n)) f(n), l <= lmax, of a complex spin-s map f."""
         fw = f * self.wpix
         kw = dict(lmax=lmax, nthreads=self.nthreads, **self.geom)
         if s == 0:
-            g = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(fw.real)[None], spin=0, **kw)[0]
-            c = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(fw.imag)[None], spin=0, **kw)[0]
-            return full_from_packed(g, lmax) + 1j * full_from_packed(c, lmax)
+            has_r = np.any(fw.real)
+            has_i = np.iscomplexobj(fw) and np.any(fw.imag)
+            if not has_r and not has_i:
+                return np.zeros((lmax + 1, 2 * lmax + 1), complex)
+            out = np.zeros((lmax + 1, 2 * lmax + 1), complex)
+            if has_r:
+                g = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(fw.real)[None], spin=0, **kw)[0]
+                out += full_from_packed(g, lmax)
+            if has_i:
+                c = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(fw.imag)[None], spin=0, **kw)[0]
+                out += 1j * full_from_packed(c, lmax)
+            return out
         k = abs(s)
         if lmax < k:
             return np.zeros((lmax + 1, 2 * lmax + 1), complex)
-        QU = np.stack([fw.real, fw.imag if s > 0 else -fw.imag])
+        fw_im = np.zeros_like(fw.real) if not np.iscomplexobj(fw) else fw.imag
+        QU = np.stack([fw.real, fw_im if s > 0 else -fw_im])
         G, C = ducc0.sht.adjoint_synthesis(map=QU, spin=k, **kw)
         G, C = full_from_packed(G, lmax), full_from_packed(C, lmax)
         if s > 0:
@@ -198,6 +224,69 @@ def spin_components(est, tlm, elm, blm):
     return {0: Xb[0], 2: -(Xb[1] + 1j * Xb[2]), -2: -(Xb[1] - 1j * Xb[2])}
 
 
+def _spin_components_packed(est, tlm, elm, blm, l_idx):
+    """Packed real-field splits {0: (g0, c0), 2: (g2, c2), -2: (gm2, cm2)} of the filtered spin components _aXbar
+    without expanding to full (l, m) layout; None entries denote identically zero arrays."""
+    lmax = est.lmax
+    F = est.F[:lmax + 1]
+    raw = [None if a is None else _packed_input(a, lmax, n) for a, n in ((tlm, "tlm"), (elm, "elm"), (blm, "blm"))]
+    has_im = np.iscomplexobj(F) and np.any(F.imag)
+    Fr = F.real
+    Fi = F.imag if has_im else None
+
+    def lincomb(Fm):
+        out = [None, None, None]
+        for a in range(3):
+            acc = None
+            for b in range(3):
+                if raw[b] is None:
+                    continue
+                col = Fm[:, a, b]
+                if np.any(col):
+                    term = col[l_idx] * raw[b]
+                    acc = term if acc is None else acc + term
+            out[a] = acc
+        return out
+
+    Xg = lincomb(Fr)
+    Xc = lincomb(Fi) if has_im else [None, None, None]
+
+    def sub(a, b, sa=1.0, sb=1.0):
+        if a is None and b is None:
+            return None
+        if a is None:
+            return sb * b
+        if b is None:
+            return sa * a
+        return sa * a + sb * b
+
+    return {
+        0: (Xg[0], Xc[0]),
+        2: (sub(Xg[1], Xc[2], -1.0, 1.0), sub(Xc[1], Xg[2], -1.0, -1.0)),
+        -2: (sub(Xg[1], Xc[2], -1.0, -1.0), sub(Xc[1], Xg[2], -1.0, 1.0)),
+    }
+
+
+def _conj_match(a, b, tol=1e-13):
+    """Return sigma in (+1, -1) if b == sigma * conj(a) to tolerance, else 0."""
+    # Quick reject on a small slice before scanning the full map
+    n = min(len(a), 32)
+    sc0 = max(float(np.max(np.abs(a[:n]))), float(np.max(np.abs(b[:n]))))
+    if sc0 > 0:
+        ac0 = np.conj(a[:n])
+        if np.max(np.abs(b[:n] - ac0)) > tol * sc0 and np.max(np.abs(b[:n] + ac0)) > tol * sc0:
+            return 0
+    sc = max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+    if sc == 0.0:
+        return 1
+    ac = np.conj(a)
+    if np.max(np.abs(b - ac)) <= tol * sc:
+        return 1
+    if np.max(np.abs(b + ac)) <= tol * sc:
+        return -1
+    return 0
+
+
 def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None):
     """Unnormalized estimator xbar_LM of `est` (estimators.Estimator, or a Reconstruction) for real sky fields with
     ducc0/healpy-layout coefficients tlm, elm, blm (to lmax >= est.lmax, truncated to est.lmax; unused fields may be
@@ -230,25 +319,66 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         raise ValueError(f"grid must be a GLGrid(band >= 2 lmax + Lmax = {2 * lmax + Lmax}), not GLGrid({grid.band}):"
                          " the products would alias")
     grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads)
-    Xs = [spin_components(ests[0], tlm, elm, blm)]
+    l_idx, _ = packed_index(lmax)
+    F_real = not (np.iscomplexobj(ests[0].F[:lmax + 1]) and np.any(ests[0].F[:lmax + 1].imag))
+    Xs = [_spin_components_packed(ests[0], tlm, elm, blm, l_idx)]
     if fields2 is not None:
         if len(fields2) != 3:
             raise ValueError("fields2 must be (tlm2, elm2, blm2)")
-        Xs.append(spin_components(ests[0], *fields2))
+        Xs.append(_spin_components_packed(ests[0], *fields2, l_idx))
     maps_ = {}
+    legs_by_spin = {}   # (sky_i, s) -> list of (w_dict, map_array) for exact conjugate-leg reuse
 
     def leg_key(leg):
         return (leg.s,) + tuple((c, np.asarray(w)[:lmax + 1].tobytes()) for c, w in sorted(leg.w.items()))
 
     def leg_map(leg, i=0):
         k = (i,) + leg_key(leg)
-        if k not in maps_:
-            if not leg.w:
-                maps_[k] = np.zeros(grid.wpix.shape, complex)
-            else:
-                a = sum(np.asarray(w)[:lmax + 1, None] * Xs[i][c] for c, w in leg.w.items())
-                maps_[k] = grid.synth(a, leg.s)
-        return maps_[k]
+        if k in maps_:
+            return maps_[k]
+        if not leg.w:
+            maps_[k] = np.zeros(grid.wpix.shape, complex)
+            return maps_[k]
+        # Conjugate-leg reuse (real F): conj(sum w^c [_c Xbar] sY) = sum (-1)^s conj(w^c) [_{-c} Xbar] (-s)Y
+        w_clean = {c: np.asarray(w)[:lmax + 1] for c, w in leg.w.items()}
+        if F_real and leg.s != 0:
+            sg = (-1.0) ** leg.s
+            for prev_w, prev_m in legs_by_spin.get((i, -leg.s), ()):
+                if len(prev_w) == len(w_clean) and all(-c in prev_w for c in w_clean):
+                    if all(np.array_equal(w_clean[c], sg * np.conj(prev_w[-c])) for c in w_clean):
+                        maps_[k] = np.conj(prev_m)
+                        return maps_[k]
+                    if all(np.array_equal(w_clean[c], -sg * np.conj(prev_w[-c])) for c in w_clean):
+                        maps_[k] = -np.conj(prev_m)
+                        return maps_[k]
+        g_acc, c_acc = None, None
+        for c, w in w_clean.items():
+            xg, xc = Xs[i][c]
+            if xg is None and xc is None:
+                continue
+            wr = w.real
+            wi = w.imag if (np.iscomplexobj(w) and np.any(w.imag)) else None
+            if np.any(wr):
+                wrl = wr[l_idx]
+                if xg is not None:
+                    term = wrl * xg
+                    g_acc = term if g_acc is None else g_acc + term
+                if xc is not None:
+                    term = wrl * xc
+                    c_acc = term if c_acc is None else c_acc + term
+            if wi is not None:
+                wil = wi[l_idx]
+                if xc is not None:
+                    term = -wil * xc
+                    g_acc = term if g_acc is None else g_acc + term
+                if xg is not None:
+                    term = wil * xg
+                    c_acc = term if c_acc is None else c_acc + term
+        m = grid.synth_packed(g_acc, c_acc, leg.s, lmax)
+        maps_[k] = m
+        if F_real:
+            legs_by_spin.setdefault((i, leg.s), []).append((w_clean, m))
+        return m
 
     def product(t):
         if len(Xs) == 1:
@@ -267,9 +397,29 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         for (S, _), (h, terms) in groups.items():
             key = (S, tuple(sorted((leg_key(t.A), leg_key(t.B)) for t in terms)))
             work.setdefault(key, [terms, []])[1].append((ie, h))
+    # Count pending opposite-spin work groups so we only retain product maps that can still be reused
+    rem_spin = {}
+    for (S, _) in work:
+        rem_spin[S] = rem_spin.get(S, 0) + 1
+    saved_by_spin = {}    # S -> list of (prod_map, coeffs_array)
+    M_arr = np.arange(-Lmax, Lmax + 1)
     outs = [np.zeros((Lmax + 1, 2 * Lmax + 1), complex) for _ in ests]
     for (S, _), (terms, uses) in work.items():
-        c = grid.coeffs(sum(product(t) for t in terms), S, Lmax)
+        rem_spin[S] -= 1
+        pmap = sum(product(t) for t in terms)
+        c = None
+        if S != 0 and -S in saved_by_spin:
+            for prev_m, prev_c in saved_by_spin[-S]:
+                sig = _conj_match(prev_m, pmap)
+                if sig:
+                    c = sig * ((-1.0) ** (S + M_arr))[None, :] * np.conj(prev_c[:, ::-1])
+                    break
+        if c is None:
+            c = grid.coeffs(pmap, S, Lmax)
+            if S != 0 and rem_spin.get(-S, 0) > 0:
+                saved_by_spin.setdefault(S, []).append((pmap, c))
+        if S != 0 and rem_spin.get(S, 0) == 0:
+            saved_by_spin.pop(-S, None)
         for ie, h in uses:
             outs[ie] += h[:, None] * c
     return outs if many else outs[0]

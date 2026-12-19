@@ -84,6 +84,59 @@ def test_qe_flat_list(n=32, lmax=50):
     assert np.all(xs[np.hypot(lx, ly) >= 21.0] == 0)
 
 
+def test_flatgrid_conjugate_and_gaussian_teb(n=32, lmax=50):
+    """FlatGrid reuse and Hermitian conjugate-leg/product shortcuts match the direct sum and no-grid call to
+    rounding; gaussian_teb with ducc0 r2c matches np.fft.fft2 with the same RNG seed."""
+    from qebias.flatsky.maps import FlatGrid, gaussian_teb
+    box = 2 * np.pi * n / (2.2 * lmax)
+    l = np.arange(lmax + 1.0)
+    TT, EE, BB = 1e3 / (l + 10) ** 1.5, 30 / (l + 20) ** 1.2, 3 / (l + 20)
+    TE = 0.5 * np.sqrt(TT * EE) * np.cos(l / 15)
+    Cw = es.teb_matrix(lmax, TT=TT, EE=EE, BB=BB, TE=TE)
+    Ctot = Cw + 0.1 * np.eye(3) * TT[:, None, None]
+    F = es.inverse_filter(Ctot, 2, lmax, lmax, joint=True)
+    # Check gaussian_teb against np.fft.fft2 reference (even and odd n)
+    for nt in (n, n + 1):
+        bt = 2 * np.pi * nt / (2.2 * lmax)
+        T, E, B = gaussian_teb(Ctot, nt, bt, rng=17)
+        rng = np.random.default_rng(17)
+        lx, ly = lgrid(nt, bt)
+        t = np.hypot(lx, ly) - 0.5
+        M = np.empty((nt, nt, 3, 3))
+        for i in range(3):
+            for j in range(i, 3):
+                M[..., i, j] = M[..., j, i] = _interp(np.append(Ctot[:, i, j], 0.0), t, band=False) * (t < len(Ctot) - 0.5)
+        w, v = np.linalg.eigh(M)
+        S = np.einsum("...ik,...k,...jk->...ij", v, np.sqrt(np.clip(w, 0, None)), v)
+        W = np.stack([np.fft.fft2(rng.normal(size=(nt, nt))) for _ in range(3)], axis=-1) * (bt / nt)
+        X = np.einsum("...ij,...j->...i", S, W)
+        for a, b in zip((T, E, B), (X[..., 0], X[..., 1], X[..., 2])):
+            assert np.allclose(a, b, rtol=0, atol=1e-13 * np.abs(b).max())
+
+    # Check Hermitian skies with FlatGrid + conjugate legs/products against _direct
+    sky1 = gaussian_teb(Ctot, n, box, rng=1)
+    sky2 = gaussian_teb(Ctot, n, box, rng=2)
+    fg = FlatGrid(n, box, lmax, Lmax=2 * lmax)
+    k = np.fft.fftfreq(n, 1.0 / n).astype(int)
+    Ls = [(1, 0), (3, -2), (0, 7), (-9, 5)]
+    for field, fields in (("lens", "TEB"), ("curl", "TEB"), ("tau", "TEB"), ("rot", "EB"), ("src", "T")):
+        est = es.quadratic(lmax, Cw, F, field=field, fields=fields)
+        xg = qe_flat(est, *sky1, box, grid=fg)
+        xn = qe_flat(est, *sky1, box)
+        assert np.allclose(xg, xn, rtol=0, atol=1e-14 * np.abs(xn).max())
+        d = _direct(est, *sky1, box, Ls)
+        got = np.array([xg[np.flatnonzero(k == a)[0], np.flatnonzero(k == b)[0]] for a, b in Ls])
+        assert np.allclose(got, d, rtol=1e-11, atol=1e-12 * np.abs(d).max())
+    # fields2 + list call with FlatGrid
+    ests = [es.quadratic(lmax, Cw, F, field=f, fields="TEB") for f in ("lens", "curl")]
+    j1 = qe_flat(ests, *sky1, box, fields2=sky2, grid=fg)
+    j2 = qe_flat(ests, *sky1, box, fields2=sky2)
+    for a, b in zip(j1, j2):
+        assert np.allclose(a, b, rtol=0, atol=1e-14 * np.abs(b).max())
+    with pytest.raises(ValueError, match="grid"):
+        qe_flat(ests[0], *sky1, box * 1.1, grid=fg)
+
+
 def test_flat_no_reference_cycles():
     """FlatSkyBiases.N0u and response leave no reference cycles, which would keep their large work arrays alive
     until a garbage-collection pass (a recursive closure once grew the memory by ~200 MB per multipole)."""

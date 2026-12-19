@@ -13,13 +13,60 @@ shift (shift = 1/2), with spectra interpolated linearly in l and a band [l0, l1]
   term d(L) = dx^2 sum_n conj(_SE_L(n)) A(n) B(n),  S = s_A + s_B,   xbar(L) = sum_terms h(|L|) d(L).
 
 With <xbar(L) conj(ybar(L))> = box^2 N_L for the unnormalized power N_L of FlatSkyBiases (N0u, response, ...).
-Products are evaluated on a grid fine enough to avoid aliasing into |L| <= Lmax.
+Products are evaluated on a grid fine enough to avoid aliasing into |L| <= Lmax.  Pass a `FlatGrid` to `qe_flat`
+to reuse the geometry, spin phases and interpolated leg/output weights across an ensemble of simulations.
 """
 import numpy as np
 import ducc0
 
 from .. import config
 from ..estimators import COMPS
+from .biases import _refl2d
+
+
+def _scatter(buf, a, p, q):
+    """Copy (n, n) FFT array `a` into zeroed (m, m) `buf` using contiguous slices (p + q = n)."""
+    buf[:p, :p] = a[:p, :p]
+    if q:
+        buf[:p, -q:] = a[:p, -q:]
+        buf[-q:, :p] = a[-q:, :p]
+        buf[-q:, -q:] = a[-q:, -q:]
+
+
+def _scatter_half(bh, a, p, q):
+    """Copy non-negative ky half (n, p) of `a` into zeroed (m, m // 2 + 1) `bh`."""
+    bh[:p, :p] = a[:p, :p]
+    if q:
+        bh[-q:, :p] = a[-q:, :p]
+
+
+def _gather(P, n, p, q):
+    """Extract (n, n) input modes from (m, m) FFT array `P` using contiguous slices."""
+    out = np.empty((n, n), P.dtype)
+    out[:p, :p] = P[:p, :p]
+    if q:
+        out[:p, -q:] = P[:p, -q:]
+        out[-q:, :p] = P[-q:, :p]
+        out[-q:, -q:] = P[-q:, -q:]
+    return out
+
+
+def _gather_neg(P, n, p, q):
+    """Extract P[(-kin) % m, (-kin) % m] as an (n, n) array using contiguous/reversed slices."""
+    m = P.shape[0]
+    tmp = np.empty((n, m), P.dtype)
+    tmp[0] = P[0]
+    if p > 1:
+        tmp[1:p] = P[m - 1:m - p:-1]
+    if q:
+        tmp[p:] = P[q:0:-1]
+    out = np.empty((n, n), P.dtype)
+    out[:, 0] = tmp[:, 0]
+    if p > 1:
+        out[:, 1:p] = tmp[:, m - 1:m - p:-1]
+    if q:
+        out[:, p:] = tmp[:, q:0:-1]
+    return out
 
 
 def lgrid(n, box):
@@ -51,23 +98,42 @@ def spin_components(T, E, B):
             -2: -(np.asarray(E) - 1j * np.asarray(B))}
 
 
-def gaussian_teb(C, n, box, rng=None, shift=0.5):
+def _unfold_r2c(half, n):
+    """Unfold an (..., n, n // 2 + 1) Hermitian half-plane r2c array to the full (..., n, n) FFT layout."""
+    nh = n // 2 + 1
+    out = np.empty(half.shape[:-1] + (n,), np.complex128)
+    out[..., :nh] = half
+    if n > nh:
+        neg_x = (-np.arange(n)) % n
+        neg_y = np.arange(n - nh, 0, -1)
+        out[..., nh:] = np.conj(half[..., neg_x, :][..., neg_y])
+    return out
+
+
+def gaussian_teb(C, n, box, rng=None, shift=0.5, nthreads=None):
     """Fourier coefficients (T, E, B), (n, n) arrays in the module conventions, of a Gaussian realization on a
     periodic box of side `box` radians of the TEB spectra C ((lmax + 1, 3, 3), e.g. Reconstruction.Ctot), zero above
     lmax; rng: a numpy Generator or seed."""
     rng = np.random.default_rng(rng)
     C = np.asarray(C, float)
-    lx, ly = lgrid(n, box)
+    nt = nthreads or config.NTHREADS
+    nh = n // 2 + 1
+    kx = 2 * np.pi * np.fft.fftfreq(n, 1.0 / n) / box
+    ky = 2 * np.pi * np.fft.rfftfreq(n, 1.0 / n) / box
+    lx, ly = np.meshgrid(kx, ky, indexing="ij")
     t = np.hypot(lx, ly) - shift
-    M = np.empty((n, n, 3, 3))
+    M = np.empty((n, nh, 3, 3))
+    mask = t < len(C) - 0.5
     for i in range(3):
         for j in range(i, 3):
-            M[..., i, j] = M[..., j, i] = _interp(np.append(C[:, i, j], 0.0), t, band=False) * (t < len(C) - 0.5)
+            M[..., i, j] = M[..., j, i] = _interp(np.append(C[:, i, j], 0.0), t, band=False) * mask
     w, v = np.linalg.eigh(M)
     S = np.einsum("...ik,...k,...jk->...ij", v, np.sqrt(np.clip(w, 0, None)), v)      # symmetric square root
-    W = np.stack([np.fft.fft2(rng.normal(size=(n, n))) for _ in range(3)], axis=-1) * (box / n)   # <|W|^2> = box^2
-    X = np.einsum("...ij,...j->...i", S, W)
-    return X[..., 0], X[..., 1], X[..., 2]
+    raw = np.stack([rng.normal(size=(n, n)) for _ in range(3)], axis=0)
+    W = ducc0.fft.r2c(raw, axes=(-2, -1), forward=True, inorm=0, nthreads=nt) * (box / n)  # (3, n, nh)
+    X_half = np.einsum("xyij,jxy->ixy", S, W)                                         # (3, n, nh)
+    X = _unfold_r2c(X_half, n)
+    return X[0], X[1], X[2]
 
 
 def annular_power(a, box, edges, b=None, shift=0.5):
@@ -99,12 +165,104 @@ def annular_average(spec, n, box, edges, shift=0.5):
         return np.bincount(k[ok], v[ok], len(edges) - 1) / cnt
 
 
-def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None):
+class FlatGrid:
+    """Reusable anti-aliased flat-sky product grid and cached weights for `qe_flat` (analogous to `maps.GLGrid`):
+    precomputes the product-grid geometry, spin phases and interpolated leg/output weights once for an ensemble of
+    simulations on an (n, n) box of side `box` radians."""
+
+    def __init__(self, n, box, lmax, Lmax=None, shift=0.5, nthreads=None):
+        self.n, self.box, self.lmax = int(n), float(box), int(lmax)
+        self.Lmax = 2 * self.lmax if Lmax is None else int(Lmax)
+        self.shift = float(shift)
+        self.nthreads = nthreads or config.NTHREADS
+        dk = 2 * np.pi / self.box
+        need = int(np.ceil((2 * (self.lmax + self.shift + 1) + self.Lmax + self.shift + 1) / dk)) + 1
+        self.m = m = 2 * ducc0.fft.good_size((max(self.n, need) + 1) // 2)     # even and FFT-friendly
+        self.dx = self.box / m
+        # Geometry only needed on the (n, n) input modes (weights and phases are applied before zero-padding to m x m)
+        lx, ly = lgrid(self.n, self.box)
+        ll = np.hypot(lx, ly)
+        self.t_in = ll - self.shift
+        self.e_in = np.where(ll > 0, (lx + 1j * ly) / np.where(ll > 0, ll, 1.0), 1.0)
+        self.kin = np.fft.fftfreq(self.n, 1.0 / self.n).astype(int) % m
+        self.kin_neg = (-self.kin) % m
+        self._w_cache = {}
+        self._h_cache = {}
+        self._ep_in_cache = {}
+        self._ec_in_cache = {}
+        self._buf = np.empty((m, m), np.complex128)
+        self._buf_half = np.empty((m, m // 2 + 1), np.complex128)
+
+    def wl_in(self, spec):
+        arr = np.asarray(spec)
+        k = arr.tobytes()
+        if k not in self._w_cache:
+            self._w_cache[k] = _interp(arr, self.t_in)
+        return self._w_cache[k]
+
+    def hl_in(self, h_arr):
+        k = h_arr.tobytes()
+        if k not in self._h_cache:
+            h = _interp(h_arr, self.t_in, band=False)
+            self._h_cache[k] = np.where(self.t_in < len(h_arr) - 0.5, h, 0)
+        return self._h_cache[k]
+
+    def epow_in(self, s):
+        if s not in self._ep_in_cache:
+            self._ep_in_cache[s] = (1j ** (-s)) * self.e_in ** s
+        return self._ep_in_cache[s]
+
+    def ecpow_in(self, S):
+        if S not in self._ec_in_cache:
+            self._ec_in_cache[S] = self.dx ** 2 * (1j ** S) * np.conj(self.e_in) ** S
+        return self._ec_in_cache[S]
+
+
+def _is_hermitian_sky(sky, n, tol=1e-12):
+    """True if every non-None field (T, E, B) in `sky` is Hermitian (real-space real) on the interior modes."""
+    nyq = n // 2 if n % 2 == 0 else None
+    for a in sky:
+        if a is None:
+            continue
+        arr = np.asarray(a)
+        sc = float(np.max(np.abs(arr)))
+        if sc == 0.0:
+            continue
+        diff = arr - np.conj(_refl2d(arr))
+        if nyq is not None:
+            diff[nyq, :] = 0.0
+            diff[:, nyq] = 0.0
+        if np.max(np.abs(diff)) > tol * sc:
+            return False
+    return True
+
+
+def _conj_match_2d(a, b, tol=1e-13):
+    """Return sigma in (+1, -1) if b == sigma * conj(a) to tolerance, else 0."""
+    # Quick reject on the first row before scanning the full 2D map
+    sc0 = max(float(np.max(np.abs(a[0]))), float(np.max(np.abs(b[0]))))
+    if sc0 > 0:
+        ac0 = np.conj(a[0])
+        if np.max(np.abs(b[0] - ac0)) > tol * sc0 and np.max(np.abs(b[0] + ac0)) > tol * sc0:
+            return 0
+    sc = max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+    if sc == 0.0:
+        return 1
+    ac = np.conj(a)
+    if np.max(np.abs(b - ac)) <= tol * sc:
+        return 1
+    if np.max(np.abs(b + ac)) <= tol * sc:
+        return -1
+    return 0
+
+
+def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None, grid=None):
     """Unnormalized estimator xbar(L) of `est` (an Estimator or a Reconstruction) for the Fourier coefficients T, E,
     B ((n, n) arrays, module docstring; unused fields may be None) of a box of side `box` radians.  fields2 =
     (T2, E2, B2): the symmetrized estimator of two different skies X, Y (each term h [A(X) B(Y) + A(Y) B(X)] / 2),
     the usual one for Y = X.  `est` may be a list of estimators with the same lmax (then a list is returned; leg
-    maps and identical products are shared, e.g. lensing gradient and curl).
+    maps and identical products are shared, e.g. lensing gradient and curl).  Pass `grid` (a `FlatGrid` for this
+    box, n, lmax, Lmax and shift) to reuse the geometry and interpolated weights across an ensemble of skies.
     Returns xbar on the same (n, n) Fourier grid, zero for |L| >= Lmax + 0.5 + shift (default: the estimator's
     Lmax, the length of its h_L)."""
     many = isinstance(est, (list, tuple))
@@ -121,57 +279,83 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
                    for r, e in zip(raw, ests))
     else:
         Lmax = int(Lmax)
-    nt = nthreads or config.NTHREADS
-    skies = [(T, E, B)]
+    skies_raw = [(T, E, B)]
     if fields2 is not None:
         if len(fields2) != 3:
             raise ValueError("fields2 must be (T2, E2, B2)")
-        skies.append(tuple(fields2))
-    shapes = {np.shape(a) for sky in skies for a in sky if a is not None}
+        skies_raw.append(tuple(fields2))
+    shapes = {np.shape(a) for sky in skies_raw for a in sky if a is not None}
     if len(shapes) != 1 or len(next(iter(shapes))) != 2 or len(set(next(iter(shapes)))) != 1:
         raise ValueError("T, E, B (and fields2) must be (n, n) arrays (or None)")
     n = next(iter(shapes))[0]
-    skies = [tuple(np.zeros((n, n), complex) if a is None else a for a in sky) for sky in skies]
-    dk = 2 * np.pi / box
-    # grid for the products: Nyquist above (2 (lmax + shift + 1) + Lmax + shift) / 2 so that no product mode aliases
-    # into |L| <= Lmax + shift, and at least the input grid
-    need = int(np.ceil((2 * (lmax + shift + 1) + Lmax + shift + 1) / dk)) + 1
-    m = 2 * ducc0.fft.good_size((max(n, need) + 1) // 2)        # even and FFT-friendly
-    lx, ly = lgrid(m, box)
-    ll = np.hypot(lx, ly)
-    t = ll - shift
-    e = np.where(ll > 0, (lx + 1j * ly) / np.where(ll > 0, ll, 1.0), 1.0)
-    # embed the input modes in the product grid
-    kin = np.fft.fftfreq(n, 1.0 / n).astype(int) % m
+    if grid is not None:
+        if grid.n != n or not np.isclose(grid.box, box, rtol=1e-12, atol=0.0) or grid.shift != float(shift):
+            raise ValueError("grid geometry (n, box, shift) does not match the input maps")
+        if grid.lmax < lmax or grid.Lmax < Lmax:
+            raise ValueError(f"grid(lmax={grid.lmax}, Lmax={grid.Lmax}) is too small for lmax={lmax}, Lmax={Lmax}")
+        nt = nthreads or grid.nthreads
+    else:
+        grid = FlatGrid(n, box, lmax, Lmax=Lmax, shift=shift, nthreads=nthreads)
+        nt = grid.nthreads
+    m = grid.m
+    kin = grid.kin
+    sky_herm = [_is_hermitian_sky(sky, n) for sky in skies_raw]
+    skies = [tuple(np.zeros((n, n), complex) if a is None else a for a in sky) for sky in skies_raw]
+    # Keep spin components on the compact (n, n) input grid; drop the ambiguous Nyquist row/column when n is even
     Xs = []
     for sky in skies:
         X = {}
         for c, a in spin_components(*sky).items():
-            Xm = np.zeros((m, m), complex)
-            Xm[np.ix_(kin, kin)] = a
-            if n % 2 == 0:              # the Nyquist row/column of the input is ambiguous in sign: drop it
-                Xm[(n // 2) % m, :] = Xm[(-n // 2) % m, :] = 0
-                Xm[:, (n // 2) % m] = Xm[:, (-n // 2) % m] = 0
-            X[c] = Xm
+            a = a.copy()
+            if n % 2 == 0:
+                a[n // 2, :] = 0
+                a[:, n // 2] = 0
+            X[c] = a
         Xs.append(X)
-    dx = box / m
-    cache_w, maps_, prods = {}, {}, {}
 
-    def wl(spec):
-        k = np.asarray(spec).tobytes()
-        if k not in cache_w:
-            cache_w[k] = _interp(spec, t)
-        return cache_w[k]
+    n_pos = (n + 1) // 2              # positive/zero k modes in 0..n_pos-1
+    n_neg = n // 2                    # negative k modes in n_pos..n-1 (maps to -n_neg:)
+    maps_ = {}
+    legs_by_spin = {}   # (sky_i, s) -> list of (cw_dict, map_array) for conjugate-leg reuse on Hermitian skies
 
     def leg_key(e_, leg):
         return (leg.s,) + tuple((b, np.asarray(w).tobytes()) for b, w in sorted(e_.cW(leg).items()))
 
     def leg_map(e_, leg, i=0):
         k = (i,) + leg_key(e_, leg)
-        if k not in maps_:
-            a = sum(wl(w) * Xs[i][b] for b, w in e_.cW(leg).items()) if e_.cW(leg) else np.zeros((m, m), complex)
-            a = a * (1j ** (-leg.s)) * e ** leg.s
-            maps_[k] = ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=nt) / box ** 2
+        if k in maps_:
+            return maps_[k]
+        cw = e_.cW(leg)
+        if not cw:
+            maps_[k] = np.zeros((m, m), complex)
+            return maps_[k]
+        # Conjugate-leg reuse for real-space real skies: conj(A(n)) has spin -s and cW'[-b] = (-1)^s conj(cW[b])
+        if sky_herm[i] and leg.s != 0:
+            sg = (-1.0) ** leg.s
+            for prev_cw, prev_m in legs_by_spin.get((i, -leg.s), ()):
+                if len(prev_cw) == len(cw) and all(-b in prev_cw for b in cw):
+                    if all(np.array_equal(cw[b], sg * np.conj(prev_cw[-b])) for b in cw):
+                        maps_[k] = np.conj(prev_m)
+                        return maps_[k]
+                    if all(np.array_equal(cw[b], -sg * np.conj(prev_cw[-b])) for b in cw):
+                        maps_[k] = -np.conj(prev_m)
+                        return maps_[k]
+        a_in = sum(grid.wl_in(w) * Xs[i][b] for b, w in cw.items())
+        if leg.s != 0:
+            a_in = a_in * grid.epow_in(leg.s)
+        # Real-valued spin-0 leg on a Hermitian sky: scatter half-plane and run c2r (half the cost of c2c)
+        if sky_herm[i] and leg.s == 0 and all(-b in cw and np.array_equal(cw[b], np.conj(cw[-b])) for b in cw):
+            bh = grid._buf_half
+            bh.fill(0.0)
+            _scatter_half(bh, a_in, n_pos, n_neg)
+            maps_[k] = ducc0.fft.c2r(bh, axes=(0, 1), forward=False, inorm=0, lastsize=m, nthreads=nt) / box ** 2
+        else:
+            buf = grid._buf
+            buf.fill(0.0)
+            _scatter(buf, a_in, n_pos, n_neg)
+            maps_[k] = ducc0.fft.c2c(buf, axes=(0, 1), forward=False, inorm=0, nthreads=nt) / box ** 2
+        if sky_herm[i]:
+            legs_by_spin.setdefault((i, leg.s), []).append((cw, maps_[k]))
         return maps_[k]
 
     def product(e_, tm):
@@ -179,22 +363,47 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
             return leg_map(e_, tm.A) * leg_map(e_, tm.B)
         return 0.5 * (leg_map(e_, tm.A, 0) * leg_map(e_, tm.B, 1) + leg_map(e_, tm.A, 1) * leg_map(e_, tm.B, 0))
 
-    # terms with the same spin S and h are summed before one FFT; identical groups of different estimators share it
-    outs = []
-    for e_ in ests:
+    # Group terms sharing spin and h across estimators; identical groups share the analysis FFT, and
+    # opposite-spin conjugate product groups share one FFT via Q_{-S}(L) = sigma * (-1)^S * conj(Q_S(-L))
+    work = {}
+    for ie, e_ in enumerate(ests):
         groups = {}
         for tm in e_.terms:
             h_arr = np.asarray(tm.h)[:Lmax + 1]
             if len(h_arr) == 0:
                 continue
             groups.setdefault((tm.S, h_arr.tobytes()), [h_arr, []])[1].append(tm)
-        out = np.zeros((m, m), complex)
         for (S, _), (h_arr, terms) in groups.items():
             k = (S, tuple(sorted((leg_key(e_, tm.A), leg_key(e_, tm.B)) for tm in terms)))
-            if k not in prods:
-                P = ducc0.fft.c2c(sum(product(e_, tm) for tm in terms), axes=(0, 1), forward=True, nthreads=nt)
-                prods[k] = P * dx ** 2 * (1j ** S) * np.conj(e) ** S
-            h = _interp(h_arr, t, band=False)
-            out += np.where(t < len(h_arr) - 0.5, h, 0) * prods[k]
-        outs.append(out[np.ix_(kin, kin)])
+            work.setdefault(k, [e_, terms, []])[2].append((ie, h_arr))
+
+    rem_spin = {}
+    for (S, _) in work:
+        rem_spin[S] = rem_spin.get(S, 0) + 1
+    saved_by_spin = {}    # S -> list of (pmap, Q_conj_in) where Q_conj_in is the exact -S transform of conj(pmap)
+    outs = [np.zeros((n, n), complex) for _ in ests]
+    for (S, _), (e_, terms, uses) in work.items():
+        rem_spin[S] -= 1
+        pmap = sum(product(e_, tm) for tm in terms)
+        Q_in = None
+        if S != 0 and -S in saved_by_spin:
+            for prev_m, prev_Q_conj in saved_by_spin[-S]:
+                sig = _conj_match_2d(prev_m, pmap)
+                if sig:
+                    Q_in = prev_Q_conj if sig == 1 else -prev_Q_conj
+                    break
+        if Q_in is None:
+            if not np.iscomplexobj(pmap):
+                P_half = ducc0.fft.r2c(pmap, axes=(0, 1), forward=True, inorm=0, nthreads=nt)
+                P = _unfold_r2c(P_half, m)
+            else:
+                P = ducc0.fft.c2c(pmap, axes=(0, 1), forward=True, inorm=0, nthreads=nt)
+            Q_in = _gather(P, n, n_pos, n_neg) * grid.ecpow_in(S)
+            if S != 0 and rem_spin.get(-S, 0) > 0:
+                Q_conj_in = np.conj(_gather_neg(P, n, n_pos, n_neg)) * grid.ecpow_in(-S)
+                saved_by_spin.setdefault(S, []).append((pmap, Q_conj_in))
+        if S != 0 and rem_spin.get(S, 0) == 0:
+            saved_by_spin.pop(-S, None)
+        for ie, h_arr in uses:
+            outs[ie] += grid.hl_in(h_arr) * Q_in
     return outs if many else outs[0]

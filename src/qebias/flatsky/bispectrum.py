@@ -35,18 +35,20 @@ estimators, and multiply by L(L+1)/2 per lensing leg for the convergence):
                    8 int_l G_x(l, L1 - l) G_y(-l, L2 + l) G_z(-L2 - l, l - L1) C(l) C(L2 + l) C(L1 - l)
 
 as in lensing_bispectrum/code/qe.py (R2, N1resp, T0, there for normalized lensing estimators).  The integrals use a
-polar grid in l (Gauss-Legendre in |l|, uniform in angle).
+polar grid in l (Gauss-Legendre in |l|, uniform in angle) by default, or a Cartesian grid (`grid="cart"`).
 
-The normalized kernels on a triangle of multipoles (L1, L2, L3) (wavevectors of lengths L_i + shift, `vectors`),
-with n(L) = L(L+1)/2 for a lensing or curl field in the normalization "kappa" (1 for "phi" and for other fields), are
+The normalized kernels on a triangle of multipoles (L1, L2, L3) (wavevectors of lengths L_i + shift summing to zero
+with v1 along +x and v2 in the upper half-plane, `vectors`), with n(L) = L(L+1)/2 for a lensing or curl field in the
+normalization "kappa" (sqrt(L(L+1)) for "deflection", 1 for "phi" and for other fields), are
 
-  R(L1, L2, L3)  = n_x(L1) R2u(v1; -v2, -v3) / [R_x(L1) n_a(L2) n_b(L3)]     N^(2)_{xhat a' b'} = R C^{aa'}_{L2} C^{bb'}_{L3}
-  S(L1, L2, L3)  = n_x(L1) n_y(L2) Su(v1, v2) / [R_x(L1) R_y(L2) n(L3)]      N^(1)_{xhat yhat a} = S C^{phi a}_{L3}
+  R(L1, L2, L3)  = n_x(L1) R2u(v1; -v2, -v3) / [R_x(L1) n_a(L2) n_b(L3)]     N^(2)_{xhat a' b'} = R C^{a a'}_{L2} C^{b b'}_{L3}
+  S(L1, L2, L3)  = n_x(L1) n_y(L2) Su(v1, v2) / [R_x(L1) R_y(L2) n_f(L3)]    N^(1)_{xhat yhat a} = S C^{field, a}_{L3}
   T0(L1, L2, L3) = n_x n_y n_z T0u(v1, v2) / (R_x R_y R_z)                   N^(0)_{xhat yhat zhat}
 
-(qe.kappa_R, kappa_S, kappa_T0 for kappa estimators; there shift = 0 and n = L^2/2).  Validated against qe.py at
-lmax = 1000 for T, EB and TEB: 0.1-0.3% (both f2 forms), except about 2% at strongly squeezed triangles, where the
-quadrature of both codes converges slowly.
+(qe.kappa_R, kappa_S, kappa_T0 for kappa estimators; there shift = 0 and n = L^2/2).  For parity-odd combinations
+(e.g. one or three curl/rotation legs), an odd permutation of (L1, L2, L3) reverses the orientation of `vectors` and
+negates the kernel.  Validated against qe.py at lmax = 1000 for T, EB and TEB: 0.1-0.3% (both f2 forms), except
+about 2% at strongly squeezed triangles, where the quadrature of both codes converges slowly.
 
 Band edges: a leg weight cut to l = i0..i1 covers [i0 - 1/2, i1 + 1/2] in |l| - shift (the full-sky sum, as
 FlatSkyBiases), with the edges smoothed over `edge` multipoles.  The default polar grid (nr = 384, nphi = 256) puts
@@ -54,13 +56,18 @@ the edges of the legs at l on panel boundaries, but those of the legs at L - l c
 are accurate to about 1% (0.3% at 768 x 512); grid="cart" (cells of side dl, edges smoothed over a cell) converges
 smoothly as dl^2: about 1% at dl = 2 and 0.3% at dl = 1 for lmax = 500.
 """
+import ctypes
+
 import numpy as np
 
+from .. import config
 from ..estimators import COMPS, MODULATIONS, _U, cov_to_spin
+from ._clib import EstDataC, SpecDataC, lib as _bispec_lib
 from .n2 import gradgrad_frame
 
 NEG = [0, 2, 1]          # index of the component -b
 _B = np.array(COMPS)
+_FIELD_CODE = {"lens": 0, "curl": 1, "amp": 2, "tau": 3, "rot": 4, "src": 5}
 
 
 def _ang(v):
@@ -74,7 +81,7 @@ def _dot(a, b):
 def _interp(a, t):
     """Linear interpolation of the spectrum a (index = multipole) at t, continued by the end values over one cell
     (t in [-1, 0) and (n, n + 1], n = len(a) - 1: the half cells about the end multipoles), zero beyond."""
-    a = np.asarray(a)
+    a = np.atleast_1d(a)
     n = len(a) - 1
     tc = np.clip(t, 0, n)
     i = np.minimum(np.floor(tc).astype(np.int64), max(n - 1, 0))
@@ -100,6 +107,41 @@ def _band(a, t, width=1.0):
     return v * np.minimum(cov, 1.0)
 
 
+def _parse_resp(resp):
+    """Validate and normalize `resp` into None or a 3-tuple of (1D array or None)."""
+    if resp is None:
+        return None
+    if isinstance(resp, np.ndarray):
+        if resp.ndim == 1:
+            return (resp,) * 3
+        if resp.ndim == 2 and resp.shape[0] == 3:
+            return tuple(resp)
+        raise ValueError("resp must be (R_x, R_y, R_z) (arrays indexed by L, or None) or one 1D array")
+    if isinstance(resp, (tuple, list)):
+        if len(resp) == 3 and any(r is None or np.ndim(r) > 0 for r in resp):
+            out = []
+            for r in resp:
+                if r is not None:
+                    r = np.asarray(r)
+                    if r.ndim != 1:
+                        raise ValueError("each entry of resp must be a 1D array indexed by L, or None")
+                out.append(r)
+            return tuple(out)
+        arr = np.asarray(resp)
+        if arr.ndim == 1:
+            return (arr,) * 3
+        raise ValueError("resp must be (R_x, R_y, R_z) (arrays indexed by L, or None) or one 1D array")
+    raise ValueError("resp must be (R_x, R_y, R_z) (arrays indexed by L, or None) or one 1D array")
+
+
+def _check_kinds(kinds, allowed):
+    if isinstance(kinds, str) or len(kinds) != 2:
+        raise ValueError(f"kinds must be a pair of fields, not {kinds!r}")
+    for k in kinds:
+        if k not in allowed:
+            raise ValueError(f"kinds entries must be in {allowed}, not {k!r}")
+
+
 class FlatKernels:
     """Kernels of reconstruction-bispectrum biases for the estimators x (at L1), y (at L2) and z (at L3), default
     y = x, z = y.  Ctot: (lmax + 1, 3, 3) TEB matrix of the observed spectra; Cresp: response (lensed gradient) spectra,
@@ -108,25 +150,22 @@ class FlatKernels:
     gradgrad: CAMB's flat-sky gradient-gradient spectra for the exact f2 (default: the response spectra, the
     gradient-spectrum approximation).  shift: |l| = l + shift; grid: "polar" (nr radial Gauss-Legendre points in
     panels, nphi angles) or "cart" (cells of side dl, default lmax / 250); edge: smoothing width of the band edges
-    (default 1 for polar, dl for cart).
+    (default 1 for polar, dl for cart); nthreads: OpenMP threads (default config.NTHREADS).
     The second-order response f2 has no perpendicular-gradient term in the gradient form (gradgrad=None), while the
     first-order f and the responses include Cperp when given.  An estimator without a field (field=None) is
     normalized by its lensing response and not rescaled by norm.
-    resp: optional responses (R_x, R_y, R_z) (or one array for all three) indexed by multipole (None entries: this grid's response) used by the
-    normalized kernels R, S and T0; by default they use the response on this grid, like qe.py, which cancels most
-    of the quadrature error."""
+    resp: optional responses (R_x, R_y, R_z) (or one array for all three) indexed by multipole (None entries: this
+    grid's response) used by the normalized kernels R, S and T0; by default they use the response on this grid, like
+    qe.py, which cancels most of the quadrature error."""
 
     def __init__(self, x, y=None, z=None, *, Ctot, Cresp, Cperp=None, Clen=None, gradgrad=None, shift=0.5, nr=384,
-                 nphi=256, resp=None, grid="polar", dl=None, edge=None):
+                 nphi=256, resp=None, grid="polar", dl=None, edge=None, nthreads=None):
         self.x, self.y, self.z = x, y or x, z or y or x
-        if resp is not None:
-            if np.ndim(resp) == 1 and np.size(resp) > 3:
-                resp = (resp,) * 3                     # one response array for x = y = z
-            resp = tuple(resp)
-            if len(resp) != 3:
-                raise ValueError("resp must be (R_x, R_y, R_z) (arrays indexed by L, or None) or one array")
-        self.resp = resp
+        self.resp = _parse_resp(resp)
         self._Rc = {}
+        self._nt = nthreads
+        self._spec_cache = {}
+        self._est_cache = {}
         if (edge is not None and not edge > 0) or (dl is not None and not dl > 0) or not (nr > 0 and nphi > 0):
             raise ValueError("edge, dl, nr and nphi must be positive")
         lm = {e.lmax for e in (self.x, self.y, self.z)}
@@ -144,6 +183,8 @@ class FlatKernels:
         self.Ht = None
         if gradgrad is not None:
             T = gradgrad_frame(gradgrad)                                   # H_ab / p^2 in the frame of p, TEB
+            if len(T) < lmax + 1:
+                raise ValueError(f"gradgrad ends at {len(T) - 1} < lmax = {lmax}")
             self.Ht = np.einsum("ij,labjk,mk->labim", _U, T, _U.conj())    # spin basis
         # the l grid.  polar: Gauss-Legendre panels in |l| split at the smoothed band edges of the leg weights,
         # uniform in angle; cart: square cells of side dl.  The band edges are smoothed over `edge` multipoles.
@@ -153,8 +194,9 @@ class FlatKernels:
             r, wr = self._radial(int(nr))
             th = (np.arange(int(nphi)) + 0.5) * 2 * np.pi / int(nphi)
             R, TH = np.meshgrid(r, th, indexing="ij")
-            self.lv = np.stack([R * np.cos(TH), R * np.sin(TH)], -1).reshape(-1, 2)
-            self.w = (np.outer(wr * r, np.full(int(nphi), 2 * np.pi / int(nphi))) / (2 * np.pi) ** 2).ravel()
+            self.lv = np.ascontiguousarray(np.stack([R * np.cos(TH), R * np.sin(TH)], -1).reshape(-1, 2), float)
+            self.w = np.ascontiguousarray(
+                (np.outer(wr * r, np.full(int(nphi), 2 * np.pi / int(nphi))) / (2 * np.pi) ** 2).ravel(), float)
         elif grid == "cart":
             dl = float(dl if dl is not None else max(1.0, lmax / 250))
             self.edge = dl if edge is None else float(edge)
@@ -162,10 +204,14 @@ class FlatKernels:
             k = dl * (np.arange(-int(rmax / dl) - 1, int(rmax / dl) + 2) + 0.5)
             X, Y = np.meshgrid(k, k, indexing="ij")
             keep = np.hypot(X, Y) <= rmax + dl
-            self.lv = np.stack([X[keep], Y[keep]], -1)
-            self.w = np.full(len(self.lv), dl ** 2 / (2 * np.pi) ** 2)
+            self.lv = np.ascontiguousarray(np.stack([X[keep], Y[keep]], -1), float)
+            self.w = np.ascontiguousarray(np.full(len(self.lv), dl ** 2 / (2 * np.pi) ** 2), float)
         else:
             raise ValueError(f"grid must be 'polar' or 'cart', not {grid!r}")
+
+    @property
+    def nt(self):
+        return self._nt or config.NTHREADS
 
     def _edges(self):
         out = set()
@@ -202,6 +248,185 @@ class FlatKernels:
             ws.append(0.5 * (b_ - a_) * w_)
         return np.concatenate(rs), np.concatenate(ws)
 
+    # ---- C kernel helpers (active-component packing & caching) -------------------------------------------------
+    @staticmethod
+    def _active(*ests):
+        return tuple(sorted({COMPS.index(b) for est in ests for t in est.terms for leg in (t.A, t.B)
+                             for b, w in est.cW(leg).items() if np.any(w != 0)}))
+
+    def _spec_c(self, act):
+        """Build/cache SpecDataC and backing arrays for the active component subset `act`."""
+        sig = (act, id(self.Ct), id(self.Cg), id(self.Cp), id(self.Cl), id(self.Ht), self.shift, self.edge)
+        cached = self._spec_cache.get(act)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+        na = len(act)
+        act_l = list(act)
+        neg_l = [NEG[i] for i in act_l]
+        def pair_tab(C):
+            if C is None:
+                return None, 0
+            arr = np.ascontiguousarray(C[:, act_l][:, :, neg_l], dtype=np.complex128)
+            return arr, len(arr)
+        Ct_p, n_ct = pair_tab(self.Ct)
+        Cg_p, n_cg = pair_tab(self.Cg)
+        Cp_p, n_cp = pair_tab(self.Cp)
+        Cl_p, n_cl = pair_tab(self.Cl)
+        if self.Ht is not None:
+            # symmetric tensor components (xx, xy, yy), shape (n_ht, 3, na, na)
+            H3 = np.stack([self.Ht[:, 0, 0], self.Ht[:, 0, 1], self.Ht[:, 1, 1]], axis=1)
+            Ht_p = np.ascontiguousarray(H3[:, :, act_l][:, :, :, neg_l], dtype=np.complex128)
+            n_ht = len(Ht_p)
+        else:
+            Ht_p, n_ht = None, 0
+        sd = SpecDataC()
+        sd.na = na
+        for i in range(3):
+            sd.b_vals[i] = COMPS[act_l[i]] if i < na else 0
+        sd.shift = self.shift
+        sd.edge = self.edge
+        sd.n_ct, sd.Ct_pair = n_ct, (Ct_p.ctypes.data if Ct_p is not None else 0)
+        sd.n_cg, sd.Cg_pair = n_cg, (Cg_p.ctypes.data if Cg_p is not None else 0)
+        sd.n_cp, sd.Cp_pair = n_cp, (Cp_p.ctypes.data if Cp_p is not None else 0)
+        sd.n_cl, sd.Cl_pair = n_cl, (Cl_p.ctypes.data if Cl_p is not None else 0)
+        sd.n_ht, sd.Ht_pair = n_ht, (Ht_p.ctypes.data if Ht_p is not None else 0)
+        keep = (Ct_p, Cg_p, Cp_p, Cl_p, Ht_p)
+        self._spec_cache[act] = (sig, sd, keep)
+        return sd, keep
+
+    def _est_static(self, est, act):
+        """Cache transposed leg weight table and unique bands of `est` restricted to `act`."""
+        key = (id(est), act)
+        if key in self._est_cache:
+            return self._est_cache[key]
+        na = len(act)
+        act_map = {COMPS[i]: ia for ia, i in enumerate(act)}
+        lmax_p1 = est.lmax + 1
+        legs, leg_idx = [], {}
+        leg_s = []
+        bands, band_map = [], {}
+        ent_leg, ent_ia, ent_band, ent_cols = [], [], [], []
+        def add_leg(leg):
+            lid = id(leg)
+            if lid in leg_idx:
+                return leg_idx[lid]
+            u = len(legs)
+            leg_idx[lid] = u
+            legs.append(leg)
+            leg_s.append(int(leg.s))
+            cw = est.cW(leg)
+            for b, w in cw.items():
+                if b in act_map:
+                    ia = act_map[b]
+                    nz = np.flatnonzero(w)
+                    if len(nz):
+                        bpair = (int(nz[0]), int(nz[-1]))
+                        if bpair not in band_map:
+                            band_map[bpair] = len(bands)
+                            bands.append(bpair)
+                        ent_leg.append(u)
+                        ent_ia.append(ia)
+                        ent_band.append(band_map[bpair])
+                        col = np.zeros(lmax_p1, dtype=np.complex128)
+                        col[:len(w)] = w[:lmax_p1]
+                        ent_cols.append(col)
+            return u
+        term_A, term_B, term_h_arrs, term_S = [], [], [], []
+        for t in est.terms:
+            uA = add_leg(t.A)
+            uB = add_leg(t.B)
+            term_A.append(uA)
+            term_B.append(uB)
+            term_h_arrs.append(np.atleast_1d(t.h))
+            term_S.append(int(t.S))
+        n_ent, n_bands = len(ent_leg), len(bands)
+        leg_s_a = np.ascontiguousarray(leg_s, dtype=np.int32)
+        band_i0_a = np.ascontiguousarray([b[0] for b in bands], dtype=np.int32)
+        band_i1_a = np.ascontiguousarray([b[1] for b in bands], dtype=np.int32)
+        ent_leg_a = np.ascontiguousarray(ent_leg, dtype=np.int32)
+        ent_ia_a = np.ascontiguousarray(ent_ia, dtype=np.int32)
+        ent_band_a = np.ascontiguousarray(ent_band, dtype=np.int32)
+        # Transposed layout (lmax + 1, n_ent) so all leg weights at multipole l are contiguous in L1 cache
+        leg_w_a = np.ascontiguousarray(np.column_stack(ent_cols) if ent_cols else np.zeros((lmax_p1, 0), np.complex128),
+                                       dtype=np.complex128)
+        if n_bands:
+            i0_min, i1_max = int(band_i0_a.min()), int(band_i1_a.max())
+        else:
+            i0_min, i1_max = 1, -1
+        res = (na, len(legs), n_ent, n_bands, leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a,
+               term_A, term_B, term_h_arrs, term_S, i0_min, i1_max)
+        self._est_cache[key] = res
+        return res
+
+    def _pack_est(self, est, L, act):
+        """Build EstDataC for `est` at fixed external wavevector L = (Lx, Ly)."""
+        (na, nlegs, n_ent, n_bands, leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a,
+         term_A, term_B, term_h_arrs, term_S, i0_min, i1_max) = self._est_static(est, act)
+        tL = float(np.hypot(L[0], L[1])) - self.shift
+        aL = float(np.arctan2(L[1], L[0]))
+        tA, tB, th = [], [], []
+        for uA, uB, harr, S in zip(term_A, term_B, term_h_arrs, term_S):
+            hv = complex(_interp(harr, tL))
+            if hv != 0.0:
+                tA.append(uA)
+                tB.append(uB)
+                th.append(hv * np.exp(-1j * S * aL))
+        tA_a = np.ascontiguousarray(tA, dtype=np.int32)
+        tB_a = np.ascontiguousarray(tB, dtype=np.int32)
+        th_a = np.ascontiguousarray(th, dtype=np.complex128)
+        ed = EstDataC()
+        ed.na = na
+        ed.nlegs = nlegs
+        ed.n_ent = n_ent
+        ed.n_bands = n_bands
+        ed.leg_s = leg_s_a.ctypes.data
+        ed.band_i0 = band_i0_a.ctypes.data
+        ed.band_i1 = band_i1_a.ctypes.data
+        ed.ent_leg = ent_leg_a.ctypes.data
+        ed.ent_ia = ent_ia_a.ctypes.data
+        ed.ent_band = ent_band_a.ctypes.data
+        ed.leg_w = leg_w_a.ctypes.data
+        ed.nterms = len(tA)
+        ed.term_A = tA_a.ctypes.data
+        ed.term_B = tB_a.ctypes.data
+        ed.term_h = th_a.ctypes.data
+        if i0_min <= i1_max:
+            rmin = max(0.0, i0_min - 0.5 - 0.5 * self.edge + self.shift - 1e-12)
+            rmax = i1_max + 0.5 + 0.5 * self.edge + self.shift + 1e-12
+            ed.rmin2 = 0.0 if rmin <= 0.0 else rmin * rmin
+            ed.rmax2 = rmax * rmax
+        else:
+            ed.rmin2, ed.rmax2 = 1.0, 0.0
+        keep = (leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a, tA_a, tB_a, th_a)
+        return ed, keep
+
+    def _eval_Gw_nz(self, est, L, act):
+        """Evaluate nonzero (lv, G(est, l, L - l) * w) on self.lv in active components `act`."""
+        dll = _bispec_lib()
+        lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+        w = np.ascontiguousarray(self.w, dtype=np.float64)
+        nl = len(lv)
+        na = len(act)
+        ed, ekeep = self._pack_est(est, L, act)
+        if ed.nterms == 0:
+            return np.zeros((0, 2), float), np.zeros((0, na, na), np.complex128)
+        G = np.empty((nl, na, na), dtype=np.complex128)
+        nz = np.empty(nl, dtype=np.int32)
+        dll.eval_G_grid_c(ctypes.c_int(nl), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                          ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
+                          ctypes.c_double(self.shift), ctypes.c_double(self.edge),
+                          ctypes.byref(ed), ctypes.c_void_p(G.ctypes.data), ctypes.c_void_p(nz.ctypes.data),
+                          ctypes.c_int(self.nt))
+        idx = np.flatnonzero(nz)
+        return np.ascontiguousarray(lv[idx], dtype=np.float64), np.ascontiguousarray(G[idx], dtype=np.complex128)
+
+    def _field_code(self, field):
+        if field not in _FIELD_CODE:
+            raise ValueError(f"unknown field {field!r}")
+        if field in MODULATIONS and self.Cl is None:
+            raise ValueError(f"the response to {field} needs the lensed spectra Clen")
+        return _FIELD_CODE[field]
+
     # ---- building blocks at arbitrary wavevectors (arrays (..., 2) -> (..., 3, 3) over COMPS) -------------------
     def _t(self, v):
         return np.hypot(v[..., 0], v[..., 1]) - self.shift
@@ -230,7 +455,7 @@ class FlatKernels:
         out = np.zeros(np.shape(tL) + (3, 3), complex)
         cache = {}
         for t in est.terms:
-            h = _interp(np.asarray(t.h), tL)
+            h = _interp(np.atleast_1d(t.h), tL)
             if not np.any(h):
                 continue
             ph = h * np.exp(1j * (t.A.s * a1 + t.B.s * a2 - t.S * aL))
@@ -299,8 +524,7 @@ class FlatKernels:
     def f2(self, l1, l2, q1, q2, kinds=("lens", "lens")):
         """Second-order response f2^{bb'}(l1, l2; q1, q2) of <X_b(l1) X_b'(l2)> (q1 + q2 = l1 + l2); kinds: "lens"
         or "curl" for each lens mode."""
-        if any(k not in ("lens", "curl") for k in kinds):
-            raise ValueError(f"kinds must be 'lens' or 'curl', not {kinds}")
+        _check_kinds(kinds, ("lens", "curl"))
         vs = [q if k == "lens" else np.stack([-q[..., 1], q[..., 0]], -1) for q, k in zip((q1, q2), kinds)]
         l3 = -l2                      # pair form: f2^{bb'}(l1, l2) = f2conj^{b,-b'}(l1, -l2)
         ul = np.exp(-1j * _ang(l1)[..., None] * _B)
@@ -324,46 +548,115 @@ class FlatKernels:
         """Second-order mean response R2u(L1; q1, q3) of est (default x), q3 = L1 - q1 (vectors; q1 may be an array
         of shape (n, 2))."""
         est = est or self.x
+        _check_kinds(kinds, ("lens", "curl"))
         L1, q1 = self._vec(L1), self._vec(q1)
         q3 = L1 - q1 if q3 is None else self._vec(q3)
         if not np.allclose(q1 + q3, L1):
             raise ValueError("need q1 + q3 = L1")
-        l = self.lv
-        G = self.G(est, l, L1 - l) * self.w[:, None, None]
-        q1s, q3s = np.atleast_2d(q1), np.atleast_2d(q3)
-        out = np.array([np.einsum("nij,nij->", G, self.f2(l, L1 - l, a[None], b[None], kinds))
-                        for a, b in zip(q1s, q3s)])
+        q1s = np.ascontiguousarray(np.atleast_2d(q1), dtype=np.float64)
+        q3s = np.ascontiguousarray(np.atleast_2d(q3), dtype=np.float64)
+        nq_ = len(q1s)
+        act = self._active(est)
+        if not act or nq_ == 0:
+            out = np.zeros(nq_, complex)
+            return out if np.ndim(q1) > 1 else out[0]
+        sd, skeep = self._spec_c(act)
+        if nq_ == 1:
+            ed, ekeep = self._pack_est(est, L1, act)
+            if ed.nterms == 0:
+                return np.zeros(1, complex) if np.ndim(q1) > 1 else 0.0j
+            lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+            w = np.ascontiguousarray(self.w, dtype=np.float64)
+            re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
+            _bispec_lib().r2u_single_c(
+                ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                ctypes.c_double(float(q1s[0, 0])), ctypes.c_double(float(q1s[0, 1])),
+                ctypes.c_double(float(q3s[0, 0])), ctypes.c_double(float(q3s[0, 1])),
+                ctypes.c_int(_FIELD_CODE[kinds[0]]), ctypes.c_int(_FIELD_CODE[kinds[1]]),
+                ctypes.byref(ed), ctypes.byref(sd), ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
+            val = complex(re.value, im.value)
+            return np.array([val], complex) if np.ndim(q1) > 1 else val
+        lv_nz, Gw = self._eval_Gw_nz(est, L1, act)
+        if len(lv_nz) == 0:
+            out = np.zeros(nq_, complex)
+            return out if np.ndim(q1) > 1 else out[0]
+        out = np.empty(nq_, dtype=np.complex128)
+        _bispec_lib().r2u_c(ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data),
+                            ctypes.c_void_p(Gw.ctypes.data),
+                            ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                            ctypes.c_int(nq_), ctypes.c_void_p(q1s.ctypes.data), ctypes.c_void_p(q3s.ctypes.data),
+                            ctypes.c_int(_FIELD_CODE[kinds[0]]), ctypes.c_int(_FIELD_CODE[kinds[1]]),
+                            ctypes.byref(sd), ctypes.c_void_p(out.ctypes.data), ctypes.c_int(self.nt))
         return out if np.ndim(q1) > 1 else out[0]
 
     def Su(self, L1, L2, field="lens"):
         """First-order response of the pair cumulant <xbar(L1) ybar(L2)>_c to field(L1 + L2)."""
         L1, L2 = self._vec(L1), self._vec(L2)
-        l = self.lv
-        Gx = self.G(self.x, l, L1 - l) * self.w[:, None, None]
-        Gy = self.G(self.y, -l, L2 + l)
-        C = self.pair(self.Ct, l)
-        F = self.f(L1 - l, L2 + l, field)
-        return 4 * np.einsum("nij,npq,nip,njq->", Gx, Gy, C, F)
+        fcode = self._field_code(field)
+        act = self._active(self.x, self.y)
+        if not act:
+            return 0.0j
+        sd, skeep = self._spec_c(act)
+        ex, ekx = self._pack_est(self.x, L1, act)
+        ey, eky = self._pack_est(self.y, L2, act)
+        if ex.nterms == 0 or ey.nterms == 0:
+            return 0.0j
+        lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+        w = np.ascontiguousarray(self.w, dtype=np.float64)
+        re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
+        _bispec_lib().su_c(ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                           ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                           ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+                           ctypes.c_int(fcode), ctypes.byref(ex), ctypes.byref(ey), ctypes.byref(sd),
+                           ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
+        return complex(re.value, im.value)
 
     def T0u(self, L1, L2):
         """Triple cumulant <xbar(L1) ybar(L2) zbar(L3)>, L3 = -L1 - L2, for an isotropic Gaussian CMB."""
         L1, L2 = self._vec(L1), self._vec(L2)
         L3 = -L1 - L2
-        l = self.lv
-        Gx = self.G(self.x, l, L1 - l) * self.w[:, None, None]
-        Gy = self.G(self.y, -l, L2 + l)
-        Gz = self.G(self.z, -L2 - l, L3 + L2 + l)
-        C1, C2, C3 = self.pair(self.Ct, l), self.pair(self.Ct, L2 + l), self.pair(self.Ct, l - L1)
-        return 8 * np.einsum("nij,npq,nrs,nip,nqr,nsj->", Gx, Gy, Gz, C1, C2, C3, optimize=True)
+        act = self._active(self.x, self.y, self.z)
+        if not act:
+            return 0.0j
+        sd, skeep = self._spec_c(act)
+        ex, ekx = self._pack_est(self.x, L1, act)
+        ey, eky = self._pack_est(self.y, L2, act)
+        ez, ekz = self._pack_est(self.z, L3, act)
+        if ex.nterms == 0 or ey.nterms == 0 or ez.nterms == 0:
+            return 0.0j
+        lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+        w = np.ascontiguousarray(self.w, dtype=np.float64)
+        re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
+        _bispec_lib().t0u_c(ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                            ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                            ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+                            ctypes.byref(ex), ctypes.byref(ey), ctypes.byref(ez), ctypes.byref(sd),
+                            ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
+        return complex(re.value, im.value)
 
     def response(self, L, est=None, field=None):
         """Flat-sky response of est (default x) at the wavevector L to field (default est.field or lens), on this
         grid: int_l G f (for checks; FlatSkyBiases.response is the accurate one)."""
         est = est or self.x
         field = field or getattr(est, "field", None) or "lens"
+        fcode = self._field_code(field)
         L = self._vec(L)
-        l = self.lv
-        return np.einsum("nij,nij,n->", self.G(est, l, L - l), self.f(l, L - l, field), self.w)
+        act = self._active(est)
+        if not act:
+            return 0.0j
+        sd, skeep = self._spec_c(act)
+        ed, ek = self._pack_est(est, L, act)
+        if ed.nterms == 0:
+            return 0.0j
+        lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+        w = np.ascontiguousarray(self.w, dtype=np.float64)
+        re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
+        _bispec_lib().response_c(ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                                 ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
+                                 ctypes.c_int(fcode), ctypes.byref(ed), ctypes.byref(sd),
+                                 ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
+        return complex(re.value, im.value)
 
     def N0u(self, L):
         """Gaussian noise <xbar(L) ybar(-L)> / delta on this grid (for checks)."""
@@ -372,7 +665,6 @@ class FlatKernels:
         Gx = self.G(self.x, l, L - l)
         Gy = self.G(self.y, -l, -L + l)
         return 2 * np.einsum("nij,npq,nip,njq,n->", Gx, Gy, self.pair(self.Ct, l), self.pair(self.Ct, L - l), self.w)
-
 
     # ---- loop terms (third order in the lenses) ---------------------------------------------------------------
     def qgrid(self, nq=(32, 24), qmin=2.0, qmax=None):
@@ -401,27 +693,33 @@ class FlatKernels:
               S3u = 4 int_q C^phiphi_q int_l G_x(l, L1 - l) f(L1 - l, l') G_y(l', L2 - l') f2(L2 - l', l; -q, -L3),
 
         l' = q - L1 + l.  clpp: C^phiphi indexed by multipole (interpolated at |q| - shift).  Returns the lens modes
-        q of qgrid(nq, qmin) (or q = (modes, weights)), their weights, Ku(q) and S3u; divide by R_x(L1) R_y(L2) to
+        q of qgrid(nq, qmin) (or q = (modes, weights)), their weights, Ku(q) and S3u; divide by R_x(L1) R_y(L2) (and
+        apply field_norm per lensing/curl leg: n_x(L1) n_y(L2) for Ku, n_x(L1) n_y(L2) / n_lens(L3) for S3u) to
         normalize.  kinds: the fields of the two first-order links of Ku ("lens", "curl", ...; S3u is always for
-        lensing).  At L2 = -L1, int_q Ku C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra
-        should reach lmax + max|q| + |L3| for S3u (zero beyond)."""
+        lensing).  chunk: retained for API compatibility (unused by the C/OpenMP kernel).  At L2 = -L1,
+        int_q Ku C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra should reach
+        lmax + max|q| + |L3| for S3u (zero beyond)."""
+        _check_kinds(kinds, tuple(_FIELD_CODE))
+        k0, k1 = self._field_code(kinds[0]), self._field_code(kinds[1])
         L1, L2 = self._vec(L1), self._vec(L2)
-        L3 = -L1 - L2
         qv, wq = self.qgrid(nq, qmin) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
-        nq_ = len(qv)
-        K, S = np.zeros(nq_, complex), np.zeros(nq_, complex)
-        for sl in self._chunks(nq_, chunk):
-            l = self.lv[sl]
-            k = len(l)
-            Gx = self.G(self.x, l, L1 - l) * self.w[sl, None, None]
-            la = np.repeat(l, nq_, axis=0)
-            qq = np.tile(qv, (k, 1))
-            lb = qq - L1 + la
-            H = np.einsum("nij,njp,npr->nri", np.repeat(Gx, nq_, axis=0), self.f(L1 - la, lb, kinds[0]),
-                          self.G(self.y, lb, L2 - lb), optimize=True)
-            K += np.einsum("nri,nri->n", H, self.f(L2 - lb, la, kinds[1])).reshape(k, nq_).sum(0)
-            S += np.einsum("nri,nri->n", H, self.f2(L2 - lb, la, -qq, np.broadcast_to(-L3, qq.shape))
-                           ).reshape(k, nq_).sum(0)
+        qv_c = np.ascontiguousarray(qv, dtype=np.float64)
+        nq_ = len(qv_c)
+        act = self._active(self.x, self.y)
+        K = np.zeros(nq_, dtype=np.complex128)
+        S = np.zeros(nq_, dtype=np.complex128)
+        if act and nq_ > 0:
+            lv_nz, Gw = self._eval_Gw_nz(self.x, L1, act)
+            ey, eky = self._pack_est(self.y, L2, act)
+            if len(lv_nz) > 0 and ey.nterms > 0:
+                sd, skeep = self._spec_c(act)
+                _bispec_lib().pair_loops_c(
+                    ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(Gw.ctypes.data),
+                    ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                    ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+                    ctypes.c_int(nq_), ctypes.c_void_p(qv_c.ctypes.data),
+                    ctypes.c_int(k0), ctypes.c_int(k1), ctypes.byref(ey), ctypes.byref(sd),
+                    ctypes.c_void_p(K.ctypes.data), ctypes.c_void_p(S.ctypes.data), ctypes.c_int(self.nt))
         cl = _interp(np.asarray(clpp, float), self._t(qv))
         return qv, wq, 2 * K, 4 * np.sum(wq * cl * S)
 
@@ -429,25 +727,35 @@ class FlatKernels:
         """Isotropic link between estimators 2 and 3; estimator 1 has first-order links to both, with lens modes q
         and -q (legs: 1 (l, L1 - l); 2 (l', L2 - l'); 3 (l' - L2, -L1 - l'); l' = q - l)."""
         e1, e2, e3 = ests
-        nq_ = len(qv)
-        tot = 0.0
-        for sl in self._chunks(nq_, chunk):
-            l = self.lv[sl]
-            k = len(l)
-            G1 = self.G(e1, l, L1 - l) * self.w[sl, None, None]
-            la = np.repeat(l, nq_, axis=0)
-            lb = np.tile(qv, (k, 1)) - la
-            H = np.einsum("npq,nqr,nrs->nps", self.G(e2, lb, L2 - lb), self.pair(self.Ct, L2 - lb),
-                          self.G(e3, lb - L2, -L1 - lb), optimize=True)
-            v = np.einsum("nij,nps,nip,njs->n", np.repeat(G1, nq_, axis=0), H, self.f(la, lb), self.f(L1 - la, -L1 - lb),
-                          optimize=True)
-            tot += np.sum(v.reshape(k, nq_) * wq)
-        return 8 * tot
+        act = self._active(e1, e2, e3)
+        qv_c = np.ascontiguousarray(qv, dtype=np.float64)
+        wq_c = np.ascontiguousarray(wq, dtype=np.float64)
+        if not act or len(qv_c) == 0:
+            return 0.0j
+        lv_nz, G1w = self._eval_Gw_nz(e1, L1, act)
+        if len(lv_nz) == 0:
+            return 0.0j
+        e2c, ek2 = self._pack_est(e2, L2, act)
+        e3c, ek3 = self._pack_est(e3, L3, act)
+        if e2c.nterms == 0 or e3c.nterms == 0:
+            return 0.0j
+        sd, skeep = self._spec_c(act)
+        re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
+        _bispec_lib().ring110_c(
+            ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(G1w.ctypes.data),
+            ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+            ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+            ctypes.c_int(len(qv_c)), ctypes.c_void_p(qv_c.ctypes.data), ctypes.c_void_p(wq_c.ctypes.data),
+            ctypes.byref(e2c), ctypes.byref(e3c), ctypes.byref(sd),
+            ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
+        return complex(re.value, im.value)
 
     def T2loop(self, L1, L2, clpp, nq=(40, 32), qmin=2.0, chunk=400000, q=None):
         """Coupled first-order (N1-type) term of the triple cumulant <xbar(L1) ybar(L2) zbar(L3)>, L3 = -L1 - L2
         (unnormalized; qe.T2loop): rings of the three estimators with one isotropic link and two first-order links
-        whose lens modes are contracted with C^phiphi, summed over the estimator with the two lens links."""
+        whose lens modes are contracted with C^phiphi, summed over the estimator with the two lens links.  Divide by
+        R_x(L1) R_y(L2) R_z(L3) and multiply by field_norm per lensing/curl leg to normalize.  chunk: retained for
+        API compatibility (unused by the C/OpenMP kernel)."""
         L1, L2 = self._vec(L1), self._vec(L2)
         L3 = -L1 - L2
         qv, wq = self.qgrid(nq, qmin) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
@@ -463,11 +771,11 @@ class FlatKernels:
         return triangle(L1 + s, L2 + s, L3 + s)
 
     def _check_L(self, Ls, ests):
-        """Multipoles of the kernels: 1 <= L, and within the estimator's h_L where it is normalized."""
+        """Multipoles of the kernels: 1 <= L, and within the estimator's h_L."""
         for L, e in zip(Ls, ests):
             if L < 1:
                 raise ValueError(f"the multipoles must be >= 1, not {L}")
-            if e is not None and self.resp is None:
+            if e is not None:
                 Lh = max((len(np.atleast_1d(t_.h)) - 1 for t_ in e.terms), default=-1)
                 if L > Lh:
                     raise ValueError(f"L = {L} is beyond the estimator's Lmax = {Lh}")
@@ -484,42 +792,54 @@ class FlatKernels:
             r = np.asarray(self.resp[i])
             if L > len(r) - 1:
                 raise ValueError(f"resp[{i}] ends at L = {len(r) - 1} < {L}")
-            return np.interp(L, np.arange(len(r)), r.real) + 1j * np.interp(L, np.arange(len(r)), np.imag(r))
+            return np.interp(L, np.arange(len(r)), r.real) + 1j * np.interp(L, np.arange(len(r)), r.imag)
         return self.R_of(est, L)
 
     def R(self, L1, L2, L3, norm="kappa", kinds=("lens", "lens")):
-        """Dimensionless second-order kernel of x at L1: <xhat(L1)> contains (1/2) int R a(L2) b(L3) for the fields
-        kinds = (a, b) at L2, L3, so the bispectrum bias is N^(2)_{xhat a' b'} = R C^{a a'}_{L2} C^{b b'}_{L3}
-        (qe.kappa_R; fields in the normalization norm, "kappa" for lensing and curl)."""
+        """Second-order mean-response kernel of x at L1 for the lens fields kinds = (a, b) at L2, L3 (dimensionless
+        for lensing/curl estimators in the same normalization): N^(2)_{xhat a' b'} = R C^{a a'}_{L2} C^{b b'}_{L3}
+        (qe.kappa_R; fields in the normalization norm, "kappa" for lensing and curl).  Returns 0.0 if the normalizing
+        response at L1 vanishes; parity-odd combinations flip sign under L2 <-> L3 (orientation of `vectors`)."""
         self._check_L((L1, L2, L3), (self.x, None, None))
-        for k_ in kinds:
-            if k_ not in ("lens", "curl"):
-                raise ValueError(f"kinds must be 'lens' or 'curl', not {k_!r}")
+        _check_kinds(kinds, ("lens", "curl"))
         need = self.lmax + max(L2, L3)
         for name, n in (("response spectra (Cresp)", len(self.Cg) - 1),
                         ("gradgrad", None if self.Ht is None else len(self.Ht) - 1)):
             if n is not None and n < need:
                 raise ValueError(f"the {name} end at {n} < lmax + max(L2, L3) = {need}, reached by f2")
+        denom = self._norm(0, self.x, L1)
         v1, v2, v3 = self.vectors(L1, L2, L3)
+        if denom == 0:
+            return 0.0
         r2 = self.R2u(v1, -v2, -v3, kinds=kinds)
         n = _fnorm(L1, norm, self.x.field) / (_fnorm(L2, norm, kinds[0]) * _fnorm(L3, norm, kinds[1]))
-        return _real(n * r2 / self._norm(0, self.x, L1))
+        return _real(n * r2 / denom)
 
     def S(self, L1, L2, L3, norm="kappa", field="lens"):
-        """First-order kernel of the pair cumulant: N^(1)_{xhat yhat a} = S C^{field, a}_{L3} (qe.kappa_S)."""
+        """First-order kernel of the pair cumulant: N^(1)_{xhat yhat a} = S C^{field, a}_{L3} (qe.kappa_S).  Returns
+        0.0 if a normalizing response vanishes; parity-odd combinations flip sign under odd permutations of
+        (L1, L2, L3) (orientation of `vectors`)."""
         self._check_L((L1, L2, L3), (self.x, self.y, None))
+        denom = self._norm(0, self.x, L1) * self._norm(1, self.y, L2)
         v1, v2, v3 = self.vectors(L1, L2, L3)
+        if denom == 0:
+            return 0.0
         su = self.Su(v1, v2, field)
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) / _fnorm(L3, norm, field)
-        return _real(n * su / (self._norm(0, self.x, L1) * self._norm(1, self.y, L2)))
+        return _real(n * su / denom)
 
     def T0(self, L1, L2, L3, norm="kappa"):
-        """Gaussian (N^(0)) bispectrum of the normalized estimators x, y, z at L1, L2, L3 (qe.kappa_T0)."""
+        """Gaussian (N^(0)) bispectrum of the normalized estimators x, y, z at L1, L2, L3 (qe.kappa_T0).  Returns 0.0
+        if a normalizing response vanishes; parity-odd combinations flip sign under odd permutations of (L1, L2, L3)
+        (orientation of `vectors`)."""
         self._check_L((L1, L2, L3), (self.x, self.y, self.z))
+        denom = self._norm(0, self.x, L1) * self._norm(1, self.y, L2) * self._norm(2, self.z, L3)
         v1, v2, v3 = self.vectors(L1, L2, L3)
+        if denom == 0:
+            return 0.0
         t0 = self.T0u(v1, v2)
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
-        return _real(n * t0 / (self._norm(0, self.x, L1) * self._norm(1, self.y, L2) * self._norm(2, self.z, L3)))
+        return _real(n * t0 / denom)
 
 
 def _fnorm(L, norm, field):

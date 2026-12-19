@@ -11,8 +11,9 @@ estimators).
   FlatSkyBiases   the same on the flat sky
   LensingBiases   driver: full-sky N1 at all L with truncations where harmless and exact rows at low L
   FlatN2          second-order pair bias N2 on the flat sky, for general estimators
-  Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0, N1, N2 for
-                  an Experiment, with CAMB spectra computed when none are given
+  flatsky.FlatKernels  flat-sky kernels of reconstruction-bispectrum biases (R, S, T0, pair_loops, T2loop)
+  Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0, N1, N2 and
+                  bispectrum kernels for an Experiment, with CAMB spectra computed when none are given
 
 All low-level bias classes (FullSkyBiases, FlatSkyBiases, LensingBiases, FlatN2) return unnormalized quantities: for
 estimators x, y with responses R^x, R^y (FullSkyBiases.response) the bias of the normalized cross spectrum is

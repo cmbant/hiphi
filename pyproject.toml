@@ -20,6 +20,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "qebias.fullsky" = ["_smaps.c"]
+"qebias.flatsky" = ["_bispec.c"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

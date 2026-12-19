@@ -160,3 +160,26 @@ def test_gradgrad_ring_vs_direct(exact_models, cmb, fields, curl):
     assert np.abs(a - b).max() < 1e-12 * np.abs(a).max()
     g = make(fields, curl, None).ring(100, q)
     assert 1e-5 < abs(f / g - 1) < 0.05
+    # De-duplicated _Htab matches direct _Hs interpolation to rounding
+    P = m._prep(100)
+    p = P["l1"]
+    r_ = np.hypot(*p)
+    pos = r_ > 0
+    rr = np.where(pos, r_, 1.0)
+    c_, s_ = np.where(pos, p[0] / rr, 1.0), np.where(pos, p[1] / rr, 0.0)
+    t_ = r_ - m.shift
+    nl_ = len(m._Hs) - 1
+    tc_ = np.clip(t_, 0, nl_)
+    i_ = np.minimum(np.floor(tc_).astype(np.int64), max(nl_ - 1, 0))
+    f_ = (tc_ - i_)[:, None]
+    na_ = len(m.act)
+    T_ref = ((m._Hs[i_] * (1 - f_) + m._Hs[np.minimum(i_ + 1, nl_)] * f_)
+             * np.where(t_ <= nl_, r_ ** 2, 0.0)[:, None]).T.reshape(3, na_, na_, -1)
+    u_ = m._u(*p)
+    ph_ = np.conj(u_)[:, None, :] * u_[None, :, :]
+    cc_, ss_, cs_ = c_ * c_, s_ * s_, c_ * s_
+    ref_L = ((cc_ * T_ref[0] - 2 * cs_ * T_ref[1] + ss_ * T_ref[2]) * ph_,
+             (cs_ * (T_ref[0] - T_ref[2]) + (cc_ - ss_) * T_ref[1]) * ph_,
+             (ss_ * T_ref[0] + 2 * cs_ * T_ref[1] + cc_ * T_ref[2]) * ph_)
+    for got, ref in zip(m._Htab(p)[1:], ref_L):
+        assert np.allclose(got, ref, rtol=0, atol=1e-13 * max(np.abs(ref).max(), 1e-30))

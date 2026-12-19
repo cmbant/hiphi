@@ -23,7 +23,7 @@ spherical transforms (about three times as fast), and the per-multipole flat-sky
 ## Install
 
 ```bash
-pip install -e .            # numpy, scipy, ducc0; builds the OpenMP kernel (or compiles it at first use)
+pip install -e .            # numpy, scipy, ducc0; builds the OpenMP kernels (or compiles them at first use)
 pip install -e .[test]      # with pytest and camb
 ```
 
@@ -142,8 +142,9 @@ take a few seconds.
 (ducc0/healpy layout; unused fields may be None, a larger lmax is truncated), `rec.normalize(xbar, "kappa")`
 normalizes it, and `fields2=(tlm2, elm2, blm2)` gives the symmetrized estimator of two skies (realization-dependent
 N0, Monte Carlo N1). `maps.gaussian_alm(rec.Ctot)` makes Gaussian T, E, B coefficients, `maps.alm_power` power
-spectra of either layout. `flatsky.maps` has the same on a periodic box (`qe_flat`, `gaussian_teb`, `annular_power`,
-`annular_average`):
+spectra of either layout. `flatsky.maps` has the same on a periodic box (`FlatGrid`, `qe_flat`, `gaussian_teb`,
+`annular_power`, `annular_average`; pass a `FlatGrid` to `qe_flat` to reuse the product grid and interpolated weights
+over an ensemble):
 
 ```python
 from qebias import maps
@@ -152,18 +153,33 @@ k = rec.normalize(maps.qe_alm(rec, *maps.gaussian_alm(rec.Ctot, rng=1), grid=gri
 ratio = maps.alm_power(k) / rec.N0()                     # one Gaussian simulation: 1 within the noise
 ```
 
-**Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions) gives the
-flat-sky kernels of the biases of reconstruction bispectra (`flatsky.bispectrum.FlatKernels`), for any estimators.
-On a triangle of multipoles, in the normalization "kappa" for lensing:
-`k.R(L1, L2, L3)` is the second-order mean response, N^(2)_{x a b} = R C^{kappa a}_{L2} C^{kappa b}_{L3}; `k.S(L1, L2, L3)` the
-first-order response of the pair cumulant, N^(1)_{x y a} = S C^{kappa a}_{L3}; and `k.T0(L1, L2, L3)` the Gaussian
-bispectrum of the reconstructions.  `k.pair_loops` (the off-diagonal N1 kernel and the third-order pair term) and
-`k.T2loop` (the coupled N1-type term of the triple cumulant) take wavevectors.  The default polar grid gives about
-1%; `grid="cart", dl=...` converges smoothly as dl^2.
+**Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions, at
+multipoles L1, L2, L3 respectively) gives the flat-sky kernels of the biases of reconstruction bispectra
+(`flatsky.bispectrum.FlatKernels`), for any estimators (lensing, curl, non-lensing fields, bias-hardened or custom).
+On a triangle of multipoles `(L1, L2, L3)`, with `norm="kappa"` (default; `"phi"` or `"deflection"` also supported;
+non-lensing fields are left unscaled):
+`k.R(L1, L2, L3)` is the second-order mean response, `N^(2)_{x a b} = R C^{a' a}_{L2} C^{b' b}_{L3}` (for lens
+fields `kinds=(a', b')`, default `("lens", "lens")`; requires response spectra and `gradgrad` to `lmax + max(L2, L3)`,
+so non-lensing reconstructions may need a larger `spec_lmax`); `k.S(L1, L2, L3, field="lens")` is the first-order
+response of the pair cumulant, `N^(1)_{x y a} = S C^{field, a}_{L3}`; and `k.T0(L1, L2, L3)` is the Gaussian
+bispectrum of the reconstructions. `k.vectors(L1, L2, L3)` constructs wavevectors `(v1, v2, v3)` of lengths `L_i + shift`
+summing to zero (`v1` along `+x`, `v2` in the upper half-plane, `v1 x v2 >= 0`): for parity-odd combinations (e.g. one
+or three curl/rotation legs) an odd permutation of `(L1, L2, L3)` reverses the triangle orientation and flips the sign
+of the kernel, and the curl potential is minus that of `lensing_bispectrum/code/qe.py`. By default `R`, `S` and `T0`
+normalize with the grid response (`resp=` accepts a single 1D response array or `(R_x, R_y, R_z)` with optional `None`
+entries; vanishing responses, such as full-sky curl at `L = 1`, give `0.0`).
+`k.pair_loops(v1, v2, rec.clpp)` returns `(qv, wq, Ku, S3u)` (unnormalized off-diagonal N1 kernel `Ku(q)` and
+third-order pair term `S3u`; at `v2 = -v1`, `sum(wq * clpp_q * Ku)` is unnormalized flat-sky N1) and
+`k.T2loop(v1, v2, rec.clpp)` returns the unnormalized coupled N1-type triple-cumulant term; divide by the responses
+`R_x(L1) R_y(L2)` (and `R_z(L3)` for `T2loop`) and apply `field_norm` per leg to normalize. The default polar grid
+gives about 1%; `grid="cart", dl=...` converges smoothly as `dl^2`. All kernels use an OpenMP C backend.
 
 ```python
 k = rec.bispectrum()                    # exact second-order response when the spectra have gradgrad
 print(k.R(300, 200, 400), k.S(300, 200, 400), k.T0(300, 200, 400))
+v1, v2, v3 = k.vectors(300, 200, 400)
+qv, wq, Ku, S3u = k.pair_loops(v1, v2, rec.clpp)
+T2u = k.T2loop(v1, v2, rec.clpp)
 ```
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
@@ -214,7 +230,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0, N1, N2; CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations; a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
-| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`qe_flat`, also of two skies), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
+| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
 ## Tests

@@ -17,6 +17,10 @@ class OptionalBuildExt(build_ext):
 
 omp = [] if sys.platform == "darwin" else ["-fopenmp"]
 native = ["-march=native"] if os.environ.get("QEBIAS_NATIVE", "1") == "1" else []
-ext = Extension("qebias.fullsky._smaps", ["src/qebias/fullsky/_smaps.c"], define_macros=[("QEBIAS_PYMODULE", "1")],
-                extra_compile_args=["-O3"] + native + omp, extra_link_args=omp, libraries=["m"])
-setup(ext_modules=[ext], cmdclass={"build_ext": OptionalBuildExt})
+exts = [
+    Extension("qebias.fullsky._smaps", ["src/qebias/fullsky/_smaps.c"], define_macros=[("QEBIAS_PYMODULE", "1")],
+              extra_compile_args=["-O3"] + native + omp, extra_link_args=omp, libraries=["m"]),
+    Extension("qebias.flatsky._bispec", ["src/qebias/flatsky/_bispec.c"], define_macros=[("QEBIAS_PYMODULE", "1")],
+              extra_compile_args=["-O3"] + native + omp, extra_link_args=omp, libraries=["m"]),
+]
+setup(ext_modules=exts, cmdclass={"build_ext": OptionalBuildExt})
