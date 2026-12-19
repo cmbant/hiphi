@@ -163,6 +163,8 @@ class FlatKernels:
         self.x, self.y, self.z = x, y or x, z or y or x
         self.resp = _parse_resp(resp)
         self._Rc = {}
+        if nthreads is not None and int(nthreads) < 1:
+            raise ValueError("nthreads must be >= 1")
         self._nt = nthreads
         self._spec_cache = {}
         self._est_cache = {}
@@ -297,8 +299,9 @@ class FlatKernels:
     def _est_static(self, est, act):
         """Cache transposed leg weight table and unique bands of `est` restricted to `act`."""
         key = (id(est), act)
-        if key in self._est_cache:
-            return self._est_cache[key]
+        hit = self._est_cache.get(key)
+        if hit is not None and hit[0] is est:              # the entry keeps est alive, so its id is not reused
+            return hit[1]
         na = len(act)
         act_map = {COMPS[i]: ia for ia, i in enumerate(act)}
         lmax_p1 = est.lmax + 1
@@ -355,7 +358,7 @@ class FlatKernels:
             i0_min, i1_max = 1, -1
         res = (na, len(legs), n_ent, n_bands, leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a,
                term_A, term_B, term_h_arrs, term_S, i0_min, i1_max)
-        self._est_cache[key] = res
+        self._est_cache[key] = (est, res)
         return res
 
     def _pack_est(self, est, L, act):
@@ -554,7 +557,12 @@ class FlatKernels:
         if not np.allclose(q1 + q3, L1):
             raise ValueError("need q1 + q3 = L1")
         q1s = np.ascontiguousarray(np.atleast_2d(q1), dtype=np.float64)
-        q3s = np.ascontiguousarray(np.atleast_2d(q3), dtype=np.float64)
+        q3s = np.atleast_2d(q3)
+        if q3s.shape != q1s.shape:
+            if len(q3s) != 1:
+                raise ValueError("q3 must have the shape of q1 (or be a single vector)")
+            q3s = np.broadcast_to(q3s, q1s.shape)
+        q3s = np.ascontiguousarray(q3s, dtype=np.float64)
         nq_ = len(q1s)
         act = self._active(est)
         if not act or nq_ == 0:
@@ -783,9 +791,10 @@ class FlatKernels:
     def R_of(self, est, L):
         """Response of est to its own field at the multipole L on this grid (the default normalization)."""
         key = (id(est), float(L))
-        if key not in self._Rc:
-            self._Rc[key] = self.response(np.array([float(L) + self.shift, 0.0]), est)
-        return self._Rc[key]
+        hit = self._Rc.get(key)
+        if hit is None or hit[0] is not est:
+            hit = self._Rc[key] = (est, self.response(np.array([float(L) + self.shift, 0.0]), est))
+        return hit[1]
 
     def _norm(self, i, est, L):
         if self.resp is not None and self.resp[i] is not None:

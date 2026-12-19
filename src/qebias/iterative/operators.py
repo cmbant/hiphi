@@ -229,7 +229,8 @@ class FlatLensingOp:
     flatsky.maps).  lmax_dat, lmax_unl: bands of the lensed output and unlensed input in |l| - shift (shift = 1/2,
     as the rest of the package; a band lmax keeps the modes |l| - shift < lmax + 1/2); band: the real-space grid of the
     deflected points (side m) resolves products to |l| = band + 1 (default lmax_unl + lmax_dat, so that D(0) is the
-    identity; lmax_unl + lmax_dat + Lmax for the gradient); epsilon: NUFFT accuracy."""
+    identity; lmax_unl + lmax_dat + Lmax keeps the remapped field free of aliasing); epsilon: NUFFT accuracy.  T, E
+    and B are the coefficients of real fields (Hermitian grids), as everywhere in flatsky.maps."""
 
     def __init__(self, n, box, lmax_dat, lmax_unl=None, band=None, m=None, epsilon=1e-7, shift=0.5, nthreads=None):
         self.n, self.box, self.shift = int(n), float(box), float(shift)

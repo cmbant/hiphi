@@ -33,7 +33,6 @@ def test_flat_objective_gradient(cmb, fields, method):
     ld, lu, n, box = 800, 800, 48, np.radians(6.0)
     mp = MAPLensing(_exp(ld, 10.0), fields, spec=cmb, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box,
                     band=ld + lu + ld, epsilon=1e-11, nthreads=2, cg_method=method)
-    assert mp.opg is mp.op
     d = mp.data(*fm.gaussian_teb(mp.C, n, box, rng=rng))
     Cp = np.zeros((lu + 1, 3, 3))
     Cp[:, 0, 0] = np.asarray(cmb["pp"])[:lu + 1]
@@ -47,7 +46,6 @@ def test_curved_objective_gradient(cmb):
     ld, lu, Lmax = 40, 60, 40
     mp = MAPLensing(_exp(ld), "EB", spec=cmb, Lmax=Lmax, lmax_unl=lu, sky="full", band=ld + lu + Lmax,
                     epsilon=1e-12, nthreads=2)
-    assert mp.opg is mp.op
     l, m = maps.packed_index(ld)
     d = mp.data(*[(rng.standard_normal(len(l)) + 1j * rng.standard_normal(len(l))) * 1e-2 * (m > 0)
                   + rng.standard_normal(len(l)) * 1e-2 * (m == 0) for _ in range(3)])

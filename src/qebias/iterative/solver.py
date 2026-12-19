@@ -38,7 +38,7 @@ class _Tagged(np.ndarray):
 
 @dataclass
 class MAPResult:
-    """phi[i]: the estimate after iteration i (phi[0] the starting point); xwf, xbar: the Wiener-filtered unlensed CMB
+    """phi[i]: the estimate after iteration i (phi[0] = 0; with init "qe" or "newton" phi[1] is the starting point); xwf, xbar: the Wiener-filtered unlensed CMB
     and the filtered lensed residual at the final phi (stacked used fields); info: per-iteration diagnostics."""
     phi: list
     xwf: np.ndarray
@@ -58,8 +58,9 @@ class MAPLensing:
     spec: spectra dict (spectra.camb_spectra; unl_* and pp to lmax_unl and Lmax); Lmax: largest multipole of phi
     (default lmax of the data); lmax_unl: band of the unlensed CMB (default lmax + 500, within the spectra); sky:
     "full", or "flat" with n (pixels per side) and box (side in radians); mf: "analytic" (default) or "none"; band:
-    band of the Gauss-Legendre grid of the lensing operator in the Wiener filter (default lmax + lmax_unl; larger
-    values reduce the aliasing of the remapped field), the gradient always uses lmax + lmax_unl + Lmax; cg_method:
+    band of the grid of the lensing operator (Gauss-Legendre on the sphere, the FFT grid of the NUFFT on the flat
+    sky; default lmax + lmax_unl + Lmax, which keeps the remapped field free of aliasing into the data band; J and
+    its gradient always use the same grid, so smaller values stay self-consistent but approximate D); cg_method:
     Wiener-filter solver, "data" (Cov Xbar = d preconditioned by the lensed covariance; best at high signal to noise
     at the data cut), "whitened" (unlensed frame; best for polarization near noise-dominated cuts) or "auto"
     (default: "data" when C^lensed / N > 30 at the cut of the T or E data)."""
@@ -102,10 +103,10 @@ class MAPLensing:
             F0[i][np.ix_(idx, idx)] = Ni @ np.linalg.inv(np.eye(len(idx)) + Cl @ Ni)
         self.F0 = F0
         clpp = np.asarray(spec["pp"], float)[:Lmax + 1]
+        if band is None:
+            band = ld + lu + Lmax
         if sky == "full":
             self.op = CurvedLensingOp(ld, lu, band=band, epsilon=epsilon, nthreads=self.nthreads)
-            self.opg = self.op if self.op.band >= ld + lu + Lmax else \
-                CurvedLensingOp(ld, lu, band=ld + lu + Lmax, epsilon=epsilon, nthreads=self.nthreads)
             Rmf, _, RF = mf_response_curved(self.C, F0, Lmax, fields)
             lidx = packed_index(Lmax)[0]
             keep = (lidx >= 1) & (clpp[lidx] > 0)
@@ -116,8 +117,6 @@ class MAPLensing:
             if n is None or box is None:
                 raise ValueError("sky='flat' needs n and box")
             self.op = FlatLensingOp(n, box, ld, lu, band=band, epsilon=epsilon, nthreads=self.nthreads)
-            self.opg = self.op if self.op.band >= ld + lu + Lmax else \
-                FlatLensingOp(n, box, ld, lu, band=ld + lu + Lmax, epsilon=epsilon, nthreads=self.nthreads)
             Rmf, _, RF = mf_response_flat(self.op, self.C, F0, fields)
             t = self.op.t
             cpp_t = np.interp(t, np.arange(Lmax + 1), clpp, right=0.0)
@@ -188,14 +187,18 @@ class MAPLensing:
         return np.where(self.keep, phi, 0)
 
     def data(self, t=None, e=None, b=None):
-        """Stacked data of the used fields (packed coefficients to >= lmax, or n x n Fourier grids), band-limited."""
+        """Stacked data of the used fields (packed coefficients to >= lmax, or n x n Fourier grids of real fields),
+        band-limited; unused fields may be None."""
+        maps_ = (t, e, b)
+        for i in FIELDS[self.fields]:
+            if maps_[i] is None:
+                raise ValueError(f"fields={self.fields!r} needs the {'TEB'[i]} data")
+            if not np.all(np.isfinite(maps_[i])):
+                raise ValueError(f"the {'TEB'[i]} data are not finite")
         if self.sky == "full":
             from ..maps import truncate_alm
-            cut = lambda a: None if a is None else truncate_alm(np.asarray(a), self.lmax)  # noqa: E731
-            return self.wf.stack(*(cut(a) if a is not None else np.zeros(len(packed_index(self.lmax)[0]), complex)
-                                   for a in (t, e, b)))
-        z = np.zeros((self.op.n, self.op.n), complex)
-        return self.wf.stack(*(np.where(self.op.band_dat, a, 0) if a is not None else z for a in (t, e, b)))
+            return self.wf.stack(*(None if a is None else truncate_alm(np.asarray(a), self.lmax) for a in maps_))
+        return self.wf.stack(*(None if a is None else np.where(self.op.band_dat, a, 0) for a in maps_))
 
     def evaluate(self, phi, d, u0=None, cg_tol=1e-6, maxiter=200):
         """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi."""
@@ -206,9 +209,8 @@ class MAPLensing:
             u0 = None
         xwf, xbar, u, info = self.wf.solve(st, d, u0=u0, tol=cg_tol, maxiter=maxiter, method=method)
         u = _Tagged(u, method)
-        stg = st if self.opg is self.op else self.opg.deflection(phi)
         xb, xw = self.wf.unstack(xbar), self.wf.unstack(xwf)
-        gqd, _ = self.opg.grad_qd(stg, xb, xw, self.Lmax)
+        gqd, _ = self.op.grad_qd(st, xb, xw, self.Lmax)
         gqd = np.where(self.keep, gqd, 0)
         A = (self.Rmf + self.prior) * phi
         J = 0.5 * sum(self.op.dot(a, b) for a, b in zip(d, xbar)) + 0.5 * self.dot(phi, A)

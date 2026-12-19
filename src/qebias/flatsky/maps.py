@@ -190,8 +190,6 @@ class FlatGrid:
         self._h_cache = {}
         self._ep_in_cache = {}
         self._ec_in_cache = {}
-        self._buf = np.empty((m, m), np.complex128)
-        self._buf_half = np.empty((m, m // 2 + 1), np.complex128)
 
     def wl_in(self, spec):
         arr = np.asarray(spec)
@@ -345,13 +343,11 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
             a_in = a_in * grid.epow_in(leg.s)
         # Real-valued spin-0 leg on a Hermitian sky: scatter half-plane and run c2r (half the cost of c2c)
         if sky_herm[i] and leg.s == 0 and all(-b in cw and np.array_equal(cw[b], np.conj(cw[-b])) for b in cw):
-            bh = grid._buf_half
-            bh.fill(0.0)
+            bh = np.zeros((m, m // 2 + 1), np.complex128)   # per call: a FlatGrid may be shared between threads
             _scatter_half(bh, a_in, n_pos, n_neg)
             maps_[k] = ducc0.fft.c2r(bh, axes=(0, 1), forward=False, inorm=0, lastsize=m, nthreads=nt) / box ** 2
         else:
-            buf = grid._buf
-            buf.fill(0.0)
+            buf = np.zeros((m, m), np.complex128)
             _scatter(buf, a_in, n_pos, n_neg)
             maps_[k] = ducc0.fft.c2c(buf, axes=(0, 1), forward=False, inorm=0, nthreads=nt) / box ** 2
         if sky_herm[i]:
