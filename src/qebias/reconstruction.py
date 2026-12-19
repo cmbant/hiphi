@@ -61,10 +61,11 @@ def field_norm(L, norm, field):
     return np.sqrt(nf) if _lensing_field(field) else np.ones_like(nf)
 
 
-def _flat_normalize(Nu, Ra, Rb, L, norm, fa, fb):
+def _flat_normalize(Nu, Ra, Rb, L, norm, fa, fb, full):
     """Nu / (Ra conj(Rb)) times the field normalizations: a flat-sky bias normalized by the flat-sky responses at the
-    same multipoles (the ratio in which the curvature of the sky largely cancels at low L)."""
-    RR = np.asarray(Ra) * np.conj(np.asarray(Rb))
+    same multipoles (the ratio in which the curvature of the sky largely cancels at low L); zero where the full-sky
+    response product `full` vanishes (e.g. curl at L = 1), as the other normalized biases."""
+    RR = np.where(np.abs(np.asarray(full)) > 0, np.asarray(Ra) * np.conj(np.asarray(Rb)), 0.0)
     nf = field_norm(L, norm, fa) * field_norm(L, norm, fb)
     with np.errstate(divide="ignore", invalid="ignore"):
         out = np.where(np.abs(RR) > 0, Nu * nf / np.where(np.abs(RR) > 0, RR, 1.0), 0.0)
@@ -351,7 +352,7 @@ class Reconstruction:
         gg = self._n2_gradgrad(f2, len(resp) - 1)
         m = FlatN2(self.est, self.est, resp, self.clpp, dl=dl, gradgrad=gg, **kw)
         return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.flat.response(Ls), self.flat.response(Ls), Ls, norm,
-                               self.field, self.field)
+                               self.field, self.field, self._response()[Ls])
 
 
     def bispectrum(self, y=None, z=None, f2=None, resp=None, **kw):
@@ -477,7 +478,7 @@ class CrossReconstruction:
         gg = self._m._n2_gradgrad(f2, len(resp) - 1)
         m = FlatN2(self.ea, self.eb, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
         return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.a.flat.response(Ls), self.b.flat.response(Ls), Ls, norm,
-                               self.a.field, self.b.field)
+                               self.a.field, self.b.field, self.a._response()[Ls] * self.b._response()[Ls])
 
 
 class IterativeLensing:
