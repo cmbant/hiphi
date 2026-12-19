@@ -449,6 +449,7 @@ def run(lmax=5, extra=3, seed=7):
                   f" {N1d[L].real:+.8e}{N1d[L].imag:+.1e}j {r1:8.1e} {sp1:8.1e}")
         summary.append((xn, yn, *worst))
     print("\nresponse to the curl potential, qebias vs dense (worst relative difference over L):")
+    curl_worst = 0.0
     for name in est:
         if name.startswith("rand"):
             continue
@@ -456,10 +457,14 @@ def run(lmax=5, extra=3, seed=7):
         Rn = Biases(est[name], est[name], Ctot, Cresp).response(curl=True)
         Ls = range(1, min(Lmax, Lp) + 1)
         sc = max(abs(Rd[L]) for L in Ls)
-        if name in curl:
-            print(f"  {name:>14s}  {max(rel(Rn[L], Rd[L]) for L in Ls):.1e}")
+        if name in curl:     # includes L = 1: a curl dipole rotates the polarization, so it is not zero here
+            r = max(rel(Rn[L], Rd[L]) for L in Ls)
+            print(f"  {name:>14s}  {r:.1e}")
         else:      # gradient estimators: zero response to the curl potential
-            print(f"  {name:>14s}  {max(max(abs(Rn[L]), abs(Rd[L])) for L in Ls) / Rscale:.1e} (expected 0; scale R_phi)")
+            r = max(max(abs(Rn[L]), abs(Rd[L])) for L in Ls) / Rscale
+            print(f"  {name:>14s}  {r:.1e} (expected 0; scale R_phi)")
+        curl_worst = max(curl_worst, r)
+    summary.append(("curl response", "", curl_worst, 0, 0, 0, 0))
     print("\nworst relative differences vs dense over L = 1..2 lmax (R, N0u, N1u_exact, N1u without truncation, "
           "N1u_lowL):")
     for s in summary:

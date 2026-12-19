@@ -143,8 +143,11 @@ def test_review_bugfixes_and_c_rounding(cmb):
     _, _, _, s3_cl = kt.pair_loops(v1, v2, cmb["pp"], q=(q_pts, np.ones(2)), kinds=("curl", "lens"))
     assert np.isclose(s3_cl, s3_ll, rtol=1e-14)
 
-    # 4. Zero normalizing response (curl at L=1 with full-sky resp) returns 0 cleanly
-    kc = rCurl.bispectrum(nr=32, nphi=24, f2="grad", resp=rCurl.response())
+    # 4. Zero normalizing response (temperature curl at L=1 with full-sky resp) returns 0 cleanly (the polarization
+    # curl dipole response is not zero: a curl dipole also rotates the polarization)
+    rCurlT = qb.Reconstruction(exp, "T", field="curl", spec=cmb, Lmax=300)
+    assert rCurlT.response()[1] == 0 and rCurl.response()[1] != 0
+    kc = rCurlT.bispectrum(nr=32, nphi=24, f2="grad", resp=rCurlT.response())
     assert kc.R(1, 200, 200) == 0.0 and kc.S(1, 200, 200, field="curl") == 0.0 and kc.T0(1, 200, 200) == 0.0
 
     # 5. y-z compatibility checked when self.lmax < min(y.lmax, z.lmax)

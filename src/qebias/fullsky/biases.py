@@ -213,6 +213,8 @@ class FullSkyBiases:
             if arr is not None and len(arr) < self.lmax + 1:
                 raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
         self.Clen = None if Clen is None else cov_to_spin(np.asarray(Clen)[:self.lmax + 1])
+        self._Cresp_teb = np.asarray(Cresp)[:self.lmax + 1]
+        self._Cperp_teb = None if Cperp is None or not np.any(Cperp) else np.asarray(Cperp)[:self.lmax + 1]
         self.Ct, self.Cg = cov_to_spin(np.asarray(Ctot)[:self.lmax + 1]), cov_to_spin(np.asarray(Cresp)[:self.lmax + 1])
         if Cperp is not None and np.any(Cperp):
             # the lowering and raising kernels see C_par +/- i C_perp (spin basis); the sign is fixed by the flat-sky
@@ -255,9 +257,55 @@ class FullSkyBiases:
             Jp, Jm = J_maps(kA, kB, th.shape)
             rm, rp = wigner.wigc(w * Jm, th, t.S, 1, self.Lmax), wigner.wigc(w * Jp, th, t.S, -1, self.Lmax)
             R += _h(t, self.Lmax + 1) * aL / 2 * 2 * np.pi * (1j * (rm + rp) if curl else rm - rp)
-        if curl:
-            R[1:2] = 0      # a curl dipole is a rigid rotation of the sky, which no estimator can see
+        if self.Lmax >= 1:
+            # L = 1 by the exact harmonic sum: the quadrature leaves roundoff of ~1e-7 of the L = 2 response there,
+            # which matters where the dipole response is small or zero (lensing TB; curl T, E-E, B-B, for which a
+            # curl dipole is a rigid rotation; for polarization a curl dipole also rotates the polarization)
+            R[1] = self._response_L1(est, curl)
         R[2 * self.lmax + 1:] = 0
+        return R
+
+    def _response_L1(self, est, curl):
+        """Lensing (or curl) response at L = 1 by the direct harmonic Wigner-3j sum over l1 and l2 = l1 - 1, l1,
+        l1 + 1 (the harmonic form of the real-space integral, checked against dense and 3j references in the tests)."""
+        lmax = self.lmax
+        l = np.arange(lmax + 1)
+        Cg, Cp = self._Cresp_teb, self._Cperp_teb
+        aL = np.sqrt(2.0) / 2
+        up = lambda ll, s: np.sqrt(np.maximum((ll - s) * (ll + s + 1.0), 0.0))  # noqa: E731
+        dn = lambda ll, s: -np.sqrt(np.maximum((ll + s) * (ll - s + 1.0), 0.0))  # noqa: E731
+        R = 0.0j
+        for t in est.terms:
+            h1 = _h(t, 2)[1]
+            if h1 == 0:
+                continue
+            sA, sB, S = t.A.s, t.B.s, t.S
+            if S != sA + sB or abs(S) > 1:
+                continue
+            cWA, cWB = est.cW(t.A), est.cW(t.B)
+            for d in (-1, 0, 1):
+                l1 = l[max(0, -d):lmax + 1 - max(0, d)]
+                l2 = l1 + d
+                gs = (-1.0) ** S * _w3j_1(S, -sA, d, lmax)[l1]
+                if not np.any(gs):
+                    continue
+                par = (-1.0) ** (1 + l1 + l2)
+                val = np.zeros(len(l1), complex)
+                for a, wa in cWA.items():
+                    for b, wb in cWB.items():
+                        wab = np.asarray(wa)[l1] * np.asarray(wb)[l2]
+                        if not np.any(wab):
+                            continue
+                        cm1, cp1 = _c_mp(a, b, Cg, Cp, l2)
+                        mm1 = aL * _w3j_1(-1, a, d, lmax)[l1] * dn(l2, a)
+                        mp1 = aL * _w3j_1(1, a, d, lmax)[l1] * up(l2, a)
+                        d1 = 1j * (mm1 * cm1 + mp1 * cp1) if curl else mm1 * cm1 - mp1 * cp1
+                        cm2, cp2 = _c_mp(b, a, Cg, Cp, l1)
+                        mm2 = aL * _w3j_1(-1, b, -d, lmax)[l2] * dn(l1, b)
+                        mp2 = aL * _w3j_1(1, b, -d, lmax)[l2] * up(l1, b)
+                        d2 = 1j * (mm2 * cm2 + mp2 * cp2) if curl else mm2 * cm2 - mp2 * cp2
+                        val += wab * (par * d1 + d2)
+                R += h1 * np.sum((2 * l1 + 1) * (2 * l2 + 1) / (4 * np.pi) * gs * val)
         return R
 
     def _mod_maps(self, s, cW, th):
@@ -925,6 +973,48 @@ class FullSkyBiases:
         if per_beta:
             return out, bth, contrib
         return out
+
+
+_W3J1 = {}
+
+
+def _w3j_1(m, m1, d, lmax):
+    """Wigner 3j symbols (1, l, l + d; m, m1, -m - m1) for l = 0..lmax (zero where they do not exist), cached."""
+    key = (m, m1, d, lmax)
+    if key not in _W3J1:
+        out = np.zeros(lmax + 1)
+        for ll in range(max(abs(m1), abs(m + m1) - d, 0), lmax + 1):
+            l2 = ll + d
+            if l2 < abs(m + m1) or l2 < 0:
+                continue
+            lo, v = ducc0.misc.wigner3j_int(1, ll, m, m1)     # (j 1 ll; -m-m1, m, m1) for j = lo, ...
+            i = l2 - lo
+            if 0 <= i < len(v):
+                out[ll] = v[i]                                 # cyclic: (1 ll j; m m1 -m-m1)
+        _W3J1[key] = out
+    return _W3J1[key]
+
+
+def _c_mp(s, t, Cg, Cp, l):
+    """(C^-(s, t), C^+(s, t)) at multipoles l of the lowering and raising response spectra between sky spin
+    components s and t (TEB matrices Cg of the gradient spectra and Cp of the perpendicular ones, or None)."""
+    tt, ee, bb, te = Cg[l, 0, 0], Cg[l, 1, 1], Cg[l, 2, 2], Cg[l, 0, 1]
+    eb_p = Cp[l, 1, 2] if Cp is not None else 0.0
+    tb_p = Cp[l, 0, 2] if Cp is not None else 0.0
+    if (s, t) == (0, 0):
+        cpar, cperp = tt, 0.0
+    elif (s, t) in ((2, -2), (-2, 2)):
+        cpar, cperp = ee + bb, 0.0
+    elif (s, t) == (2, 2):
+        cpar, cperp = ee - bb, 2.0 * eb_p
+    elif (s, t) == (-2, -2):
+        cpar, cperp = ee - bb, -2.0 * eb_p
+    elif (s, t) in ((2, 0), (0, 2)):
+        cpar, cperp = te, tb_p
+    else:
+        cpar, cperp = te, -tb_p
+    sgn = -1.0 if ((s == 0) != (t == 0)) else 1.0
+    return sgn * (cpar + cperp), sgn * (cpar - cperp)
 
 
 def _h(t, n):

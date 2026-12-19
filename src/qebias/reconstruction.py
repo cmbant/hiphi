@@ -64,7 +64,7 @@ def field_norm(L, norm, field):
 def _flat_normalize(Nu, Ra, Rb, L, norm, fa, fb, full):
     """Nu / (Ra conj(Rb)) times the field normalizations: a flat-sky bias normalized by the flat-sky responses at the
     same multipoles (the ratio in which the curvature of the sky largely cancels at low L); zero where the full-sky
-    response product `full` vanishes (e.g. curl at L = 1), as the other normalized biases."""
+    response product `full` vanishes (e.g. temperature curl at L = 1), as the other normalized biases."""
     RR = np.where(np.abs(np.asarray(full)) > 0, np.asarray(Ra) * np.conj(np.asarray(Rb)), 0.0)
     nf = field_norm(L, norm, fa) * field_norm(L, norm, fb)
     with np.errstate(divide="ignore", invalid="ignore"):

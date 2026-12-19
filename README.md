@@ -167,7 +167,7 @@ summing to zero (`v1` along `+x`, `v2` in the upper half-plane, `v1 x v2 >= 0`):
 or three curl/rotation legs) an odd permutation of `(L1, L2, L3)` reverses the triangle orientation and flips the sign
 of the kernel, and the curl potential is minus that of `lensing_bispectrum/code/qe.py`. By default `R`, `S` and `T0`
 normalize with the grid response (`resp=` accepts a single 1D response array or `(R_x, R_y, R_z)` with optional `None`
-entries; vanishing responses, such as full-sky curl at `L = 1`, give `0.0`).
+entries; vanishing responses, such as the full-sky temperature curl at `L = 1`, give `0.0`).
 `k.pair_loops(v1, v2, rec.clpp)` returns `(qv, wq, Ku, S3u)` (unnormalized off-diagonal N1 kernel `Ku(q)` and
 third-order pair term `S3u`; at `v2 = -v1`, `sum(wq * clpp_q * Ku)` is unnormalized flat-sky N1) and
 `k.T2loop(v1, v2, rec.clpp)` returns the unnormalized coupled N1-type triple-cumulant term; divide by the responses
