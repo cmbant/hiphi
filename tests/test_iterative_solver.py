@@ -27,12 +27,12 @@ def _fd_check(mp, phi, d, rng, h=1e-3):
     return (Jp - Jm) / (2 * h), mp.dot(G, delta)
 
 
-@pytest.mark.parametrize("fields", ["T", "EB"])
-def test_flat_objective_gradient(cmb, fields):
+@pytest.mark.parametrize("fields,method", [("T", "whitened"), ("EB", "whitened"), ("T", "data"), ("TEB", "data")])
+def test_flat_objective_gradient(cmb, fields, method):
     rng = np.random.default_rng(3)
     ld, lu, n, box = 800, 800, 48, np.radians(6.0)
     mp = MAPLensing(_exp(ld, 10.0), fields, spec=cmb, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box,
-                    band=ld + lu + ld, epsilon=1e-11, nthreads=2)
+                    band=ld + lu + ld, epsilon=1e-11, nthreads=2, cg_method=method)
     assert mp.opg is mp.op
     d = mp.data(*fm.gaussian_teb(mp.C, n, box, rng=rng))
     Cp = np.zeros((lu + 1, 3, 3))
@@ -85,3 +85,29 @@ def test_flat_run_improves_on_qe(cmb):
     def rho(p):
         return np.sum(np.real(np.conj(p[s]) * phi[s])) / np.sqrt(np.sum(np.abs(p[s]) ** 2) * np.sum(np.abs(phi[s]) ** 2))
     assert rho(res.phi[-1]) > rho(res.phi[1]) + 0.02
+
+
+@pytest.mark.parametrize("sky", ["flat", "full"])
+def test_wiener_methods_agree(cmb, sky):
+    """Data-space and whitened Wiener filters give the same solution with lmax_unl > lmax_dat and high S/N."""
+    rng = np.random.default_rng(5)
+    if sky == "flat":
+        ld, lu, n, box = 1500, 1800, 64, np.radians(4.0)
+        mp = MAPLensing(_exp(ld, 5.0), "TEB", spec=cmb, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box, nthreads=2)
+        d = mp.data(*fm.gaussian_teb(qb.spectra.matrices(cmb, ld)[0], n, box, rng=rng))
+        Cp = np.zeros((ld + 1, 3, 3))
+        Cp[:, 0, 0] = np.asarray(cmb["pp"])[:ld + 1]
+        phi = np.where(mp.keep, fm.gaussian_teb(Cp, n, box, rng=rng)[0], 0)
+    else:
+        ld, lu = 60, 90
+        mp = MAPLensing(_exp(ld, 300.0), "TEB", spec=cmb, Lmax=ld, lmax_unl=lu, sky="full", nthreads=2)
+        d = mp.data(*maps.gaussian_alm(qb.spectra.matrices(cmb, ld)[0], rng=rng))
+        l = maps.packed_index(ld)[0]
+        phi = np.sqrt(np.asarray(cmb["pp"])[l]) * (rng.standard_normal(len(l)) + 0j)
+    assert mp.cg_method == "data"
+    st = mp.op.deflection(phi)
+    a = mp.wf.solve(st, d, tol=1e-9, maxiter=3000, method="data")
+    b = mp.wf.solve(st, d, tol=1e-9, maxiter=3000, method="whitened")
+    assert a[3]["converged"] and b[3]["converged"]
+    for x, y in zip(a[:2], b[:2]):
+        assert np.abs(x - y).max() < 1e-5 * np.abs(y).max()

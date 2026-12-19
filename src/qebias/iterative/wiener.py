@@ -59,6 +59,13 @@ class PerMode:
         w, v = np.linalg.eigh(self.table)
         return self._new(np.einsum("kij,kj,klj->kil", v, np.sqrt(np.clip(w, 0, None)), v))
 
+    def pinv(self, rcond=1e-12):
+        """Per-mode pseudo-inverse (zero rows and columns, e.g. of cut components, stay zero)."""
+        return self._new(np.linalg.pinv(self.table, rcond=rcond, hermitian=True))
+
+    def __add__(self, other):
+        return self._new(self.table + other.table)
+
     def one_plus_inv(self, other):
         """(I + self other self)^-1."""
         A = np.einsum("kij,kjl,klm->kim", self.table, other.table, self.table)
@@ -89,9 +96,14 @@ def _dot(op, a, b):
 class WienerFilter:
     """Wiener filter for operator `op` (CurvedLensingOp or FlatLensingOp), unlensed-frame covariance C ((lmax_unl + 1,
     3, 3), may be singular) and inverse noise Ninv ((lmax_dat + 1, 3, 3), zero outside the cuts) of the used fields.
-    The per-mode matrices are computed once; call solve() for each deflection state."""
+    The per-mode matrices are computed once; call solve() for each deflection state.
 
-    def __init__(self, op, C, Ninv, fields="TEB"):
+    Clen: optional lensed covariance ((lmax_dat + 1, 3, 3)) for the data-space solver (method="data"): conjugate
+    gradients on Cov Xbar = d, Cov = D C D^T + N, preconditioned by (Clen + N)^-1 on the modes with Ninv > 0.  Unlike
+    the whitened system its conditioning does not degrade with the signal to noise, and it captures the power lensed
+    in from l > lmax_dat that leaves the whitened system ill-conditioned when lmax_unl > lmax_dat."""
+
+    def __init__(self, op, C, Ninv, fields="TEB", Clen=None):
         if fields not in FIELDS:
             raise ValueError(f"fields must be one of {list(FIELDS)}")
         self.op, self.fields = op, fields
@@ -101,6 +113,15 @@ class WienerFilter:
         self.S = self.C.sqrt()
         self.Ninv = PerMode(op, Ninv, "dat", fields)
         self.M = self.S.one_plus_inv(PerMode(op, Ninv, "unl", fields))
+        self.N = self.Ninv.pinv()
+        self.P = None
+        if Clen is not None:
+            if len(Clen) < int(op.lmax_dat) + 1:
+                raise ValueError(f"Clen ends at l = {len(Clen) - 1} < lmax_dat = {op.lmax_dat}")
+            keep = (np.abs(np.einsum("kii->ki", self.Ninv.table)) > 0).astype(float)
+            self._mask = keep.T[:, self.Ninv.idx]           # data modes with Ninv > 0, layout of the stacked data
+            Cl = PerMode(op, Clen, "dat", fields).table * keep[:, :, None] * keep[:, None, :]
+            self.P = self.N._new(Cl + self.N.table).pinv()
 
     def stack(self, t=None, e=None, b=None):
         """Stacked vector of the used fields from (T, E, B) (unused ones may be None)."""
@@ -112,17 +133,34 @@ class WienerFilter:
             out[i] = x[k]
         return tuple(out)
 
-    def solve(self, st, d, u0=None, tol=1e-6, maxiter=100):
-        """X_WF (unl space), Xbar (dat space), u and info for the stacked data d at the deflection state st.  tol: relative
-        preconditioned residual |M r| / |M b| of the whitened system; u0: starting guess (e.g. the previous solution)."""
+    def solve(self, st, d, u0=None, tol=1e-6, maxiter=100, method=None):
+        """X_WF (unl space), Xbar (dat space), u and info for the stacked data d at the deflection state st.
+
+        tol: relative preconditioned residual |M r| / |M b| (~ relative error of the solution); u0: starting guess (u
+        of a previous solution with the same method: the whitened variable, or Xbar for method="data"); method:
+        "data" (default when Clen was given) or "whitened"."""
         op, fields = self.op, self.fields
         t0 = time.time()
-        S, Ninv, M = self.S, self.Ninv, self.M
+        if method is None:
+            method = "data" if self.P is not None else "whitened"
+        if method == "data":
+            if self.P is None:
+                raise ValueError("method='data' needs Clen")
+            C, N, M = self.C, self.N, self.P
 
-        def A(u):
-            return u + S(_apply_D(op, st, Ninv(_apply_D(op, st, S(u), fields)), fields, adjoint=True))
+            def A(x):
+                return _apply_D(op, st, C(_apply_D(op, st, x, fields, adjoint=True)), fields) * self._mask + N(x)
 
-        b = S(_apply_D(op, st, Ninv(d), fields, adjoint=True))
+            b = d * self._mask
+        elif method == "whitened":
+            S, Ninv, M = self.S, self.Ninv, self.M
+
+            def A(u):
+                return u + S(_apply_D(op, st, Ninv(_apply_D(op, st, S(u), fields)), fields, adjoint=True))
+
+            b = S(_apply_D(op, st, Ninv(d), fields, adjoint=True))
+        else:
+            raise ValueError("method must be 'data' or 'whitened'")
         # stop on the preconditioned residual |M r| / |M b| (~ relative error of u): the plain residual is dominated
         # by the modes of high signal to noise and leaves the others inaccurate
         Mb = M(b)
@@ -147,6 +185,10 @@ class WienerFilter:
                 rz_new = _dot(op, r, z)
                 p = z + (rz_new / rz) * p
                 rz = rz_new
-        xwf = S(u)
-        xbar = Ninv(d - _apply_D(op, st, xwf, fields))
+        if method == "data":
+            xbar = u
+            xwf = self.C(_apply_D(op, st, xbar, fields, adjoint=True))
+        else:
+            xwf = self.S(u)
+            xbar = self.Ninv(d - _apply_D(op, st, xwf, fields))
         return xwf, xbar, u, dict(iters=it, residuals=res, converged=res[-1] <= tol, seconds=time.time() - t0)

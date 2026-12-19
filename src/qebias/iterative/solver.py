@@ -11,6 +11,7 @@ the isotropic initial inverse Hessian (R^F + Cpp^-1)^-1 and a backtracking line 
 filter (wiener.py, warm started) and one quadratic gradient (operators.grad_qd).
 """
 import time
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -46,10 +47,13 @@ class MAPLensing:
     (default lmax of the data); lmax_unl: band of the unlensed CMB (default lmax + 500, within the spectra); sky:
     "full", or "flat" with n (pixels per side) and box (side in radians); mf: "analytic" (default) or "none"; band:
     band of the Gauss-Legendre grid of the lensing operator in the Wiener filter (default lmax + lmax_unl; larger
-    values reduce the aliasing of the remapped field), the gradient always uses lmax + lmax_unl + Lmax."""
+    values reduce the aliasing of the remapped field), the gradient always uses lmax + lmax_unl + Lmax; cg_method:
+    Wiener-filter solver, "data" (Cov Xbar = d preconditioned by the lensed covariance; best at high signal to noise
+    at the data cut), "whitened" (unlensed frame; best for polarization near noise-dominated cuts) or "auto"
+    (default: "data" when C^lensed / N > 30 at the cut of the T or E data)."""
 
     def __init__(self, exp, fields="EB", spec=None, Lmax=None, lmax_unl=None, sky="full", n=None, box=None,
-                 mf="analytic", epsilon=1e-7, band=None, nthreads=None):
+                 mf="analytic", epsilon=1e-7, band=None, nthreads=None, cg_method="auto"):
         if fields not in FIELDS:
             raise ValueError(f"fields must be one of {list(FIELDS)}")
         if mf not in ("analytic", "none"):
@@ -117,7 +121,18 @@ class MAPLensing:
         self.RF = per(RF)
         self.Rmf = per(Rmf) if mf == "analytic" else np.zeros_like(self.prior)
         self.H0inv = np.where(keep, 1.0 / (self.RF + self.prior + ~keep), 0.0)
-        self.wf = WienerFilter(self.op, self.C, Ninv, fields)
+        # Wiener-filter solver: data space (preconditioned by the lensed covariance) when the signal to noise at the
+        # data cut is high, where the whitened system is ill-conditioned; otherwise the whitened unlensed-frame system
+        Clen = _spectra.matrices(spec, ld)[0]
+        if cg_method == "auto":
+            snr = [Clen[exp.lmax_T, 0, 0] * Ninv[exp.lmax_T, 0, 0]] if used_T else []
+            snr += [Clen[exp.lmax_P, 1, 1] * Ninv[exp.lmax_P, 1, 1]] if used_P else []
+            snr = max(snr)
+            cg_method = "data" if snr > 30 else "whitened"
+        if cg_method not in ("data", "whitened"):
+            raise ValueError("cg_method must be 'auto', 'data' or 'whitened'")
+        self.cg_method = cg_method
+        self.wf = WienerFilter(self.op, self.C, Ninv, fields, Clen=Clen)
 
     # ---- helpers ------------------------------------------------------------------------------------------------
     def _zero_phi(self):
@@ -173,7 +188,7 @@ class MAPLensing:
     def evaluate(self, phi, d, u0=None, cg_tol=1e-6, maxiter=200):
         """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi."""
         st = self.op.deflection(phi)
-        xwf, xbar, u, info = self.wf.solve(st, d, u0=u0, tol=cg_tol, maxiter=maxiter)
+        xwf, xbar, u, info = self.wf.solve(st, d, u0=u0, tol=cg_tol, maxiter=maxiter, method=self.cg_method)
         stg = st if self.opg is self.op else self.opg.deflection(phi)
         xb, xw = self.wf.unstack(xbar), self.wf.unstack(xwf)
         gqd, _ = self.opg.grad_qd(stg, xb, xw, self.Lmax)
@@ -224,13 +239,25 @@ class MAPLensing:
                 S, Y = [], []
                 p = -self.H0inv * G
                 slope = self.dot(G, p)
-            step = 1.0
-            for _ in range(max_backtrack):
-                phi_new = phi + step * p
-                J_new, G_new, aux_new = self.evaluate(phi_new, d, u0=aux["u"], cg_tol=cg_tol)
-                if J_new <= J + 1e-4 * step * slope:
+            accepted = False
+            for attempt in range(2):
+                step = 1.0
+                for _ in range(max_backtrack):
+                    phi_new = phi + step * p
+                    J_new, G_new, aux_new = self.evaluate(phi_new, d, u0=aux["u"], cg_tol=cg_tol)
+                    if J_new <= J + 1e-4 * step * slope:
+                        accepted = True
+                        break
+                    step *= 0.5
+                if accepted or not S:
                     break
-                step *= 0.5
+                S, Y = [], []                               # line search failed: restart from the H0 step
+                p = -self.H0inv * G
+                slope = self.dot(G, p)
+            if not accepted:
+                warnings.warn("MAPLensing.run: line search failed (inaccurate Wiener filter? check info['cg'] and "
+                              "cg_tol, or lower lmax_unl); stopping", RuntimeWarning, stacklevel=2)
+                break
             s_, y_ = phi_new - phi, G_new - G
             sy = self.dot(s_, y_)
             if sy > 1e-10 * np.sqrt(self.dot(s_, s_) * self.dot(y_, y_)):
@@ -242,7 +269,8 @@ class MAPLensing:
             phi, J, G, aux = phi_new, J_new, G_new, aux_new
             phis.append(phi)
             gn = np.sqrt(self.dot(G, self.H0inv * G))
-            info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], step=step, seconds=time.time() - t0))
+            info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=step,
+                             seconds=time.time() - t0))
             if verbose:
                 print(f"iter {it + 1}: J = {J:.10e}, |g| = {gn / g0:.3e}, step = {step}, cg = {aux['cg']['iters']}")
             if gn < grad_tol * g0:
