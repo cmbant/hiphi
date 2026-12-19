@@ -245,6 +245,8 @@ def test_pair_kernels_and_T2(cmb):
                        k.pair_kernels(L1, L2, L3, cmb["pp"], q=qg)[2], rtol=1e-14)
     assert np.isclose(k.T2(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=400.0), k.T2(L1, L2, L3, cmb["pp"], q=qg), rtol=1e-14)
     assert np.max(np.hypot(*k.pair_kernels(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=400.0)[0].T)) < 400.0
+    with pytest.raises(ValueError, match="qmin < qmax"):
+        k.T2(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=1.0)
     # zero response (T curl at L=1) returns zeros
     rCurlT = qb.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=400)
     rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=400)

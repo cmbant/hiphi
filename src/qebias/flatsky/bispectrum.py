@@ -615,6 +615,8 @@ class FlatKernels:
 
         na = len(act)
         act_l = list(act)
+        blocks = [c for c in ([ia for ia, j in enumerate(act_l) if j == 0],
+                              [ia for ia, j in enumerate(act_l) if j in (1, 2)]) if c]
         lmax_p1 = est.lmax + 1
 
         def leg_teb(leg):
@@ -684,9 +686,15 @@ class FlatKernels:
         # Deduplicate legs by (s, p_band, V values)
         legs_s, legs_V, legs_pb = [], [], []
         def add_leg(s, V, pb):
-            nv = float(np.max(np.abs(V), initial=0.0))
+            # the same leg to round-off, compared per block (T, and E/B together) so a weak block is not ignored
+            def same(Vu):
+                for cols in blocks:
+                    nv = float(np.max(np.abs(V[:, cols]), initial=0.0))
+                    if float(np.max(np.abs(V[:, cols] - Vu[:, cols]), initial=0.0)) > 1e-15 * max(nv, 1e-300):
+                        return False
+                return True
             for u, (su, Vu, pbu) in enumerate(zip(legs_s, legs_V, legs_pb)):
-                if su == s and pbu == pb and float(np.max(np.abs(V - Vu), initial=0.0)) <= 1e-15 * max(nv, 1e-300):
+                if su == s and pbu == pb and same(Vu):
                     return u
             u = len(legs_s)
             legs_s.append(s)
@@ -1192,8 +1200,11 @@ class FlatKernels:
     def qgrid(self, nq=(32, 24), qmin=2.0, qmax=None):
         """Log-polar grid of lens modes q: nq = (radial Gauss-Legendre points in ln q, angles) from qmin to qmax
         (default 2 lmax).  Returns the modes (n, 2) and weights w, int d^2q/(2 pi)^2 F(q) = sum(w F)."""
+        qmax = 2 * self.lmax if qmax is None else qmax
+        if not 0 < qmin < qmax:
+            raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qmax}")
         x, w = np.polynomial.legendre.leggauss(int(nq[0]))
-        a, b = np.log(qmin), np.log(2 * self.lmax if qmax is None else qmax)
+        a, b = np.log(qmin), np.log(qmax)
         r = np.exp(0.5 * (b - a) * (x + 1) + a)
         wr = 0.5 * (b - a) * w * r
         th = (np.arange(int(nq[1])) + 0.5) * 2 * np.pi / int(nq[1])

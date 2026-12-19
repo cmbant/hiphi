@@ -41,7 +41,7 @@ def teb_matrix(lmax, TT=None, EE=None, BB=None, TE=None, TB=None, EB=None):
 
 
 def _required_spectra(ests, C):
-    """Spectra keys from {TT, EE, BB, TE} actively used by `ests` where model covariance C is nonzero."""
+    """Spectra keys from {TT, EE, BB, TE, TB, EB} actively used by `ests` where the model covariance C is nonzero."""
     lmax = ests[0].lmax
     C = np.asarray(C)[:lmax + 1]
     used = [np.zeros(lmax + 1, dtype=bool) for _ in range(3)]
@@ -58,8 +58,9 @@ def _required_spectra(ests, C):
     for i, k in ((0, "TT"), (1, "EE"), (2, "BB")):
         if np.any(used[i] & (C[:, i, i] != 0)):
             req.add(k)
-    if np.any(used[0] & used[1] & (C[:, 0, 1] != 0)):
-        req.add("TE")
+    for i, j, k in ((0, 1, "TE"), (0, 2, "TB"), (1, 2, "EB")):
+        if np.any(used[i] & used[j] & ((C[:, i, j] != 0) | (C[:, j, i] != 0))):
+            req.add(k)
     return req
 
 

@@ -235,6 +235,10 @@ def test_rdn0(cmb):
         rTEB.RDN0({"TT": rTEB.Ctot[:, 0, 0]})
     with pytest.raises(ValueError, match="missing required"):
         rP.RDN0({"EE": rP.Ctot[:, 1, 1]})
+    cm = rP.Ctot.copy()                                     # model with EB (e.g. birefringence): EB required
+    cm[:, 1, 2] = cm[:, 2, 1] = 0.1 * np.sqrt(cm[:, 1, 1] * cm[:, 2, 2])
+    with pytest.raises(ValueError, match="EB"):
+        rP.RDN0({"EE": cm[:, 1, 1], "BB": cm[:, 2, 2]}, cl_model=cm)
     with pytest.raises(ValueError, match="missing required"):
         rT.cross(rP).RDN0({"TT": rT.Ctot[:, 0, 0], "EE": rP.Ctot[:, 1, 1], "BB": rP.Ctot[:, 2, 2]})
     # Cross-spectrum and cl_model (bilinearity about a different model spectrum)
