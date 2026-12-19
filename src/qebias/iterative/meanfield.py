@@ -305,3 +305,165 @@ def mf_response_flat(op, C, F, fields="TEB", Ninv=None):
     sym = lambda a: 0.5 * (a + a[(-np.arange(op.n)) % op.n][:, (-np.arange(op.n)) % op.n])
     T2, RF = sym(T2).real, sym(RF).real
     return T2 - RF, T2, RF
+
+
+# ---- Monte Carlo mean field (for masked / anisotropic noise, and validation of the analytic response) ----------
+
+def _draw_white_unl(op, nf, rng):
+    """Unit-variance Gaussian white harmonic vector z (<z, z'> = I for op.dot) in the unlensed space of `op`."""
+    if np.issubdtype(op.ells("unl").dtype, np.integer):
+        from ..maps import packed_index
+        _, m = packed_index(int(op.lmax_unl))
+        z = rng.standard_normal((nf, len(m))) + 1j * rng.standard_normal((nf, len(m)))
+        z = np.where(m == 0, np.sqrt(2.0) * z.real, z) / np.sqrt(2.0)
+        return z
+    from ..flatsky.maps import _unfold_r2c
+    n, box = op.n, op.box
+    raw = rng.standard_normal((nf, n, n))
+    half = ducc0.fft.r2c(raw, axes=(-2, -1), forward=True, inorm=0, nthreads=op.nthreads) * (box / n)
+    return _unfold_r2c(half, n) * op.band_unl
+
+
+def _iso_f0_obs(wf):
+    """Isotropic phi = 0 inverse covariance PerMode at the observed-sky noise density of wf.noise."""
+    from .wiener import PerMode
+    op, fields = wf.op, wf.fields
+    Ninv_obs = PerMode(op, wf.noise.mean_Ninv_spec("obs"), "dat", fields)
+    # Extract C on dat space from wf.C
+    if np.issubdtype(op.ells("dat").dtype, np.integer):
+        Cd_tab = wf.C.table[:int(op.lmax_dat) + 1]
+    else:
+        Cd_tab = wf.C.table * op.band_dat.ravel()[:, None, None]
+    eye = np.eye(Ninv_obs.nf)
+    Ft = np.einsum("kij,kjl->kil", Ninv_obs.table,
+                   np.linalg.inv(eye + np.einsum("kij,kjl->kil", Cd_tab, Ninv_obs.table)))
+    return Ninv_obs._new(Ft)
+
+
+class MCMeanField:
+    """Monte Carlo mean-field evaluator with common random numbers across deflections.
+
+    Supported estimators (all strictly unbiased for g^MF(phi) = grad (1/2) ln det Cov(phi)):
+      * "sig_cv" (default): signal-only Carron & Lewis estimator g^QD(phi; Xbar(M X), X) minus the zero-mean
+        isotropic control variate g^QD(0; f_sky F0_obs X, X); eliminates B-mode noise variance, cuts mask MC
+        variance by >10x, and vanishes identically at phi = 0 on uniform unmasked skies.
+      * "sig": signal-only g^QD(phi; Xbar(M X), X) without control variate.
+      * "std": standard full-data g^QD(phi; Xbar(M X + n), X_WF(M X + n)).
+      * "noi": noise-only g^QD(phi; B^T P^T N_pix^-1 n, X_WF(n))."""
+
+    def __init__(self, op, wf, Lmax, n_sims=20, seed=0, method="sig_cv"):
+        if method not in ("sig_cv", "sig", "std", "noi"):
+            raise ValueError("method must be 'sig_cv', 'sig', 'std' or 'noi'")
+        if int(n_sims) < 1:
+            raise ValueError("n_sims must be >= 1")
+        self.op = op
+        self.wf = wf
+        self.Lmax = int(Lmax)
+        self.n_sims = int(n_sims)
+        self.method = method
+        self.curved = np.issubdtype(op.ells("dat").dtype, np.integer)
+        rng = np.random.default_rng(seed)
+        nf = len(FIELDS[wf.fields])
+        self.Xs = [wf.S(_draw_white_unl(op, nf, rng)) for _ in range(self.n_sims)] if method != "noi" else None
+        self.ns = [wf.noise.simulate_noise(rng) for _ in range(self.n_sims)] if method in ("std", "noi") else None
+        self.u_list = [None] * self.n_sims
+        # Zero-deflection state and cached isotropic control-variate gradients (independent of phi)
+        if self.curved:
+            self._st0 = op.deflection(np.zeros((self.Lmax + 1) * (self.Lmax + 2) // 2, complex))
+        else:
+            self._st0 = op.deflection(np.zeros((op.n, op.n), complex))
+        self._F0_obs = _iso_f0_obs(wf) if method == "sig_cv" else None
+        self._g_cvs = None
+
+    def _x_dat(self, x_unl):
+        if self.curved:
+            from .operators import _cut
+            ld = int(self.op.lmax_dat)
+            return np.stack([_cut(a, ld) for a in x_unl])
+        return x_unl * self.op.band_dat
+
+    def _cv_xbar(self, X):
+        return self.wf.noise.fsky * self._F0_obs(self._x_dat(X))
+
+    def _ensure_g_cvs(self):
+        if self._g_cvs is None:
+            self._g_cvs = [self.op.grad_qd(self._st0, self.wf.unstack(self._cv_xbar(X)),
+                                           self.wf.unstack(X), self.Lmax)[0] for X in self.Xs]
+        return self._g_cvs
+
+    def evaluate(self, st=None, cg_tol=1e-6, cg_maxiter=200, cg_method=None, warm_start=True):
+        """Return (g_mf, info) at deflection state `st` (pass st=None for phi = 0)."""
+        import time
+        from .wiener import _apply_D
+        t0 = time.time()
+        op, wf, noise = self.op, self.wf, self.wf.noise
+        is_zero = (st is None) or bool(st.get("is_zero", False))
+        st_grad = self._st0 if is_zero else st
+        st_wf = None if is_zero else st
+        gs = []
+        cg_iters = []
+        cg_bad = 0
+        if self.method == "sig_cv" and not is_zero:
+            g_cvs = self._ensure_g_cvs()
+        for k in range(self.n_sims):
+            u0 = self.u_list[k] if warm_start else None
+            if self.method in ("sig", "sig_cv"):
+                X = self.Xs[k]
+                Dx = _apply_D(op, st_wf, X, wf.fields, grad_only_P=wf._zero_B)
+                d_sim = noise.signal_to_data(Dx)
+                if is_zero and noise.is_isotropic:
+                    _, xbar = wf.solve_zero(d_sim)
+                    u, info = None, dict(iters=0, converged=True)
+                else:
+                    _, xbar, u, info = wf.solve(st_wf, d_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
+                if self.method == "sig_cv" and is_zero:
+                    # Combine legs into a single grad_qd call at phi = 0
+                    g = op.grad_qd(st_grad, wf.unstack(xbar - self._cv_xbar(X)), wf.unstack(X), self.Lmax)[0]
+                else:
+                    g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(X), self.Lmax)[0]
+                    if self.method == "sig_cv":
+                        g = g - g_cvs[k]
+            elif self.method == "std":
+                X, n_sim = self.Xs[k], self.ns[k]
+                Dx = _apply_D(op, st_wf, X, wf.fields, grad_only_P=wf._zero_B)
+                sig = noise.signal_to_data(Dx)
+                d_sim = (sig + n_sim) if noise.is_isotropic else tuple(a + b for a, b in zip(sig, n_sim))
+                if is_zero and noise.is_isotropic:
+                    xwf, xbar = wf.solve_zero(d_sim)
+                    u, info = None, dict(iters=0, converged=True)
+                else:
+                    xwf, xbar, u, info = wf.solve(st_wf, d_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
+                g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(xwf), self.Lmax)[0]
+            else:  # "noi"
+                n_sim = self.ns[k]
+                if is_zero and noise.is_isotropic:
+                    xwf, _ = wf.solve_zero(n_sim)
+                    u, info = None, dict(iters=0, converged=True)
+                else:
+                    xwf, _, u, info = wf.solve(st_wf, n_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
+                ntilde = noise.data_to_harm(n_sim)
+                g = op.grad_qd(st_grad, wf.unstack(ntilde), wf.unstack(xwf), self.Lmax)[0]
+            if warm_start and u is not None:
+                self.u_list[k] = u
+            cg_iters.append(info["iters"])
+            if not info["converged"]:
+                cg_bad += 1
+            gs.append(g)
+        arr = np.stack(gs, axis=0)
+        mean = arr.mean(axis=0)
+        if self.n_sims > 1:
+            diffs = arr - mean[None]
+            var_norm = float(np.mean([op.dot(d, d) for d in diffs])) * (self.n_sims / (self.n_sims - 1))
+            se_norm = float(np.sqrt(var_norm / self.n_sims))
+        else:
+            se_norm = float("nan")
+        return mean, dict(n_sims=self.n_sims, cg_iters=cg_iters, cg_bad=cg_bad, se_norm=se_norm,
+                          seconds=time.time() - t0)
+
+
+def mc_mean_field(op, wf, st, Lmax, n_sims=20, seed=0, method="sig_cv", cg_tol=1e-6, cg_maxiter=200, cg_method=None):
+    """Monte Carlo estimate of the mean-field gradient g^MF(phi) at deflection state `st` (pass st=None for phi = 0).
+    Returns (g_mf, info); see MCMeanField for supported variance-reduction methods."""
+    return MCMeanField(op, wf, Lmax, n_sims=n_sims, seed=seed, method=method).evaluate(
+        st, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=cg_method, warm_start=False
+    )

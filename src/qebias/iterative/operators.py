@@ -17,6 +17,8 @@ sum_l X(l) exp(i l.n), Q + iU = box^-2 sum_l (E + iB)(l) exp(2 i phi_l) exp(i l.
 (-d_y, d_x) Omega; the lensed values at the deflected points of an m x m grid with ducc0.nufft (type 2), projected
 with an FFT (adjoint: inverse FFT and type 1).
 """
+from functools import lru_cache
+
 import numpy as np
 import ducc0
 
@@ -58,8 +60,16 @@ def flat_dot(a, b, box):
     return float(np.sum(np.real(np.conj(a) * b))) / box ** 2
 
 
+@lru_cache(maxsize=64)
 def _alm_l(lmax):
     return packed_index(lmax)[0]
+
+
+@lru_cache(maxsize=64)
+def _cut_indices(lin, lmax):
+    l_in = _alm_l(lin)
+    l_out = _alm_l(lmax)
+    return np.flatnonzero(l_in <= lmax), np.flatnonzero(l_out <= lin), len(l_out)
 
 
 def _cut(a, lmax):
@@ -68,12 +78,11 @@ def _cut(a, lmax):
     lin = _lmax(a.shape[-1])
     if lin == lmax:
         return a
-    l_in, m_in = packed_index(lin)
-    l_out, m_out = packed_index(lmax)
-    out = np.zeros(a.shape[:-1] + (len(l_out),), complex)
-    keep_in = (l_in <= lmax)
-    keep_out = (l_out <= lin)
-    out[..., keep_out] = a[..., keep_in]
+    idx_in, idx_out, n_out = _cut_indices(lin, lmax)
+    if lmax < lin:
+        return a[..., idx_in]
+    out = np.zeros(a.shape[:-1] + (n_out,), complex)
+    out[..., idx_out] = a
     return out
 
 
@@ -83,6 +92,7 @@ class CurvedLensingOp:
     so that D(0) is the identity on l <= min(lmax_dat, lmax_unl)); epsilon: accuracy of the non-uniform transforms."""
 
     single_prec_ok = True     # forward / adjoint accept single_prec=True (float32 transforms, for preconditioners)
+    grad_only_ok = True       # forward / adjoint accept grad_only_P=True (skip unlensed B when C^BB = 0)
 
     def __init__(self, lmax_dat, lmax_unl=None, band=None, epsilon=1e-7, nthreads=None):
         self.lmax_dat = int(lmax_dat)
@@ -105,7 +115,8 @@ class CurvedLensingOp:
             lphi = max(lphi, _lmax(len(olm)))
             plm = _cut(plm, lphi)
             olm = _cut(olm, lphi)
-        if lphi == 0 or (not np.any(plm) and (olm is None or not np.any(olm))):
+        is_zero = lphi == 0 or (not np.any(plm) and (olm is None or not np.any(olm)))
+        if is_zero:
             d1 = np.zeros((2, len(self.grid.wpix)))
         else:
             aL = np.sqrt(np.arange(lphi + 1.0) * np.arange(1.0, lphi + 2.0))[_alm_l(lphi)]
@@ -117,7 +128,7 @@ class CurvedLensingOp:
                                              phi0=self._geom["phi0"], nphi=self._geom["nphi"],
                                              ringstart=self._geom["ringstart"])
         return dict(loc=np.ascontiguousarray(pg[:, :2]), gamma=np.ascontiguousarray(pg[:, 2]), d1=d1, lphi=lphi,
-                    _plm=plm, _olm=olm)
+                    is_zero=is_zero, _plm=plm, _olm=olm)
 
     def jacobian(self, st):
         """Magnification Jacobian det(I + grad alpha) = (1 - kappa)^2 - |gamma|^2 + omega^2 on the grid (cached on st,
@@ -145,7 +156,7 @@ class CurvedLensingOp:
         return J
 
     # ---- transforms -----------------------------------------------------------------------------------------------
-    def _synth_gen(self, alm, spin, lmax, st, epsilon=None, single_prec=False):
+    def _synth_gen(self, alm, spin, lmax, st, epsilon=None, single_prec=False, mode="STANDARD"):
         eps = self.epsilon if epsilon is None else float(epsilon)
         cdtype = np.complex64 if single_prec else np.complex128
         alm = np.atleast_2d(np.ascontiguousarray(alm, cdtype))
@@ -153,7 +164,7 @@ class CurvedLensingOp:
             return synthesis_general(alm=alm, spin=0, lmax=lmax, loc=st["loc"], epsilon=eps,
                                      nthreads=self.nthreads)[0]
         qu = synthesis_general(alm=alm, spin=spin, lmax=lmax, loc=st["loc"], epsilon=eps,
-                               nthreads=self.nthreads)
+                               nthreads=self.nthreads, mode=mode)
         p = np.empty(qu.shape[1], cdtype)
         p.real = qu[0]
         p.imag = qu[1]
@@ -163,7 +174,7 @@ class CurvedLensingOp:
         ducc0.misc.lensing_rotate(p, gam, spin, self.nthreads)
         return p
 
-    def _adj_gen(self, m, spin, lmax, st, epsilon=None, single_prec=False):
+    def _adj_gen(self, m, spin, lmax, st, epsilon=None, single_prec=False, mode="STANDARD"):
         eps = self.epsilon if epsilon is None else float(epsilon)
         rdtype = np.float32 if single_prec else np.float64
         cdtype = np.complex64 if single_prec else np.complex128
@@ -179,7 +190,7 @@ class CurvedLensingOp:
         qu[0] = p.real
         qu[1] = p.imag
         return adjoint_synthesis_general(map=qu, spin=spin, lmax=lmax, loc=st["loc"], epsilon=eps,
-                                         nthreads=self.nthreads)
+                                         nthreads=self.nthreads, mode=mode)
 
     def _synth(self, alm, spin, lmax, single_prec=False):
         cdtype = np.complex64 if single_prec else np.complex128
@@ -233,10 +244,11 @@ class CurvedLensingOp:
             np.multiply(m.imag, w, out=qu[1])
         return ducc0.sht.adjoint_synthesis(map=qu, spin=spin, lmax=lmax, nthreads=self.nthreads, **self._geom)
 
-    def forward(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False):
+    def forward(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False,
+                grad_only_P=False):
         """D(phi) (T, E, B): unlensed packed coefficients to lmax_unl (or None) -> lensed coefficients to lmax_dat
         (None where the input is None; B is produced from E and B).  Optional real-space pixel `weight` (e.g.
-        Jacobian) multiplies the deflected map before projection."""
+        Jacobian) multiplies the deflected map before projection.  grad_only_P=True ignores blm (e.g. when C^BB = 0)."""
         lu, ld = self.lmax_unl, self.lmax_dat
         t = None
         if tlm is not None:
@@ -245,12 +257,16 @@ class CurvedLensingOp:
         if elm is None and blm is None:
             return t, None, None
         e = np.zeros_like(_cut(elm if elm is not None else blm, lu)) if elm is None else _cut(elm, lu)
-        b = np.zeros_like(e) if blm is None else _cut(blm, lu)
-        p = self._synth_gen(np.stack([e, b]), 2, lu, st, epsilon, single_prec=single_prec)
+        if grad_only_P:
+            p = self._synth_gen(e[None], 2, lu, st, epsilon, single_prec=single_prec, mode="GRAD_ONLY")
+        else:
+            b = np.zeros_like(e) if blm is None else _cut(blm, lu)
+            p = self._synth_gen(np.stack([e, b]), 2, lu, st, epsilon, single_prec=single_prec)
         eb = self._adj(p, 2, ld, weight, single_prec=single_prec, inplace=True, st=st)
         return t, np.asarray(eb[0], np.complex128), np.asarray(eb[1], np.complex128)
 
-    def adjoint(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False):
+    def adjoint(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False,
+                grad_only_P=False):
         """D(phi)^T: lensed-frame packed coefficients to lmax_dat -> unlensed-frame coefficients to lmax_unl."""
         lu, ld = self.lmax_unl, self.lmax_dat
         w = self._pix_weight(st, weight, single_prec)
@@ -265,6 +281,10 @@ class CurvedLensingOp:
         b = np.zeros_like(e) if blm is None else _cut(blm, ld)
         p = self._synth(np.stack([e, b]), 2, ld, single_prec=single_prec)
         p *= w
+        if grad_only_P:
+            e_out = self._adj_gen(p, 2, lu, st, epsilon, single_prec=single_prec, mode="GRAD_ONLY")[0]
+            e_out = np.asarray(e_out, np.complex128)
+            return t, e_out, np.zeros_like(e_out)
         eb = self._adj_gen(p, 2, lu, st, epsilon, single_prec=single_prec)
         return t, np.asarray(eb[0], np.complex128), np.asarray(eb[1], np.complex128)
 
@@ -427,9 +447,10 @@ class FlatLensingOp:
         if omega is not None:
             ax = ax - 1j * self.ly * omega
             ay = ay + 1j * self.lx * omega
+        is_zero = (not np.any(phi)) and (omega is None or not np.any(omega))
         a = np.stack([self._real(ax).real.ravel(), self._real(ay).real.ravel()], -1)
         return dict(coord=np.ascontiguousarray(np.mod(self._grid + a, self.box)), alpha=a,
-                    _phi=phi, _omega=omega, _plans={})
+                    is_zero=is_zero, _phi=phi, _omega=omega, _plans={})
 
     def jacobian(self, st):
         """Magnification Jacobian det(I + grad alpha) on the m x m grid (cached on st, clamped to [0.2, 5.0])."""

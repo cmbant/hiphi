@@ -1,0 +1,666 @@
+"""
+Noise models for map-level iterative (MAP) lensing reconstruction: isotropic harmonic noise (the default full-sky
+and periodic-box model) and diagonal / 2x2 Stokes pixel-space inverse noise with masks and beams on the sphere
+(any ducc0 ring geometry, including HEALPix and Gauss-Legendre) and on a periodic flat box.
+
+Pixel-space data model: d = P B D(phi) X + n, with P the synthesis from harmonic coefficients (to lmax_dat) to pixel
+maps (T and/or Q, U in CMB temperature units), B a per-multipole beam/transfer function, and pixel inverse noise
+N_pix^-1 (inverse variance per pixel, zero in masked pixels; for uniform white noise of spectrum N_0 and pixel area
+Omega_p, N_pix^-1 = Omega_p / N_0).  With the Euclidean pixel inner product sum_p a_p b_p and the harmonic inner
+products `alm_dot` / `flat_dot`, P^T is ducc0 adjoint_synthesis (curved) or forward 2D FFT (flat) with no pixel-area
+factor, so B^T P^T N_pix^-1 P B reduces identically to diag(B_l^2 / N_0) for uniform unmasked noise on a
+Gauss-Legendre grid (band >= 2 lmax_dat) or a flat periodic box.
+"""
+import numpy as np
+import ducc0
+
+from .. import config
+from ..flatsky import maps as _fm
+from ..maps import GLGrid, gaussian_alm, packed_index, truncate_alm
+from ..spectra import ARCMIN
+from .operators import _alm_l
+from .wiener import FIELDS, PerMode
+
+
+def gaussian_beam(fwhm, lmax, lmin=2):
+    """Gaussian beam transfer function B_l = exp(-l(l+1) sigma^2 / 2) for FWHM `fwhm` in arcmin, l = 0..lmax,
+    zeroed below `lmin`."""
+    l = np.arange(int(lmax) + 1, dtype=float)
+    b = np.exp(-0.5 * l * (l + 1.0) * (float(fwhm) * ARCMIN) ** 2 / (8.0 * np.log(2.0)))
+    if lmin > 0:
+        b[:int(lmin)] = 0.0
+    return b
+
+
+def _validate_ninv_T(ninv_T, shape):
+    if ninv_T is None:
+        raise ValueError("ninv_T is required when 'T' is in fields")
+    a = np.ascontiguousarray(ninv_T, dtype=np.float64)
+    if a.shape != shape:
+        raise ValueError(f"ninv_T has shape {a.shape}, expected {shape}")
+    if not np.all(np.isfinite(a)) or np.any(a < 0):
+        raise ValueError("ninv_T must be finite and non-negative")
+    return a
+
+
+def _parse_ninv_P(ninv_P, shape):
+    """Parse polarization pixel inverse noise into (nQQ, nQU, nUU), with nQU=None when diagonal."""
+    if ninv_P is None:
+        raise ValueError("ninv_P is required when polarization is in fields")
+    if isinstance(ninv_P, (tuple, list)):
+        if len(ninv_P) == 2:
+            q, u = (np.ascontiguousarray(x, dtype=np.float64) for x in ninv_P)
+            if q.shape != shape or u.shape != shape:
+                raise ValueError(f"ninv_P entries have shapes {q.shape}, {u.shape}, expected {shape}")
+            if not (np.all(np.isfinite(q)) and np.all(np.isfinite(u))) or np.any(q < 0) or np.any(u < 0):
+                raise ValueError("ninv_P entries must be finite and non-negative")
+            return q, None, u
+        if len(ninv_P) == 3:
+            qq, qu, uu = (np.ascontiguousarray(x, dtype=np.float64) for x in ninv_P)
+            if qq.shape != shape or qu.shape != shape or uu.shape != shape:
+                raise ValueError(f"ninv_P entries must all have shape {shape}")
+            if not (np.all(np.isfinite(qq)) and np.all(np.isfinite(qu)) and np.all(np.isfinite(uu))):
+                raise ValueError("ninv_P entries must be finite")
+            scale = max(float(np.max(np.abs(qq))), float(np.max(np.abs(uu))), 1.0)
+            if np.any(qq < 0) or np.any(uu < 0) or np.any(qq * uu - qu * qu < -1e-12 * scale ** 2):
+                raise ValueError("ninv_P = (nQQ, nQU, nUU) must be positive semi-definite at every pixel")
+            return qq, qu, uu
+        raise ValueError("ninv_P must be an array, a 2-tuple (nQ, nU) or a 3-tuple (nQQ, nQU, nUU)")
+    a = np.ascontiguousarray(ninv_P, dtype=np.float64)
+    if a.shape != shape:
+        raise ValueError(f"ninv_P has shape {a.shape}, expected {shape}")
+    if not np.all(np.isfinite(a)) or np.any(a < 0):
+        raise ValueError("ninv_P must be finite and non-negative")
+    return a, None, a
+
+
+def _apply_ninv_P(nP, q, u):
+    qq, qu, uu = nP
+    if qu is None:
+        return qq * q, uu * u
+    return qq * q + qu * u, qu * q + uu * u
+
+
+def _sim_noise_1d(ninv, rng):
+    obs = ninv > 0
+    z = rng.standard_normal(ninv.shape)
+    return np.where(obs, z / np.sqrt(np.where(obs, ninv, 1.0)), 0.0)
+
+
+def _sim_noise_P(nP, rng):
+    qq, qu, uu = nP
+    if qu is None:
+        return _sim_noise_1d(qq, rng), _sim_noise_1d(uu, rng)
+    # Exact per-pixel 2x2 symmetric eigendecomposition of [[qq, qu], [qu, uu]]
+    tr = qq + uu
+    df = qq - uu
+    rad = np.hypot(df, 2.0 * qu)
+    lam1 = 0.5 * (tr + rad)
+    lam2 = 0.5 * (tr - rad)
+    # Eigenvector for lam1: (cos a, sin a) where tan(2a) = 2 qu / (qq - uu)
+    ang = 0.5 * np.arctan2(2.0 * qu, df)
+    c, s = np.cos(ang), np.sin(ang)
+    floor = 1e-12 * max(float(np.max(lam1)), 1e-300)
+    z1 = rng.standard_normal(qq.shape)
+    z2 = rng.standard_normal(qq.shape)
+    a1 = np.where(lam1 > floor, z1 / np.sqrt(np.where(lam1 > floor, lam1, 1.0)), 0.0)
+    a2 = np.where(lam2 > floor, z2 / np.sqrt(np.where(lam2 > floor, lam2, 1.0)), 0.0)
+    return c * a1 - s * a2, s * a1 + c * a2
+
+
+def _parse_beam(beam, lmax, name):
+    if beam is None:
+        b = np.ones(lmax + 1, dtype=np.float64)
+        b[:2] = 0.0
+        return b
+    b = np.asarray(beam, dtype=np.float64)
+    if b.ndim != 1 or len(b) < lmax + 1:
+        raise ValueError(f"{name} must be a 1D array of length >= lmax_dat + 1 = {lmax + 1}")
+    if not np.all(np.isfinite(b[:lmax + 1])):
+        raise ValueError(f"{name} must be finite")
+    return np.ascontiguousarray(b[:lmax + 1], dtype=np.float64)
+
+
+class IsotropicNoise:
+    """Isotropic harmonic inverse noise Ninv ((lmax_dat + 1, 3, 3), zero outside multipole cuts and unused fields)
+    in the layout of `op` (CurvedLensingOp or FlatLensingOp)."""
+
+    is_isotropic = True
+    is_uniform = True
+    fsky = 1.0
+
+    def __init__(self, op, Ninv, fields="TEB"):
+        if fields not in FIELDS:
+            raise ValueError(f"fields must be one of {list(FIELDS)}")
+        self.op = op
+        self.fields = fields
+        self.lmax_dat = int(op.lmax_dat)
+        self.Ninv = np.asarray(Ninv, dtype=np.float64)
+        self.Ninv_pm = PerMode(op, self.Ninv, "dat", fields)
+        self.N_pm = self.Ninv_pm.pinv()
+        keep = (np.abs(np.einsum("kii->ki", self.Ninv_pm.table)) > 0).astype(float)
+        self._mask = keep.T[:, self.Ninv_pm.idx]
+
+    def prepare_data(self, t=None, e=None, b=None):
+        used = FIELDS[self.fields]
+        raw = (t, e, b)
+        for i in used:
+            if raw[i] is None:
+                raise ValueError(f"fields={self.fields!r} needs the {'TEB'[i]} data")
+            if not np.all(np.isfinite(raw[i])):
+                raise ValueError(f"the {'TEB'[i]} data are not finite")
+        maps_ = tuple(raw[i] if i in used else None for i in range(3))
+        if np.issubdtype(self.op.ells("dat").dtype, np.integer):
+            vals = [truncate_alm(np.asarray(maps_[i]), self.lmax_dat) for i in used]
+        else:
+            vals = [np.where(self.op.band_dat, maps_[i], 0) for i in used]
+        return np.stack([np.asarray(v, complex) for v in vals])
+
+    def apply_Ninv(self, x):
+        return self.Ninv_pm(x)
+
+    def data_to_harm(self, d):
+        return self.Ninv_pm(d)
+
+    def signal_to_data(self, x_dat):
+        return x_dat
+
+    def residual_xbar(self, d, Dx):
+        return self.Ninv_pm(d - Dx), None
+
+    def data_quad(self, d, xbar, r_ninv_r=None, u=None):
+        return 0.5 * sum(self.op.dot(a, b) for a, b in zip(d, xbar))
+
+    def mean_Ninv_spec(self, mode="full"):
+        return self.Ninv
+
+    def simulate_noise(self, rng):
+        rng = np.random.default_rng(rng)
+        ld = self.lmax_dat
+        N = np.zeros((ld + 1, 3, 3))
+        for i in FIELDS[self.fields]:
+            nz = self.Ninv[:, i, i] > 0
+            N[nz, i, i] = 1.0 / self.Ninv[nz, i, i]
+        if np.issubdtype(self.op.ells("dat").dtype, np.integer):
+            raw = gaussian_alm(N, ld, rng=rng)
+        else:
+            raw = _fm.gaussian_teb(N, self.op.n, self.op.box, rng=rng, shift=self.op.shift, nthreads=self.op.nthreads)
+            raw = tuple(np.where(self.op.band_dat, a, 0) for a in raw)
+        return np.stack([raw[i] for i in FIELDS[self.fields]])
+
+
+class CurvedPixelNoise:
+    """Pixel-space inverse noise, mask and beam on a curved-sky ducc0 ring geometry (HEALPix RING, Gauss-Legendre
+    or a custom ring geometry).
+
+    Data maps are 1D real pixel arrays of length npix: T and/or (Q, U) in CMB temperature units.
+    ninv_T: (npix,) inverse variance per pixel (zero in masked pixels);
+    ninv_P: (npix,) for isotropic Q/U pixel noise, or (ninv_Q, ninv_U), or (ninv_QQ, ninv_QU, ninv_UU);
+    beam_T, beam_P: 1D multipole transfer arrays of length >= lmax_dat + 1 (default 1 on l >= 2, 0 on l < 2)."""
+
+    is_isotropic = False
+    sky = "full"
+
+    def __init__(self, geom, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB",
+                 wpix=None, nthreads=None, nside=None):
+        if fields not in FIELDS:
+            raise ValueError(f"fields must be one of {list(FIELDS)}")
+        self.fields = fields
+        self.lmax_dat = int(lmax_dat)
+        self.nthreads = nthreads or config.NTHREADS
+        self.nside = None if nside is None else int(nside)
+        self.geom = dict(
+            theta=np.ascontiguousarray(geom["theta"], dtype=np.float64),
+            phi0=np.ascontiguousarray(geom["phi0"], dtype=np.float64),
+            nphi=np.ascontiguousarray(geom["nphi"], dtype=np.uint64),
+            ringstart=np.ascontiguousarray(geom["ringstart"], dtype=np.uint64),
+        )
+        self.npix = int(np.sum(self.geom["nphi"]))
+        if wpix is None:
+            self.wpix = np.full(self.npix, 4.0 * np.pi / self.npix, dtype=np.float64)
+        elif np.ndim(wpix) == 0:
+            self.wpix = np.full(self.npix, float(wpix), dtype=np.float64)
+        else:
+            self.wpix = np.ascontiguousarray(wpix, dtype=np.float64)
+            if self.wpix.shape != (self.npix,):
+                raise ValueError(f"wpix has shape {self.wpix.shape}, expected ({self.npix},)")
+        self._lidx = _alm_l(self.lmax_dat)
+        self.ninv_T = _validate_ninv_T(ninv_T, (self.npix,)) if "T" in fields else None
+        self.ninv_P = _parse_ninv_P(ninv_P, (self.npix,)) if "E" in fields else None
+        self.beam_T = _parse_beam(beam_T, self.lmax_dat, "beam_T") if "T" in fields else np.zeros(self.lmax_dat + 1)
+        self.beam_P = _parse_beam(beam_P, self.lmax_dat, "beam_P") if "E" in fields else np.zeros(self.lmax_dat + 1)
+        self._bT = self.beam_T[self._lidx]
+        self._bP = self.beam_P[self._lidx]
+        self.fsky, self.is_uniform = self._sky_stats()
+
+    @classmethod
+    def healpix(cls, nside, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB",
+                nthreads=None):
+        """HEALPix RING geometry of resolution `nside` (using ducc0.healpix.Healpix_Base)."""
+        hb = ducc0.healpix.Healpix_Base(int(nside), "RING")
+        npix = hb.npix()
+        return cls(hb.sht_info(), lmax_dat, ninv_T=ninv_T, ninv_P=ninv_P, beam_T=beam_T, beam_P=beam_P,
+                   fields=fields, wpix=4.0 * np.pi / npix, nthreads=nthreads, nside=int(nside))
+
+    @classmethod
+    def gl(cls, band, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB", nthreads=None):
+        """Gauss-Legendre geometry integrating products to `band` exactly (maps.GLGrid)."""
+        grid = GLGrid(int(band), int(lmax_dat), nthreads=nthreads)
+        return cls(grid.geom, lmax_dat, ninv_T=ninv_T, ninv_P=ninv_P, beam_T=beam_T, beam_P=beam_P,
+                   fields=fields, wpix=grid.wpix, nthreads=nthreads)
+
+    def _sky_stats(self):
+        fskys = []
+        uniform = True
+        if self.ninv_T is not None:
+            dens = self.ninv_T / self.wpix
+            nz = self.ninv_T > 0
+            if np.any(nz):
+                w_full = float(np.sum(self.ninv_T)) / (4.0 * np.pi)
+                w_obs = float(np.sum(self.ninv_T[nz])) / float(np.sum(self.wpix[nz]))
+                fskys.append(w_full / w_obs)
+                if not np.all(nz) or (np.max(dens) - np.min(dens)) > 1e-10 * np.max(dens):
+                    uniform = False
+            else:
+                fskys.append(0.0)
+                uniform = False
+        if self.ninv_P is not None:
+            qq, qu, uu = self.ninv_P
+            tr = 0.5 * (qq + uu)
+            dens = tr / self.wpix
+            nz = tr > 0
+            if np.any(nz):
+                w_full = float(np.sum(tr)) / (4.0 * np.pi)
+                w_obs = float(np.sum(tr[nz])) / float(np.sum(self.wpix[nz]))
+                fskys.append(w_full / w_obs)
+                if (qu is not None and np.any(qu != 0)) or np.any(qq != uu):
+                    uniform = False
+                elif not np.all(nz) or (np.max(dens) - np.min(dens)) > 1e-10 * np.max(dens):
+                    uniform = False
+            else:
+                fskys.append(0.0)
+                uniform = False
+        return float(np.mean(fskys)) if fskys else 0.0, uniform
+
+    def prepare_data(self, t=None, q=None, u=None):
+        """Validate and pack real pixel maps into a tuple of active components: (T,), (Q, U) or (T, Q, U)."""
+        out = []
+        if "T" in self.fields:
+            if t is None:
+                raise ValueError(f"fields={self.fields!r} needs the T pixel map")
+            ta = np.ascontiguousarray(t, dtype=np.float64)
+            if ta.shape != (self.npix,) or not np.all(np.isfinite(ta)):
+                raise ValueError(f"T map must be finite with shape ({self.npix},), got {ta.shape}")
+            out.append(ta)
+        if "E" in self.fields:
+            if q is None or u is None:
+                raise ValueError(f"fields={self.fields!r} needs Q and U pixel maps")
+            qa = np.ascontiguousarray(q, dtype=np.float64)
+            ua = np.ascontiguousarray(u, dtype=np.float64)
+            if qa.shape != (self.npix,) or ua.shape != (self.npix,) or not (np.all(np.isfinite(qa)) and np.all(np.isfinite(ua))):
+                raise ValueError(f"Q and U maps must be finite with shape ({self.npix},)")
+            out.extend([qa, ua])
+        return tuple(out)
+
+    def signal_to_data(self, x_dat):
+        """P B x_dat: stacked harmonic coefficients (to lmax_dat) -> tuple of real pixel maps."""
+        ld = self.lmax_dat
+        out = []
+        k = 0
+        if "T" in self.fields:
+            t_alm = np.ascontiguousarray(self._bT * x_dat[k], dtype=np.complex128)[None]
+            out.append(ducc0.sht.synthesis(alm=t_alm, spin=0, lmax=ld, nthreads=self.nthreads, **self.geom)[0])
+            k += 1
+        if "E" in self.fields:
+            eb = np.ascontiguousarray(np.stack([self._bP * x_dat[k], self._bP * x_dat[k + 1]]), dtype=np.complex128)
+            qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=self.nthreads, **self.geom)
+            out.extend([qu[0], qu[1]])
+        return tuple(out)
+
+    def adj_beam(self, pix):
+        """B^T P^T pix: tuple of real pixel maps -> stacked harmonic coefficients (exact adjoint of signal_to_data)."""
+        ld = self.lmax_dat
+        parts = []
+        k = 0
+        if "T" in self.fields:
+            t = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(pix[k], dtype=np.float64)[None], spin=0,
+                                            lmax=ld, nthreads=self.nthreads, **self.geom)[0]
+            parts.append(self._bT * t)
+            k += 1
+        if "E" in self.fields:
+            qu = np.ascontiguousarray(np.stack([pix[k], pix[k + 1]]), dtype=np.float64)
+            eb = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=self.nthreads, **self.geom)
+            parts.extend([self._bP * eb[0], self._bP * eb[1]])
+        return np.stack(parts)
+
+    def apply_ninv_pix(self, pix):
+        """N_pix^-1 pix on a tuple of pixel maps."""
+        out = []
+        k = 0
+        if "T" in self.fields:
+            out.append(self.ninv_T * pix[k])
+            k += 1
+        if "E" in self.fields:
+            out.extend(_apply_ninv_P(self.ninv_P, pix[k], pix[k + 1]))
+        return tuple(out)
+
+    def apply_Ninv(self, x):
+        """B^T P^T N_pix^-1 P B x on stacked harmonic coefficients (to lmax_dat)."""
+        return self.adj_beam(self.apply_ninv_pix(self.signal_to_data(x)))
+
+    def data_to_harm(self, d):
+        """B^T P^T N_pix^-1 d."""
+        return self.adj_beam(self.apply_ninv_pix(d))
+
+    def residual_xbar(self, d, Dx):
+        """(Xbar, r^T N_pix^-1 r) from pixel data d and lensed signal Dx = D(phi) X_WF (harmonic dat space)."""
+        sig = self.signal_to_data(Dx)
+        res = tuple(a - b for a, b in zip(d, sig))
+        nres = self.apply_ninv_pix(res)
+        r_ninv_r = float(sum(np.dot(a, b) for a, b in zip(res, nres)))
+        return self.adj_beam(nres), r_ninv_r
+
+    def data_quad(self, d, xbar, r_ninv_r=None, u=None, op=None):
+        """(1/2) d^T Cov^-1 d = (1/2) (r^T N_pix^-1 r + ||u||^2) when r_ninv_r and whitened u are given
+        (non-negative, cancellation-free, second-order accurate in CG error)."""
+        if r_ninv_r is not None and u is not None and op is not None:
+            return 0.5 * (float(r_ninv_r) + sum(op.dot(a, a) for a in u))
+        if r_ninv_r is not None:
+            return 0.5 * float(r_ninv_r)
+        raise ValueError("CurvedPixelNoise.data_quad needs r_ninv_r from residual_xbar")
+
+    def mean_Ninv_spec(self, mode="full"):
+        """Effective isotropic harmonic Ninv ((lmax_dat + 1, 3, 3)): mode='full' averages over 4 pi (exact m-averaged
+        harmonic diagonal), mode='obs' averages over observed pixels (ninv > 0)."""
+        if mode not in ("full", "obs"):
+            raise ValueError("mode must be 'full' or 'obs'")
+        ld = self.lmax_dat
+        Ninv = np.zeros((ld + 1, 3, 3))
+        if self.ninv_T is not None:
+            if mode == "full":
+                w = float(np.sum(self.ninv_T)) / (4.0 * np.pi)
+            else:
+                nz = self.ninv_T > 0
+                w = float(np.sum(self.ninv_T[nz])) / float(np.sum(self.wpix[nz])) if np.any(nz) else 0.0
+            Ninv[:, 0, 0] = self.beam_T ** 2 * w
+        if self.ninv_P is not None:
+            tr = 0.5 * (self.ninv_P[0] + self.ninv_P[2])
+            if mode == "full":
+                w = float(np.sum(tr)) / (4.0 * np.pi)
+            else:
+                nz = tr > 0
+                w = float(np.sum(tr[nz])) / float(np.sum(self.wpix[nz])) if np.any(nz) else 0.0
+            Ninv[:, 1, 1] = Ninv[:, 2, 2] = self.beam_P ** 2 * w
+        return Ninv
+
+    def simulate_noise(self, rng):
+        """Gaussian pixel noise realization (zero in masked pixels) in the layout of prepare_data."""
+        rng = np.random.default_rng(rng)
+        out = []
+        if self.ninv_T is not None:
+            out.append(_sim_noise_1d(self.ninv_T, rng))
+        if self.ninv_P is not None:
+            out.extend(_sim_noise_P(self.ninv_P, rng))
+        return tuple(out)
+
+    def degrade(self, lc):
+        """Coarsen the pixel inverse-noise maps onto a coarse HEALPix grid resolving l <= lc (preserving total
+        inverse variance by summing pixels into coarse cells, hence strictly non-negative)."""
+        lc = int(lc)
+        nside_c = 4
+        while nside_c * 2 < lc:
+            nside_c *= 2
+        if self.nside is not None and nside_c < self.nside and (self.nside % nside_c == 0):
+            hb_old = ducc0.healpix.Healpix_Base(self.nside, "RING")
+            hb_new = ducc0.healpix.Healpix_Base(nside_c, "RING")
+            ratio = (self.nside // nside_c) ** 2
+            n2r_old = hb_old.nest2ring(np.arange(hb_old.npix()))
+            n2r_new = hb_new.nest2ring(np.arange(hb_new.npix()))
+
+            def deg(a):
+                nest = a[n2r_old].reshape(-1, ratio).sum(axis=1)
+                out = np.empty_like(nest)
+                out[n2r_new] = nest
+                return out
+        else:
+            hb_new = ducc0.healpix.Healpix_Base(nside_c, "RING")
+            npix_c = hb_new.npix()
+            th = np.repeat(self.geom["theta"], self.geom["nphi"].astype(int))
+            ph = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
+                                 for p0, np_ in zip(self.geom["phi0"], self.geom["nphi"])])
+            pix_c = hb_new.ang2pix(np.column_stack([th, ph]))
+
+            def deg(a):
+                return np.bincount(pix_c, weights=a, minlength=npix_c)
+
+        nT = None if self.ninv_T is None else deg(self.ninv_T)
+        if self.ninv_P is None:
+            nP = None
+        else:
+            qq, qu, uu = self.ninv_P
+            if qu is None and qq is uu:
+                nP = deg(qq)
+            elif qu is None:
+                nP = (deg(qq), deg(uu))
+            else:
+                nP = (deg(qq), deg(qu), deg(uu))
+        bT = self.beam_T[:lc + 1] if "T" in self.fields else None
+        bP = self.beam_P[:lc + 1] if "E" in self.fields else None
+        return CurvedPixelNoise.healpix(nside_c, lc, ninv_T=nT, ninv_P=nP, beam_T=bT, beam_P=bP,
+                                        fields=self.fields, nthreads=self.nthreads)
+
+
+class FlatPixelNoise:
+    """Pixel-space inverse noise, mask and beam on an (n, n) periodic flat box of side `box` radians.
+
+    Data maps are real (n, n) pixel arrays: T and/or (Q, U) in CMB temperature units (conventions of FlatLensingOp
+    and flatsky.maps).  ninv_T: (n, n) inverse variance per pixel (zero in masked pixels); ninv_P: (n, n),
+    (ninv_Q, ninv_U) or (ninv_QQ, ninv_QU, ninv_UU); beam_T, beam_P: 1D multipole transfer arrays (length >=
+    lmax_dat + 1; default 1 on l >= 2)."""
+
+    is_isotropic = False
+    sky = "flat"
+
+    def __init__(self, n, box, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB",
+                 shift=0.5, nthreads=None):
+        if fields not in FIELDS:
+            raise ValueError(f"fields must be one of {list(FIELDS)}")
+        self.n = int(n)
+        self.box = float(box)
+        self.lmax_dat = int(np.floor(lmax_dat))
+        self.fields = fields
+        self.shift = float(shift)
+        self.nthreads = nthreads or config.NTHREADS
+        self.dx2 = (self.box / self.n) ** 2
+        shape = (self.n, self.n)
+        self.ninv_T = _validate_ninv_T(ninv_T, shape) if "T" in fields else None
+        self.ninv_P = _parse_ninv_P(ninv_P, shape) if "E" in fields else None
+        self.beam_T = _parse_beam(beam_T, self.lmax_dat, "beam_T") if "T" in fields else np.zeros(self.lmax_dat + 1)
+        self.beam_P = _parse_beam(beam_P, self.lmax_dat, "beam_P") if "E" in fields else np.zeros(self.lmax_dat + 1)
+        k = 2.0 * np.pi * np.fft.fftfreq(self.n, 1.0 / self.n) / self.box
+        lx, ly = np.meshgrid(k, k, indexing="ij")
+        r = np.hypot(lx, ly)
+        self.e2 = np.where(r > 0, ((lx + 1j * ly) / np.where(r > 0, r, 1.0)) ** 2, 1.0)
+        t = r - self.shift
+        nyq = np.zeros(shape, bool)
+        if self.n % 2 == 0:
+            nyq[self.n // 2, :] = nyq[:, self.n // 2] = True
+        self.band_dat = (t < float(lmax_dat) + 0.5) & ~nyq
+        self._bT = np.where(self.band_dat, _fm._interp(self.beam_T, t, band=True), 0.0)
+        self._bP = np.where(self.band_dat, _fm._interp(self.beam_P, t, band=True), 0.0)
+        self._neg = (-np.arange(self.n)) % self.n
+        self.fsky, self.is_uniform = self._sky_stats()
+
+    def _sky_stats(self):
+        fskys = []
+        uniform = True
+        if self.ninv_T is not None:
+            nz = self.ninv_T > 0
+            if np.any(nz):
+                w_full = float(np.sum(self.ninv_T)) / self.box ** 2
+                w_obs = float(np.sum(self.ninv_T[nz])) / (self.dx2 * float(np.sum(nz)))
+                fskys.append(w_full / w_obs)
+                if not np.all(nz) or (np.max(self.ninv_T) - np.min(self.ninv_T)) > 1e-10 * np.max(self.ninv_T):
+                    uniform = False
+            else:
+                fskys.append(0.0)
+                uniform = False
+        if self.ninv_P is not None:
+            qq, qu, uu = self.ninv_P
+            tr = 0.5 * (qq + uu)
+            nz = tr > 0
+            if np.any(nz):
+                w_full = float(np.sum(tr)) / self.box ** 2
+                w_obs = float(np.sum(tr[nz])) / (self.dx2 * float(np.sum(nz)))
+                fskys.append(w_full / w_obs)
+                if (qu is not None and np.any(qu != 0)) or np.any(qq != uu):
+                    uniform = False
+                elif not np.all(nz) or (np.max(tr) - np.min(tr)) > 1e-10 * np.max(tr):
+                    uniform = False
+            else:
+                fskys.append(0.0)
+                uniform = False
+        return float(np.mean(fskys)) if fskys else 0.0, uniform
+
+    def _eb_from_p(self, P):
+        Pm = np.conj(P[self._neg][:, self._neg])
+        a, c = np.conj(self.e2) * P, self.e2 * Pm
+        return 0.5 * (a + c), -0.5j * (a - c)
+
+    def prepare_data(self, t=None, q=None, u=None):
+        shape = (self.n, self.n)
+        out = []
+        if "T" in self.fields:
+            if t is None:
+                raise ValueError(f"fields={self.fields!r} needs the T pixel map")
+            ta = np.ascontiguousarray(t, dtype=np.float64)
+            if ta.shape != shape or not np.all(np.isfinite(ta)):
+                raise ValueError(f"T map must be finite with shape {shape}, got {ta.shape}")
+            out.append(ta)
+        if "E" in self.fields:
+            if q is None or u is None:
+                raise ValueError(f"fields={self.fields!r} needs Q and U pixel maps")
+            qa = np.ascontiguousarray(q, dtype=np.float64)
+            ua = np.ascontiguousarray(u, dtype=np.float64)
+            if qa.shape != shape or ua.shape != shape or not (np.all(np.isfinite(qa)) and np.all(np.isfinite(ua))):
+                raise ValueError(f"Q and U maps must be finite with shape {shape}")
+            out.extend([qa, ua])
+        return tuple(out)
+
+    def signal_to_data(self, x_dat):
+        """P B x_dat: stacked (n, n) Fourier coefficients -> tuple of real (n, n) pixel maps."""
+        out = []
+        k = 0
+        if "T" in self.fields:
+            a = np.ascontiguousarray(self._bT * x_dat[k], dtype=np.complex128)
+            out.append(ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads).real / self.box ** 2)
+            k += 1
+        if "E" in self.fields:
+            P = np.ascontiguousarray((self._bP * x_dat[k] + 1j * self._bP * x_dat[k + 1]) * self.e2, dtype=np.complex128)
+            m = ducc0.fft.c2c(P, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads) / self.box ** 2
+            out.extend([m.real, m.imag])
+        return tuple(out)
+
+    def adj_beam(self, pix):
+        """B^T P^T pix: tuple of real (n, n) pixel maps -> stacked (n, n) Fourier coefficients."""
+        parts = []
+        k = 0
+        if "T" in self.fields:
+            a = ducc0.fft.c2c(np.ascontiguousarray(pix[k], dtype=np.complex128), axes=(0, 1), forward=True,
+                              inorm=0, nthreads=self.nthreads)
+            parts.append(self._bT * a)
+            k += 1
+        if "E" in self.fields:
+            P = ducc0.fft.c2c(np.ascontiguousarray(pix[k] + 1j * pix[k + 1], dtype=np.complex128), axes=(0, 1),
+                              forward=True, inorm=0, nthreads=self.nthreads)
+            eo, bo = self._eb_from_p(P)
+            parts.extend([self._bP * eo, self._bP * bo])
+        return np.stack(parts)
+
+    def apply_ninv_pix(self, pix):
+        out = []
+        k = 0
+        if "T" in self.fields:
+            out.append(self.ninv_T * pix[k])
+            k += 1
+        if "E" in self.fields:
+            out.extend(_apply_ninv_P(self.ninv_P, pix[k], pix[k + 1]))
+        return tuple(out)
+
+    def apply_Ninv(self, x):
+        return self.adj_beam(self.apply_ninv_pix(self.signal_to_data(x)))
+
+    def data_to_harm(self, d):
+        return self.adj_beam(self.apply_ninv_pix(d))
+
+    def residual_xbar(self, d, Dx):
+        sig = self.signal_to_data(Dx)
+        res = tuple(a - b for a, b in zip(d, sig))
+        nres = self.apply_ninv_pix(res)
+        r_ninv_r = float(sum(np.sum(a * b) for a, b in zip(res, nres)))
+        return self.adj_beam(nres), r_ninv_r
+
+    def data_quad(self, d, xbar, r_ninv_r=None, u=None, op=None):
+        if r_ninv_r is not None and u is not None and op is not None:
+            return 0.5 * (float(r_ninv_r) + sum(op.dot(a, a) for a in u))
+        if r_ninv_r is not None:
+            return 0.5 * float(r_ninv_r)
+        raise ValueError("FlatPixelNoise.data_quad needs r_ninv_r from residual_xbar")
+
+    def mean_Ninv_spec(self, mode="full"):
+        if mode not in ("full", "obs"):
+            raise ValueError("mode must be 'full' or 'obs'")
+        ld = self.lmax_dat
+        Ninv = np.zeros((ld + 1, 3, 3))
+        if self.ninv_T is not None:
+            if mode == "full":
+                w = float(np.sum(self.ninv_T)) / self.box ** 2
+            else:
+                nz = self.ninv_T > 0
+                w = float(np.sum(self.ninv_T[nz])) / (self.dx2 * float(np.sum(nz))) if np.any(nz) else 0.0
+            Ninv[:, 0, 0] = self.beam_T ** 2 * w
+        if self.ninv_P is not None:
+            tr = 0.5 * (self.ninv_P[0] + self.ninv_P[2])
+            if mode == "full":
+                w = float(np.sum(tr)) / self.box ** 2
+            else:
+                nz = tr > 0
+                w = float(np.sum(tr[nz])) / (self.dx2 * float(np.sum(nz))) if np.any(nz) else 0.0
+            Ninv[:, 1, 1] = Ninv[:, 2, 2] = self.beam_P ** 2 * w
+        return Ninv
+
+    def simulate_noise(self, rng):
+        rng = np.random.default_rng(rng)
+        out = []
+        if self.ninv_T is not None:
+            out.append(_sim_noise_1d(self.ninv_T, rng))
+        if self.ninv_P is not None:
+            out.extend(_sim_noise_P(self.ninv_P, rng))
+        return tuple(out)
+
+    def degrade(self, nc, lc):
+        """Block-sum pixel inverse noise onto an (nc, nc) coarse grid (n must be divisible by nc)."""
+        nc = int(nc)
+        lc = int(lc)
+        f = self.n // nc
+        if f * nc != self.n:
+            raise ValueError(f"cannot block-sum n={self.n} to nc={nc}")
+
+        def deg(a):
+            return a.reshape(nc, f, nc, f).sum(axis=(1, 3))
+
+        nT = None if self.ninv_T is None else deg(self.ninv_T)
+        if self.ninv_P is None:
+            nP = None
+        else:
+            qq, qu, uu = self.ninv_P
+            if qu is None and qq is uu:
+                nP = deg(qq)
+            elif qu is None:
+                nP = (deg(qq), deg(uu))
+            else:
+                nP = (deg(qq), deg(qu), deg(uu))
+        bT = self.beam_T[:lc + 1] if "T" in self.fields else None
+        bP = self.beam_P[:lc + 1] if "E" in self.fields else None
+        return FlatPixelNoise(nc, self.box, lc, ninv_T=nT, ninv_P=nP, beam_T=bT, beam_P=bP,
+                              fields=self.fields, shift=self.shift, nthreads=self.nthreads)

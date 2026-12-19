@@ -239,6 +239,15 @@ On the full sky (`sky="full"`, the default), the same calls take packed `alm` ar
 `mp.Lmax < 2 * mp.lmax` so both delens the same range of L). Note that `res.b_template()` is built from the same
 B map used to reconstruct `phi`, so subtracting it from that map carries the usual internal-delensing bias.
 
+For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` (`CurvedPixelNoise.healpix`,
+`CurvedPixelNoise.gl`, custom `ducc0` ring geometries, or `FlatPixelNoise`, with diagonal or 2x2 Stokes pixel
+inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_beam`) to `MAPLensing` and pass real
+pixel maps `t=T, q=Q, u=U` to `run()`. The solver uses whitened CG with a two-level coarse-Cholesky preconditioner
+(`prec="auto"`), subtracts the masked QE mean field at the starting point, and by default (`mf="hybrid"`) combines a
+one-time signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across
+realizations) with the sky-averaged analytic linear response (`mf="mc"` evaluates a `phi`-dependent Monte Carlo mean
+field with common random numbers at every iteration).
+
 On a 15-degree box with 1 muK-arcmin, 1-arcmin noise and lmax 3000, setup takes ~1–3 s and a full 8-iteration `run()`
 takes ~23 s for EB (~19 s for the 8 L-BFGS steps), ~3 s for T and ~57 s for TEB (~47 s for the 8 L-BFGS steps) on
 three threads. Averaged over five such simulations, the squared cross-correlation with the input matches the

@@ -1,0 +1,583 @@
+"""Masks and anisotropic pixel noise for the iterative MAP lensing estimator:
+- pixel operator adjointness & symmetry (HEALPix, Gauss-Legendre, flat box, scalar and 2x2 Stokes noise);
+- exact regression from uniform unmasked pixel noise to isotropic harmonic noise;
+- dense-matrix Wiener filter and two-level preconditioner checks under masks;
+- Monte Carlo mean field (equal to analytic R^MF phi in the isotropic case, unbiased vs dense slogdet under a mask);
+- finite-difference objective/gradient consistency for masked hybrid & mc0 modes;
+- end-to-end masked + anisotropic reconstructions improving on the masked QE in the observed region (curved & flat).
+"""
+import numpy as np
+import pytest
+import ducc0
+
+import qebias as qb
+from qebias import maps, spectra, estimators as es
+from qebias.flatsky import maps as fm
+from qebias.iterative import (CurvedLensingOp, FlatLensingOp, IsotropicNoise, CurvedPixelNoise, FlatPixelNoise,
+                              WienerFilter, MAPLensing, alm_dot, flat_dot, gaussian_beam, mc_mean_field,
+                              mf_response_curved, mf_response_flat)
+from qebias.iterative.wiener import FIELDS, _apply_D, _dot
+
+
+def _ralm(rng, lmax, scale=1.0, lmin=2):
+    l, m = maps.packed_index(lmax)
+    a = (rng.standard_normal(len(l)) + 1j * rng.standard_normal(len(l))) / np.sqrt(2.0)
+    a[m == 0] = rng.standard_normal((m == 0).sum())
+    a *= scale / (l + 10.0)
+    a[l < lmin] = 0.0
+    return a
+
+
+def _toy_spec(lu, ld, cbb=0.0):
+    l = np.arange(lu + 1.0)
+    TT, EE = 1e3 / (l + 10.0) ** 2, 30.0 / (l + 10.0) ** 2
+    C = es.teb_matrix(lu, TT=TT, EE=EE, BB=cbb * EE / 5.0, TE=0.4 * np.sqrt(TT * EE))
+    C[:2] = 0.0
+    return C
+
+
+# ---------------------------------------------------------------------------
+# 1. Operator adjointness, symmetry, grad_only_P and noise simulation
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("geom_kind", ["healpix", "gl"])
+@pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
+def test_curved_pixel_noise_adjoint_and_stokes(geom_kind, fields):
+    rng = np.random.default_rng(101)
+    ld = 24
+    beam = gaussian_beam(30.0, ld, lmin=2)
+    if geom_kind == "healpix":
+        hb = ducc0.healpix.Healpix_Base(16, "RING")
+        npix = hb.npix()
+        make = lambda nT, nP: CurvedPixelNoise.healpix(16, ld, ninv_T=nT, ninv_P=nP, beam_T=beam, beam_P=beam,
+                                                       fields=fields, nthreads=1)
+    else:
+        gl = maps.GLGrid(2 * ld, ld, nthreads=1)
+        npix = len(gl.wpix)
+        make = lambda nT, nP: CurvedPixelNoise.gl(2 * ld, ld, ninv_T=nT, ninv_P=nP, beam_T=beam, beam_P=beam,
+                                                  fields=fields, nthreads=1)
+    mask = (rng.random(npix) > 0.3).astype(float)
+    nT = mask * rng.uniform(0.5, 2.0, npix) if "T" in fields else None
+    if "E" in fields:
+        qq = mask * rng.uniform(0.5, 2.0, npix)
+        uu = mask * rng.uniform(0.5, 2.0, npix)
+        qu = mask * rng.uniform(-0.3, 0.3, npix) * np.sqrt(qq * uu)
+        nP_cases = [qq, (qq, uu), (qq, qu, uu)]
+    else:
+        nP_cases = [None]
+
+    for nP in nP_cases:
+        nm = make(nT, nP)
+        nf = len(FIELDS[fields])
+        x = np.stack([_ralm(rng, ld, 1.0) for _ in range(nf)])
+        y = np.stack([_ralm(rng, ld, 1.0) for _ in range(nf)])
+        pix = nm.signal_to_data(x)
+        p_rand = tuple(rng.standard_normal(npix) for _ in pix)
+        lhs = sum(float(np.dot(a, b)) for a, b in zip(pix, p_rand))
+        rhs = sum(alm_dot(a, b) for a, b in zip(x, nm.adj_beam(p_rand)))
+        assert abs(lhs - rhs) < 1e-13 * abs(lhs)
+        s1 = sum(alm_dot(a, b) for a, b in zip(x, nm.apply_Ninv(y)))
+        s2 = sum(alm_dot(a, b) for a, b in zip(y, nm.apply_Ninv(x)))
+        assert abs(s1 - s2) < 1e-13 * abs(s1)
+
+    # Check 2x2 Stokes noise simulation covariance & masking
+    if "E" in fields:
+        qq = mask * rng.uniform(1.0, 3.0, npix)
+        uu = mask * rng.uniform(1.0, 3.0, npix)
+        qu = mask * 0.4 * np.sqrt(qq * uu)
+        nm = make(nT, (qq, qu, uu))
+        n_draws = 400
+        qs, us = [], []
+        for _ in range(n_draws):
+            ns = nm.simulate_noise(rng)
+            q_s, u_s = ns[-2], ns[-1]
+            assert np.all(q_s[mask == 0] == 0.0) and np.all(u_s[mask == 0] == 0.0)
+            qs.append(q_s)
+            us.append(u_s)
+        qs, us = np.array(qs), np.array(us)
+        # Check average sample covariance * Ninv == I on unmasked pixels
+        obs = mask > 0
+        c_qq = np.mean(qs[:, obs] ** 2, axis=0)
+        c_uu = np.mean(us[:, obs] ** 2, axis=0)
+        c_qu = np.mean(qs[:, obs] * us[:, obs], axis=0)
+        prod_00 = np.mean(c_qq * qq[obs] + c_qu * qu[obs])
+        prod_11 = np.mean(c_qu * qu[obs] + c_uu * uu[obs])
+        prod_01 = np.mean(c_qq * qu[obs] + c_qu * uu[obs])
+        assert abs(prod_00 - 1.0) < 0.08 and abs(prod_11 - 1.0) < 0.08 and abs(prod_01) < 0.08
+
+
+@pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
+def test_flat_pixel_noise_adjoint_and_stokes(fields):
+    rng = np.random.default_rng(102)
+    n, box, ld = 24, np.radians(15.0), 200
+    op = FlatLensingOp(n, box, ld, ld, epsilon=1e-12, nthreads=1)
+    beam = gaussian_beam(10.0, ld, lmin=2)
+    mask = (rng.random((n, n)) > 0.3).astype(float)
+    nT = mask * rng.uniform(0.5, 2.0, (n, n)) if "T" in fields else None
+    qq = mask * rng.uniform(0.5, 2.0, (n, n))
+    uu = mask * rng.uniform(0.5, 2.0, (n, n))
+    qu = mask * rng.uniform(-0.3, 0.3, (n, n)) * np.sqrt(qq * uu)
+    nm = FlatPixelNoise(n, box, ld, ninv_T=nT, ninv_P=(qq, qu, uu) if "E" in fields else None,
+                        beam_T=beam, beam_P=beam, fields=fields, nthreads=1)
+    nf = len(FIELDS[fields])
+    rf = lambda: np.where(op.band_dat, np.fft.fft2(rng.standard_normal((n, n))), 0)
+    x = np.stack([rf() for _ in range(nf)])
+    y = np.stack([rf() for _ in range(nf)])
+    pix = nm.signal_to_data(x)
+    p_rand = tuple(rng.standard_normal((n, n)) for _ in pix)
+    lhs = sum(float(np.sum(a * b)) for a, b in zip(pix, p_rand))
+    rhs = sum(flat_dot(a, b, box) for a, b in zip(x, nm.adj_beam(p_rand)))
+    assert abs(lhs - rhs) < 1e-13 * abs(lhs)
+    s1 = sum(flat_dot(a, b, box) for a, b in zip(x, nm.apply_Ninv(y)))
+    s2 = sum(flat_dot(a, b, box) for a, b in zip(y, nm.apply_Ninv(x)))
+    assert abs(s1 - s2) < 1e-13 * abs(s1)
+
+
+def test_curved_grad_only_adjoint():
+    rng = np.random.default_rng(103)
+    op = CurvedLensingOp(20, 28, epsilon=1e-11, nthreads=1)
+    st = op.deflection(_ralm(rng, 20, 1e-4))
+    e = _ralm(rng, 28, 1.0)
+    z0 = np.zeros_like(e)
+    _, e1, b1 = op.forward(st, None, e, z0, grad_only_P=False)
+    _, e2, b2 = op.forward(st, None, e, None, grad_only_P=True)
+    assert np.max(np.abs(e1 - e2)) < 1e-11 * np.max(np.abs(e1))
+    assert np.max(np.abs(b1 - b2)) < 1e-11 * np.max(np.abs(b1))
+    ze, zb = _ralm(rng, 20, 1.0), _ralm(rng, 20, 1.0)
+    _, ae, ab = op.adjoint(st, None, ze, zb, grad_only_P=True)
+    assert np.all(ab == 0.0)
+    lhs = alm_dot(e2, ze) + alm_dot(b2, zb)
+    rhs = alm_dot(e, ae)
+    assert abs(lhs - rhs) < 1e-10 * abs(lhs)
+
+
+# ---------------------------------------------------------------------------
+# 2. Exact regression: uniform unmasked pixel noise == isotropic harmonic noise
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("sky", ["full", "flat"])
+@pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
+def test_exact_isotropic_regression(cmb, sky, fields):
+    rng = np.random.default_rng(201)
+    if sky == "full":
+        ld, lu, Lmax = 24, 30, 24
+        exp = qb.Experiment(delta_T=50.0, fwhm=60.0, lmin=2, lmax_T=ld, lmax_P=ld)
+        mp_iso = MAPLensing(exp, fields, spec=cmb, Lmax=Lmax, lmax_unl=lu, sky="full",
+                            mf="analytic", epsilon=1e-10, cg_method="whitened", nthreads=1)
+        beam = gaussian_beam(exp.fwhm, ld, lmin=2)
+        NT0 = (exp.delta_T * spectra.ARCMIN) ** 2
+        NP0 = (exp.delta_P * spectra.ARCMIN) ** 2
+        gl = maps.GLGrid(2 * ld, ld, nthreads=1)
+        noise = CurvedPixelNoise.gl(2 * ld, ld,
+                                    ninv_T=(gl.wpix / NT0) if "T" in fields else None,
+                                    ninv_P=(gl.wpix / NP0) if "E" in fields else None,
+                                    beam_T=beam, beam_P=beam, fields=fields, nthreads=1)
+        mp_pix = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="hybrid",
+                            epsilon=1e-10, cg_method="whitened", nthreads=1)
+        assert noise.is_uniform and mp_pix.wf.prec_mode == "iso"
+        t_h, e_h, b_h = maps.gaussian_alm(spectra.matrices(cmb, ld)[0], rng=rng)
+        d_iso = mp_iso.data(t_h, e_h, b_h)
+        pix_d = noise.signal_to_data(d_iso)
+        # Pixel data maps correspond to beam-convolved harmonic data d_iso
+        res_iso = mp_iso.run(t_h, e_h, b_h, n_iter=3, init="zero", cg_tol=1e-10)
+        kw = {}
+        k = 0
+        if "T" in fields:
+            kw["t"] = pix_d[k]; k += 1
+        if "E" in fields:
+            kw["q"], kw["u"] = pix_d[k], pix_d[k + 1]
+        # With uniform unmasked noise, sig_cv mf0 is identically zero (up to CG tol)
+        res_pix = mp_pix.run(**kw, n_iter=3, init="zero", cg_tol=1e-10, mf_sims=2, mf_seed=0)
+        mf0_gn = np.sqrt(mp_pix.dot(res_pix.mf0, mp_pix.H0inv * res_pix.mf0))
+        assert mf0_gn < 1e-8 * res_iso.info[0]["gnorm"]
+        assert np.max(np.abs(res_pix.phi[-1] - res_iso.phi[-1])) < 1e-6 * max(np.max(np.abs(res_iso.phi[-1])), 1e-30)
+        assert np.max(np.abs(res_pix.xbar - res_iso.xbar)) < 1e-6 * np.max(np.abs(res_iso.xbar))
+        assert abs(res_pix.info[-1]["J"] - res_iso.info[-1]["J"]) < 1e-6 * abs(res_iso.info[-1]["J"])
+    else:
+        n, box, ld, lu, Lmax = 32, np.radians(15.0), 300, 360, 300
+        exp = qb.Experiment(delta_T=30.0, fwhm=15.0, lmin=2, lmax_T=ld, lmax_P=ld)
+        dx2 = (box / n) ** 2
+        NT0 = (exp.delta_T * spectra.ARCMIN) ** 2
+        NP0 = (exp.delta_P * spectra.ARCMIN) ** 2
+        t_h, e_h, b_h = fm.gaussian_teb(spectra.matrices(cmb, ld)[0], n, box, rng=rng)
+        # Use flat beam = 1 on l >= 2 so b(t)^2 == interp(b^2, t) == 1 identically on every lattice mode
+        beam1 = np.ones(ld + 1); beam1[:2] = 0.0
+        noise1 = FlatPixelNoise(n, box, ld,
+                                ninv_T=np.full((n, n), dx2 / NT0) if "T" in fields else None,
+                                ninv_P=np.full((n, n), dx2 / NP0) if "E" in fields else None,
+                                beam_T=beam1, beam_P=beam1, fields=fields, nthreads=1)
+        mp_pix1 = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise1, mf="hybrid",
+                             epsilon=1e-10, cg_method="whitened", nthreads=1)
+        assert noise1.is_uniform and mp_pix1.wf.prec_mode == "iso"
+        mp_iso1 = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, sky="flat", n=n, box=box,
+                             noise=IsotropicNoise(mp_pix1.op, noise1.mean_Ninv_spec("full"), fields),
+                             mf="analytic", epsilon=1e-10, cg_method="whitened", nthreads=1)
+        d_iso1 = mp_iso1.data(t_h, e_h, b_h)
+        pix_d1 = noise1.signal_to_data(d_iso1)
+        res_iso = mp_iso1.run(t_h, e_h, b_h, n_iter=3, init="zero", cg_tol=1e-10)
+        kw = {}
+        k = 0
+        if "T" in fields:
+            kw["t"] = pix_d1[k]; k += 1
+        if "E" in fields:
+            kw["q"], kw["u"] = pix_d1[k], pix_d1[k + 1]
+        res_pix = mp_pix1.run(**kw, n_iter=3, init="zero", cg_tol=1e-10, mf_sims=2, mf_seed=0)
+        mf0_gn = np.sqrt(mp_pix1.dot(res_pix.mf0, mp_pix1.H0inv * res_pix.mf0))
+        assert mf0_gn < 1e-8 * res_iso.info[0]["gnorm"]
+        assert np.max(np.abs(res_pix.phi[-1] - res_iso.phi[-1])) < 1e-6 * max(np.max(np.abs(res_iso.phi[-1])), 1e-30)
+        assert np.max(np.abs(res_pix.xbar - res_iso.xbar)) < 1e-6 * np.max(np.abs(res_iso.xbar))
+        assert abs(res_pix.info[-1]["J"] - res_iso.info[-1]["J"]) < 1e-6 * abs(res_iso.info[-1]["J"])
+
+
+# ---------------------------------------------------------------------------
+# 3. Masked Wiener filter vs dense linear algebra & two-level preconditioner
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("sky", ["full", "flat"])
+def test_masked_wiener_dense_and_twolevel(sky):
+    rng = np.random.default_rng(301)
+    if sky == "full":
+        ld, lu, fields = 8, 10, "TEB"
+        C = _toy_spec(lu, ld, cbb=0.0)
+        op = CurvedLensingOp(ld, lu, band=ld + lu + ld, epsilon=1e-12, nthreads=1)
+        hb = ducc0.healpix.Healpix_Base(8, "RING")
+        npix = hb.npix()
+        th_p, _ = hb.pix2ang(np.arange(npix)).T
+        mask = (np.abs(np.cos(th_p)) > 0.3).astype(float)
+        aniso = 0.5 + 1.5 * np.sin(th_p) ** 2
+        wpix = 4 * np.pi / npix
+        beam = gaussian_beam(60.0, ld, lmin=2)
+        nT = mask * aniso * wpix / (0.2 * C[ld, 0, 0])
+        qq = mask * aniso * wpix / (0.2 * C[ld, 1, 1])
+        uu = mask * (0.8 * aniso) * wpix / (0.2 * C[ld, 1, 1])
+        qu = 0.25 * np.sqrt(qq * uu)
+        noise = CurvedPixelNoise.healpix(8, ld, ninv_T=nT, ninv_P=(qq, qu, uu), beam_T=beam, beam_P=beam,
+                                         fields=fields, nthreads=1)
+        st = op.deflection(_ralm(rng, ld, 5e-3))
+        d = noise.prepare_data(t=rng.standard_normal(npix), q=rng.standard_normal(npix), u=rng.standard_normal(npix))
+    else:
+        n, box, ld, lu, fields = 12, np.radians(10.0), 150, 180, "TEB"
+        C = _toy_spec(lu, ld, cbb=0.0)
+        op = FlatLensingOp(n, box, ld, lu, band=ld + lu + ld, epsilon=1e-12, nthreads=1)
+        yy, xx = np.mgrid[0:n, 0:n] / n
+        mask = ((xx > 0.15) & (xx < 0.85) & (yy > 0.15) & (yy < 0.85)).astype(float)
+        aniso = 0.5 + 1.5 * np.sin(np.pi * xx) ** 2
+        dx2 = (box / n) ** 2
+        beam = gaussian_beam(10.0, ld, lmin=2)
+        nT = mask * aniso * dx2 / (0.2 * C[ld, 0, 0])
+        nP = mask * aniso * dx2 / (0.2 * C[ld, 1, 1])
+        noise = FlatPixelNoise(n, box, ld, ninv_T=nT, ninv_P=nP, beam_T=beam, beam_P=beam, fields=fields, nthreads=1)
+        st = op.deflection(np.where(op.band_phi(ld), np.fft.fft2(rng.standard_normal((n, n))) * 5e-10, 0))
+        d = noise.prepare_data(t=rng.standard_normal((n, n)), q=rng.standard_normal((n, n)), u=rng.standard_normal((n, n)))
+
+    wf_iso = WienerFilter(op, C, fields=fields, noise=noise, prec="iso")
+    wf_2l = WienerFilter(op, C, fields=fields, noise=noise, prec="twolevel", chol_max=300)
+    assert wf_2l.M.active
+
+    # Check symmetry of two-level preconditioner
+    if sky == "full":
+        r1 = np.stack([_ralm(rng, lu, 1.0) for _ in range(3)])
+        r2 = np.stack([_ralm(rng, lu, 1.0) for _ in range(3)])
+    else:
+        r1 = np.stack([np.where(op.band_unl, np.fft.fft2(rng.standard_normal((n, n))), 0) for _ in range(3)])
+        r2 = np.stack([np.where(op.band_unl, np.fft.fft2(rng.standard_normal((n, n))), 0) for _ in range(3)])
+    sym1, sym2 = _dot(op, r1, wf_2l.M(r2)), _dot(op, r2, wf_2l.M(r1))
+    assert abs(sym1 - sym2) < 1e-13 * abs(sym1)
+
+    # Check both prec="iso" and prec="twolevel" converge to the exact same solution & satisfy X_WF = C D^T Xbar
+    xwf1, xbar1, u1, info1 = wf_iso.solve(st, d, tol=1e-11, maxiter=400)
+    xwf2, xbar2, u2, info2 = wf_2l.solve(st, d, tol=1e-11, maxiter=400)
+    assert info1["converged"] and info2["converged"]
+    assert np.max(np.abs(xwf1 - xwf2)) < 1e-8 * np.max(np.abs(xwf1))
+    assert np.max(np.abs(xbar1 - xbar2)) < 1e-8 * np.max(np.abs(xbar1))
+    xwf_check = wf_iso.C(_apply_D(op, st, xbar1, fields, adjoint=True))
+    assert np.max(np.abs(xwf1 - xwf_check)) < 1e-8 * np.max(np.abs(xwf1))
+    # Verify variational quadratic identity: (1/2)(r^T N^-1 r + ||u||^2) == (1/2) <d, N^-1 r>
+    sig = noise.signal_to_data(_apply_D(op, st, xwf1, fields))
+    res = tuple(a - b for a, b in zip(d, sig))
+    nres = noise.apply_ninv_pix(res)
+    j_direct = 0.5 * sum(float(np.sum(a * b)) for a, b in zip(d, nres))
+    j_var = noise.data_quad(d, xbar1, r_ninv_r=info1["r_ninv_r"], u=u1, op=op)
+    assert abs(j_var - j_direct) < 1e-8 * abs(j_direct)
+
+    # Disallowed cg_methods on pixel noise raise ValueError
+    with pytest.raises(ValueError):
+        wf_iso.solve(st, d, method="data")
+    with pytest.raises(ValueError):
+        wf_iso.solve(st, d, method="delens")
+
+
+# ---------------------------------------------------------------------------
+# 4. Monte Carlo mean field: isotropic == analytic within noise, masked == dense slogdet
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("sky", ["full", "flat"])
+def test_mc_mean_field_matches_analytic_isotropic(sky):
+    """In the isotropic case, MC mean field at finite phi matches analytic R^MF * phi within its MC noise,
+    and sig_cv vanishes identically at phi = 0."""
+    rng = np.random.default_rng(401)
+    if sky == "full":
+        ld, lu, Lmax, fields = 12, 16, 8, "EB"
+        C = _toy_spec(lu, ld, cbb=0.0)
+        Ninv = np.zeros((ld + 1, 3, 3))
+        Ninv[2:, 1, 1] = Ninv[2:, 2, 2] = 1.0 / (0.5 * C[2:ld + 1, 1, 1])
+        op = CurvedLensingOp(ld, lu, band=ld + lu + Lmax, epsilon=1e-11, nthreads=1)
+        wf = WienerFilter(op, C, Ninv, fields)
+        # Zero at phi = 0 for sig_cv
+        g0, _ = mc_mean_field(op, wf, None, Lmax, n_sims=4, seed=1, method="sig_cv", cg_tol=1e-10)
+        assert np.max(np.abs(g0)) < 1e-10
+        phi = _ralm(rng, Lmax, 5e-3, lmin=1)
+        st = op.deflection(phi)
+        g_mc, info = mc_mean_field(op, wf, st, Lmax, n_sims=60, seed=2, method="sig_cv", cg_tol=1e-9, cg_method="whitened")
+        lp = maps.packed_index(Lmax)[0]
+        F0 = np.zeros_like(Ninv)
+        for ll in range(2, ld + 1):
+            F0[ll, 1, 1] = Ninv[ll, 1, 1] / (1.0 + C[ll, 1, 1] * Ninv[ll, 1, 1])
+            F0[ll, 2, 2] = Ninv[ll, 2, 2]
+        Rmf = mf_response_curved(C, F0, Lmax, fields)[0]
+        g_an = Rmf[lp] * phi
+        diff_norm = np.sqrt(alm_dot(g_mc - g_an, g_mc - g_an))
+        an_norm2 = alm_dot(g_an, g_an)
+        proj = alm_dot(g_mc, g_an) / an_norm2
+        assert diff_norm < 3.5 * info["se_norm"]
+        assert abs(proj - 1.0) < 0.15
+    else:
+        n, box, ld, lu, Lmax, fields = 16, np.radians(10.0), 200, 260, 200, "EB"
+        C = _toy_spec(lu, ld, cbb=0.0)
+        Ninv = np.zeros((ld + 1, 3, 3))
+        Ninv[2:, 1, 1] = Ninv[2:, 2, 2] = 1.0 / (0.5 * C[2:ld + 1, 1, 1])
+        op = FlatLensingOp(n, box, ld, lu, band=ld + lu + Lmax, epsilon=1e-11, nthreads=1)
+        wf = WienerFilter(op, C, Ninv, fields)
+        g0, _ = mc_mean_field(op, wf, None, Lmax, n_sims=4, seed=1, method="sig_cv", cg_tol=1e-10)
+        assert np.max(np.abs(g0)) < 1e-10
+        phi = np.where(op.band_phi(Lmax), np.fft.fft2(rng.standard_normal((n, n))) * 5e-10, 0)
+        st = op.deflection(phi)
+        g_mc, info = mc_mean_field(op, wf, st, Lmax, n_sims=60, seed=2, method="sig_cv", cg_tol=1e-9, cg_method="whitened")
+        Rmf = mf_response_flat(op, C, np.zeros_like(Ninv), fields, Ninv=Ninv)[0]
+        g_an = np.where(op.band_phi(Lmax), Rmf * phi, 0)
+        diff_norm = np.sqrt(flat_dot(g_mc - g_an, g_mc - g_an, box))
+        an_norm2 = flat_dot(g_an, g_an, box)
+        proj = flat_dot(g_mc, g_an, box) / an_norm2
+        assert diff_norm < 3.5 * info["se_norm"]
+        assert abs(proj - 1.0) < 0.15
+
+
+def test_mc_mean_field_masked_dense_slogdet():
+    """On a masked sphere, mc_mean_field agrees with the exact dense slogdet gradient and sig_cv beats std."""
+    ld, lu, Lmax, fields = 6, 8, 4, "EB"
+    C = _toy_spec(lu, ld, cbb=0.0)
+    op = CurvedLensingOp(ld, lu, band=ld + lu + 2 * Lmax + 2, epsilon=1e-12, nthreads=1)
+    gl = maps.GLGrid(2 * ld, ld, nthreads=1)
+    th_p = np.repeat(gl.geom["theta"], gl.geom["nphi"].astype(int))
+    mask = (np.abs(np.cos(th_p)) > 0.35).astype(float)
+    ninv_P = mask * gl.wpix / (0.2 * C[ld, 1, 1])
+    noise = CurvedPixelNoise.gl(2 * ld, ld, ninv_P=ninv_P, fields=fields, nthreads=1)
+    wf = WienerFilter(op, C, fields=fields, noise=noise, prec="iso")
+
+    # Exact dense gradient of (1/2) ln det A(phi) at phi = 0
+    li, mi = maps.packed_index(lu)
+    basis = []
+    for f in range(2):
+        for k in range(len(li)):
+            for ph in ((1.0,) if mi[k] == 0 else (1.0 / np.sqrt(2.0), 1j / np.sqrt(2.0))):
+                v = np.zeros((2, len(li)), complex)
+                v[f, k] = ph
+                basis.append(v)
+
+    def logdet_A(phi):
+        st = op.deflection(phi)
+        cols = [wf.S(_apply_D(op, st, noise.apply_Ninv(_apply_D(op, st, wf.S(v), fields)), fields, adjoint=True))
+                for v in basis]
+        M = np.array([[_dot(op, e, c) for c in cols] for e in basis])
+        return 0.5 * np.linalg.slogdet(np.eye(len(basis)) + 0.5 * (M + M.T))[1]
+
+    lp, mp = maps.packed_index(Lmax)
+    phi0 = np.zeros(len(lp), complex)
+    h = 1e-5
+    g_exact = np.zeros(len(lp), complex)
+    for k in range(len(lp)):
+        if lp[k] == 0:
+            continue
+        for ph in ((1.0,) if mp[k] == 0 else (1.0 / np.sqrt(2.0), 1j / np.sqrt(2.0))):
+            v = np.zeros(len(lp), complex)
+            v[k] = ph
+            g_exact[k] += ((logdet_A(h * v) - logdet_A(-h * v)) / (2 * h)) * ph
+
+    g_cv, info_cv = mc_mean_field(op, wf, None, Lmax, n_sims=40, seed=11, method="sig_cv", cg_tol=1e-10)
+    g_std, info_std = mc_mean_field(op, wf, None, Lmax, n_sims=40, seed=11, method="std", cg_tol=1e-10)
+    err_cv = np.sqrt(alm_dot(g_cv - g_exact, g_cv - g_exact))
+    err_std = np.sqrt(alm_dot(g_std - g_exact, g_std - g_exact))
+    assert err_cv < 3.0 * info_cv["se_norm"]
+    assert err_std < 3.0 * info_std["se_norm"]
+    # sig_cv achieves substantial variance reduction over std
+    assert info_cv["se_norm"] < 0.5 * info_std["se_norm"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Finite-difference objective/gradient consistency under masks
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("sky", ["full", "flat"])
+@pytest.mark.parametrize("mf_mode", ["hybrid", "mc0"])
+def test_masked_objective_gradient_fd(cmb, sky, mf_mode):
+    rng = np.random.default_rng(501)
+    if sky == "full":
+        ld, lu, Lmax, fields = 24, 30, 24, "EB"
+        hb = ducc0.healpix.Healpix_Base(16, "RING")
+        npix = hb.npix()
+        th_p, _ = hb.pix2ang(np.arange(npix)).T
+        mask = (np.abs(np.cos(th_p)) > 0.3).astype(float)
+        aniso = 0.6 + 1.4 * np.sin(th_p) ** 2
+        NP0 = (40.0 * spectra.ARCMIN) ** 2
+        ninv_P = mask * aniso * (4 * np.pi / npix) / NP0
+        beam = gaussian_beam(60.0, ld, lmin=2)
+        noise = CurvedPixelNoise.healpix(16, ld, ninv_P=ninv_P, beam_P=beam, fields=fields, nthreads=2)
+        mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf=mf_mode, epsilon=1e-11, nthreads=2)
+        d = mp.data(q=rng.standard_normal(npix) * 10.0, u=rng.standard_normal(npix) * 10.0)
+        phi = _ralm(rng, Lmax, 5e-3, lmin=1)
+        delta = _ralm(rng, Lmax, 1.0, lmin=1)
+        delta = np.where(mp.keep, delta * np.sqrt(mp.H0inv), 0)
+        mf0 = _ralm(rng, Lmax, 1e2, lmin=1)
+    else:
+        n, box, ld, lu, Lmax, fields = 24, np.radians(10.0), 200, 240, 200, "EB"
+        yy, xx = np.mgrid[0:n, 0:n] / n
+        mask = ((xx > 0.15) & (xx < 0.85) & (yy > 0.15) & (yy < 0.85)).astype(float)
+        aniso = 0.6 + 1.4 * np.sin(np.pi * xx) ** 2
+        NP0 = (20.0 * spectra.ARCMIN) ** 2
+        ninv_P = mask * aniso * ((box / n) ** 2) / NP0
+        beam = gaussian_beam(15.0, ld, lmin=2)
+        noise = FlatPixelNoise(n, box, ld, ninv_P=ninv_P, beam_P=beam, fields=fields, nthreads=2)
+        mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf=mf_mode, epsilon=1e-11, nthreads=2)
+        d = mp.data(q=rng.standard_normal((n, n)) * 10.0, u=rng.standard_normal((n, n)) * 10.0)
+        Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+        phi = np.where(mp.keep, fm.gaussian_teb(Cp, n, box, rng=rng)[0], 0)
+        delta = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+        delta = 0.5 * (delta + np.conj(np.roll(np.flip(delta, (0, 1)), 1, (0, 1))))
+        delta = np.where(mp.keep, delta * np.sqrt(mp.H0inv) * box, 0)
+        mf0 = np.where(mp.keep, np.fft.fft2(rng.standard_normal((n, n))) * 1e-4, 0)
+
+    h = 1e-3
+    Jp = mp.evaluate(phi + h * delta, d, cg_tol=1e-10, maxiter=500, mf0=mf0)[0]
+    Jm = mp.evaluate(phi - h * delta, d, cg_tol=1e-10, maxiter=500, mf0=mf0)[0]
+    G = mp.evaluate(phi, d, cg_tol=1e-10, maxiter=500, mf0=mf0)[1]
+    fd, an = (Jp - Jm) / (2 * h), mp.dot(G, delta)
+    assert abs(fd - an) < 1e-4 * abs(an)
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-end masked + anisotropic reconstruction improving on masked QE
+# ---------------------------------------------------------------------------
+def test_end_to_end_masked_flat_improves_on_qe(cmb):
+    """Masked + anisotropic flat-sky EB reconstruction (lmax=500) improves kappa cross-correlation
+    with the input inside the observed region over the masked QE starting point."""
+    rng = np.random.default_rng(601)
+    n, box, ld, lu, Lmax = 64, np.radians(10.0), 500, 600, 500
+    yy, xx = np.mgrid[0:n, 0:n] / n
+    # Cosine-apodized border mask + circular masked hole + 2.5x anisotropic depth
+    def edge(x, a, b):
+        t = np.clip((x - a) / (b - a), 0.0, 1.0)
+        return 0.5 * (1.0 - np.cos(np.pi * t))
+    mask = edge(xx, 0.08, 0.16) * edge(1 - xx, 0.08, 0.16) * edge(yy, 0.08, 0.16) * edge(1 - yy, 0.08, 0.16)
+    mask *= edge(np.hypot(xx - 0.45, yy - 0.52), 0.05, 0.09)
+    aniso = 0.6 + 1.0 * np.sin(np.pi * xx) ** 2 * np.sin(np.pi * yy) ** 2
+    dP = 2.0  # deep polarization so iterative MAP clearly beats QE
+    NP0 = (dP * spectra.ARCMIN) ** 2
+    dx2 = (box / n) ** 2
+    ninv_P = mask * aniso * (dx2 / NP0)
+    beam = gaussian_beam(15.0, ld, lmin=2)
+    noise = FlatPixelNoise(n, box, ld, ninv_P=ninv_P, beam_P=beam, fields="EB", nthreads=1)
+
+    # Simulate lensed pixel sky (using higher-l unlensed CMB)
+    Cu = spectra.matrices(cmb, 1200, response="unl")[1]
+    T0, E0, B0 = fm.gaussian_teb(Cu, n, box, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi_in = np.where(FlatLensingOp(n, box, ld, lu, nthreads=1).band_phi(Lmax), fm.gaussian_teb(Cp, n, box, rng=rng)[0], 0)
+    opsim = FlatLensingOp(n, box, ld, 1100, band=ld + 1100 + Lmax, epsilon=1e-8, nthreads=1)
+    _, El, Bl = opsim.forward(opsim.deflection(phi_in), None, E0, B0)
+    Q_sig, U_sig = noise.signal_to_data(np.stack([El, Bl]))
+    nQ, nU = noise.simulate_noise(rng)
+    Q_obs, U_obs = Q_sig + nQ, U_sig + nU
+
+    mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="hybrid", epsilon=1e-6, nthreads=1)
+    res = mp.run(q=Q_obs, u=U_obs, n_iter=5, init="qe", cg_tol=1e-5, cg_maxiter=250, mf_sims=12, mf_seed=5)
+    J = [r["J"] for r in res.info[1:]]
+    assert np.all(np.diff(J) <= 1e-6 * abs(J[0]))
+
+    # Compare masked-region kappa cross-correlation (in real space inside the observed interior, mask > 0.8)
+    interior = mask > 0.8
+    L2 = mp.op.lx ** 2 + mp.op.ly ** 2
+    band_k = mp.keep & (mp.op.t >= 40) & (mp.op.t <= 350)
+    def kappa_map(p):
+        kap_k = np.where(band_k, 0.5 * L2 * p, 0.0)
+        return np.fft.ifft2(kap_k).real / box ** 2
+
+    k_in = kappa_map(phi_in)[interior]
+    k_qe = kappa_map(res.phi[1])[interior]
+    k_map = kappa_map(res.phi[-1])[interior]
+    rho_qe = float(np.corrcoef(k_in, k_qe)[0, 1])
+    rho_map = float(np.corrcoef(k_in, k_map)[0, 1])
+    assert rho_qe > 0.4
+    assert rho_map > rho_qe + 0.03
+
+    # Reusing cached mf0, mf_qe reproduces the exact same result (deterministic at nthreads=1)
+    res_cached = mp.run(q=Q_obs, u=U_obs, n_iter=2, init="qe", cg_tol=1e-5, cg_maxiter=250,
+                        mf0=res.mf0, mf_qe=res.mf_qe)
+    assert np.allclose(res_cached.phi[2], res.phi[2], rtol=1e-12, atol=1e-18)
+
+    # Also verify mf="mc" runs cleanly and improves on QE
+    mp_mc = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="mc", epsilon=1e-6, nthreads=1)
+    res_mc = mp_mc.run(q=Q_obs, u=U_obs, n_iter=3, init="qe", cg_tol=1e-5, cg_maxiter=250,
+                       mf_sims=6, mf_seed=5, mf_qe=res.mf_qe)
+    k_mc = kappa_map(res_mc.phi[-1])[interior]
+    assert float(np.corrcoef(k_in, k_mc)[0, 1]) > rho_qe + 0.01
+
+
+def test_end_to_end_masked_curved_improves_on_qe(cmb):
+    """Masked + anisotropic curved-sky HEALPix EB reconstruction (lmax=380) improves kappa cross-correlation
+    with the input inside the observed region over the masked QE starting point."""
+    rng = np.random.default_rng(602)
+    nside, ld, lu, Lmax = 128, 380, 380, 380
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    wpix = 4 * np.pi / npix
+    th_p, ph_p = hb.pix2ang(np.arange(npix)).T
+    # Cosine-apodized Galactic mask |b| > 20 deg + anisotropic depth
+    s_b = np.abs(np.cos(th_p))
+    t = np.clip((s_b - np.sin(np.radians(17.0))) / (np.sin(np.radians(23.0)) - np.sin(np.radians(17.0))), 0.0, 1.0)
+    mask = 0.5 * (1.0 - np.cos(np.pi * t))
+    aniso = 0.7 + 0.8 * np.sin(th_p) ** 2
+    dP = 1.5
+    NP0 = (dP * spectra.ARCMIN) ** 2
+    ninv_P = mask * aniso * (wpix / NP0)
+    beam = gaussian_beam(16.0, ld, lmin=2)
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_P=ninv_P, beam_P=beam, fields="EB", nthreads=3)
+
+    # Simulate lensed HEALPix Q, U maps
+    Cu = spectra.matrices(cmb, ld, response="unl")[1]
+    _, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi_in = maps.gaussian_alm(Cp, rng=rng)[0]
+    opsim = CurvedLensingOp(ld, ld, band=2 * ld + Lmax, epsilon=1e-7, nthreads=3)
+    _, El, Bl = opsim.forward(opsim.deflection(phi_in), None, E0, B0)
+    Q_sig, U_sig = noise.signal_to_data(np.stack([El, Bl]))
+    nQ, nU = noise.simulate_noise(rng)
+    Q_obs, U_obs = Q_sig + nQ, U_sig + nU
+
+    mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="hybrid", epsilon=1e-5, band=2 * ld, nthreads=3)
+    res = mp.run(q=Q_obs, u=U_obs, n_iter=4, init="qe", cg_tol=1e-4, cg_maxiter=150, mf_sims=6, mf_seed=7)
+    J = [r["J"] for r in res.info[1:]]
+    assert np.all(np.diff(J) <= 1e-6 * abs(J[0]))
+
+    # Compare kappa cross-correlation inside the observed interior (mask > 0.8) on HEALPix pixels
+    interior = mask > 0.8
+    l_p = maps.packed_index(Lmax)[0]
+    band_k = (l_p >= 30) & (l_p <= 280)
+    kfac = np.where(band_k, 0.5 * l_p * (l_p + 1.0), 0.0)
+    geom = hb.sht_info()
+
+    def kappa_map(p):
+        kalm = np.ascontiguousarray(kfac * p, dtype=np.complex128)[None]
+        return ducc0.sht.synthesis(alm=kalm, spin=0, lmax=Lmax, nthreads=3, **geom)[0]
+
+    k_in = kappa_map(phi_in)[interior]
+    k_qe = kappa_map(res.phi[1])[interior]
+    k_map = kappa_map(res.phi[-1])[interior]
+    rho_qe = float(np.corrcoef(k_in, k_qe)[0, 1])
+    rho_map = float(np.corrcoef(k_in, k_map)[0, 1])
+    assert rho_qe > 0.5
+    assert rho_map > rho_qe + 0.03
