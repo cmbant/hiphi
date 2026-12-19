@@ -76,3 +76,16 @@ def test_lowL_response_vs_3j(cmb, pairs, curl, tol1, lmax=500):
         assert abs(ref[0]) < 1e-12 * scale and abs(got[0]) < 1e-12 * scale
     else:
         assert abs(got[0] - ref[0]) < tol1 * abs(ref[0])
+
+
+def test_curl_dipole_structural_zeros(cmb):
+    """The curl dipole response of the E-E and B-B (and T) estimators vanishes by symmetry: the exact L = 1 sum must
+    return 0, not roundoff that the normalization would divide by (lmax 50 gave N0[1] ~ 1e52 before the guard); the
+    EB curl dipole is nonzero and finite."""
+    import qebias as qb
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=2, lmax_T=50, lmax_P=50)
+    for pairs in ("EE", "BB", "TT"):
+        rec = qb.Reconstruction(exp, "TEB", curl=True, spec=cmb, Lmax=10, pairs=pairs)
+        assert rec.response()[1] == 0 and rec.N0()[1] == 0 and rec.cross(rec).N0()[1] == 0, pairs
+    eb = qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=10)
+    assert abs(eb.response()[1]) > 1e-3 * abs(eb.response()[2]) and np.isfinite(eb.N0()[1]) and eb.N0()[1] > 0

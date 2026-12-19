@@ -274,13 +274,13 @@ class FullSkyBiases:
         aL = np.sqrt(2.0) / 2
         up = lambda ll, s: np.sqrt(np.maximum((ll - s) * (ll + s + 1.0), 0.0))  # noqa: E731
         dn = lambda ll, s: -np.sqrt(np.maximum((ll + s) * (ll - s + 1.0), 0.0))  # noqa: E731
-        R = 0.0j
+        R, R_abs = 0.0j, 0.0
         for t in est.terms:
             h1 = _h(t, 2)[1]
             if h1 == 0:
                 continue
             sA, sB, S = t.A.s, t.B.s, t.S
-            if S != sA + sB or abs(S) > 1:
+            if abs(S) > 1:         # the 3j symbol (1 l1 l2; S, -sA, -sB) needs |S| <= 1
                 continue
             cWA, cWB = est.cW(t.A), est.cW(t.B)
             for d in (-1, 0, 1):
@@ -305,8 +305,11 @@ class FullSkyBiases:
                         mp2 = aL * _w3j_1(1, b, -d, lmax)[l2] * up(l1, b)
                         d2 = 1j * (mm2 * cm2 + mp2 * cp2) if curl else mm2 * cm2 - mp2 * cp2
                         val += wab * (par * d1 + d2)
-                R += h1 * np.sum((2 * l1 + 1) * (2 * l2 + 1) / (4 * np.pi) * gs * val)
-        return R
+                c = h1 * (2 * l1 + 1) * (2 * l2 + 1) / (4 * np.pi) * gs * val
+                R += np.sum(c)
+                R_abs += np.sum(np.abs(c))
+        # a response that vanishes by symmetry (curl T, E-E, B-B) leaves roundoff, which must not be normalized by
+        return 0.0j if abs(R) <= 1e-13 * R_abs else R
 
     def _mod_maps(self, s, cW, th):
         """dict c -> (W, eta) kernel profiles of a leg (spin s, kernel spectra cW) on the sky component c: W its kernel,
