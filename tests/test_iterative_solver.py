@@ -89,6 +89,18 @@ def test_flat_run_improves_on_qe(cmb):
     sb = opsim.band_dat & (mp.op.t >= 100) & (mp.op.t < 1000)
     r = np.sum(np.real(np.conj(bt[sb]) * bl[sb])) / np.sqrt(np.sum(np.abs(bt[sb]) ** 2) * np.sum(np.abs(bl[sb]) ** 2))
     assert r > 0.8
+    # continuing from the final estimate does not raise J; normalized accepts an IterativeLensing-like object
+    res2 = mp.run(*d, n_iter=2, init=res.phi[-1])
+    assert np.allclose(res2.phi[1], res.phi[-1]) and res2.info[-1]["J"] <= res.info[-1]["J"] * (1 + 1e-12)
+    W = np.linspace(0.1, 0.9, ld + 1)
+
+    class _It:
+        pass
+    it = _It()
+    it.W = W
+    assert np.array_equal(res.normalized(it, norm="kappa"), res.normalized(W, norm="kappa"))
+    with pytest.raises(ValueError):
+        mp.run(*d, n_iter=1, init=res.phi[-1][:10])
 
 
 @pytest.mark.parametrize("sky", ["flat", "full"])

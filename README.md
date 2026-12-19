@@ -233,7 +233,7 @@ C^phiphi ~ L^-4 weighting leaves few effective modes in the lowest bands) and va
 seeds: 0.954 ± 0.005 vs 0.955 at 30–100; 9 full-sky seeds: 0.785 ± 0.005 vs 0.784). The unlensed band
 `lmax_unl` must exceed the data band to model the power lensed into it (essential for temperature); unused fields are
 ignored and may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`), and `cg_maxiter` adjusts the CG iteration
-limit of `run()`.
+limit of `run()`; `mp.run(t, e, b, n_iter=4, init=res.phi[-1])` continues an earlier run (with fresh L-BFGS memory).
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
 rather than truncating silently: N1 needs C^phiphi to 2 lmax (all lens modes coupling the CMB multipoles; pass

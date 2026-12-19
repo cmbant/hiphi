@@ -53,10 +53,10 @@ class MAPResult:
     solver: object = None
 
     def normalized(self, W, step=-1, norm="phi"):
-        """phi[step] / W (W per multipole L, e.g. IterativeLensing.W; zero where W = 0): an estimate with unit
-        response, whose error power is the reconstruction noise.  norm: "phi" (default), "kappa" (times L(L+1)/2,
+        """phi[step] / W (W per multipole L, e.g. IterativeLensing.W, or the IterativeLensing itself; zero where
+        W = 0): an estimate with unit response, whose error power is the reconstruction noise.  norm: "phi" (default), "kappa" (times L(L+1)/2,
         comparable to IterativeLensing.N0 / N1 defaults) or "deflection" (times sqrt(L(L+1)))."""
-        out = self.solver._per_L_divide(self.phi[step], W)
+        out = self.solver._per_L_divide(self.phi[step], np.asarray(getattr(W, "W", W)))
         if norm != "phi":
             out = out * self.solver._norm_scale(norm)
         return out
@@ -303,8 +303,9 @@ class MAPLensing:
         """MAP estimate from the data (t, e, b) (unused fields are ignored and may be None).  init: "qe" starts from
         the Wiener-filtered quadratic estimate with lensed spectra (qe_start), "newton" from the first quasi-Newton
         step H0 g(0) of the posterior with unlensed covariance (a poor estimator where lensing B modes exceed the
-        noise), "zero" at phi = 0.  cg_tol, cg_maxiter: tolerance and iteration limit of the Wiener-filter CG solver.
-        Returns a MAPResult."""
+        noise), "zero" at phi = 0, or an array in the layout of phi, e.g. res.phi[-1] of an earlier run to continue
+        it (the L-BFGS memory restarts).  cg_tol, cg_maxiter: tolerance and iteration limit of the Wiener-filter CG
+        solver.  Returns a MAPResult."""
         d = self.data(t, e, b)
         phi = self._zero_phi()
         t0 = time.time()
@@ -314,8 +315,15 @@ class MAPLensing:
                      seconds=time.time() - t0)]
         g0 = gn
         phis = [phi]
-        if init in ("qe", "newton"):
-            phi = self.qe_start(t, e, b) if init == "qe" else -self.H0inv * G
+        start = not isinstance(init, str)
+        if start:
+            phi = np.asarray(init)
+            if phi.shape != phis[0].shape:
+                raise ValueError(f"init has shape {phi.shape}, not that of phi {phis[0].shape}")
+            phi = np.where(self.keep, phi, 0).astype(phis[0].dtype)
+        if start or init in ("qe", "newton"):
+            if not start:
+                phi = self.qe_start(t, e, b) if init == "qe" else -self.H0inv * G
             # Do not warm-start phi_1 from phi=0 (xbar_B(0) = B/N_P overshoots the delensed residual)
             J, G, aux = self.evaluate(phi, d, u0=None, cg_tol=cg_tol, maxiter=cg_maxiter)
             gn = np.sqrt(self.dot(G, self.H0inv * G))
@@ -323,7 +331,7 @@ class MAPLensing:
                              seconds=time.time() - t0))
             phis.append(phi)
         elif init != "zero":
-            raise ValueError("init must be 'qe', 'newton' or 'zero'")
+            raise ValueError("init must be 'qe', 'newton', 'zero' or an array")
         S, Y = [], []
         if g0 > 0 and gn > grad_tol * g0:
             for it in range(n_iter):
