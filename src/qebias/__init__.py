@@ -13,8 +13,10 @@ estimators).
   FlatN2          second-order pair bias N2 on the flat sky, for general estimators
   flatsky.FlatKernels  flat-sky kernels of reconstruction-bispectrum biases (R, S, T0, pair_kernels, T2, pair_loops,
                        T2loop) and the second-order mean-squared power bias (N2_M)
-  Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0, N1, N2, N2_M
-                  and bispectrum kernels for an Experiment, with CAMB spectra computed when none are given
+  Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0 (and
+                  semi-analytic RDN0), N1, N2, N2_M and bispectrum kernels for an Experiment, with CAMB spectra
+                  computed when none are given; IterativeLensing for analytic iterative biases
+  iterative       map-level MAP lensing reconstruction (MAPLensing) on the full sky and the flat sky
 
 All low-level bias classes (FullSkyBiases, FlatSkyBiases, LensingBiases, FlatN2) return unnormalized quantities: for
 estimators x, y with responses R^x, R^y (FullSkyBiases.response) the bias of the normalized cross spectrum is

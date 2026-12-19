@@ -277,6 +277,8 @@ def test_N2_M(cmb):
         k.N2_M([150], cmb["pp"][:100])
     with pytest.raises(ValueError, match="Lmax"):
         rT.N2_M([600], f2="grad", nq=(8, 6), nr=32, nphi=24)
+    with pytest.warns(UserWarning, match="clpp"):
+        k.N2_M([300], cmb["pp"][:601], nq=(8, 6))
 
 
 def test_N2_M_brute(cmb):
@@ -337,3 +339,80 @@ def test_real_fast_path_matches_complex(cmb, case):
         k.real_fast = True
     sc = np.abs(ref)
     assert np.all(np.abs(fast - ref) <= 1e-10 * sc + 1e-12 * sc.max()), np.max(np.abs(fast - ref) / (sc + 1e-300))
+
+
+def test_real_fast_edge_cases(cmb):
+    """Regression tests for real_fast equivalence: different E/B multipole cuts with edge != 1, block-decoupled
+    parity check (TT scale does not hide EB), decoupled T vs B leg tolerance, and non-lensing pair_loops kinds."""
+    from qebias.estimators import Estimator, Leg, Term, inverse_filter
+    from qebias.flatsky.bispectrum import FlatKernels
+    lmax = 200
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=lmax, lmax_P=lmax)
+    NT, NP = exp.noise(lmax)
+    Ctot, Cresp, Cperp = qb.spectra.matrices(cmb, lmax, NT, NP, perp=True)
+    Clen = qb.spectra.matrices(cmb, lmax, response="len")[1]
+    Cresp_long = qb.spectra.matrices(cmb, 1000)[1]
+    gg = cmb["gradgrad"][:1001] if "gradgrad" in cmb else None
+
+    def check_match(k, expect_fast):
+        v1, v2, v3 = k.vectors(120.0, 100.0, 140.0)
+        def ev():
+            _, _, Ku, S3u = k.pair_loops(v1, v2, cmb["pp"], nq=(4, 4))
+            return np.concatenate([np.atleast_1d(np.asarray(z, complex)).ravel() for z in (
+                k.response(v1), k.R2u(v1, -v2, -v3), k.Su(v1, v2), k.T0u(v1, v2), Ku, S3u)])
+        k.real_fast = True
+        k._spec_real_cache.clear()
+        k._est_real_cache.clear()
+        fast = ev()
+        took_fast = (any(v[1] is not None for v in k._spec_real_cache.values())
+                     and any(v[1] is not None for v in k._est_real_cache.values()))
+        assert took_fast == expect_fast
+        k.real_fast = False
+        k._spec_real_cache.clear()
+        ref = ev()
+        k.real_fast = True
+        sc = np.abs(ref)
+        assert np.all(np.abs(fast - ref) <= 1e-11 * sc + 1e-12 * max(float(sc.max()), 1e-300))
+
+    # 1. Different E and B cuts in the same leg with edge != 1 (both polar edge=2 and grid="cart")
+    F_eb = inverse_filter(Ctot, 30, lmax, lmax, joint=False)
+    F_eb[:80, 2, 2] = 0.0
+    F_eb[151:, 2, 2] = 0.0
+    est_eb = qb.lensing(lmax, Cresp, F_eb, "EB", Lmax=400)
+    check_match(FlatKernels(est_eb, Ctot=Ctot, Cresp=Cresp_long, Cperp=Cperp, gradgrad=gg, nr=24, nphi=16, edge=2.0),
+                expect_fast=True)
+    check_match(FlatKernels(est_eb, Ctot=Ctot, Cresp=Cresp_long, Cperp=Cperp, gradgrad=gg, grid="cart", dl=6.0),
+                expect_fast=True)
+
+    # 2. Small EB in Ctot when TT is huge: must fall back to complex instead of dropping EB
+    Ctot_eb = Ctot.copy()
+    Ctot_eb[:, 0, 0] *= 1e6
+    Ctot_eb[:, 1, 2] = Ctot_eb[:, 2, 1] = 1e-16 * Ctot_eb[:, 0, 0]
+    rEB = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=400)
+    check_match(FlatKernels(rEB.est, Ctot=Ctot_eb, Cresp=Cresp_long, Cperp=Cperp, gradgrad=gg, nr=24, nphi=16),
+                expect_fast=False)
+
+    # 3. Decoupled T vs B leg tolerance under extreme dynamic range
+    wt = np.zeros(lmax + 1); wt[30:180] = 1.0
+    wb = np.zeros(lmax + 1); wb[30:180] = 1e-15
+    F_id = np.zeros((lmax + 1, 3, 3)); F_id[30:180, 0, 0] = F_id[30:180, 2, 2] = 1.0
+    est_dyn = Estimator([Term(Leg(0, {0: wt, 2: 1j * wb, -2: -1j * wb}),
+                              Leg(0, {0: wt, 2: 1j * wb, -2: -1j * wb}), np.ones(401))], F_id, field="lens")
+    Ctot_bigB = Ctot.copy()
+    Ctot_bigB[:, 2, 2] *= 1e30
+    check_match(FlatKernels(est_dyn, Ctot=Ctot_bigB, Cresp=Cresp_long, gradgrad=gg, nr=24, nphi=16), expect_fast=True)
+
+    # 4. Non-lensing pair_loops kinds in real_fast vs complex
+    rTEB = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=400)
+    k = rTEB.bispectrum(rEB, f2="exact" if gg is not None else "grad", nr=24, nphi=16)
+    v1, v2, _ = k.vectors(120.0, 100.0, 140.0)
+    for kinds in (("amp", "rot"), ("tau", "src")):
+        k.real_fast = True
+        k._spec_real_cache.clear()
+        _, _, Kf, Sf = k.pair_loops(v1, v2, cmb["pp"], nq=(4, 4), kinds=kinds)
+        k.real_fast = False
+        k._spec_real_cache.clear()
+        _, _, Kc, Sc = k.pair_loops(v1, v2, cmb["pp"], nq=(4, 4), kinds=kinds)
+        k.real_fast = True
+        assert np.allclose(Kf, Kc, rtol=1e-12, atol=1e-14 * max(float(np.abs(Kc).max()), 1e-300))
+        assert np.isclose(Sf, Sc, rtol=1e-12, atol=1e-14 * max(abs(Sc), 1e-300))

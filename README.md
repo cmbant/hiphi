@@ -45,8 +45,8 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 
 `Lmax` (the largest reconstruction multipole) defaults to 2 lmax. With lmax = 3000 the full-sky N1 at all L <= 3000
 takes about 0.5, 2 and 4 minutes for T, polarization and GMV on three threads (Table II of the note), and N2 at two
-multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30). The example notebook `examples/biases.ipynb` computes N0, N1
-and N2 and plots them, and runs map-level quadratic and MAP reconstructions on simulations.
+multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
+and N2_M and plots them, and runs map-level quadratic and MAP reconstructions on simulations.
 
 N2 uses the exact second-order lensing response when the spectra include CAMB's lensed gradient-gradient spectra
 (`spec["gradgrad"]`, which `camb_spectra` adds with a CAMB that has `get_lensed_gradient_gradient_cls`, from
@@ -83,8 +83,8 @@ mnu = 0.06 eV, tau = 0.055, As = 2.1e-9, ns = 0.965 with non-linear lensing (`le
 (rotation, Q + iU -> exp(2 i alpha)(Q + iU), alpha in radians) or `"src"` (unresolved point sources, delta
 <T(n) T(n')> = S(n) delta(n, n'), temperature only, S in muK^2 sr); tau has the opposite response to amp. Their weights use the lensed spectra and they are normalized by their linear
 response to the field (with the lensed spectra), which is all that is needed for a field that vanishes under the null
-hypothesis; N0 and the lensing N1 (non-perturbative in the lenses, as for lensing) are as above, N2 is for lensing
-only. `rec.response(field)` gives cross-responses (e.g. the source response of a lensing estimator, for bias
+hypothesis; N0 and the lensing N1 (non-perturbative in the lenses, as for lensing) are as above, `rec.N2` is for
+lensing and curl only (while `rec.N2_M` works for any field). `rec.response(field)` gives cross-responses (e.g. the source response of a lensing estimator, for bias
 hardening) and `rec.primary_lensing()` the lensing bias |R^phi/R|^2 C^phiphi of a non-lensing estimator that adds to
 its N1 (`rec.cross(other).primary_lensing()` the corresponding cross-spectrum, e.g. tau x phi). The unnormalized
 estimators are maximum-likelihood scores (half of Tbar^2 for src), so with optimal weights (the joint inverse-covariance
@@ -154,10 +154,13 @@ k = rec.normalize(maps.qe_alm(rec, *maps.gaussian_alm(rec.Ctot, rng=1), grid=gri
 ratio = maps.alm_power(k) / rec.N0()                     # one Gaussian simulation: 1 within the noise
 ```
 
-`rec.RDN0(cl_data)` is the semi-analytic realization-dependent N0, `2 N0[Chat, C] - N0[C, C] = N0[Chat] - N0[Chat - C]`,
-from the measured total spectra `Chat` of the data maps entering the estimator (a dict with `TT`, `EE`, `BB`, `TE`
-and optionally `TB`, `EB`, e.g. from `maps.alm_power`, or a TEB matrix); it equals `rec.N0()` for `Chat = rec.Ctot`
-and removes N0 to first order in the mismatch between the data and model spectra (also `CrossReconstruction.RDN0`).
+`rec.RDN0(cl_data)` is the semi-analytic realization-dependent N0, `N0[Chat, C] + N0[C, Chat] - N0[C, C] = N0[Chat] -
+N0[Chat - C]` (`2 N0[Chat, C] - N0[C, C]` when `N0` is symmetric in its covariance slots),
+from the measured total spectra `Chat` of the data maps entering the estimator (a dict with the active spectra from
+`TT`, `EE`, `BB`, `TE` and optionally `TB`, `EB`, e.g. from `maps.alm_power`, or a TEB matrix; optional `cl_model`
+replaces `rec.Ctot` as the simulation spectra); it equals `rec.N0()` for `Chat = rec.Ctot`
+and removes N0 to first order in the mismatch between the data and model spectra (also `CrossReconstruction.RDN0`,
+and `FlatSkyBiases.RDN0u` on the flat sky).
 The Monte Carlo version, `4 <|x[d, S]|^2> - 2 <|x[S, S']|^2>` over simulations `S, S'`, uses `fields2`.
 
 **Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions, at
@@ -289,7 +292,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `inverse_filter()`, `teb_matrix()` |
 | `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6), `CambLensing` (partially delensed spectra) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
-| `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations) and N0 at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
+| `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations), N0 and semi-analytic RDN0 (`RDN0u`) at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
 | `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response (`R`, scalar or batched in `(L2, L3)`), first-order response of the pair cumulant (`S`), Gaussian triple cumulant (`T0`), normalized and unnormalized loop terms (`pair_kernels` / `pair_loops`, `T2` / `T2loop`), and the second-order mean-squared power bias (`N2_M` / `N2_Mu`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |

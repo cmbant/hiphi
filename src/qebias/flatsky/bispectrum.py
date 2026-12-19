@@ -60,6 +60,7 @@ are accurate to about 1% (0.3% at 768 x 512); grid="cart" (cells of side dl, edg
 smoothly as dl^2: about 1% at dl = 2 and 0.3% at dl = 1 for lmax = 500.
 """
 import ctypes
+import warnings
 
 import numpy as np
 
@@ -484,9 +485,10 @@ class FlatKernels:
                 Tr = T.real
                 if float(np.max(np.abs(Tr - Tr.swapaxes(-1, -2)))) > 1e-12 * sc:
                     return False, 0
-                row = np.max(np.abs(Tr), axis=(1, 2))
-                if not (_odd_negligible(Tr[:, 0, 2], Tr[:, 0, 0], Tr[:, 2, 2], row)
-                        and _odd_negligible(Tr[:, 1, 2], Tr[:, 1, 1], Tr[:, 2, 2], row)):
+                row_tb = np.maximum(np.abs(Tr[:, 0, 1]), np.abs(Tr[:, 0, 2]))
+                row_eb = np.maximum.reduce([np.abs(Tr[:, 1, 1]), np.abs(Tr[:, 2, 2]), np.abs(Tr[:, 1, 2])])
+                if not (_odd_negligible(Tr[:, 0, 2], Tr[:, 0, 0], Tr[:, 2, 2], row_tb)
+                        and _odd_negligible(Tr[:, 1, 2], Tr[:, 1, 1], Tr[:, 2, 2], row_eb)):
                     return False, 0
             else:
                 Tr = T.real
@@ -525,11 +527,16 @@ class FlatKernels:
                 # the even part of Cperp would add to Cresp (Cg +- i Cperp): negligible against its diagonal
                 n = min(len(Tr), n_cg)
                 g = Cg_r[:n] if Cg_r is not None else np.zeros((n, 4))
-                grow = np.max(np.abs(g), axis=1) + np.max(np.abs(Tr[:n]), axis=(1, 2))
                 if n < len(Tr) and float(np.max(np.abs(Tr[n:][:, [0, 1, 2, 0], [0, 1, 2, 1]]), initial=0.0)) > 0.0:
                     return fail()
-                if not all(_odd_negligible(Tr[:n, a, b], g[:, a], g[:, b], grow)
-                           for a, b in ((0, 0), (1, 1), (2, 2), (0, 1))):
+                r00 = np.abs(g[:, 0]) + np.abs(Tr[:n, 0, 0])
+                r01 = np.maximum(np.abs(g[:, 3]), np.maximum(np.abs(Tr[:n, 0, 1]), np.abs(Tr[:n, 0, 2])))
+                rpol = np.maximum.reduce([np.abs(g[:, 1]), np.abs(g[:, 2]),
+                                          np.abs(Tr[:n, 1, 1]), np.abs(Tr[:n, 2, 2]), np.abs(Tr[:n, 1, 2])])
+                if not (_odd_negligible(Tr[:n, 0, 0], g[:, 0], g[:, 0], r00)
+                        and _odd_negligible(Tr[:n, 1, 1], g[:, 1], g[:, 1], rpol)
+                        and _odd_negligible(Tr[:n, 2, 2], g[:, 2], g[:, 2], rpol)
+                        and _odd_negligible(Tr[:n, 0, 1], g[:, 0], g[:, 1], r01)):
                     return fail()
             else:
                 Tr = T.real
@@ -549,10 +556,22 @@ class FlatKernels:
                 if float(np.max(np.abs(Hr[:, 0, 1] - Hr[:, 1, 0]))) > 1e-12 * sc:
                     return fail()
                 Hxx, Hyy, Hxy = Hr[:, 0, 0], Hr[:, 1, 1], Hr[:, 0, 1]
-                row = np.max(np.abs(Hr), axis=(1, 2, 3, 4))
-                ok = all(_odd_negligible(Hd[:, a, 2], Hd[:, a, a], Hd[:, 2, 2], row) for Hd in (Hxx, Hyy) for a in (0, 1))
-                ok = ok and all(_odd_negligible(Hxy[:, a, b], Hxx[:, a, a], Hyy[:, b, b], row)
-                                for a, b in ((0, 0), (1, 1), (2, 2), (0, 1)))
+                ok = True
+                for Hd in (Hxx, Hyy):
+                    rtb = np.maximum(np.abs(Hd[:, 0, 1]), np.abs(Hd[:, 0, 2]))
+                    reb = np.maximum.reduce([np.abs(Hd[:, 1, 1]), np.abs(Hd[:, 2, 2]), np.abs(Hd[:, 1, 2])])
+                    ok = ok and _odd_negligible(Hd[:, 0, 2], Hd[:, 0, 0], Hd[:, 2, 2], rtb)
+                    ok = ok and _odd_negligible(Hd[:, 1, 2], Hd[:, 1, 1], Hd[:, 2, 2], reb)
+                r00 = np.maximum(np.abs(Hxx[:, 0, 0]), np.abs(Hyy[:, 0, 0]))
+                r01 = np.maximum.reduce([np.abs(Hxx[:, 0, 1]), np.abs(Hyy[:, 0, 1]),
+                                         np.abs(Hxy[:, 0, 1]), np.abs(Hxy[:, 0, 2])])
+                rpol = np.maximum.reduce([np.abs(Hxx[:, 1, 1]), np.abs(Hxx[:, 2, 2]),
+                                          np.abs(Hyy[:, 1, 1]), np.abs(Hyy[:, 2, 2]),
+                                          np.abs(Hxy[:, 1, 1]), np.abs(Hxy[:, 2, 2]), np.abs(Hxy[:, 1, 2])])
+                ok = ok and (_odd_negligible(Hxy[:, 0, 0], Hxx[:, 0, 0], Hyy[:, 0, 0], r00)
+                             and _odd_negligible(Hxy[:, 1, 1], Hxx[:, 1, 1], Hyy[:, 1, 1], rpol)
+                             and _odd_negligible(Hxy[:, 2, 2], Hxx[:, 2, 2], Hyy[:, 2, 2], rpol)
+                             and _odd_negligible(Hxy[:, 0, 1], Hxx[:, 0, 0], Hyy[:, 1, 1], r01))
                 if not ok:
                     return fail()
             else:
@@ -602,20 +621,32 @@ class FlatKernels:
             W_spin = np.zeros((lmax_p1, 3), dtype=np.complex128)
             for b, w in est.cW(leg).items():
                 W_spin[:, COMPS.index(b)] = w[:lmax_p1]
+            # Track spin-basis polarization band of (+2, -2) so E and B with different cuts match the spin-basis path
+            nz_p = np.flatnonzero(W_spin[:, 1])
+            nz_m = np.flatnonzero(W_spin[:, 2])
+            bp = (int(nz_p[0]), int(nz_p[-1])) if len(nz_p) else None
+            bm = (int(nz_m[0]), int(nz_m[-1])) if len(nz_m) else None
+            if bp is not None and bm is not None and bp != bm:
+                p_band = "mismatch"
+            else:
+                p_band = bp if bp is not None else bm
             V = W_spin @ _U
-            return V[:, act_l]
+            return V[:, act_l], p_band
 
         raw = []
         for t in est.terms:
-            VA = leg_teb(t.A)
-            VB = leg_teb(t.B)
+            VA, pA = leg_teb(t.A)
+            VB, pB = leg_teb(t.B)
             h = np.atleast_1d(np.asarray(t.h, dtype=np.complex128))
             if np.any(VA != 0) and np.any(VB != 0) and np.any(h != 0):
-                raw.append((int(t.A.s), int(t.B.s), int(t.S), VA, VB, h))
+                if pA == "mismatch" or pB == "mismatch":
+                    self._est_real_cache[key] = (est, None)
+                    return None
+                raw.append((int(t.A.s), int(t.B.s), int(t.S), VA, VB, h, pA, pB))
 
         used = [False] * len(raw)
         folded = []
-        for i, (sA, sB, S, VA, VB, h) in enumerate(raw):
+        for i, (sA, sB, S, VA, VB, h, pA, pB) in enumerate(raw):
             if used[i]:
                 continue
             if sA == 0 and sB == 0 and S == 0:
@@ -623,66 +654,69 @@ class FlatKernels:
                 cB = self._ratio_if_prop(VB, np.conj(VB))
                 if cA is not None and cB is not None and self._h_conj_match(h, h, cA * cB):
                     used[i] = True
-                    folded.append((sA, sB, S, VA, VB, h, 0.5))
+                    folded.append((sA, sB, S, VA, VB, h, pA, pB, 0.5))
                     continue
             found = False
             for j in range(i + 1, len(raw)):
                 if used[j]:
                     continue
-                sA2, sB2, S2, VA2, VB2, h2 = raw[j]
-                if sA2 == -sA and sB2 == -sB and S2 == -S:
+                sA2, sB2, S2, VA2, VB2, h2, pA2, pB2 = raw[j]
+                if sA2 == -sA and sB2 == -sB and S2 == -S and pA2 == pA and pB2 == pB:
                     cA = self._ratio_if_prop(VA2, np.conj(VA))
                     cB = self._ratio_if_prop(VB2, np.conj(VB))
                     if cA is not None and cB is not None and self._h_conj_match(h2, h, cA * cB):
                         used[i] = used[j] = True
-                        folded.append((sA, sB, S, VA, VB, h, 1.0))
+                        folded.append((sA, sB, S, VA, VB, h, pA, pB, 1.0))
                         found = True
                         break
-                if sA2 == -sB and sB2 == -sA and S2 == -S:
+                if sA2 == -sB and sB2 == -sA and S2 == -S and pA2 == pB and pB2 == pA:
                     cA = self._ratio_if_prop(VA2, np.conj(VB))
                     cB = self._ratio_if_prop(VB2, np.conj(VA))
                     if cA is not None and cB is not None and self._h_conj_match(h2, h, cA * cB):
                         used[i] = used[j] = True
-                        folded.append((sA, sB, S, VA, VB, h, 1.0))
+                        folded.append((sA, sB, S, VA, VB, h, pA, pB, 1.0))
                         found = True
                         break
             if not found:
                 self._est_real_cache[key] = (est, None)
                 return None
 
-        # Deduplicate legs by (s, V values)
-        legs_s, legs_V = [], []
-        def add_leg(s, V):
+        # Deduplicate legs by (s, p_band, V values)
+        legs_s, legs_V, legs_pb = [], [], []
+        def add_leg(s, V, pb):
             nv = float(np.max(np.abs(V), initial=0.0))
-            for u, (su, Vu) in enumerate(zip(legs_s, legs_V)):
-                if su == s and float(np.max(np.abs(V - Vu), initial=0.0)) <= 1e-15 * max(nv, 1e-300):
+            for u, (su, Vu, pbu) in enumerate(zip(legs_s, legs_V, legs_pb)):
+                if su == s and pbu == pb and float(np.max(np.abs(V - Vu), initial=0.0)) <= 1e-15 * max(nv, 1e-300):
                     return u
             u = len(legs_s)
             legs_s.append(s)
             legs_V.append(V)
+            legs_pb.append(pb)
             return u
 
         f_terms = []
-        for sA, sB, S, VA, VB, h, mult in folded:
-            uA = add_leg(sA, VA)
-            uB = add_leg(sB, VB)
+        for sA, sB, S, VA, VB, h, pA, pB, mult in folded:
+            uA = add_leg(sA, VA, pA)
+            uB = add_leg(sB, VB, pB)
             f_terms.append((uA, uB, h, S, mult))
 
-        # Extract nonzero real/imag entries per leg (dropping <=1e-14 basis-transform roundoff noise),
-        # find unique bands, and sort entries by band
+        # Extract nonzero real/imag entries per leg: T has no basis-transform mixing (col_tol = 0); (E, B) drops
+        # <=1e-14 roundoff relative to the polarization block only, and uses the spin-basis polarization band p_band
+        pol_ia = [ia for ia, idx in enumerate(act_l) if idx in (1, 2)]
         bands, band_map = [], {}
         raw_ents = []  # (band_idx, slot, leg_u, is_im, col)
-        for u, V in enumerate(legs_V):
-            v_sc = float(np.max(np.abs(V), initial=0.0))
-            col_tol = 1e-14 * v_sc
+        for u, (V, pb) in enumerate(zip(legs_V, legs_pb)):
+            pol_tol = 1e-14 * float(np.max(np.abs(V[:, pol_ia]), initial=0.0)) if pol_ia else 0.0
             for is_im, part in ((0, V.real), (1, V.imag)):
                 for ia in range(na):
+                    is_pol = act_l[ia] in (1, 2)
                     col = part[:, ia]
-                    if float(np.max(np.abs(col), initial=0.0)) <= col_tol:
+                    tol = pol_tol if is_pol else 0.0
+                    if float(np.max(np.abs(col), initial=0.0)) <= tol:
                         continue
-                    nz = np.flatnonzero(np.abs(col) > col_tol)
+                    nz = np.flatnonzero(np.abs(col) > tol)
                     if len(nz):
-                        bpair = (int(nz[0]), int(nz[-1]))
+                        bpair = pb if (is_pol and pb is not None) else (int(nz[0]), int(nz[-1]))
                         if bpair not in band_map:
                             band_map[bpair] = len(bands)
                             bands.append(bpair)
@@ -1449,6 +1483,10 @@ class FlatKernels:
             raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qm}")
         if len(Ls) == 0:
             return np.zeros(0, float)
+        if float(np.max(Ls)) + 500 > len(clpp) - 1:
+            warnings.warn(f"clpp ends at L = {len(clpp) - 1}, within 500 of max(Ls) = {float(np.max(Ls)):g}: "
+                          "C^phiphi_|L-q| is truncated to zero past the end of clpp (pass clpp to at least "
+                          "max(Ls) + 500)", stacklevel=2)
         qv, wq = self.qgrid(nq, qmin=float(qmin), qmax=float(qm))
         qn = np.hypot(qv[:, 0], qv[:, 1])
         cl_q = _interp(clpp, qn - self.shift)

@@ -29,7 +29,7 @@ from scipy.sparse.linalg import spsolve
 import ducc0
 
 from .. import config
-from ..estimators import COMPS, FIELDS, MODULATIONS, cov_to_spin, lens_lmax
+from ..estimators import COMPS, FIELDS, MODULATIONS, _data_cov, _required_spectra, cov_to_spin, lens_lmax
 from ..fullsky._clib import lib as _clib
 
 NEG = [0, 2, 1]          # index of the component -b
@@ -38,6 +38,8 @@ NEG = [0, 2, 1]          # index of the component -b
 def _check_Ls(Ls):
     """Validate and convert multipole list/array Ls to a 1D non-negative integer array."""
     arr = np.atleast_1d(Ls)
+    if arr.ndim != 1:
+        raise ValueError("multipoles Ls must be a 1D sequence of integers")
     if arr.size == 0:
         return np.zeros(0, dtype=int)
     if np.issubdtype(arr.dtype, np.floating) and not np.all(arr == np.floor(arr)):
@@ -93,7 +95,8 @@ class FlatSkyBiases:
             if arr is not None and len(arr) < self.lmax + 1:
                 raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
         pad = lambda a: np.concatenate([a, np.zeros((1,) + a.shape[1:], a.dtype)])  # noqa: E731
-        self.Ct = pad(cov_to_spin(np.asarray(Ctot)[:self.lmax + 1]))
+        self._Ctot_teb = np.asarray(Ctot)[:self.lmax + 1]
+        self.Ct = pad(cov_to_spin(self._Ctot_teb))
         self.Cg = pad(cov_to_spin(np.asarray(Cresp)[:self.lmax + 1]))
         self.Cp = None if Cperp is None or not np.any(Cperp) else pad(cov_to_spin(np.asarray(Cperp)[:self.lmax + 1]))
         self.Cl = None if Clen is None else pad(cov_to_spin(np.asarray(Clen)[:self.lmax + 1]))
@@ -390,6 +393,19 @@ class FlatSkyBiases:
                     tot += np.sum(B * np.conj(np.swapaxes(Gys, 0, 1)))
             out[k] = tot * dl ** 2 / (2 * np.pi) ** 2
         return out
+
+    def RDN0u(self, Ls, C_data, dl=4.0, C_model=None):
+        """Unnormalized flat-sky semi-analytic realization-dependent N0 at the multipoles Ls:
+        N0u[Chat] - N0u[Chat - C] = N0u[Chat, C] + N0u[C, Chat] - N0u[C, C].  C_data: measured data spectra
+        (an (lmax + 1, 3, 3) TEB matrix or a dict of TT, EE, BB, TE and optionally TB, EB); C_model: model
+        covariance (same formats; default this instance's Ctot)."""
+        C = self._Ctot_teb if C_model is None else _data_cov(C_model, self.lmax)
+        Ch = _data_cov(C_data, self.lmax, required=_required_spectra((self.x, self.y), C))
+        z = np.zeros((self.lmax + 1, 3, 3))
+        n_d = FlatSkyBiases(self.x, self.y, Ch, z, shift=self.shift, nthreads=self._nt, Lmax=self.Lmax).N0u(Ls, dl=dl)
+        n_dd = FlatSkyBiases(self.x, self.y, Ch - C, z, shift=self.shift, nthreads=self._nt,
+                             Lmax=self.Lmax).N0u(Ls, dl=dl)
+        return n_d - n_dd
 
     # ---- N1 --------------------------------------------------------------------------------------
     def _n1_sym_info(self):

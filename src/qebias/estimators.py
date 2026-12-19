@@ -31,13 +31,62 @@ def cov_to_spin(C):
     return np.einsum("ab,lbc,dc->lad", _U, C, _U.conj())
 
 
-def teb_matrix(lmax, TT=None, EE=None, BB=None, TE=None):
+def teb_matrix(lmax, TT=None, EE=None, BB=None, TE=None, TB=None, EB=None):
     """(lmax + 1, 3, 3) symmetric matrix from spectra (missing ones are zero)."""
     M = np.zeros((lmax + 1, 3, 3))
-    for (i, j), c in (((0, 0), TT), ((1, 1), EE), ((2, 2), BB), ((0, 1), TE)):
+    for (i, j), c in (((0, 0), TT), ((1, 1), EE), ((2, 2), BB), ((0, 1), TE), ((0, 2), TB), ((1, 2), EB)):
         if c is not None:
             M[:, i, j] = M[:, j, i] = np.asarray(c)[:lmax + 1]
     return M
+
+
+def _required_spectra(ests, C):
+    """Spectra keys from {TT, EE, BB, TE} actively used by `ests` where model covariance C is nonzero."""
+    lmax = ests[0].lmax
+    C = np.asarray(C)[:lmax + 1]
+    used = [np.zeros(lmax + 1, dtype=bool) for _ in range(3)]
+    for est in ests:
+        for t in est.terms:
+            for leg in (t.A, t.B):
+                W = np.zeros((lmax + 1, 3), dtype=complex)
+                for b, w in est.cW(leg).items():
+                    W[:, COMPS.index(b)] = np.asarray(w)[:lmax + 1]
+                V = W @ _U
+                for i in range(3):
+                    used[i] |= np.abs(V[:, i]) > 0
+    req = set()
+    for i, k in ((0, "TT"), (1, "EE"), (2, "BB")):
+        if np.any(used[i] & (C[:, i, i] != 0)):
+            req.add(k)
+    if np.any(used[0] & used[1] & (C[:, 0, 1] != 0)):
+        req.add("TE")
+    return req
+
+
+def _data_cov(cl, lmax, required=None):
+    """(lmax + 1, 3, 3) TEB matrix of measured spectra: an array of that shape (or longer), or a dict with any of
+    TT, EE, BB, TE, TB, EB (missing ones zero; if `required` is given, missing keys in `required` raise ValueError)."""
+    if isinstance(cl, dict):
+        bad = set(cl) - {"TT", "EE", "BB", "TE", "TB", "EB"}
+        if bad:
+            raise ValueError(f"unknown spectra {sorted(bad)} (expected TT, EE, BB, TE, TB, EB)")
+        if required:
+            missing = sorted(set(required) - set(cl))
+            if missing:
+                raise ValueError(f"cl_data is missing required spectra {missing} used by the estimator")
+        M = np.zeros((lmax + 1, 3, 3))
+        for (i, j), k in (((0, 0), "TT"), ((1, 1), "EE"), ((2, 2), "BB"), ((0, 1), "TE"), ((0, 2), "TB"),
+                          ((1, 2), "EB")):
+            if k in cl:
+                c = np.asarray(cl[k], float)
+                if c.ndim != 1 or len(c) < lmax + 1:
+                    raise ValueError(f"cl_data[{k!r}] must be one-dimensional to at least lmax = {lmax}")
+                M[:, i, j] = M[:, j, i] = c[:lmax + 1]
+        return M
+    M = np.asarray(cl)
+    if M.ndim != 3 or M.shape[1:] != (3, 3) or len(M) < lmax + 1:
+        raise ValueError(f"cl_data must be a dict of spectra or an (lmax + 1, 3, 3) TEB matrix to lmax = {lmax}")
+    return M[:lmax + 1]
 
 
 @dataclass

@@ -214,11 +214,13 @@ def test_hardening_and_lmax_cross(cmb):
 
 
 def test_rdn0(cmb):
-    """Semi-analytic RDN0: N0 for Chat = C, (1 + 2 eps) N0 for Chat = (1 + eps) C (bilinearity), cross-spectra and
-    input checks."""
+    """Semi-analytic RDN0: N0 for Chat = C, (1 + 2 eps) N0 for Chat = (1 + eps) C (bilinearity), cross-spectra,
+    cl_model, parity-odd EB x curl, flat-sky RDN0u, field_norm and input checks."""
     exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
     rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=150)
     rP = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=150)
+    rTEB = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=150)
+    rCurl = qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=150)
     L = np.arange(2, 151)
     for r in (rT, rP):
         n0 = r.N0()
@@ -226,12 +228,48 @@ def test_rdn0(cmb):
         d = {"TT": 1.1 * r.Ctot[:, 0, 0], "EE": 1.1 * r.Ctot[:, 1, 1], "BB": 1.1 * r.Ctot[:, 2, 2],
              "TE": 1.1 * r.Ctot[:, 0, 1]}
         assert np.allclose(r.RDN0(d)[L], 1.2 * n0[L], rtol=1e-12)
+    # Minimal dicts with only active spectra work; missing active spectra raise ValueError
+    assert np.allclose(rT.RDN0({"TT": rT.Ctot[:, 0, 0]})[L], rT.N0()[L], rtol=1e-12)
+    assert np.allclose(rP.RDN0({"EE": rP.Ctot[:, 1, 1], "BB": rP.Ctot[:, 2, 2]})[L], rP.N0()[L], rtol=1e-12)
+    with pytest.raises(ValueError, match="missing required"):
+        rTEB.RDN0({"TT": rTEB.Ctot[:, 0, 0]})
+    with pytest.raises(ValueError, match="missing required"):
+        rP.RDN0({"EE": rP.Ctot[:, 1, 1]})
+    with pytest.raises(ValueError, match="missing required"):
+        rT.cross(rP).RDN0({"TT": rT.Ctot[:, 0, 0], "EE": rP.Ctot[:, 1, 1], "BB": rP.Ctot[:, 2, 2]})
+    # Cross-spectrum and cl_model (bilinearity about a different model spectrum)
     x = rT.cross(rP)
     assert np.allclose(x.RDN0(rT.Ctot)[L], x.N0()[L], rtol=1e-10, atol=1e-12 * np.abs(x.N0()[L]).max())
-    # measured EB (and TB) cross-spectra are accepted
-    tb = dict(TT=rP.Ctot[:, 0, 0], EE=rP.Ctot[:, 1, 1], BB=rP.Ctot[:, 2, 2], TE=rP.Ctot[:, 0, 1],
-              EB=0.05 * np.sqrt(rP.Ctot[:, 1, 1] * rP.Ctot[:, 2, 2]))
-    assert np.all(np.isfinite(rP.RDN0(tb)[L]))
+    rd_m = rT.RDN0(1.1 * rT.Clen, cl_model=rT.Clen)
+    n0_m = rT.RDN0(rT.Clen, cl_model=rT.Clen)
+    assert np.allclose(rd_m[L], 1.2 * n0_m[L], rtol=1e-12)
+    assert np.allclose(x.RDN0(1.1 * rT.Clen, cl_model=rT.Clen)[L], 1.2 * x.RDN0(rT.Clen, cl_model=rT.Clen)[L],
+                       rtol=1e-10, atol=1e-12 * np.abs(x.RDN0(rT.Clen, cl_model=rT.Clen)[L]).max())
+    # Measured EB (and TB): cancels in parity-even auto, linear in parity-odd EB x EB_curl
+    eb_sig = 0.05 * np.sqrt(rP.Ctot[:, 1, 1] * rP.Ctot[:, 2, 2])
+    tb = dict(TT=rP.Ctot[:, 0, 0], EE=rP.Ctot[:, 1, 1], BB=rP.Ctot[:, 2, 2], TE=rP.Ctot[:, 0, 1], EB=eb_sig)
+    assert np.allclose(rP.RDN0(tb)[L], rP.N0()[L], rtol=1e-12)
+    xc = rP.cross(rCurl)
+    rd_eb1 = xc.RDN0(tb)[L]
+    rd_eb2 = xc.RDN0({**tb, "EB": -2.0 * eb_sig})[L]
+    assert np.max(np.abs(rd_eb1)) > 0 and np.allclose(rd_eb2, -2.0 * rd_eb1, rtol=1e-12)
+    # Flat-sky RDN0u matches bilinearity and full-sky unnormalized RDN0
+    Ls_f = np.array([60, 120])
+    assert np.allclose(rTEB.flat.RDN0u(Ls_f, rTEB.Ctot), rTEB.flat.N0u(Ls_f), rtol=1e-12)
+    assert np.allclose(rTEB.flat.RDN0u(Ls_f, 1.1 * rTEB.Ctot), 1.2 * rTEB.flat.N0u(Ls_f), rtol=1e-12)
+    Cdat = rTEB.Ctot.copy()
+    Cdat[:, 1, 1] *= 1.4
+    Cdat[:, 2, 2] *= 1.4
+    rf = rTEB.flat.RDN0u(Ls_f, Cdat).real
+    rfull = (qb.FullSkyBiases(rTEB.est, rTEB.est, Cdat, rTEB.Cresp, 150).N0u()[Ls_f]
+             - qb.FullSkyBiases(rTEB.est, rTEB.est, Cdat - rTEB.Ctot, rTEB.Cresp, 150).N0u()[Ls_f]).real
+    assert np.allclose(rf, rfull, rtol=5e-3)
+    # field_norm and _check_Ls guards
+    assert qb.field_norm(100, "kappa", None) == 1.0
+    with pytest.raises(ValueError, match="field"):
+        qb.field_norm(100, "kappa", "phi")
+    with pytest.raises(ValueError, match="1D"):
+        rT.flat.N0u(np.array([[50, 100]]))
     with pytest.raises(ValueError, match="unknown"):
         rT.RDN0({"tt": rT.Ctot[:, 0, 0]})
     with pytest.raises(ValueError, match="lmax"):
