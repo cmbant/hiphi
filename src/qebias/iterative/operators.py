@@ -162,33 +162,99 @@ class CurvedLensingOp:
         return t, eb[0], eb[1]
 
 
+    # ---- helpers shared with the Wiener filter ------------------------------------------------------------------
+    def ells(self, space):
+        """Multipole of each coefficient of the "dat" or "unl" space."""
+        return _alm_l(self.lmax_dat if space == "dat" else self.lmax_unl)
+
+    def dot(self, a, b):
+        return alm_dot(a, b)
+
+    # ---- quadratic gradient -------------------------------------------------------------------------------------
+    def grad_qd(self, st, xbar, xwf, Lmax, exact_geodesic=True):
+        """Gradient (g_phi, g_Omega) (packed, to Lmax) of Q = <xbar, D(phi, Omega) xwf> with respect to the lensing and
+        curl potentials at the state st (from self.deflection), in the Riesz sense dQ = alm_dot(g, d phi): the
+        quadratic part g^QD of the posterior gradient, for xbar = (T, E, B) the inverse-variance filtered lensed
+        residual (to lmax_dat) and xwf the Wiener-filtered unlensed CMB (to lmax_unl); None for unused fields.  At
+        phi = 0 it is the unnormalized estimator of maps.qe_alm with weights xwf = Cw xbar.  exact_geodesic includes the
+        deviation of neighbouring geodesics (sin(alpha)/alpha) and the change of the spin-2 parallel transport across
+        the deflection, so that the gradient is exact for finite deflections.  The grid should have band >= lmax_dat +
+        lmax_unl + Lmax (as the products are then integrated exactly)."""
+        lu, ld = self.lmax_unl, self.lmax_dat
+        tb, eb_, bb = xbar
+        tw, ew, bw = xwf
+        npix = len(self.grid.wpix)
+        V = np.zeros(npix, complex)
+        if tb is not None and tw is not None:
+            Tbar = self._synth(_cut(tb, ld), 0, ld)
+            dT = synthesis_general(alm=np.atleast_2d(_cut(tw, lu).astype(complex)), spin=1, lmax=lu, loc=st["loc"],
+                                   epsilon=self.epsilon, nthreads=self.nthreads, mode="DERIV1")
+            dT = np.ascontiguousarray(dT[0] + 1j * dT[1])
+            ducc0.misc.lensing_rotate(dT, st["gamma"], 1, self.nthreads)
+            V += Tbar * (-dT)                                           # DERIV1 gives -eth T
+        pol = (eb_ is not None or bb is not None) and (ew is not None or bw is not None)
+        if pol:
+            zd, zu = np.zeros(len(_alm_l(ld)), complex), np.zeros(len(_alm_l(lu)), complex)
+            Pbar = self._synth(np.stack([zd if eb_ is None else _cut(eb_, ld), zd if bb is None else _cut(bb, ld)]),
+                               2, ld)
+            EBw = np.stack([zu if ew is None else _cut(ew, lu), zu if bw is None else _cut(bw, lu)])
+            lw = _alm_l(lu).astype(float)
+            s_up = np.sqrt(np.maximum((lw - 2) * (lw + 3), 0.0))
+            s_dn = -np.sqrt(np.maximum((lw + 2) * (lw - 1), 0.0))
+            p3 = self._synth_gen(EBw * s_up, 3, lu, st)                  # eth _2X (spin 3)
+            p1 = self._synth_gen(EBw * s_dn, 1, lu, st)                  # ethbar _2X (spin 1)
+            V += 0.5 * (np.conj(Pbar) * p3 + Pbar * np.conj(p1))
+        if exact_geodesic:
+            d = st["d1"][0] + 1j * st["d1"][1]
+            alpha = np.abs(d)
+            nz = alpha > 1e-12
+            safe = np.where(nz, alpha, 1.0)
+            u = np.where(nz, d / safe, 1.0)
+            vr = -V * np.conj(u)
+            sinc = np.where(nz, np.sin(alpha) / safe, 1.0)
+            vperp = sinc * vr.imag
+            if pol:
+                P = self._synth_gen(EBw, 2, lu, st)
+                vperp = vperp - 2.0 * np.imag(np.conj(Pbar) * P) * np.where(nz, (1.0 - np.cos(alpha)) / safe, 0.0)
+            V = -(vr.real + 1j * vperp) * u
+        w = self.grid.wpix
+        G, C = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(np.stack([V.real * w, V.imag * w])), spin=1,
+                                           lmax=int(Lmax), nthreads=self.nthreads, **self._geom)
+        aL = np.sqrt(np.arange(Lmax + 1.0) * np.arange(1.0, Lmax + 2.0))[_alm_l(int(Lmax))]
+        return -aL * G, -aL * C
+
+
 class FlatLensingOp:
     """D(phi) and D^T on a periodic flat box of side `box` (radians) with n x n Fourier coefficients (conventions of
     flatsky.maps).  lmax_dat, lmax_unl: bands of the lensed output and unlensed input in |l| - shift (shift = 1/2,
-    as the rest of the package); m: side of the real-space grid of the deflected points (default: the smallest FFT size
-    with m dk > lmax_unl + lmax_dat + 2, so that D(0) is the identity); epsilon: NUFFT accuracy."""
+    as the rest of the package; a band lmax keeps the modes |l| - shift < lmax + 1/2); band: the real-space grid of the
+    deflected points (side m) resolves products to |l| = band + 1 (default lmax_unl + lmax_dat, so that D(0) is the
+    identity; lmax_unl + lmax_dat + Lmax for the gradient); epsilon: NUFFT accuracy."""
 
-    def __init__(self, n, box, lmax_dat, lmax_unl=None, m=None, epsilon=1e-7, shift=0.5, nthreads=None):
+    def __init__(self, n, box, lmax_dat, lmax_unl=None, band=None, m=None, epsilon=1e-7, shift=0.5, nthreads=None):
         self.n, self.box, self.shift = int(n), float(box), float(shift)
         self.lmax_dat = float(lmax_dat)
         self.lmax_unl = self.lmax_dat if lmax_unl is None else float(lmax_unl)
         self.epsilon = float(epsilon)
         self.nthreads = nthreads or config.NTHREADS
         dk = 2 * np.pi / self.box
-        need = int(np.ceil((self.lmax_unl + self.lmax_dat + 2 * self.shift + 2) / dk)) + 1
+        self.band = self.lmax_unl + self.lmax_dat if band is None else float(band)
+        need = int(np.ceil((self.band + 2 * self.shift + 2) / dk)) + 1
         self.m = max(self.n, ducc0.fft.good_size(need)) if m is None else int(m)
         k = 2 * np.pi * np.fft.fftfreq(self.n, 1.0 / self.n) / self.box
         self.lx, self.ly = np.meshgrid(k, k, indexing="ij")
         r = np.hypot(self.lx, self.ly)
         self.e2 = np.where(r > 0, ((self.lx + 1j * self.ly) / np.where(r > 0, r, 1.0)) ** 2, 1.0)
         t = r - self.shift
-        self.band_dat = t <= self.lmax_dat
-        self.band_unl = t <= self.lmax_unl
+        self.t = t
+        self.band_dat = t < self.lmax_dat + 0.5
+        self.band_unl = t < self.lmax_unl + 0.5
         nyq = np.zeros((self.n, self.n), bool)
         if self.n % 2 == 0:
             nyq[self.n // 2, :] = nyq[:, self.n // 2] = True
         self.band_dat &= ~nyq
         self.band_unl &= ~nyq
+        self.nyq = nyq
         x = np.arange(self.m) * self.box / self.m
         X, Y = np.meshgrid(x, x, indexing="ij")
         self._grid = np.stack([X.ravel(), Y.ravel()], -1)
@@ -271,3 +337,43 @@ class FlatLensingOp:
         P = self._nu2u(self._real(self._p_from_eb(e, b)).ravel(), st)
         eo, bo = self._eb_from_p(P)
         return t, np.where(self.band_unl, eo, 0), np.where(self.band_unl, bo, 0)
+
+    # ---- helpers shared with the Wiener filter ------------------------------------------------------------------
+    def ells(self, space):
+        """|l| - shift of each coefficient (n x n)."""
+        return self.t
+
+    def dot(self, a, b):
+        return flat_dot(a, b, self.box)
+
+    def band_phi(self, Lmax):
+        """Modes of the potentials kept to Lmax."""
+        return (self.t < Lmax + 0.5) & ~self.nyq & (self.t > -self.shift)
+
+    # ---- quadratic gradient -------------------------------------------------------------------------------------
+    def grad_qd(self, st, xbar, xwf, Lmax):
+        """Gradient (g_phi, g_Omega) (n x n, modes to Lmax) of Q = <xbar, D(phi, Omega) xwf> in the Riesz sense
+        dQ = flat_dot(g, d phi) (CurvedLensingOp.grad_qd); the m x m grid should resolve lmax_dat + lmax_unl + Lmax
+        (band)."""
+        tb, eb_, bb = xbar
+        tw, ew, bw = xwf
+        vx = np.zeros(self.m * self.m)
+        vy = np.zeros(self.m * self.m)
+        zero = np.zeros((self.n, self.n), complex)
+        if tb is not None and tw is not None:
+            Tbar = self._real(np.where(self.band_dat, tb, 0)).real.ravel()
+            T = np.where(self.band_unl, tw, 0)
+            vx += Tbar * self._u2nu(1j * self.lx * T, st).real
+            vy += Tbar * self._u2nu(1j * self.ly * T, st).real
+        if (eb_ is not None or bb is not None) and (ew is not None or bw is not None):
+            Pbar = self._real(self._p_from_eb(np.where(self.band_dat, zero if eb_ is None else eb_, 0),
+                                              np.where(self.band_dat, zero if bb is None else bb, 0))).ravel()
+            P = self._p_from_eb(np.where(self.band_unl, zero if ew is None else ew, 0),
+                                np.where(self.band_unl, zero if bw is None else bw, 0))
+            vx += np.real(np.conj(Pbar) * self._u2nu(1j * self.lx * P, st))
+            vy += np.real(np.conj(Pbar) * self._u2nu(1j * self.ly * P, st))
+        Vx, Vy = self._fourier(vx), self._fourier(vy)
+        keep = self.band_phi(Lmax)
+        gp = np.where(keep, -1j * (self.lx * Vx + self.ly * Vy), 0)
+        gc = np.where(keep, -1j * (-self.ly * Vx + self.lx * Vy), 0)
+        return gp, gc
