@@ -1,0 +1,420 @@
+"""
+Flat-sky kernels of the biases of reconstruction bispectra (and of other higher-order statistics) for general
+quadratic estimators (estimators.Estimator), in the conventions of FlatSkyBiases (module docstring of biases.py):
+spin components X_b, b in (0, +2, -2), <X_b(l) X_b'(l')> = (2 pi)^2 delta(l + l') C^{b,-b'}_l, a full-sky
+multipole l is the wavenumber |l| = l + shift, and the unnormalized estimator at the wavevector L is
+
+  xbar(L) = int_l G^{bb'}(l, L - l) X_b(l) X_b'(L - l),     int_l = int d^2l / (2 pi)^2,
+  G^{bb'}(l1, l2) = sum_terms h(|L|) exp(-i S phi_L) exp(i (s_A phi_1 + s_B phi_2)) W^b_A(l1) W^b'_B(l2)
+
+(the weights of FlatSkyBiases._G for L along x, rotated; h interpolated linearly in |L| - shift).  G is used
+symmetrized in its legs.  The lensed CMB at fixed lenses has
+
+  <X_b(l1) X_b'(l2)> = (2 pi)^2 delta(l1 + l2) C^{b,-b'}(l1) + f^{bb'}(l1, l2) phi(l1 + l2)
+                       + (1/2) int_q f2^{bb'}(l1, l2; q, l1 + l2 - q) phi(q) phi(l1 + l2 - q) + ...,
+
+with the first-order response (Cg the response spectra, Cp the perpendicular ones, e12 = exp(i (phi_1 - phi_2)),
+l_perp = (-l_y, l_x))
+
+  f^{bb'}(l1, l2) = (Q.l1) Cg^{b,-b'}(l1) e12^{b'} + (Q.l2) Cg^{b,-b'}(l2) e12^{-b} + (Q.l1_perp) Cp^{b,-b'}(l1) e12^{b'}
+                    + (Q.l2_perp) Cp^{b,-b'}(l2) e12^{-b},          Q = l1 + l2
+
+(for a mode of the curl potential Q is replaced by (-Q_y, Q_x), as FlatSkyBiases.response: the curl potential of
+this package is minus that of Robertson & Lewis 2023 and lensing_bispectrum/code/qe.py), and the second-order
+response f2 of flatsky.n2 (sum over the subsets of the two lens modes; exact with CAMB's gradient-gradient spectra).
+The other fields respond linearly (FlatSkyBiases._response_linear).
+
+Kernels (unnormalized; divide by the responses R_L of the estimators, e.g. FlatSkyBiases.response, for normalized
+estimators, and multiply by L(L+1)/2 per lensing leg for the convergence):
+
+  R2u(L1; q1, q3)  second-order mean response, q1 + q3 = L1:  <xbar(L1)> contains
+                   (1/2) int_q R2u(L1; q, L1 - q) phi(q) phi(L1 - q);  R2u = int_l G_x f2
+  Su(L1, L2)       first-order response of the pair cumulant: <xbar(L1) ybar(L2)>_c contains Su phi(L1 + L2) (or the
+                   field `field`);  Su = 4 int_l G_x(l, L1 - l) G_y(-l, L2 + l) C(l) f(L1 - l, L2 + l)
+  T0u(L1, L2)      triple cumulant <xbar(L1) ybar(L2) zbar(L3)> of an isotropic Gaussian CMB, L3 = -L1 - L2:
+                   8 int_l G_x(l, L1 - l) G_y(-l, L2 + l) G_z(-L2 - l, l - L1) C(l) C(L2 + l) C(L1 - l)
+
+as in lensing_bispectrum/code/qe.py (R2, N1resp, T0, there for normalized lensing estimators).  The integrals use a
+polar grid in l (Gauss-Legendre in |l|, uniform in angle).
+
+The normalized kernels on a triangle of multipoles (L1, L2, L3) (wavevectors of lengths L_i + shift, `vectors`),
+with n(L) = L(L+1)/2 for a lensing or curl field in the normalization "kappa" (1 for "phi" and for other fields), are
+
+  R(L1, L2, L3)  = n_x(L1) R2u(v1; -v2, -v3) / [R_x(L1) n_a(L2) n_b(L3)]     N^(2)_{xhat a' b'} = R C^{aa'}_{L2} C^{bb'}_{L3}
+  S(L1, L2, L3)  = n_x(L1) n_y(L2) Su(v1, v2) / [R_x(L1) R_y(L2) n(L3)]      N^(1)_{xhat yhat a} = S C^{phi a}_{L3}
+  T0(L1, L2, L3) = n_x n_y n_z T0u(v1, v2) / (R_x R_y R_z)                   N^(0)_{xhat yhat zhat}
+
+(qe.kappa_R, kappa_S, kappa_T0 for kappa estimators; there shift = 0 and n = L^2/2).  Validated against qe.py at
+lmax = 1000 for T, EB and TEB: 0.1-0.3% (both f2 forms), except about 2% at strongly squeezed triangles, where the
+quadrature of both codes converges slowly.
+
+Band edges: a leg weight cut to l = i0..i1 covers [i0 - 1/2, i1 + 1/2] in |l| - shift (the full-sky sum, as
+FlatSkyBiases), with the edges smoothed over `edge` multipoles.  The default polar grid (nr = 384, nphi = 256) puts
+the edges of the legs at l on panel boundaries, but those of the legs at L - l cut across its cells, so the kernels
+are accurate to about 1% (0.3% at 768 x 512); grid="cart" (cells of side dl, edges smoothed over a cell) converges
+smoothly as dl^2: about 1% at dl = 2 and 0.3% at dl = 1 for lmax = 500.
+"""
+import numpy as np
+
+from ..estimators import COMPS, MODULATIONS, _U, cov_to_spin
+from .n2 import gradgrad_frame
+
+NEG = [0, 2, 1]          # index of the component -b
+_B = np.array(COMPS)
+
+
+def _ang(v):
+    return np.arctan2(v[..., 1], v[..., 0])
+
+
+def _dot(a, b):
+    return a[..., 0] * b[..., 0] + a[..., 1] * b[..., 1]
+
+
+def _interp(a, t):
+    """Linear interpolation of the spectrum a (index = multipole) at t, zero outside [0, len(a) - 1]."""
+    a = np.asarray(a)
+    n = len(a) - 1
+    tc = np.clip(t, 0, n)
+    i = np.minimum(np.floor(tc).astype(np.int64), max(n - 1, 0))
+    f = tc - i
+    v = a[i] * (1 - f) + a[np.minimum(i + 1, n)] * f
+    return np.where((t >= 0) & (t <= n), v, 0.0)
+
+
+def _band(a, t, width=1.0):
+    """Leg weight a at t: linear interpolation inside the band [i0, i1] of its nonzero values, continued by the edge
+    values, times the fraction of a cell of the given width about t inside [i0 - 1/2, i1 + 1/2] (the full-sky sum
+    over l = i0..i1; FlatSkyBiases._at with the edges smoothed over one cell)."""
+    a = np.asarray(a)
+    nz = np.flatnonzero(a)
+    if len(nz) == 0:
+        return np.zeros(np.shape(t), a.dtype)
+    i0, i1 = nz[0], nz[-1]
+    tc = np.clip(t, i0, i1)
+    i = np.minimum(np.floor(tc).astype(np.int64), max(i1 - 1, i0))
+    f = tc - i
+    v = a[i] * (1 - f) + a[np.minimum(i + 1, i1)] * f
+    cov = np.clip(np.minimum(t + width / 2, i1 + 0.5) - np.maximum(t - width / 2, i0 - 0.5), 0, None) / width
+    return v * np.minimum(cov, 1.0)
+
+
+class FlatKernels:
+    """Kernels of reconstruction-bispectrum biases for the estimators x (at L1), y (at L2) and z (at L3), default
+    y = x, z = y.  Ctot: (lmax + 1, 3, 3) TEB matrix of the observed spectra; Cresp: response (lensed gradient) spectra,
+    to lr >= lmax (the intermediate momenta of f2 go beyond lmax; zero past the end); Cperp: perpendicular gradient
+    spectra (optional, first-order lens response); Clen: lensed spectra (for the responses to the modulation fields);
+    gradgrad: CAMB's flat-sky gradient-gradient spectra for the exact f2 (default: the response spectra, the
+    gradient-spectrum approximation).  shift: |l| = l + shift; grid: "polar" (nr radial Gauss-Legendre points in
+    panels, nphi angles) or "cart" (cells of side dl, default lmax / 250); edge: smoothing width of the band edges
+    (default 1 for polar, dl for cart).
+    resp: optional responses (R_x, R_y, R_z) indexed by multipole (None entries: this grid's response) used by the
+    normalized kernels R, S and T0; by default they use the response on this grid, like qe.py, which cancels most
+    of the quadrature error."""
+
+    def __init__(self, x, y=None, z=None, *, Ctot, Cresp, Cperp=None, Clen=None, gradgrad=None, shift=0.5, nr=384,
+                 nphi=256, resp=None, grid="polar", dl=None, edge=None):
+        self.x, self.y, self.z = x, y or x, z or y or x
+        self.resp = None if resp is None else tuple(resp)
+        self._Rc = {}
+        lm = {e.lmax for e in (self.x, self.y, self.z)}
+        if len(lm) != 1:
+            raise ValueError("the estimators must have the same lmax (pad them with estimators.pad)")
+        self.lmax = lmax = lm.pop()
+        self.shift = float(shift)
+        for name, a in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
+            if a is not None and len(a) < lmax + 1:
+                raise ValueError(f"{name} ends at {len(a) - 1} < lmax = {lmax}")
+        self.Ct = cov_to_spin(np.asarray(Ctot)[:lmax + 1])
+        self.Cg = cov_to_spin(np.asarray(Cresp))
+        self.Cp = None if Cperp is None or not np.any(Cperp) else cov_to_spin(np.asarray(Cperp))
+        self.Cl = None if Clen is None else cov_to_spin(np.asarray(Clen))
+        self.Ht = None
+        if gradgrad is not None:
+            T = gradgrad_frame(gradgrad)                                   # H_ab / p^2 in the frame of p, TEB
+            self.Ht = np.einsum("ij,labjk,mk->labim", _U, T, _U.conj())    # spin basis
+        # the l grid.  polar: Gauss-Legendre panels in |l| split at the smoothed band edges of the leg weights,
+        # uniform in angle; cart: square cells of side dl.  The band edges are smoothed over `edge` multipoles.
+        self.grid = grid
+        if grid == "polar":
+            self.edge = 1.0 if edge is None else float(edge)
+            r, wr = self._radial(int(nr))
+            th = (np.arange(int(nphi)) + 0.5) * 2 * np.pi / int(nphi)
+            R, TH = np.meshgrid(r, th, indexing="ij")
+            self.lv = np.stack([R * np.cos(TH), R * np.sin(TH)], -1).reshape(-1, 2)
+            self.w = (np.outer(wr * r, np.full(int(nphi), 2 * np.pi / int(nphi))) / (2 * np.pi) ** 2).ravel()
+        elif grid == "cart":
+            dl = float(dl if dl is not None else max(1.0, lmax / 250))
+            self.edge = dl if edge is None else float(edge)
+            rmax = self._rmax() + self.edge / 2
+            k = dl * (np.arange(-int(rmax / dl) - 1, int(rmax / dl) + 2) + 0.5)
+            X, Y = np.meshgrid(k, k, indexing="ij")
+            keep = np.hypot(X, Y) <= rmax + dl
+            self.lv = np.stack([X[keep], Y[keep]], -1)
+            self.w = np.full(len(self.lv), dl ** 2 / (2 * np.pi) ** 2)
+        else:
+            raise ValueError(f"grid must be 'polar' or 'cart', not {grid!r}")
+
+    def _edges(self):
+        out = set()
+        for est in {id(e): e for e in (self.x, self.y, self.z)}.values():
+            for t in est.terms:
+                for leg in (t.A, t.B):
+                    for w in est.cW(leg).values():
+                        nz = np.flatnonzero(w)
+                        if len(nz):
+                            out.update((nz[0] - 0.5, nz[-1] + 0.5))
+        return out
+
+    def _rmax(self):
+        return max(self._edges()) + self.shift
+
+    def _radial(self, nr):
+        h = self.edge / 2
+        edges = {0.0}
+        for e in self._edges():
+            edges.update((e + self.shift - h, e + self.shift + h))
+        rmax = self._rmax() + h
+        edges = np.array(sorted(e for e in edges if 0 <= e <= rmax))
+        lens = np.diff(edges)
+        keep = lens > 1e-9
+        a, b, lens = edges[:-1][keep], edges[1:][keep], lens[keep]
+        n = np.maximum(4, np.round(nr * lens / lens.sum()).astype(int))
+        rs, ws = [], []
+        for a_, b_, n_ in zip(a, b, n):
+            x_, w_ = np.polynomial.legendre.leggauss(int(n_))
+            rs.append(a_ + 0.5 * (b_ - a_) * (x_ + 1))
+            ws.append(0.5 * (b_ - a_) * w_)
+        return np.concatenate(rs), np.concatenate(ws)
+
+    # ---- building blocks at arbitrary wavevectors (arrays (..., 2) -> (..., 3, 3) over COMPS) -------------------
+    def _t(self, v):
+        return np.hypot(v[..., 0], v[..., 1]) - self.shift
+
+    def spec(self, C, v):
+        """Spectra matrix C^{bc} (spin basis) at the wavevectors v (no phases: isotropic)."""
+        t = self._t(v)
+        out = np.zeros(np.shape(t) + (3, 3), complex)
+        for i in range(3):
+            for j in range(3):
+                if np.any(C[:, i, j]):
+                    out[..., i, j] = _interp(C[:, i, j], t)
+        return out
+
+    def pair(self, C, v):
+        """<X_b(v) X_b'(-v)> = C^{b,-b'}(v)."""
+        return self.spec(C, v)[..., NEG]
+
+    def G(self, est, l1, l2, sym=True):
+        """Weights G^{bb'}(l1, l2) of est (module docstring), symmetrized in the legs (sym=True)."""
+        if sym:
+            return 0.5 * (self.G(est, l1, l2, False) + np.swapaxes(self.G(est, l2, l1, False), -1, -2))
+        L = l1 + l2
+        tL, t1, t2 = self._t(L), self._t(l1), self._t(l2)
+        aL, a1, a2 = _ang(L), _ang(l1), _ang(l2)
+        out = np.zeros(np.shape(tL) + (3, 3), complex)
+        cache = {}
+        for t in est.terms:
+            h = _interp(np.asarray(t.h), tL)
+            if not np.any(h):
+                continue
+            ph = h * np.exp(1j * (t.A.s * a1 + t.B.s * a2 - t.S * aL))
+            for leg, tt, k in ((t.A, t1, 0), (t.B, t2, 1)):
+                if (id(leg), k) not in cache:
+                    cache[id(leg), k] = {COMPS.index(b): _band(w, tt, self.edge) for b, w in est.cW(leg).items()}
+            WA, WB = cache[id(t.A), 0], cache[id(t.B), 1]
+            for ib, wa in WA.items():
+                for ibp, wb in WB.items():
+                    out[..., ib, ibp] += ph * wa * wb
+        return out
+
+    def f(self, l1, l2, field="lens"):
+        """First-order response f^{bb'}(l1, l2) of <X_b(l1) X_b'(l2)> to field(l1 + l2): "lens" (phi, with Cperp if
+        given), "curl" (the curl potential), a modulation (MODULATIONS: amp, tau, rot, with Clen) or "src"."""
+        e12 = np.exp(1j * (_ang(l1) - _ang(l2)))
+        P1, P2 = e12[..., None, None] ** _B[None, :], e12[..., None, None] ** (-_B[:, None])    # e12^{b'}, e12^{-b}
+        if field in ("lens", "curl"):
+            Q = l1 + l2
+            if field == "curl":
+                Q = np.stack([-Q[..., 1], Q[..., 0]], -1)
+            perp = lambda v: np.stack([-v[..., 1], v[..., 0]], -1)  # noqa: E731
+            out = (_dot(Q, l1)[..., None, None] * self.pair(self.Cg, l1) * P1
+                   + _dot(Q, l2)[..., None, None] * self.pair(self.Cg, l2) * P2)
+            if self.Cp is not None:
+                out = out + (_dot(Q, perp(l1))[..., None, None] * self.pair(self.Cp, l1) * P1
+                             + _dot(Q, perp(l2))[..., None, None] * self.pair(self.Cp, l2) * P2)
+            return out
+        if field == "src":
+            out = np.zeros(np.shape(e12) + (3, 3), complex)
+            out[..., 0, 0] = 1.0
+            return out
+        if field not in MODULATIONS:
+            raise ValueError(f"unknown field {field!r}")
+        if self.Cl is None:
+            raise ValueError(f"the response to {field} needs the lensed spectra Clen")
+        m = np.array([MODULATIONS[field][b] for b in COMPS])
+        C1, C2 = self.pair(self.Cl, l1), self.pair(self.Cl, l2)
+        return m[None, :] * C1 * P1 + m[:, None] * C2 * P2
+
+    def _H(self, p, v1, v2):
+        """v1_a v2_b H_ab(p) in the fixed frame, spin basis with the phases of p: conj(u_b(p)) [.] u_c(p),
+        u_b = exp(-i b phi_p); H_ab = p_a p_b Cg(p) without gradgrad."""
+        u = np.exp(-1j * _ang(p)[..., None] * _B)
+        ph = np.conj(u)[..., :, None] * u[..., None, :]
+        if self.Ht is None:
+            return (_dot(v1, p) * _dot(v2, p))[..., None, None] * self.spec(self.Cg, p) * ph
+        r = np.hypot(p[..., 0], p[..., 1])
+        a = _ang(p)
+        c, s = np.cos(a), np.sin(a)
+        w1 = np.stack([c * v1[..., 0] + s * v1[..., 1], c * v1[..., 1] - s * v1[..., 0]], -1)    # frame of p
+        w2 = np.stack([c * v2[..., 0] + s * v2[..., 1], c * v2[..., 1] - s * v2[..., 0]], -1)
+        t = r - self.shift
+        Hf = np.zeros(np.shape(t) + (2, 2, 3, 3), complex)
+        for a_ in range(2):
+            for b_ in range(a_, 2):
+                for i in range(3):
+                    for j in range(3):
+                        col = self.Ht[:, a_, b_, i, j]
+                        if np.any(col):
+                            Hf[..., a_, b_, i, j] = _interp(col, t) * r ** 2
+                            if b_ != a_:
+                                Hf[..., b_, a_, i, j] = Hf[..., a_, b_, i, j]
+        return np.einsum("...a,...b,...abij->...ij", w1, w2, Hf) * ph
+
+    def f2(self, l1, l2, q1, q2, kinds=("lens", "lens")):
+        """Second-order response f2^{bb'}(l1, l2; q1, q2) of <X_b(l1) X_b'(l2)> (q1 + q2 = l1 + l2); kinds: "lens"
+        or "curl" for each lens mode."""
+        vs = [q if k == "lens" else np.stack([-q[..., 1], q[..., 0]], -1) for q, k in zip((q1, q2), kinds)]
+        l3 = -l2                      # pair form: f2^{bb'}(l1, l2) = f2conj^{b,-b'}(l1, -l2)
+        ul = np.exp(-1j * _ang(l1)[..., None] * _B)
+        ul3 = np.exp(-1j * _ang(l3)[..., None] * _B)
+        out = 0.0
+        for S, sg in (((), 1.0), ((0,), -1.0), ((1,), -1.0), ((0, 1), 1.0)):
+            p = l1 - sum((q1, q2)[k] for k in S) if S else l1
+            if len(S) == 2:
+                p = l3 + 0.0 * p
+            out = out + sg * (ul[..., :, None] * self._H(p, vs[0], vs[1]) * np.conj(ul3)[..., None, :])
+        return out[..., NEG]
+
+    # ---- kernels ----------------------------------------------------------------------------------------------
+    def _vec(self, v):
+        v = np.asarray(v, float)
+        if v.shape[-1] != 2:
+            raise ValueError("wavevectors must have a last axis of length 2")
+        return v
+
+    def R2u(self, L1, q1, q3=None, kinds=("lens", "lens"), est=None):
+        """Second-order mean response R2u(L1; q1, q3) of est (default x), q3 = L1 - q1 (vectors; q1 may be an array
+        of shape (n, 2))."""
+        est = est or self.x
+        L1, q1 = self._vec(L1), self._vec(q1)
+        q3 = L1 - q1 if q3 is None else self._vec(q3)
+        if not np.allclose(q1 + q3, L1):
+            raise ValueError("need q1 + q3 = L1")
+        l = self.lv
+        G = self.G(est, l, L1 - l) * self.w[:, None, None]
+        q1s, q3s = np.atleast_2d(q1), np.atleast_2d(q3)
+        out = np.array([np.einsum("nij,nij->", G, self.f2(l, L1 - l, a[None], b[None], kinds))
+                        for a, b in zip(q1s, q3s)])
+        return out if np.ndim(q1) > 1 else out[0]
+
+    def Su(self, L1, L2, field="lens"):
+        """First-order response of the pair cumulant <xbar(L1) ybar(L2)>_c to field(L1 + L2)."""
+        L1, L2 = self._vec(L1), self._vec(L2)
+        l = self.lv
+        Gx = self.G(self.x, l, L1 - l) * self.w[:, None, None]
+        Gy = self.G(self.y, -l, L2 + l)
+        C = self.pair(self.Ct, l)
+        F = self.f(L1 - l, L2 + l, field)
+        return 4 * np.einsum("nij,npq,nip,njq->", Gx, Gy, C, F)
+
+    def T0u(self, L1, L2):
+        """Triple cumulant <xbar(L1) ybar(L2) zbar(L3)>, L3 = -L1 - L2, for an isotropic Gaussian CMB."""
+        L1, L2 = self._vec(L1), self._vec(L2)
+        L3 = -L1 - L2
+        l = self.lv
+        Gx = self.G(self.x, l, L1 - l) * self.w[:, None, None]
+        Gy = self.G(self.y, -l, L2 + l)
+        Gz = self.G(self.z, -L2 - l, L3 + L2 + l)
+        C1, C2, C3 = self.pair(self.Ct, l), self.pair(self.Ct, L2 + l), self.pair(self.Ct, l - L1)
+        return 8 * np.einsum("nij,npq,nrs,nip,nqr,nsj->", Gx, Gy, Gz, C1, C2, C3, optimize=True)
+
+    def response(self, L, est=None, field=None):
+        """Flat-sky response of est (default x) at the wavevector L to field (default est.field or lens), on this
+        grid: int_l G f (for checks; FlatSkyBiases.response is the accurate one)."""
+        est = est or self.x
+        field = field or getattr(est, "field", None) or "lens"
+        L = self._vec(L)
+        l = self.lv
+        return np.einsum("nij,nij,n->", self.G(est, l, L - l), self.f(l, L - l, field), self.w)
+
+    def N0u(self, L):
+        """Gaussian noise <xbar(L) ybar(-L)> / delta on this grid (for checks)."""
+        L = self._vec(L)
+        l = self.lv
+        Gx = self.G(self.x, l, L - l)
+        Gy = self.G(self.y, -l, -L + l)
+        return 2 * np.einsum("nij,npq,nip,njq,n->", Gx, Gy, self.pair(self.Ct, l), self.pair(self.Ct, L - l), self.w)
+
+
+    # ---- normalized kernels on triangles of multipoles ------------------------------------------------------------
+    def vectors(self, L1, L2, L3):
+        """Wavevectors of lengths L_i + shift summing to zero for the multipoles L1, L2, L3 (triangle)."""
+        s = self.shift
+        return triangle(L1 + s, L2 + s, L3 + s)
+
+    def R_of(self, est, L):
+        """Response of est to its own field at the multipole L on this grid (the default normalization)."""
+        key = (id(est), float(L))
+        if key not in self._Rc:
+            self._Rc[key] = self.response(np.array([float(L) + self.shift, 0.0]), est)
+        return self._Rc[key]
+
+    def _norm(self, i, est, L):
+        if self.resp is not None and self.resp[i] is not None:
+            r = np.asarray(self.resp[i])
+            return np.interp(L, np.arange(len(r)), r.real) + 1j * np.interp(L, np.arange(len(r)), np.imag(r))
+        return self.R_of(est, L)
+
+    def R(self, L1, L2, L3, norm="kappa", kinds=("lens", "lens")):
+        """Dimensionless second-order kernel of x at L1: <xhat(L1)> contains (1/2) int R a(L2) b(L3) for the fields
+        kinds = (a, b) at L2, L3, so the bispectrum bias is N^(2)_{xhat a' b'} = R C^{a a'}_{L2} C^{b b'}_{L3}
+        (qe.kappa_R; fields in the normalization norm, "kappa" for lensing and curl)."""
+        v1, v2, v3 = self.vectors(L1, L2, L3)
+        r2 = self.R2u(v1, -v2, -v3, kinds=kinds)
+        n = _fnorm(L1, norm, self.x.field) / (_fnorm(L2, norm, kinds[0]) * _fnorm(L3, norm, kinds[1]))
+        return _real(n * r2 / self._norm(0, self.x, L1))
+
+    def S(self, L1, L2, L3, norm="kappa", field="lens"):
+        """First-order kernel of the pair cumulant: N^(1)_{xhat yhat a} = S C^{field, a}_{L3} (qe.kappa_S)."""
+        v1, v2, v3 = self.vectors(L1, L2, L3)
+        su = self.Su(v1, v2, field)
+        n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) / _fnorm(L3, norm, field)
+        return _real(n * su / (self._norm(0, self.x, L1) * self._norm(1, self.y, L2)))
+
+    def T0(self, L1, L2, L3, norm="kappa"):
+        """Gaussian (N^(0)) bispectrum of the normalized estimators x, y, z at L1, L2, L3 (qe.kappa_T0)."""
+        v1, v2, v3 = self.vectors(L1, L2, L3)
+        t0 = self.T0u(v1, v2)
+        n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
+        return _real(n * t0 / (self._norm(0, self.x, L1) * self._norm(1, self.y, L2) * self._norm(2, self.z, L3)))
+
+
+def _fnorm(L, norm, field):
+    from ..reconstruction import field_norm
+    return float(field_norm(L, norm, field))
+
+
+def _real(z):
+    z = complex(z)
+    return z.real if abs(z.imag) <= 1e-8 * abs(z) else z
+
+
+def triangle(L1, L2, L3):
+    """Wavevectors with lengths L1, L2, L3 summing to zero (v1 along x, v2 in the upper half plane)."""
+    c = (L3 ** 2 - L1 ** 2 - L2 ** 2) / (2 * L1 * L2)
+    c = np.clip(c, -1, 1)
+    s = np.sqrt(1 - c ** 2)
+    v1 = np.array([L1, 0.0])
+    v2 = L2 * np.array([c, s])
+    return v1, v2, -v1 - v2

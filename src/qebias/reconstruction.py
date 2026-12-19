@@ -338,6 +338,29 @@ class Reconstruction:
         return self._normalize(m.N2u(Ls, nq=nq, **ukw), Ls, norm)
 
 
+    def bispectrum(self, y=None, z=None, f2=None, resp=None, **kw):
+        """Flat-sky kernels of the bispectrum biases of this estimator (at L1) with the reconstructions y (at L2)
+        and z (at L3) (default y = self, z = y; the same spectra and noise): flatsky.bispectrum.FlatKernels with
+        this reconstruction's spectra, whose methods R, S and T0 give the normalized kernels on a triangle of
+        multipoles (R2u, Su, T0u at wavevectors for the unnormalized ones).  f2: the second-order response for R,
+        "exact" (spec["gradgrad"], default when present) or "grad".  resp: optional normalizing responses (R_x,
+        R_y, R_z) indexed by L (e.g. rec.response()); default: the responses on the kernel grid.  kw: FlatKernels grid
+        options (shift, grid, nr, nphi, dl, edge)."""
+        from .flatsky.bispectrum import FlatKernels
+        y = self if y is None else y
+        z = y if z is None else z
+        lmax = max(r.lmax for r in (self, y, z))
+        ests = [pad(r.est, lmax) for r in (self, y, z)]
+        rec = max((self, y, z), key=lambda r: r.lmax)
+        lr = min(len(np.asarray(self.spec[k])) - 1 for k in self.spec if k.startswith("grad_"))
+        if lr < lmax:
+            raise ValueError(f"the response spectra end at {lr} < lmax = {lmax}")
+        g = lambda n: np.asarray(self.spec[f"grad_{n}"])[:lr + 1] if f"grad_{n}" in self.spec else None  # noqa: E731
+        Cresp = teb_matrix(lr, g("TT"), g("EE"), g("BB"), g("TE"))
+        gg = self._n2_gradgrad(f2, lr)
+        return FlatKernels(*ests, Ctot=rec.Ctot, Cresp=Cresp, Cperp=rec.Cperp, Clen=rec.Clen, gradgrad=gg,
+                           resp=resp, **kw)
+
 
 class CrossReconstruction:
     """Biases of the cross-spectrum of two reconstructions a, b (Reconstruction objects with the same spectra and
