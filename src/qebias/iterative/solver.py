@@ -63,7 +63,9 @@ class MAPResult:
 
     def b_template(self, step=-1):
         """Lensing B-mode template [D(phi) (0, E_WF, 0)]_B (packed coefficients or n x n grid to lmax of the data):
-        the Wiener-filtered unlensed E modes of the final solution lensed by phi[step] (default the final phi)."""
+        the Wiener-filtered unlensed E modes of the final solution lensed by phi[step] (default the final phi).
+        Subtracting it from the same B data that entered the reconstruction biases the residual B power low (internal
+        delensing bias)."""
         mp = self.solver
         if "E" not in mp.fields:
             raise ValueError("the B template needs polarization data (fields 'EB' or 'TEB')")
