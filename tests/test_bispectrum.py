@@ -298,3 +298,42 @@ def test_N2_M_brute(cmb):
         brute = 0.5 * np.sum(np.abs(k.R2u(Lv, q)) ** 2 * _interp(pp, qn - k.shift) * _interp(pp, d - k.shift)) * h * h \
             / (2 * np.pi) ** 2
         assert np.isclose(k.N2_Mu([L], pp, qmax=qm)[0], brute, rtol=3e-3), fields
+
+
+@pytest.mark.parametrize("case", ["T", "EB_curl_perp", "TEB_three", "amp_rot"])
+def test_real_fast_path_matches_complex(cmb, case):
+    """The real TEB-basis kernels agree with the general complex spin-basis kernels (FlatKernels.real_fast = False)."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=350)
+    f2 = "exact" if "gradgrad" in cmb else "grad"
+    mk = lambda f, **kw: qb.Reconstruction(exp, f, spec=cmb, Lmax=600, **kw)  # noqa: E731
+    if case == "T":
+        recs = (mk("T", perp=False),)
+    elif case == "EB_curl_perp":
+        recs = (mk("EB", curl=True), mk("EB"))
+    elif case == "TEB_three":
+        recs = (mk("TEB"), mk("EB", curl=True), mk("T"))
+    else:
+        recs = (mk("TEB", field="amp"), mk("EB", field="rot"))
+    k = recs[0].bispectrum(*recs[1:], f2=f2, nr=40, nphi=28)
+    L1, L2, L3 = 220.0, 170.0, 260.0
+    v1, v2, v3 = k.vectors(L1, L2, L3)
+    pp = cmb["pp"]
+
+    def run():
+        _, _, Ku, S3u = k.pair_loops(v1, v2, pp, nq=(8, 6))
+        return np.concatenate([np.atleast_1d(np.asarray(z, complex)).ravel() for z in (
+            k.R2u(v1, -v2, -v3), k.R2u(v1, -v2, -v3, kinds=("curl", "lens")), k.Su(v1, v2), k.Su(v1, v2, "curl"),
+            k.T0u(v1, v2), Ku, S3u, k.T2loop(v1, v2, pp, nq=(6, 4)), k.N2_Mu([150.0], pp, nq=(8, 6)),
+            k.R(L1, np.array([150.0, 200.0]), np.array([200.0, 250.0])), k.response([100.0, 300.0]))])
+
+    fast = run()
+    assert any(v[1] is not None for v in k._spec_real_cache.values())        # the fast path was taken
+    assert all(v[1] is not None for v in k._est_real_cache.values()) and k._est_real_cache
+    try:
+        k.real_fast = False
+        k._spec_real_cache.clear()
+        ref = run()
+    finally:
+        k.real_fast = True
+    sc = np.abs(ref)
+    assert np.all(np.abs(fast - ref) <= 1e-10 * sc + 1e-12 * sc.max()), np.max(np.abs(fast - ref) / (sc + 1e-300))

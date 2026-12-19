@@ -64,8 +64,8 @@ import ctypes
 import numpy as np
 
 from .. import config
-from ..estimators import COMPS, MODULATIONS, _U, cov_to_spin, lens_lmax
-from ._clib import EstDataC, SpecDataC, lib as _bispec_lib
+from ..estimators import COMPS, MODULATIONS, _U, _UI, cov_to_spin, lens_lmax
+from ._clib import EstDataC, EstDataRealC, SpecDataC, SpecDataRealC, lib as _bispec_lib
 from .n2 import gradgrad_frame
 
 NEG = [0, 2, 1]          # index of the component -b
@@ -145,6 +145,13 @@ def _check_kinds(kinds, allowed):
             raise ValueError(f"kinds entries must be in {allowed}, not {k!r}")
 
 
+def _odd_negligible(off, d1, d2, row):
+    """True if the entries off (per multipole) are negligible against sqrt(|d1 d2|) at the same multipole (1e-12, with
+    a 1e-15 floor relative to the largest entry of the matrix there, for round-off): an EB or TB coupling must be
+    small compared with its own EE, BB, TT diagonal, not with the largest spectrum anywhere."""
+    return bool(np.all(np.abs(off) <= 1e-12 * np.sqrt(np.abs(d1 * d2)) + 1e-15 * row))
+
+
 class FlatKernels:
     """Kernels of reconstruction-bispectrum biases for the estimators x (at L1), y (at L2) and z (at L3), default
     y = x, z = y.  Ctot: (lmax + 1, 3, 3) TEB matrix of the observed spectra; Cresp: response (lensed gradient) spectra,
@@ -161,6 +168,11 @@ class FlatKernels:
     grid's response) used by the normalized kernels R, S and T0; by default they use the response on this grid, like
     qe.py, which cancels most of the quadrature error."""
 
+    # Real TEB-basis kernels (_bispec.c *_real_c) are used automatically when the spectra are parity even and every
+    # estimator folds into real TEB weights (all the package's estimators); otherwise, or with real_fast = False (on
+    # the class or an instance, e.g. for validation), the general complex spin-basis kernels.  Both agree to round-off.
+    real_fast = True
+
     def __init__(self, x, y=None, z=None, *, Ctot, Cresp, Cperp=None, Clen=None, gradgrad=None, shift=0.5, nr=384,
                  nphi=256, resp=None, grid="polar", dl=None, edge=None, nthreads=None):
         self.x, self.y, self.z = x, y or x, z or y or x
@@ -171,6 +183,8 @@ class FlatKernels:
         self._nt = nthreads
         self._spec_cache = {}
         self._est_cache = {}
+        self._spec_real_cache = {}
+        self._est_real_cache = {}
         if (edge is not None and not edge > 0) or (dl is not None and not dl > 0) or not (nr > 0 and nphi > 0):
             raise ValueError("edge, dl, nr and nphi must be positive")
         lm = {e.lmax for e in (self.x, self.y, self.z)}
@@ -426,6 +440,388 @@ class FlatKernels:
         idx = np.flatnonzero(nz)
         return np.ascontiguousarray(lv[idx], dtype=np.float64), np.ascontiguousarray(G[idx], dtype=np.complex128)
 
+    # ---- Real-TEB fast-path packing & caching -------------------------------------------------------------------
+    @staticmethod
+    def _ratio_if_prop(a, b, tol=1e-12):
+        na = float(np.max(np.abs(a), initial=0.0))
+        nb = float(np.max(np.abs(b), initial=0.0))
+        if na == 0.0 and nb == 0.0:
+            return 1.0
+        if na == 0.0 or nb == 0.0:
+            return None
+        idx = np.unravel_index(int(np.argmax(np.abs(b))), b.shape)
+        c = a[idx] / b[idx]
+        return c if float(np.max(np.abs(a - c * b))) <= tol * na else None
+
+    @staticmethod
+    def _h_conj_match(h2, h1, c, tol=1e-12):
+        if len(h2) != len(h1):
+            return False
+        nh = float(np.max(np.abs(h1), initial=0.0))
+        return float(np.max(np.abs(h2 * c - np.conj(h1)), initial=0.0)) <= tol * max(nh, 1e-300)
+
+    def _spec_real_c(self, act):
+        """Build/cache SpecDataRealC for parity-symmetric real TEB spectra, or (None, None) to fall back."""
+        if not self.real_fast or act not in ((0,), (1, 2), (0, 1, 2)):
+            return None, None
+        sig = (act, id(self.Ct), id(self.Cg), id(self.Cp), id(self.Cl), id(self.Ht), self.shift, self.edge)
+        cached = self._spec_real_cache.get(act)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+
+        def fail():
+            self._spec_real_cache[act] = (sig, None, None)
+            return None, None
+
+        def pack_even(C):
+            if C is None:
+                return None, 0
+            T = np.einsum("ia,lab,jb->lij", _UI, C, _UI.conj())
+            sc = float(np.max(np.abs(T), initial=0.0))
+            if sc > 0.0:
+                if float(np.max(np.abs(T.imag))) > 1e-12 * sc:
+                    return False, 0
+                Tr = T.real
+                if float(np.max(np.abs(Tr - Tr.swapaxes(-1, -2)))) > 1e-12 * sc:
+                    return False, 0
+                row = np.max(np.abs(Tr), axis=(1, 2))
+                if not (_odd_negligible(Tr[:, 0, 2], Tr[:, 0, 0], Tr[:, 2, 2], row)
+                        and _odd_negligible(Tr[:, 1, 2], Tr[:, 1, 1], Tr[:, 2, 2], row)):
+                    return False, 0
+            else:
+                Tr = T.real
+            arr = np.ascontiguousarray(np.column_stack([Tr[:, 0, 0], Tr[:, 1, 1], Tr[:, 2, 2], Tr[:, 0, 1]]),
+                                       dtype=np.float64)
+            return arr, len(arr)
+
+        Ct_r, n_ct = pack_even(self.Ct)
+        if Ct_r is False:
+            return fail()
+        Cg_r, n_cg = pack_even(self.Cg)
+        if Cg_r is False:
+            return fail()
+        Cg_sd = None
+        Cg_sd_soa = None
+        if Cg_r is not None:
+            Cg_sd = np.ascontiguousarray(np.column_stack([
+                Cg_r[:, 0], 0.5 * (Cg_r[:, 1] + Cg_r[:, 2]), 0.5 * (Cg_r[:, 1] - Cg_r[:, 2]), Cg_r[:, 3]
+            ]), dtype=np.float64)
+            Cg_sd_soa = np.ascontiguousarray(
+                np.vstack([Cg_sd, Cg_sd[-1:]]).T if n_cg > 0 else np.zeros((4, 1), np.float64), dtype=np.float64)
+        Cl_r, n_cl = pack_even(self.Cl)
+        if Cl_r is False:
+            return fail()
+
+        Cp_r, n_cp = None, 0
+        if self.Cp is not None:
+            T = np.einsum("ia,lab,jb->lij", _UI, self.Cp, _UI.conj())
+            sc = float(np.max(np.abs(T), initial=0.0))
+            if sc > 0.0:
+                if float(np.max(np.abs(T.imag))) > 1e-12 * sc:
+                    return fail()
+                Tr = T.real
+                if float(np.max(np.abs(Tr - Tr.swapaxes(-1, -2)))) > 1e-12 * sc:
+                    return fail()
+                # the even part of Cperp would add to Cresp (Cg +- i Cperp): negligible against its diagonal
+                n = min(len(Tr), n_cg)
+                g = Cg_r[:n] if Cg_r is not None else np.zeros((n, 4))
+                grow = np.max(np.abs(g), axis=1) + np.max(np.abs(Tr[:n]), axis=(1, 2))
+                if n < len(Tr) and float(np.max(np.abs(Tr[n:][:, [0, 1, 2, 0], [0, 1, 2, 1]]), initial=0.0)) > 0.0:
+                    return fail()
+                if not all(_odd_negligible(Tr[:n, a, b], g[:, a], g[:, b], grow)
+                           for a, b in ((0, 0), (1, 1), (2, 2), (0, 1))):
+                    return fail()
+            else:
+                Tr = T.real
+            Cp_r = np.ascontiguousarray(np.column_stack([Tr[:, 0, 2], Tr[:, 1, 2]]), dtype=np.float64)
+            n_cp = len(Cp_r)
+
+        Ht_r, n_ht = None, 0
+        if self.Ht is not None:
+            H = np.einsum("ia,lcdab,jb->lcdij", _UI, self.Ht, _UI.conj())
+            sc = float(np.max(np.abs(H), initial=0.0))
+            if sc > 0.0:
+                if float(np.max(np.abs(H.imag))) > 1e-12 * sc:
+                    return fail()
+                Hr = H.real
+                if float(np.max(np.abs(Hr - Hr.swapaxes(-1, -2)))) > 1e-12 * sc:
+                    return fail()
+                if float(np.max(np.abs(Hr[:, 0, 1] - Hr[:, 1, 0]))) > 1e-12 * sc:
+                    return fail()
+                Hxx, Hyy, Hxy = Hr[:, 0, 0], Hr[:, 1, 1], Hr[:, 0, 1]
+                row = np.max(np.abs(Hr), axis=(1, 2, 3, 4))
+                ok = all(_odd_negligible(Hd[:, a, 2], Hd[:, a, a], Hd[:, 2, 2], row) for Hd in (Hxx, Hyy) for a in (0, 1))
+                ok = ok and all(_odd_negligible(Hxy[:, a, b], Hxx[:, a, a], Hyy[:, b, b], row)
+                                for a, b in ((0, 0), (1, 1), (2, 2), (0, 1)))
+                if not ok:
+                    return fail()
+            else:
+                Hr = H.real
+                Hxx, Hyy, Hxy = Hr[:, 0, 0], Hr[:, 1, 1], Hr[:, 0, 1]
+            Ht_r = np.ascontiguousarray(np.column_stack([
+                Hxx[:, 0, 0], 0.5 * (Hxx[:, 1, 1] + Hxx[:, 2, 2]), 0.5 * (Hxx[:, 1, 1] - Hxx[:, 2, 2]), Hxx[:, 0, 1],
+                Hyy[:, 0, 0], 0.5 * (Hyy[:, 1, 1] + Hyy[:, 2, 2]), 0.5 * (Hyy[:, 1, 1] - Hyy[:, 2, 2]), Hyy[:, 0, 1],
+                Hxy[:, 0, 2], Hxy[:, 1, 2],
+            ]), dtype=np.float64)
+            n_ht = len(Ht_r)
+        Ht_soa = (np.ascontiguousarray(np.vstack([Ht_r, Ht_r[-1:]]).T, dtype=np.float64)
+                  if (Ht_r is not None and n_ht > 0) else None)
+
+        sd = SpecDataRealC()
+        sd.na = len(act)
+        sd.shift = self.shift
+        sd.edge = self.edge
+        sd.inv_edge = 1.0 / self.edge
+        sd.n_ct, sd.Ct_teb = n_ct, (Ct_r.ctypes.data if Ct_r is not None else 0)
+        sd.n_cg, sd.Cg_teb = n_cg, (Cg_r.ctypes.data if Cg_r is not None else 0)
+        sd.Cg_sd = Cg_sd.ctypes.data if Cg_sd is not None else 0
+        sd.Cg_sd_soa = Cg_sd_soa.ctypes.data if Cg_sd_soa is not None else 0
+        sd.n_cp, sd.Cp_teb = n_cp, (Cp_r.ctypes.data if Cp_r is not None else 0)
+        sd.n_cl, sd.Cl_teb = n_cl, (Cl_r.ctypes.data if Cl_r is not None else 0)
+        sd.n_ht, sd.Ht_teb = n_ht, (Ht_r.ctypes.data if Ht_r is not None else 0)
+        sd.Ht_teb_soa = Ht_soa.ctypes.data if Ht_soa is not None else 0
+        keep = (Ct_r, Cg_r, Cg_sd, Cg_sd_soa, Cp_r, Cl_r, Ht_r, Ht_soa)
+        self._spec_real_cache[act] = (sig, sd, keep)
+        return sd, keep
+
+    def _est_real_static(self, est, act):
+        """Fold conjugate pairs of `est` in TEB basis, deduplicate legs, and group terms by leg A.
+        Returns None if `est` cannot be represented in the real-TEB fast path."""
+        if act not in ((0,), (1, 2), (0, 1, 2)):
+            return None
+        key = (id(est), act)
+        hit = self._est_real_cache.get(key)
+        if hit is not None and hit[0] is est:
+            return hit[1]
+
+        na = len(act)
+        act_l = list(act)
+        lmax_p1 = est.lmax + 1
+
+        def leg_teb(leg):
+            W_spin = np.zeros((lmax_p1, 3), dtype=np.complex128)
+            for b, w in est.cW(leg).items():
+                W_spin[:, COMPS.index(b)] = w[:lmax_p1]
+            V = W_spin @ _U
+            return V[:, act_l]
+
+        raw = []
+        for t in est.terms:
+            VA = leg_teb(t.A)
+            VB = leg_teb(t.B)
+            h = np.atleast_1d(np.asarray(t.h, dtype=np.complex128))
+            if np.any(VA != 0) and np.any(VB != 0) and np.any(h != 0):
+                raw.append((int(t.A.s), int(t.B.s), int(t.S), VA, VB, h))
+
+        used = [False] * len(raw)
+        folded = []
+        for i, (sA, sB, S, VA, VB, h) in enumerate(raw):
+            if used[i]:
+                continue
+            if sA == 0 and sB == 0 and S == 0:
+                cA = self._ratio_if_prop(VA, np.conj(VA))
+                cB = self._ratio_if_prop(VB, np.conj(VB))
+                if cA is not None and cB is not None and self._h_conj_match(h, h, cA * cB):
+                    used[i] = True
+                    folded.append((sA, sB, S, VA, VB, h, 0.5))
+                    continue
+            found = False
+            for j in range(i + 1, len(raw)):
+                if used[j]:
+                    continue
+                sA2, sB2, S2, VA2, VB2, h2 = raw[j]
+                if sA2 == -sA and sB2 == -sB and S2 == -S:
+                    cA = self._ratio_if_prop(VA2, np.conj(VA))
+                    cB = self._ratio_if_prop(VB2, np.conj(VB))
+                    if cA is not None and cB is not None and self._h_conj_match(h2, h, cA * cB):
+                        used[i] = used[j] = True
+                        folded.append((sA, sB, S, VA, VB, h, 1.0))
+                        found = True
+                        break
+                if sA2 == -sB and sB2 == -sA and S2 == -S:
+                    cA = self._ratio_if_prop(VA2, np.conj(VB))
+                    cB = self._ratio_if_prop(VB2, np.conj(VA))
+                    if cA is not None and cB is not None and self._h_conj_match(h2, h, cA * cB):
+                        used[i] = used[j] = True
+                        folded.append((sA, sB, S, VA, VB, h, 1.0))
+                        found = True
+                        break
+            if not found:
+                self._est_real_cache[key] = (est, None)
+                return None
+
+        # Deduplicate legs by (s, V values)
+        legs_s, legs_V = [], []
+        def add_leg(s, V):
+            nv = float(np.max(np.abs(V), initial=0.0))
+            for u, (su, Vu) in enumerate(zip(legs_s, legs_V)):
+                if su == s and float(np.max(np.abs(V - Vu), initial=0.0)) <= 1e-15 * max(nv, 1e-300):
+                    return u
+            u = len(legs_s)
+            legs_s.append(s)
+            legs_V.append(V)
+            return u
+
+        f_terms = []
+        for sA, sB, S, VA, VB, h, mult in folded:
+            uA = add_leg(sA, VA)
+            uB = add_leg(sB, VB)
+            f_terms.append((uA, uB, h, S, mult))
+
+        # Extract nonzero real/imag entries per leg (dropping <=1e-14 basis-transform roundoff noise),
+        # find unique bands, and sort entries by band
+        bands, band_map = [], {}
+        raw_ents = []  # (band_idx, slot, leg_u, is_im, col)
+        for u, V in enumerate(legs_V):
+            v_sc = float(np.max(np.abs(V), initial=0.0))
+            col_tol = 1e-14 * v_sc
+            for is_im, part in ((0, V.real), (1, V.imag)):
+                for ia in range(na):
+                    col = part[:, ia]
+                    if float(np.max(np.abs(col), initial=0.0)) <= col_tol:
+                        continue
+                    nz = np.flatnonzero(np.abs(col) > col_tol)
+                    if len(nz):
+                        bpair = (int(nz[0]), int(nz[-1]))
+                        if bpair not in band_map:
+                            band_map[bpair] = len(bands)
+                            bands.append(bpair)
+                        bidx = band_map[bpair]
+                        slot = u * (2 * na) + is_im * na + ia
+                        raw_ents.append((bidx, slot, u, is_im, col))
+
+        n_bands = len(bands)
+        nlegs = len(legs_s)
+        leg_bmask = np.zeros(nlegs, dtype=np.uint32)
+        leg_has_im = np.zeros(nlegs, dtype=np.int32)
+        for bidx, slot, u, is_im, col in raw_ents:
+            leg_bmask[u] |= np.uint32(1 << bidx) if n_bands <= 32 else np.uint32(1)
+            if is_im:
+                leg_has_im[u] = 1
+
+        raw_ents.sort(key=lambda x: (x[0], x[1]))
+        band_off = [0]
+        cur = 0
+        for b in range(n_bands):
+            while cur < len(raw_ents) and raw_ents[cur][0] == b:
+                cur += 1
+            band_off.append(cur)
+
+        n_ent = len(raw_ents)
+        ent_slot_a = np.ascontiguousarray([x[1] for x in raw_ents], dtype=np.int32)
+        band_i0_a = np.ascontiguousarray([b[0] for b in bands], dtype=np.int32)
+        band_i1_a = np.ascontiguousarray([b[1] for b in bands], dtype=np.int32)
+        band_off_a = np.ascontiguousarray(band_off, dtype=np.int32)
+        leg_s_a = np.ascontiguousarray(legs_s, dtype=np.int32)
+        leg_w_a = np.ascontiguousarray(
+            np.column_stack([x[4] for x in raw_ents]) if raw_ents else np.zeros((lmax_p1, 0), np.float64),
+            dtype=np.float64)
+        max_abs_s = max((abs(s) for s in legs_s), default=0)
+
+        # Group folded terms by uA
+        grp_map = {}
+        grp_order = []
+        for uA, uB, h, S, mult in f_terms:
+            if uA not in grp_map:
+                grp_map[uA] = []
+                grp_order.append(uA)
+            grp_map[uA].append((uB, h, S, mult))
+
+        if n_bands:
+            i0_min, i1_max = int(band_i0_a.min()), int(band_i1_a.max())
+        else:
+            i0_min, i1_max = 1, -1
+
+        res = (na, nlegs, n_ent, n_bands, max_abs_s, leg_s_a, leg_bmask, leg_has_im, band_i0_a, band_i1_a,
+               band_off_a, ent_slot_a, leg_w_a, grp_order, grp_map, i0_min, i1_max)
+        self._est_real_cache[key] = (est, res)
+        return res
+
+    def _pack_est_real(self, est, L, act):
+        """Build EstDataRealC for `est` at fixed L, or (None, None) if not real-TEB."""
+        st = self._est_real_static(est, act)
+        if st is None:
+            return None, None
+        (na, nlegs, n_ent, n_bands, max_abs_s, leg_s_a, leg_bmask, leg_has_im, band_i0_a, band_i1_a,
+         band_off_a, ent_slot_a, leg_w_a, grp_order, grp_map, i0_min, i1_max) = st
+        tL = float(np.hypot(L[0], L[1])) - self.shift
+        aL = float(np.arctan2(L[1], L[0]))
+        grp_A, grp_off, tB, thr, thi = [], [0], [], [], []
+        for uA in grp_order:
+            start = len(tB)
+            for uB, harr, S, mult in grp_map[uA]:
+                hv = complex(_interp(harr, tL)) * mult
+                if hv != 0.0:
+                    z = hv * np.exp(-1j * S * aL)
+                    tB.append(uB)
+                    thr.append(z.real)
+                    thi.append(z.imag)
+            if len(tB) > start:
+                grp_A.append(uA)
+                grp_off.append(len(tB))
+
+        half_w = 0.5 * self.edge
+        band_lo_in_a = np.ascontiguousarray(np.maximum(band_i0_a, band_i0_a - 0.5 + half_w), dtype=np.float64)
+        band_hi_in_a = np.ascontiguousarray(np.minimum(band_i1_a, band_i1_a + 0.5 - half_w), dtype=np.float64)
+        grp_A_a = np.ascontiguousarray(grp_A, dtype=np.int32)
+        grp_off_a = np.ascontiguousarray(grp_off, dtype=np.int32)
+        tB_a = np.ascontiguousarray(tB, dtype=np.int32)
+        thr_a = np.ascontiguousarray(thr, dtype=np.float64)
+        thi_a = np.ascontiguousarray(thi, dtype=np.float64)
+
+        ed = EstDataRealC()
+        ed.na = na
+        ed.nlegs = nlegs
+        ed.n_ent = n_ent
+        ed.n_bands = n_bands
+        ed.max_abs_s = max_abs_s
+        ed.leg_s = leg_s_a.ctypes.data
+        ed.leg_bmask = leg_bmask.ctypes.data
+        ed.leg_has_im = leg_has_im.ctypes.data
+        ed.band_i0 = band_i0_a.ctypes.data
+        ed.band_i1 = band_i1_a.ctypes.data
+        ed.band_lo_in = band_lo_in_a.ctypes.data
+        ed.band_hi_in = band_hi_in_a.ctypes.data
+        ed.band_off = band_off_a.ctypes.data
+        ed.ent_slot = ent_slot_a.ctypes.data
+        ed.leg_w = leg_w_a.ctypes.data
+        ed.ngroups = len(grp_A)
+        ed.grp_A = grp_A_a.ctypes.data
+        ed.grp_off = grp_off_a.ctypes.data
+        ed.nterms = len(tB)
+        ed.term_B = tB_a.ctypes.data
+        ed.term_hr = thr_a.ctypes.data
+        ed.term_hi = thi_a.ctypes.data
+        if i0_min <= i1_max:
+            rmin = max(0.0, i0_min - 0.5 - 0.5 * self.edge + self.shift - 1e-12)
+            rmax = i1_max + 0.5 + 0.5 * self.edge + self.shift + 1e-12
+            ed.rmin2 = 0.0 if rmin <= 0.0 else rmin * rmin
+            ed.rmax2 = rmax * rmax
+        else:
+            ed.rmin2, ed.rmax2 = 1.0, 0.0
+        keep = (leg_s_a, leg_bmask, leg_has_im, band_i0_a, band_i1_a, band_lo_in_a, band_hi_in_a, band_off_a,
+                ent_slot_a, leg_w_a, grp_A_a, grp_off_a, tB_a, thr_a, thi_a)
+        return ed, keep
+
+    def _eval_Gw_nz_real(self, ed_r, L, act):
+        """Evaluate nonzero (lv, G_TEB * w) on self.lv in real TEB basis."""
+        dll = _bispec_lib()
+        lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+        w = np.ascontiguousarray(self.w, dtype=np.float64)
+        nl = len(lv)
+        na = len(act)
+        if ed_r.nterms == 0:
+            return np.zeros((0, 2), float), np.zeros((0, na, na), np.float64)
+        G = np.empty((nl, na, na), dtype=np.float64)
+        nz = np.empty(nl, dtype=np.int32)
+        dll.eval_G_grid_real_c(ctypes.c_int(nl), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                               ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
+                               ctypes.c_double(self.shift), ctypes.c_double(self.edge),
+                               ctypes.byref(ed_r), ctypes.c_void_p(G.ctypes.data), ctypes.c_void_p(nz.ctypes.data),
+                               ctypes.c_int(self.nt))
+        idx = np.flatnonzero(nz)
+        return np.ascontiguousarray(lv[idx], dtype=np.float64), np.ascontiguousarray(G[idx], dtype=np.float64)
+
     def _field_code(self, field):
         if field not in _FIELD_CODE:
             raise ValueError(f"unknown field {field!r}")
@@ -571,6 +967,37 @@ class FlatKernels:
         if not act or nq_ == 0:
             out = np.zeros(nq_, complex)
             return out if np.ndim(q1) > 1 else out[0]
+        sd_r, srkeep = self._spec_real_c(act)
+        ed_r, erkeep = (self._pack_est_real(est, L1, act) if sd_r is not None else (None, None))
+        if sd_r is not None and ed_r is not None:
+            if ed_r.nterms == 0:
+                return np.zeros(nq_, complex) if np.ndim(q1) > 1 else 0.0j
+            if nq_ == 1:
+                lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+                w = np.ascontiguousarray(self.w, dtype=np.float64)
+                re = ctypes.c_double(0.0)
+                _bispec_lib().r2u_single_real_c(
+                    ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                    ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                    ctypes.c_double(float(q1s[0, 0])), ctypes.c_double(float(q1s[0, 1])),
+                    ctypes.c_double(float(q3s[0, 0])), ctypes.c_double(float(q3s[0, 1])),
+                    ctypes.c_int(_FIELD_CODE[kinds[0]]), ctypes.c_int(_FIELD_CODE[kinds[1]]),
+                    ctypes.byref(ed_r), ctypes.byref(sd_r), ctypes.byref(re), ctypes.c_int(self.nt))
+                val = complex(re.value, 0.0)
+                return np.array([val], complex) if np.ndim(q1) > 1 else val
+            lv_nz, Gw = self._eval_Gw_nz_real(ed_r, L1, act)
+            if len(lv_nz) == 0:
+                out = np.zeros(nq_, complex)
+                return out if np.ndim(q1) > 1 else out[0]
+            out_r = np.empty(nq_, dtype=np.float64)
+            _bispec_lib().r2u_real_c(
+                ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(Gw.ctypes.data),
+                ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                ctypes.c_int(nq_), ctypes.c_void_p(q1s.ctypes.data), ctypes.c_void_p(q3s.ctypes.data),
+                ctypes.c_int(_FIELD_CODE[kinds[0]]), ctypes.c_int(_FIELD_CODE[kinds[1]]),
+                ctypes.byref(sd_r), ctypes.c_void_p(out_r.ctypes.data), ctypes.c_int(self.nt))
+            out = out_r.astype(np.complex128)
+            return out if np.ndim(q1) > 1 else out[0]
         sd, skeep = self._spec_c(act)
         if nq_ == 1:
             ed, ekeep = self._pack_est(est, L1, act)
@@ -608,6 +1035,23 @@ class FlatKernels:
         act = self._active(self.x, self.y)
         if not act:
             return 0.0j
+        sd_r, srkeep = self._spec_real_c(act)
+        if sd_r is not None:
+            ex_r, ekx_r = self._pack_est_real(self.x, L1, act)
+            ey_r, eky_r = (self._pack_est_real(self.y, L2, act) if ex_r is not None else (None, None))
+            if ex_r is not None and ey_r is not None:
+                if ex_r.nterms == 0 or ey_r.nterms == 0:
+                    return 0.0j
+                lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+                w = np.ascontiguousarray(self.w, dtype=np.float64)
+                re = ctypes.c_double(0.0)
+                _bispec_lib().su_real_c(
+                    ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                    ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                    ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+                    ctypes.c_int(fcode), ctypes.byref(ex_r), ctypes.byref(ey_r), ctypes.byref(sd_r),
+                    ctypes.byref(re), ctypes.c_int(self.nt))
+                return complex(re.value, 0.0)
         sd, skeep = self._spec_c(act)
         ex, ekx = self._pack_est(self.x, L1, act)
         ey, eky = self._pack_est(self.y, L2, act)
@@ -630,6 +1074,24 @@ class FlatKernels:
         act = self._active(self.x, self.y, self.z)
         if not act:
             return 0.0j
+        sd_r, srkeep = self._spec_real_c(act)
+        if sd_r is not None:
+            ex_r, ekx_r = self._pack_est_real(self.x, L1, act)
+            ey_r, eky_r = (self._pack_est_real(self.y, L2, act) if ex_r is not None else (None, None))
+            ez_r, ekz_r = (self._pack_est_real(self.z, L3, act) if ey_r is not None else (None, None))
+            if ex_r is not None and ey_r is not None and ez_r is not None:
+                if ex_r.nterms == 0 or ey_r.nterms == 0 or ez_r.nterms == 0:
+                    return 0.0j
+                lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+                w = np.ascontiguousarray(self.w, dtype=np.float64)
+                re = ctypes.c_double(0.0)
+                _bispec_lib().t0u_real_c(
+                    ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                    ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                    ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+                    ctypes.byref(ex_r), ctypes.byref(ey_r), ctypes.byref(ez_r), ctypes.byref(sd_r),
+                    ctypes.byref(re), ctypes.c_int(self.nt))
+                return complex(re.value, 0.0)
         sd, skeep = self._spec_c(act)
         ex, ekx = self._pack_est(self.x, L1, act)
         ey, eky = self._pack_est(self.y, L2, act)
@@ -656,6 +1118,21 @@ class FlatKernels:
         act = self._active(est)
         if not act:
             return 0.0j
+        sd_r, srkeep = self._spec_real_c(act)
+        if sd_r is not None:
+            ed_r, ek_r = self._pack_est_real(est, L, act)
+            if ed_r is not None:
+                if ed_r.nterms == 0:
+                    return 0.0j
+                lv = np.ascontiguousarray(self.lv, dtype=np.float64)
+                w = np.ascontiguousarray(self.w, dtype=np.float64)
+                re = ctypes.c_double(0.0)
+                _bispec_lib().response_real_c(
+                    ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+                    ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
+                    ctypes.c_int(fcode), ctypes.byref(ed_r), ctypes.byref(sd_r),
+                    ctypes.byref(re), ctypes.c_int(self.nt))
+                return complex(re.value, 0.0)
         sd, skeep = self._spec_c(act)
         ed, ek = self._pack_est(est, L, act)
         if ed.nterms == 0:
@@ -720,17 +1197,37 @@ class FlatKernels:
         K = np.zeros(nq_, dtype=np.complex128)
         S = np.zeros(nq_, dtype=np.complex128)
         if act and nq_ > 0:
-            lv_nz, Gw = self._eval_Gw_nz(self.x, L1, act)
-            ey, eky = self._pack_est(self.y, L2, act)
-            if len(lv_nz) > 0 and ey.nterms > 0:
-                sd, skeep = self._spec_c(act)
-                _bispec_lib().pair_loops_c(
-                    ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(Gw.ctypes.data),
-                    ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
-                    ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
-                    ctypes.c_int(nq_), ctypes.c_void_p(qv_c.ctypes.data),
-                    ctypes.c_int(k0), ctypes.c_int(k1), ctypes.byref(ey), ctypes.byref(sd),
-                    ctypes.c_void_p(K.ctypes.data), ctypes.c_void_p(S.ctypes.data), ctypes.c_int(self.nt))
+            sd_r, srkeep = self._spec_real_c(act)
+            ex_r, ekx_r = (self._pack_est_real(self.x, L1, act) if sd_r is not None else (None, None))
+            ey_r, eky_r = (self._pack_est_real(self.y, L2, act) if ex_r is not None else (None, None))
+            if sd_r is not None and ex_r is not None and ey_r is not None:
+                if ex_r.nterms > 0 and ey_r.nterms > 0:
+                    lv_nz, Gw = self._eval_Gw_nz_real(ex_r, L1, act)
+                    if len(lv_nz) > 0:
+                        Kr = np.zeros(nq_, dtype=np.float64)
+                        Sr = np.zeros(nq_, dtype=np.float64)
+                        _bispec_lib().pair_loops_real_c(
+                            ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data),
+                            ctypes.c_void_p(Gw.ctypes.data),
+                            ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                            ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+                            ctypes.c_int(nq_), ctypes.c_void_p(qv_c.ctypes.data),
+                            ctypes.c_int(k0), ctypes.c_int(k1), ctypes.byref(ey_r), ctypes.byref(sd_r),
+                            ctypes.c_void_p(Kr.ctypes.data), ctypes.c_void_p(Sr.ctypes.data), ctypes.c_int(self.nt))
+                        K = Kr.astype(np.complex128)
+                        S = Sr.astype(np.complex128)
+            else:
+                lv_nz, Gw = self._eval_Gw_nz(self.x, L1, act)
+                ey, eky = self._pack_est(self.y, L2, act)
+                if len(lv_nz) > 0 and ey.nterms > 0:
+                    sd, skeep = self._spec_c(act)
+                    _bispec_lib().pair_loops_c(
+                        ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(Gw.ctypes.data),
+                        ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                        ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+                        ctypes.c_int(nq_), ctypes.c_void_p(qv_c.ctypes.data),
+                        ctypes.c_int(k0), ctypes.c_int(k1), ctypes.byref(ey), ctypes.byref(sd),
+                        ctypes.c_void_p(K.ctypes.data), ctypes.c_void_p(S.ctypes.data), ctypes.c_int(self.nt))
         cl = _interp(np.asarray(clpp, float), self._t(qv))
         return qv, wq, 2 * K, 4 * np.sum(wq * cl * S)
 
@@ -743,6 +1240,26 @@ class FlatKernels:
         wq_c = np.ascontiguousarray(wq, dtype=np.float64)
         if not act or len(qv_c) == 0:
             return 0.0j
+        sd_r, srkeep = self._spec_real_c(act)
+        if sd_r is not None:
+            e1_r, ek1_r = self._pack_est_real(e1, L1, act)
+            e2_r, ek2_r = (self._pack_est_real(e2, L2, act) if e1_r is not None else (None, None))
+            e3_r, ek3_r = (self._pack_est_real(e3, L3, act) if e2_r is not None else (None, None))
+            if e1_r is not None and e2_r is not None and e3_r is not None:
+                if e1_r.nterms == 0 or e2_r.nterms == 0 or e3_r.nterms == 0:
+                    return 0.0j
+                lv_nz, G1w = self._eval_Gw_nz_real(e1_r, L1, act)
+                if len(lv_nz) == 0:
+                    return 0.0j
+                re = ctypes.c_double(0.0)
+                _bispec_lib().ring110_real_c(
+                    ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(G1w.ctypes.data),
+                    ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+                    ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+                    ctypes.c_int(len(qv_c)), ctypes.c_void_p(qv_c.ctypes.data), ctypes.c_void_p(wq_c.ctypes.data),
+                    ctypes.byref(e2_r), ctypes.byref(e3_r), ctypes.byref(sd_r),
+                    ctypes.byref(re), ctypes.c_int(self.nt))
+                return complex(re.value, 0.0)
         lv_nz, G1w = self._eval_Gw_nz(e1, L1, act)
         if len(lv_nz) == 0:
             return 0.0j
