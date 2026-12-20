@@ -655,10 +655,11 @@ class CurvedPixelNoise:
 class FlatPixelNoise:
     """Pixel-space inverse noise, mask and beam on an (n, n) periodic flat box of side `box` radians.
 
-    Data maps are real (n, n) pixel arrays: T and/or (Q, U) in CMB temperature units, in the conventions of
-    FlatLensingOp: T = box^-2 sum_l T(l) exp(i l.x) and Q + iU = box^-2 sum_l (E + iB)(l) exp(2 i phi_l) exp(i l.x),
-    with the E, B Fourier coefficients of flatsky.maps (whose spin-2 components are -(E + iB), so maps made with that
-    sign convention need Q, U -> -Q, -U).  ninv_T: (n, n) inverse variance per pixel (zero in masked pixels); ninv_P: (n, n),
+    Data maps are real (n, n) pixel arrays: T and/or (Q, U) in CMB temperature units, with
+    T = box^-2 sum_l T(l) exp(i l.x) and Q + iU = -box^-2 sum_l (E + iB)(l) exp(2 i phi_l) exp(i l.x) (phi_l the angle of
+    l from the first array axis), the sign of Hu & Okamoto (2002), of the spin-2 components of flatsky.maps and of the
+    flat limit of the HEALPix convention used by CurvedPixelNoise.  ninv_T: (n, n) inverse variance per pixel (zero in
+    masked pixels); ninv_P: (n, n),
     (ninv_Q, ninv_U) or (ninv_QQ, ninv_QU, ninv_UU); beam_T, beam_P: 1D multipole transfer arrays (length >=
     lmax_dat + 1; default 1 on l >= 2)."""
 
@@ -684,7 +685,7 @@ class FlatPixelNoise:
         k = 2.0 * np.pi * np.fft.fftfreq(self.n, 1.0 / self.n) / self.box
         lx, ly = np.meshgrid(k, k, indexing="ij")
         r = np.hypot(lx, ly)
-        self.e2 = np.where(r > 0, ((lx + 1j * ly) / np.where(r > 0, r, 1.0)) ** 2, 1.0)
+        self.e2 = -np.where(r > 0, ((lx + 1j * ly) / np.where(r > 0, r, 1.0)) ** 2, 1.0)   # Q + iU = -(E + iB) e^{2i phi_l}
         t = r - self.shift
         nyq = np.zeros(shape, bool)
         if self.n % 2 == 0:

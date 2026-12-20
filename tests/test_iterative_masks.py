@@ -776,3 +776,21 @@ def test_delens_breakdown_falls_back_to_static(cmb, monkeypatch):
     xw, _, _, info = wf.solve(st, d, tol=1e-10, maxiter=400, method="delens")
     assert info["converged"]
     assert np.max(np.abs(xw - ref)) < 1e-7 * np.max(np.abs(ref))
+
+
+def test_flat_pixel_noise_stokes_sign():
+    """Flat data maps use Q + iU = -(E + iB) e^{2i phi_l} (as flatsky.maps spin components and the HEALPix convention):
+    an E mode along the first axis (phi_l = 0) gives Q = -T for the same Fourier coefficients, and along the second
+    axis (phi_l = pi/2) Q = +T; U vanishes for both."""
+    n, box, ld = 16, np.radians(10.0), 120
+    noise = FlatPixelNoise(n, box, ld, ninv_T=np.ones((n, n)), ninv_P=np.ones((n, n)), fields="TEB", nthreads=1)
+    for axis, sign in ((0, -1.0), (1, 1.0)):
+        a = np.zeros((n, n), complex)
+        idx = [0, 0]
+        idx[axis] = 3
+        a[tuple(idx)] = 1.0
+        idx[axis] = n - 3
+        a[tuple(idx)] = 1.0
+        t, q, u = noise.signal_to_data(np.stack([a, a, 0 * a]))
+        assert np.max(np.abs(q - sign * t)) < 1e-13 * np.max(np.abs(t))
+        assert np.max(np.abs(u)) < 1e-13 * np.max(np.abs(t))
