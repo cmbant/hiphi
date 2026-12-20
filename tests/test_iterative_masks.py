@@ -297,11 +297,87 @@ def test_masked_wiener_dense_and_twolevel(sky):
     j_var = noise.data_quad(d, xbar1, r_ninv_r=info1["r_ninv_r"], u=u1, op=op)
     assert abs(j_var - j_direct) < 1e-8 * abs(j_direct)
 
-    # Disallowed cg_methods on pixel noise raise ValueError
+    # Verify pixel-space dual methods ("data", "delens", "dual_fcg") match "whitened" to < 1e-8
+    # (including 2x2 Stokes noise, M_low^{1/2} symmetry/PD, variational data_quad, and warm starts)
+    dc = wf_2l._ensure_dual_cache()
+    M_low = dc["M_low_unl"]
+    assert M_low is not None and M_low.active
+    p1 = tuple(rng.standard_normal(x.shape) for x in d)
+    p2 = tuple(rng.standard_normal(x.shape) for x in d)
+    for M_op in (M_low, dc["M_static_unl"]):
+        s1, s2 = noise.pix_dot(p1, M_op(p2)), noise.pix_dot(p2, M_op(p1))
+        assert abs(s1 - s2) < 1e-12 * max(abs(s1), 1.0)
+        assert noise.pix_dot(p1, M_op(p1)) > 0.0
+    # Verify M_low^2 == (I + K_low K_low^T)^{-1} to machine precision (exact H projection)
+    m2_p1 = M_low(M_low(p1))
+    am2_p1 = tuple(a + b for a, b in zip(m2_p1, M_low._K_low(M_low._K_low_T(m2_p1))))
+    diff_m2 = tuple(a - b for a, b in zip(am2_p1, p1))
+    assert np.sqrt(noise.pix_dot(diff_m2, diff_m2) / noise.pix_dot(p1, p1)) < 1e-11
+
+    for wf_m, mname in ((wf_iso, "data"), (wf_2l, "data"), (wf_2l, "delens"), (wf_2l, "dual_fcg")):
+        xw_d, xb_d, u_d, info_d = wf_m.solve(st, d, tol=1e-10, maxiter=400, method=mname)
+        assert info_d["converged"], f"{sky} {mname} did not converge"
+        assert np.max(np.abs(xw_d - xwf1)) < 1e-7 * np.max(np.abs(xwf1))
+        assert np.max(np.abs(xb_d - xbar1)) < 1e-7 * np.max(np.abs(xbar1))
+        j_d = noise.data_quad(d, xb_d, r_ninv_r=info_d["r_ninv_r"], u=u_d, op=op)
+        assert abs(j_d - j_direct) < 1e-8 * abs(j_direct)
+        # Warm start from converged dual solution finishes in 0 iterations
+        _, _, _, info_w = wf_m.solve(st, d, u0=u_d, tol=1e-10, maxiter=20, method=mname)
+        assert info_w["converged"] and info_w["iters"] == 0
+
+    # Also verify prec="multigrid" (SZD block-LDU V-cycle) is strictly symmetric PD and matches "whitened"
+    wf_mg = WienerFilter(op, C, fields=fields, noise=noise, prec="multigrid", chol_max=80)
+    sm1, sm2 = _dot(op, r1, wf_mg.M(r2)), _dot(op, r2, wf_mg.M(r1))
+    assert abs(sm1 - sm2) < 1e-12 * max(abs(sm1), 1.0)
+    assert _dot(op, r1, wf_mg.M(r1)) > 0.0
+    xw_mg, xb_mg, _, info_mg = wf_mg.solve(st, d, tol=1e-10, maxiter=400, method="whitened")
+    assert info_mg["converged"]
+    assert np.max(np.abs(xw_mg - xwf1)) < 1e-8 * np.max(np.abs(xwf1))
+    assert np.max(np.abs(xb_mg - xbar1)) < 1e-8 * np.max(np.abs(xbar1))
+
+    # Invalid cg_method raises ValueError
     with pytest.raises(ValueError):
-        wf_iso.solve(st, d, method="data")
+        wf_iso.solve(st, d, method="bogus")
+
+
+@pytest.mark.parametrize("sky", ["full", "flat"])
+def test_dual_uniform_exact_one_iteration(cmb, sky):
+    """On uniform unmasked pixel noise at phi = 0, method='data' converges in 1 iteration and matches solve_zero."""
+    rng = np.random.default_rng(302)
+    fields = "TEB"
+    if sky == "full":
+        ld, lu = 16, 20
+        beam = gaussian_beam(45.0, ld, lmin=2)
+        NT0, NP0 = (30.0 * spectra.ARCMIN) ** 2, (42.0 * spectra.ARCMIN) ** 2
+        gl = maps.GLGrid(2 * ld, ld, nthreads=1)
+        op = CurvedLensingOp(ld, lu, band=2 * ld + lu, epsilon=1e-11, nthreads=1)
+        noise = CurvedPixelNoise.gl(2 * ld, ld, ninv_T=gl.wpix / NT0, ninv_P=gl.wpix / NP0,
+                                    beam_T=beam, beam_P=beam, fields=fields, nthreads=1)
+        C = spectra.matrices(cmb, lu, response="unl")[1]
+        t_h, e_h, b_h = maps.gaussian_alm(spectra.matrices(cmb, ld)[0], rng=rng)
+    else:
+        n, box, ld, lu = 24, np.radians(12.0), 200, 240
+        beam = np.ones(ld + 1); beam[:2] = 0.0
+        dx2 = (box / n) ** 2
+        NT0, NP0 = (25.0 * spectra.ARCMIN) ** 2, (35.0 * spectra.ARCMIN) ** 2
+        op = FlatLensingOp(n, box, ld, lu, band=2 * ld + lu, epsilon=1e-11, nthreads=1)
+        noise = FlatPixelNoise(n, box, ld, ninv_T=np.full((n, n), dx2 / NT0), ninv_P=np.full((n, n), dx2 / NP0),
+                               beam_T=beam, beam_P=beam, fields=fields, nthreads=1)
+        C = spectra.matrices(cmb, lu, response="unl")[1]
+        t_h, e_h, b_h = fm.gaussian_teb(spectra.matrices(cmb, ld)[0], n, box, rng=rng)
+
+    wf_iso = WienerFilter(op, C, noise.mean_Ninv_spec("full"), fields=fields)
+    wf_pix = WienerFilter(op, C, fields=fields, noise=noise)
+    d_iso = wf_iso.noise.prepare_data(t=t_h, e=e_h, b=b_h)
+    xwf0, xbar0 = wf_iso.solve_zero(d_iso)
+    d_pix = noise.signal_to_data(d_iso)
+    xwf, xbar, _, info = wf_pix.solve(None, d_pix, tol=1e-10, maxiter=20, method="data")
+    assert info["converged"] and info["iters"] <= 2
+    assert np.max(np.abs(xwf - xwf0)) < 1e-10 * np.max(np.abs(xwf0))
+    assert np.max(np.abs(xbar - xbar0)) < 1e-10 * np.max(np.abs(xbar0))
+    # dual_fcg is rejected on isotropic noise
     with pytest.raises(ValueError):
-        wf_iso.solve(st, d, method="delens")
+        wf_iso.solve(None, d_iso, method="dual_fcg")
 
 
 # ---------------------------------------------------------------------------
@@ -581,3 +657,57 @@ def test_end_to_end_masked_curved_improves_on_qe(cmb):
     rho_map = float(np.corrcoef(k_in, k_map)[0, 1])
     assert rho_qe > 0.5
     assert rho_map > rho_qe + 0.03
+
+
+def test_high_snr_masked_flat_eb_and_t_auto_converge(cmb):
+    """High-SNR masked + 3x anisotropic flat EB (selects 'delens') and T (selects 'dual_fcg') converge cleanly
+    without hitting cg_maxiter during warm-started MAP iterations."""
+    import warnings
+    rng = np.random.default_rng(603)
+    n, box, ld, lu, Lmax = 64, np.radians(12.0), 450, 550, 450
+    yy, xx = np.mgrid[0:n, 0:n] / n
+
+    def edge(x, a, b):
+        t = np.clip((x - a) / (b - a), 0.0, 1.0)
+        return 0.5 * (1.0 - np.cos(np.pi * t))
+
+    mask = edge(xx, 0.06, 0.14) * edge(1 - xx, 0.06, 0.14) * edge(yy, 0.06, 0.14) * edge(1 - yy, 0.06, 0.14)
+    mask *= edge(np.hypot(xx - 0.35, yy - 0.42), 0.04, 0.08)
+    mask *= edge(np.hypot(xx - 0.68, yy - 0.65), 0.04, 0.08)
+    aniso = 0.5 + 1.0 * np.sin(np.pi * xx) ** 2 * np.sin(np.pi * yy) ** 2  # 3x anisotropy
+    dx2 = (box / n) ** 2
+    beam = gaussian_beam(12.0, ld, lmin=2)
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+    T0, E0, B0 = fm.gaussian_teb(Cu, n, box, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    op_tmp = FlatLensingOp(n, box, ld, lu, nthreads=1)
+    phi_in = np.where(op_tmp.band_phi(Lmax), fm.gaussian_teb(Cp, n, box, rng=rng)[0], 0)
+    Tl, El, Bl = op_tmp.forward(op_tmp.deflection(phi_in), T0, E0, B0)
+
+    # 1. Deep EB (dP = 1.5 uK-arcmin) -> auto selects 'delens'
+    noise_eb = FlatPixelNoise(n, box, ld, ninv_P=mask * aniso * dx2 / (1.5 * spectra.ARCMIN) ** 2,
+                              beam_P=beam, fields="EB", nthreads=2)
+    Q_s, U_s = noise_eb.signal_to_data(np.stack([El, Bl]))
+    nQ, nU = noise_eb.simulate_noise(rng)
+    mp_eb = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise_eb, mf="none", epsilon=1e-6, nthreads=2)
+    assert mp_eb.cg_method == "delens"
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always", RuntimeWarning)
+        res_eb = mp_eb.run(q=Q_s + nQ, u=U_s + nU, n_iter=3, init="newton", cg_tol=1e-5, cg_maxiter=200)
+    assert not rec, f"unexpected warnings: {[str(w.message) for w in rec]}"
+    assert all(r["cg_converged"] for r in res_eb.info)
+    assert np.all(np.diff([r["J"] for r in res_eb.info[1:]]) <= 1e-6 * abs(res_eb.info[1]["J"]))
+
+    # 2. High-SNR T (dT = 15 uK-arcmin, SNR_max > 10^6) -> auto selects 'dual_fcg'
+    noise_t = FlatPixelNoise(n, box, ld, ninv_T=mask * aniso * dx2 / (15.0 * spectra.ARCMIN) ** 2,
+                             beam_T=beam, fields="T", nthreads=2)
+    T_s, = noise_t.signal_to_data(np.stack([Tl]))
+    nT, = noise_t.simulate_noise(rng)
+    mp_t = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise_t, mf="none", epsilon=1e-6, nthreads=2)
+    assert mp_t.cg_method == "dual_fcg"
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always", RuntimeWarning)
+        res_t = mp_t.run(t=T_s + nT, n_iter=3, init="newton", cg_tol=1e-5, cg_maxiter=60)
+    assert not rec, f"unexpected warnings: {[str(w.message) for w in rec]}"
+    assert all(r["cg_converged"] for r in res_t.info)
+    assert np.all(np.diff([r["J"] for r in res_t.info[1:]]) <= 1e-6 * abs(res_t.info[1]["J"]))

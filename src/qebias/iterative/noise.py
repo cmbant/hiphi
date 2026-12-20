@@ -81,6 +81,40 @@ def _apply_ninv_P(nP, q, u):
     return qq * q + qu * u, qu * q + uu * u
 
 
+def _sqrt_ninv_P(nP):
+    """Symmetric PSD pixel-wise square root of nP = (qq, qu, uu), preserving exact 2x2 Stokes structure."""
+    qq, qu, uu = nP
+    if qu is None:
+        if qq is uu:
+            s = np.sqrt(qq)
+            return s, None, s
+        return np.sqrt(qq), None, np.sqrt(uu)
+    det = np.maximum(qq * uu - qu * qu, 0.0)
+    s = np.sqrt(det)
+    t = np.sqrt(np.maximum(qq + uu + 2.0 * s, 0.0))
+    inv_t = np.where(t > 0, 1.0 / np.where(t > 0, t, 1.0), 0.0)
+    return (qq + s) * inv_t, qu * inv_t, (uu + s) * inv_t
+
+
+def _extrapolate_beam(beam, lu):
+    """Smoothly extrapolate a 1D beam transfer array (length ld + 1) to lu >= ld using a Gaussian log-tail."""
+    ld = len(beam) - 1
+    out = np.zeros(int(lu) + 1, dtype=np.float64)
+    if lu <= ld:
+        out[:] = beam[:lu + 1]
+        return out
+    out[:ld + 1] = beam
+    if ld >= 2 and beam[ld] > 0:
+        l0 = max(ld - 10, 2)
+        if beam[l0] > 0 and ld > l0:
+            c = -np.log(beam[ld] / beam[l0]) / (ld * (ld + 1.0) - l0 * (l0 + 1.0))
+        else:
+            c = 0.0
+        l_ex = np.arange(ld + 1, lu + 1, dtype=np.float64)
+        out[ld + 1:] = beam[ld] * np.exp(-max(c, 0.0) * (l_ex * (l_ex + 1.0) - ld * (ld + 1.0)))
+    return out
+
+
 def _sim_noise_1d(ninv, rng):
     obs = ninv > 0
     z = rng.standard_normal(ninv.shape)
@@ -344,6 +378,116 @@ class CurvedPixelNoise:
             out.extend(_apply_ninv_P(self.ninv_P, pix[k], pix[k + 1]))
         return tuple(out)
 
+    def _ensure_sqrt_cache(self):
+        if hasattr(self, "_w_sqrt_T"):
+            return
+        wp = self.wpix
+        if self.ninv_T is not None:
+            self._w_sqrt_T = np.sqrt(self.ninv_T)
+            wT_max = float(np.max(self.ninv_T / wp))
+            self._wmax_T = wT_max
+            self._alpha_T = (self._w_sqrt_T / np.sqrt(wT_max)) if wT_max > 0 else np.zeros_like(self._w_sqrt_T)
+        else:
+            self._w_sqrt_T = self._alpha_T = None
+            self._wmax_T = 0.0
+        if self.ninv_P is not None:
+            self._w_sqrt_P = _sqrt_ninv_P(self.ninv_P)
+            qq, qu, uu = self.ninv_P
+            if qu is None:
+                wP_max = float(max(np.max(qq / wp), np.max(uu / wp)))
+            else:
+                tr = (qq + uu) / wp
+                rad = np.hypot((qq - uu) / wp, 2.0 * qu / wp)
+                wP_max = float(np.max(0.5 * (tr + rad)))
+            self._wmax_P = wP_max
+            inv_s = (1.0 / np.sqrt(wP_max)) if wP_max > 0 else 0.0
+            sqq, squ, suu = self._w_sqrt_P
+            if squ is None and sqq is suu:
+                a = sqq * inv_s
+                self._alpha_P = (a, None, a)
+            elif squ is None:
+                self._alpha_P = (sqq * inv_s, None, suu * inv_s)
+            else:
+                self._alpha_P = (sqq * inv_s, squ * inv_s, suu * inv_s)
+        else:
+            self._w_sqrt_P = self._alpha_P = None
+            self._wmax_P = 0.0
+
+    def apply_ninv_sqrt_pix(self, pix):
+        """Symmetric PSD pixel-wise square root W = N_pix^-1/2 applied to a tuple of pixel maps."""
+        self._ensure_sqrt_cache()
+        out = []
+        k = 0
+        if "T" in self.fields:
+            out.append(self._w_sqrt_T * pix[k])
+            k += 1
+        if "E" in self.fields:
+            out.extend(_apply_ninv_P(self._w_sqrt_P, pix[k], pix[k + 1]))
+        return tuple(out)
+
+    def apply_dual_alpha_pix(self, pix):
+        """Normalized pixel weight W / sqrt(w_max) = alpha * sqrt(wpix) (||alpha|| <= 1) for dual Woodbury."""
+        self._ensure_sqrt_cache()
+        out = []
+        k = 0
+        if "T" in self.fields:
+            out.append(self._alpha_T * pix[k])
+            k += 1
+        if "E" in self.fields:
+            out.extend(_apply_ninv_P(self._alpha_P, pix[k], pix[k + 1]))
+        return tuple(out)
+
+    def max_Ninv_spec(self, lmax=None):
+        """Peak-depth isotropic harmonic Ninv ((lmax + 1, 3, 3)) using w_max and (extrapolated) beams."""
+        self._ensure_sqrt_cache()
+        lu = self.lmax_dat if lmax is None else int(lmax)
+        Ninv = np.zeros((lu + 1, 3, 3))
+        if self.ninv_T is not None:
+            bT = _extrapolate_beam(self.beam_T, lu)
+            Ninv[:, 0, 0] = bT ** 2 * self._wmax_T
+        if self.ninv_P is not None:
+            bP = _extrapolate_beam(self.beam_P, lu)
+            Ninv[:, 1, 1] = Ninv[:, 2, 2] = bP ** 2 * self._wmax_P
+        return Ninv
+
+    def unbeamed_synth(self, x_dat, single_prec=False):
+        """Unbeamed synthesis P x_dat (harmonic dat space -> tuple of real pixel maps)."""
+        ld = self.lmax_dat
+        cdtype = np.complex64 if single_prec else np.complex128
+        out = []
+        k = 0
+        if "T" in self.fields:
+            a = np.ascontiguousarray(x_dat[k], dtype=cdtype)[None]
+            m = ducc0.sht.synthesis(alm=a, spin=0, lmax=ld, nthreads=self.nthreads, **self.geom)[0]
+            out.append(np.asarray(m, dtype=np.float64))
+            k += 1
+        if "E" in self.fields:
+            eb = np.ascontiguousarray(np.stack([x_dat[k], x_dat[k + 1]]), dtype=cdtype)
+            qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=self.nthreads, **self.geom)
+            out.extend([np.asarray(qu[0], dtype=np.float64), np.asarray(qu[1], dtype=np.float64)])
+        return tuple(out)
+
+    def unbeamed_adj(self, pix, single_prec=False):
+        """Unbeamed adjoint P^T pix (tuple of real pixel maps -> stacked harmonic coefficients)."""
+        ld = self.lmax_dat
+        rdtype = np.float32 if single_prec else np.float64
+        parts = []
+        k = 0
+        if "T" in self.fields:
+            t = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(pix[k], dtype=rdtype)[None], spin=0,
+                                            lmax=ld, nthreads=self.nthreads, **self.geom)[0]
+            parts.append(np.asarray(t, dtype=np.complex128))
+            k += 1
+        if "E" in self.fields:
+            qu = np.ascontiguousarray(np.stack([pix[k], pix[k + 1]]), dtype=rdtype)
+            eb = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=self.nthreads, **self.geom)
+            parts.extend([np.asarray(eb[0], dtype=np.complex128), np.asarray(eb[1], dtype=np.complex128)])
+        return np.stack(parts)
+
+    def pix_dot(self, a, b):
+        """Euclidean pixel inner product sum_p a_p b_p over active pixel maps."""
+        return float(sum(np.dot(x, y) for x, y in zip(a, b)))
+
     def apply_Ninv(self, x):
         """B^T P^T N_pix^-1 P B x on stacked harmonic coefficients (to lmax_dat)."""
         return self.adj_beam(self.apply_ninv_pix(self.signal_to_data(x)))
@@ -403,13 +547,15 @@ class CurvedPixelNoise:
             out.extend(_sim_noise_P(self.ninv_P, rng))
         return tuple(out)
 
-    def degrade(self, lc):
+    def degrade(self, lc, min_nside=4):
         """Coarsen the pixel inverse-noise maps onto a coarse HEALPix grid resolving l <= lc (preserving total
         inverse variance by summing pixels into coarse cells, hence strictly non-negative)."""
         lc = int(lc)
-        nside_c = 4
+        nside_c = max(4, int(min_nside))
         while nside_c * 2 < lc:
             nside_c *= 2
+        if self.nside is not None and nside_c > self.nside:
+            nside_c = self.nside
         if self.nside is not None and nside_c < self.nside and (self.nside % nside_c == 0):
             hb_old = ducc0.healpix.Healpix_Base(self.nside, "RING")
             hb_new = ducc0.healpix.Healpix_Base(nside_c, "RING")
@@ -586,6 +732,114 @@ class FlatPixelNoise:
         if "E" in self.fields:
             out.extend(_apply_ninv_P(self.ninv_P, pix[k], pix[k + 1]))
         return tuple(out)
+
+    def _ensure_sqrt_cache(self):
+        if hasattr(self, "_w_sqrt_T"):
+            return
+        dx2 = self.dx2
+        if self.ninv_T is not None:
+            self._w_sqrt_T = np.sqrt(self.ninv_T)
+            wT_max = float(np.max(self.ninv_T)) / dx2
+            self._wmax_T = wT_max
+            self._alpha_T = (self._w_sqrt_T / np.sqrt(wT_max)) if wT_max > 0 else np.zeros_like(self._w_sqrt_T)
+        else:
+            self._w_sqrt_T = self._alpha_T = None
+            self._wmax_T = 0.0
+        if self.ninv_P is not None:
+            self._w_sqrt_P = _sqrt_ninv_P(self.ninv_P)
+            qq, qu, uu = self.ninv_P
+            if qu is None:
+                wP_max = float(max(np.max(qq), np.max(uu))) / dx2
+            else:
+                tr = (qq + uu) / dx2
+                rad = np.hypot((qq - uu) / dx2, 2.0 * qu / dx2)
+                wP_max = float(np.max(0.5 * (tr + rad)))
+            self._wmax_P = wP_max
+            inv_s = (1.0 / np.sqrt(wP_max)) if wP_max > 0 else 0.0
+            sqq, squ, suu = self._w_sqrt_P
+            if squ is None and sqq is suu:
+                a = sqq * inv_s
+                self._alpha_P = (a, None, a)
+            elif squ is None:
+                self._alpha_P = (sqq * inv_s, None, suu * inv_s)
+            else:
+                self._alpha_P = (sqq * inv_s, squ * inv_s, suu * inv_s)
+        else:
+            self._w_sqrt_P = self._alpha_P = None
+            self._wmax_P = 0.0
+
+    def apply_ninv_sqrt_pix(self, pix):
+        """Symmetric PSD pixel-wise square root W = N_pix^-1/2 applied to a tuple of (n, n) pixel maps."""
+        self._ensure_sqrt_cache()
+        out = []
+        k = 0
+        if "T" in self.fields:
+            out.append(self._w_sqrt_T * pix[k])
+            k += 1
+        if "E" in self.fields:
+            out.extend(_apply_ninv_P(self._w_sqrt_P, pix[k], pix[k + 1]))
+        return tuple(out)
+
+    def apply_dual_alpha_pix(self, pix):
+        """Normalized pixel weight W / sqrt(w_max) = alpha * dx (||alpha|| <= 1) for dual Woodbury."""
+        self._ensure_sqrt_cache()
+        out = []
+        k = 0
+        if "T" in self.fields:
+            out.append(self._alpha_T * pix[k])
+            k += 1
+        if "E" in self.fields:
+            out.extend(_apply_ninv_P(self._alpha_P, pix[k], pix[k + 1]))
+        return tuple(out)
+
+    def max_Ninv_spec(self, lmax=None):
+        """Peak-depth isotropic harmonic Ninv ((lmax + 1, 3, 3)) using w_max and (extrapolated) beams."""
+        self._ensure_sqrt_cache()
+        lu = self.lmax_dat if lmax is None else int(lmax)
+        Ninv = np.zeros((lu + 1, 3, 3))
+        if self.ninv_T is not None:
+            bT = _extrapolate_beam(self.beam_T, lu)
+            Ninv[:, 0, 0] = bT ** 2 * self._wmax_T
+        if self.ninv_P is not None:
+            bP = _extrapolate_beam(self.beam_P, lu)
+            Ninv[:, 1, 1] = Ninv[:, 2, 2] = bP ** 2 * self._wmax_P
+        return Ninv
+
+    def unbeamed_synth(self, x_dat, single_prec=False):
+        """Unbeamed synthesis P x_dat (harmonic dat space -> tuple of real (n, n) pixel maps)."""
+        out = []
+        k = 0
+        if "T" in self.fields:
+            a = np.ascontiguousarray(np.where(self.band_dat, x_dat[k], 0.0), dtype=np.complex128)
+            out.append(ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads).real / self.box ** 2)
+            k += 1
+        if "E" in self.fields:
+            e = np.where(self.band_dat, x_dat[k], 0.0)
+            b = np.where(self.band_dat, x_dat[k + 1], 0.0)
+            P = np.ascontiguousarray((e + 1j * b) * self.e2, dtype=np.complex128)
+            m = ducc0.fft.c2c(P, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads) / self.box ** 2
+            out.extend([m.real, m.imag])
+        return tuple(out)
+
+    def unbeamed_adj(self, pix, single_prec=False):
+        """Unbeamed adjoint P^T pix (tuple of real (n, n) pixel maps -> stacked (n, n) Fourier coefficients)."""
+        parts = []
+        k = 0
+        if "T" in self.fields:
+            a = ducc0.fft.c2c(np.ascontiguousarray(pix[k], dtype=np.complex128), axes=(0, 1), forward=True,
+                              inorm=0, nthreads=self.nthreads)
+            parts.append(np.where(self.band_dat, a, 0.0))
+            k += 1
+        if "E" in self.fields:
+            P = ducc0.fft.c2c(np.ascontiguousarray(pix[k] + 1j * pix[k + 1], dtype=np.complex128), axes=(0, 1),
+                              forward=True, inorm=0, nthreads=self.nthreads)
+            eo, bo = self._eb_from_p(P)
+            parts.extend([np.where(self.band_dat, eo, 0.0), np.where(self.band_dat, bo, 0.0)])
+        return np.stack(parts)
+
+    def pix_dot(self, a, b):
+        """Euclidean pixel inner product sum_p a_p b_p over active pixel maps."""
+        return float(sum(np.sum(x * y) for x, y in zip(a, b)))
 
     def apply_Ninv(self, x):
         return self.adj_beam(self.apply_ninv_pix(self.signal_to_data(x)))

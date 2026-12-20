@@ -42,10 +42,16 @@ class _Tagged(np.ndarray):
     def __new__(cls, a, method):
         out = np.asarray(a).view(cls)
         out.method = method
+        out._dual_y = getattr(a, "_dual_y", None)
+        out._dual_fcg_bnorm = getattr(a, "_dual_fcg_bnorm", None)
+        out._dual_b_sig = getattr(a, "_dual_b_sig", None)
         return out
 
     def __array_finalize__(self, obj):
         self.method = getattr(obj, "method", None)
+        self._dual_y = getattr(obj, "_dual_y", None)
+        self._dual_fcg_bnorm = getattr(obj, "_dual_fcg_bnorm", None)
+        self._dual_b_sig = getattr(obj, "_dual_b_sig", None)
 
 
 @dataclass
@@ -115,8 +121,8 @@ class MAPLensing:
       "hybrid" (MC g^MF(0) + analytic R^MF_full phi), "mc0" (constant MC g^MF(0)), "mc" (phi-dependent MC with common
       random numbers) or "none";
     band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax);
-    cg_method: Wiener-filter solver: "auto" (default), "whitened", or (isotropic noise only) "data" / "delens";
-    prec, chol_max: whitened-CG preconditioner ("auto", "iso" or "twolevel") and coarse Cholesky cap (WienerFilter)."""
+    cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
+    prec, chol_max: preconditioner mode ("auto", "iso" or "twolevel") and coarse low-l block cap (WienerFilter)."""
 
     def __init__(self, exp=None, fields=None, spec=None, Lmax=None, lmax_unl=None, sky=None, n=None, box=None,
                  mf="auto", epsilon=1e-7, band=None, nthreads=None, cg_method="auto", noise=None, prec="auto",
@@ -229,12 +235,45 @@ class MAPLensing:
         Clen = _spectra.matrices(spec, ld, response="len")[0]
         self._Clen_dat = Clen
         if not noise.is_isotropic:
+            wf_prec = prec
             if cg_method == "auto":
-                cg_method = "whitened"
-            elif cg_method != "whitened":
-                raise ValueError(f"cg_method={cg_method!r} requires isotropic harmonic noise; pixel noise uses 'whitened'")
+                Ninv_peak = noise.max_Ninv_spec(ld)
+                snrs_cut, snrs_max = [], []
+                if used_T:
+                    nz = np.flatnonzero(Ninv_peak[:, 0, 0] > 0)
+                    if len(nz):
+                        s = Clen[nz, 0, 0] * Ninv_peak[nz, 0, 0]
+                        snrs_cut.append(float(s[-1]))
+                        snrs_max.append(float(np.max(s)))
+                if used_P:
+                    nz = np.flatnonzero(Ninv_peak[:, 1, 1] > 0)
+                    if len(nz):
+                        s = Clen[nz, 1, 1] * Ninv_peak[nz, 1, 1]
+                        snrs_cut.append(float(s[-1]))
+                        snrs_max.append(float(np.max(s)))
+                snr_cut = max(snrs_cut) if snrs_cut else 0.0
+                snr_max = max(snrs_max) if snrs_max else 0.0
+                healpix_over = getattr(noise, "nside", None) is not None and ld > 2 * int(noise.nside)
+                if fields == "EB":
+                    if healpix_over and lu == ld:
+                        cg_method = "whitened"
+                    else:
+                        cg_method = "data" if snr_cut <= 15.0 else "delens"
+                elif snr_cut <= 15.0 and snr_max <= 1e4:
+                    cg_method = "data"
+                elif sky == "full":
+                    # On curved T/TEB with SNR_max > 1e4 across l = 2..250, SZD harmonic multigrid beats lc<=20 dual
+                    cg_method = "whitened"
+                    if wf_prec == "auto":
+                        wf_prec = "multigrid"
+                else:
+                    cg_method = "dual_fcg"
+            if cg_method not in ("whitened", "data", "delens", "dual_fcg"):
+                raise ValueError("cg_method must be 'auto', 'whitened', 'data', 'delens' or 'dual_fcg'")
             self.cg_method = cg_method
-            self.wf = WienerFilter(self.op, self.C, fields=fields, noise=noise, prec=prec, chol_max=chol_max)
+            self.prec = wf_prec
+            self.wf = WienerFilter(self.op, self.C, fields=fields, Clen=Clen, noise=noise,
+                                   prec=wf_prec, chol_max=chol_max)
         else:
             if cg_method == "auto":
                 snrs = []
@@ -366,11 +405,12 @@ class MAPLensing:
         d = self.data(t, e, b, q=q, u=u)
         wf_qe = self.wf_qe
         st0 = self.op.deflection(self._zero_phi())
-        xwf, xbar, _, _ = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method="whitened")
+        qe_method = "whitened" if self.cg_method == "whitened" else "data"
+        xwf, xbar, _, _ = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
         gqd, _ = self.op.grad_qd(st0, wf_qe.unstack(xbar), wf_qe.unstack(xwf), self.Lmax)
         if mf_qe is None and self.mf != "none":
             mf_qe, _ = mc_mean_field(self.op, wf_qe, None, self.Lmax, n_sims=mf_sims, seed=mf_seed + 1000003,
-                                     method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method="whitened")
+                                     method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=qe_method)
         if mf_qe is not None:
             gqd = gqd - np.asarray(mf_qe)
         phi = np.where(self.keep, self._qe_norm_inv() * gqd, 0)
@@ -403,7 +443,7 @@ class MAPLensing:
             info = dict(iters=0, residuals=[0.0], converged=True, seconds=0.0)
         else:
             method = self.cg_method
-            space = "whitened" if method == "whitened" else "data"
+            space = "whitened" if method == "whitened" else ("data" if self.noise.is_isotropic else "dual")
             if u0 is not None and getattr(u0, "method", space) != space:
                 u0 = None
             st_wf = None if is_zero else st
@@ -546,7 +586,6 @@ class MAPLensing:
         bad = sum(not i["cg_converged"] for i in info)
         if bad:
             warnings.warn(f"MAPLensing.run: the Wiener filter did not reach cg_tol in {bad} of {len(info)} accepted "
-                          "evaluations (J and its gradient are then inaccurate); raise cg_maxiter"
-                          + (" or use cg_method='auto'" if self.noise.is_isotropic else ""),
-                          RuntimeWarning, stacklevel=2)
+                          "evaluations (J and its gradient are then inaccurate); raise cg_maxiter or use "
+                          "cg_method='auto'", RuntimeWarning, stacklevel=2)
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe)
