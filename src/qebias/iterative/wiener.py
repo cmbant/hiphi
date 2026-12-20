@@ -101,6 +101,22 @@ class PerMode:
         out.table, out.idx, out.nf = table, self.idx, self.nf
         return out
 
+    def _entries(self):
+        """Nonzero entries (i, j, per-coefficient values) of the map, computed once: the flat-sky table is already
+        per mode (a view, no gather); the curved-sky spectra are gathered at each call instead (keeping the memory at
+        one spectrum rather than nf^2 coefficient arrays)."""
+        ent = self.__dict__.get("_ent")
+        if ent is None:
+            flat = self.idx.ndim == 2
+            ent = []
+            for i in range(self.nf):
+                for j in range(self.nf):
+                    c = self.table[:, i, j]
+                    if np.any(c):
+                        ent.append((i, j, np.ascontiguousarray(c.reshape(self.idx.shape)) if flat else c, flat))
+            self._ent = ent
+        return ent
+
     def sqrt(self):
         """Symmetric positive semi-definite square root (negative eigenvalues of round-off clipped)."""
         w, v = np.linalg.eigh(self.table)
@@ -128,11 +144,8 @@ class PerMode:
 
     def __call__(self, x):
         out = np.zeros_like(x, dtype=complex)
-        for i in range(self.nf):
-            for j in range(self.nf):
-                c = self.table[:, i, j]
-                if np.any(c):
-                    out[i] += c[self.idx] * x[j]
+        for i, j, c, direct in self._entries():
+            out[i] += (c if direct else c[self.idx]) * x[j]
         return out
 
 

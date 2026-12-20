@@ -27,8 +27,9 @@ import numpy as np
 
 from .. import config
 from .. import spectra as _spectra
+from ..flatsky import maps as _fm
 from ..flatsky.maps import _interp
-from ..maps import packed_index
+from ..maps import gaussian_alm, packed_index
 from ..reconstruction import norm_factor
 from .operators import CurvedLensingOp, FlatLensingOp
 from .wiener import WienerFilter, FIELDS, _detect_disjoint_caps
@@ -114,7 +115,7 @@ def _iso_inv_cov(C, Ninv, fields):
 
 class MAPLensing:
     """MAP lensing reconstruction for an Experiment `exp` (or a pixel-space `noise` model) and the used `fields`
-    ("T", "EB" or "TEB").
+    ("T", "EB" or "TEB"; default "TEB" as Reconstruction and IterativeLensing, or the fields of `noise`).
 
     exp: spectra.Experiment (may be None when a pixel `noise` model is supplied);
     noise: optional NoiseModel (CurvedPixelNoise, FlatPixelNoise or IsotropicNoise); when omitted, built as
@@ -128,7 +129,8 @@ class MAPLensing:
     mf: mean-field mode: "auto" (default: "analytic" for isotropic noise, "hybrid" for pixel noise), "analytic",
       "hybrid" (MC g^MF(0) + analytic R^MF_full phi), "mc0" (constant MC g^MF(0)), "mc" (phi-dependent MC with common
       random numbers) or "none";
-    band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax);
+    band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax, which keeps the remapped field
+      free of aliasing to first order in the deflection: see CurvedLensingOp);
     cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
     prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid" or "ring"; pixel noise only) and
     coarse low-l block cap (WienerFilter)."""
@@ -142,7 +144,7 @@ class MAPLensing:
             elif fields != noise.fields:
                 raise ValueError(f"fields={fields!r} does not match noise.fields={noise.fields!r}")
         elif fields is None:
-            fields = "EB"
+            fields = "TEB"
         if fields not in FIELDS:
             raise ValueError(f"fields must be one of {list(FIELDS)}")
         if mf not in ("auto", "analytic", "hybrid", "mc0", "mc", "none"):
@@ -459,8 +461,76 @@ class MAPLensing:
             u = b
         return self.noise.prepare_data(t=t, q=q, u=u)
 
-    def evaluate(self, phi, d, u0=None, cg_tol=1e-6, maxiter=200, mf0=None, mc_mf=None):
-        """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi."""
+    def simulate(self, rng=None, phi=None, lmax_sim=None):
+        """Simulated data for this solver: a Gaussian unlensed CMB of the solver's spectra to lmax_sim (default
+        lmax_unl; larger values include the power lensed in from beyond the solver's unlensed band, within the
+        spectra and, on the flat sky, the grid), lensed by `phi` (default: a Gaussian realization of C^phiphi to
+        Lmax; or packed alm / an n x n Fourier grid) on a grid fine enough for the remapping (band at least
+        lmax + lmax_sim + the band of phi), observed with the noise model (beam, pixels and mask included) plus a
+        noise realization.  rng: a numpy Generator or seed.
+
+        Returns (data, phi): data = (t, e, b) harmonic coefficients for isotropic noise or (t, q, u) pixel maps for
+        pixel noise, with None for the unused fields, so that run(*data) and qe_start(*data) take it directly; phi
+        in the layout of the reconstruction (MAPResult.phi) when generated here."""
+        rng = np.random.default_rng(rng)
+        ld, lu, full = self.lmax, self.lmax_unl, self.sky == "full"
+        C = self.C
+        if lmax_sim is not None and int(lmax_sim) != lu:
+            lu = int(lmax_sim)
+            sp = self.spec
+            if lu < ld or lu > len(sp["unl_TT"]) - 1:
+                raise ValueError(f"need lmax = {ld} <= lmax_sim <= {len(sp['unl_TT']) - 1}, the end of the spectra")
+            C = _spectra.teb_matrix(lu, *(np.asarray(sp[k], float)[:lu + 1] if k in sp else np.zeros(lu + 1)
+                                          for k in ("unl_TT", "unl_EE", "unl_BB", "unl_TE")))
+        if phi is None:
+            Cp = np.zeros((self.Lmax + 1, 3, 3))
+            Cp[1:, 0, 0] = np.asarray(self.spec["pp"], float)[1:self.Lmax + 1]
+            if full:
+                phi = gaussian_alm(Cp, rng=rng)[0]
+            else:
+                phi = _fm.gaussian_teb(Cp, self.op.n, self.op.box, rng=rng, shift=self.op.shift,
+                                       nthreads=self.nthreads)[0]
+            phi = np.where(self.keep, phi, 0)
+            lphi = self.Lmax
+        else:
+            phi = np.asarray(phi, complex)
+            if full:
+                if phi.ndim != 1:
+                    raise ValueError("phi must be packed alm on the full sky")
+                lphi = int(round((np.sqrt(8 * len(phi) + 1) - 3) / 2))
+            else:
+                if phi.shape != (self.op.n, self.op.n):
+                    raise ValueError(f"phi must be an ({self.op.n}, {self.op.n}) Fourier grid on the flat sky")
+                nz = np.abs(phi) > 0
+                lphi = float(np.max(self.op.t[nz])) if np.any(nz) else 0.0
+        band = ld + lu + lphi
+        op = self.op
+        if lu != self.lmax_unl or op.band < band:
+            if full:
+                op = CurvedLensingOp(ld, lu, band=int(np.ceil(band)), epsilon=op.epsilon, nthreads=self.nthreads)
+            else:
+                op = FlatLensingOp(op.n, op.box, ld, lu, band=band, epsilon=op.epsilon, shift=op.shift,
+                                   nthreads=self.nthreads)
+        if full:
+            cmb = gaussian_alm(C, rng=rng)
+        else:
+            cmb = _fm.gaussian_teb(C, op.n, op.box, rng=rng, shift=op.shift, nthreads=self.nthreads)
+        used = FIELDS[self.fields]
+        cmb = [cmb[i] if i in used else None for i in range(3)]
+        lensed = op.forward(op.deflection(phi), *cmb)
+        sig = self.noise.signal_to_data(np.stack([lensed[i] for i in used]))
+        nz = self.noise.simulate_noise(rng)
+        out = [None, None, None]
+        for k, i in enumerate(used):
+            out[i] = sig[k] + nz[k]
+        return tuple(out), phi
+
+    def evaluate(self, phi, d, u0=None, cg_tol=1e-6, cg_maxiter=200, mf0=None, mc_mf=None, maxiter=None):
+        """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi, for data d = self.data(...);
+        u0: warm start of the Wiener filter (aux["u"] of an earlier call); cg_tol, cg_maxiter: as run() (maxiter is
+        accepted as another name of cg_maxiter).  Returns (J, gradient, aux) with aux a dict of xwf, xbar, u and the
+        conjugate-gradient report cg."""
+        maxiter = cg_maxiter if maxiter is None else maxiter
         st = self.op.deflection(phi)
         is_zero = not np.any(phi)
         if is_zero and self.noise.is_isotropic:
@@ -522,7 +592,7 @@ class MAPLensing:
             mc_mf = MCMeanField(self.op, self.wf, self.Lmax, n_sims=mf_sims, seed=mf_seed, method=mf_method)
         phi = self._zero_phi()
         t0 = time.time()
-        J, G, aux = self.evaluate(phi, d, cg_tol=cg_tol, maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+        J, G, aux = self.evaluate(phi, d, cg_tol=cg_tol, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
         gn = np.sqrt(self.dot(G, self.H0inv * G))
         info = [dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=0.0,
                      seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0))]
@@ -542,7 +612,7 @@ class MAPLensing:
                                                return_mf=True)
                 else:
                     phi = -self.H0inv * G
-            J, G, aux = self.evaluate(phi, d, u0=None, cg_tol=cg_tol, maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+            J, G, aux = self.evaluate(phi, d, u0=None, cg_tol=cg_tol, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
             gn = np.sqrt(self.dot(G, self.H0inv * G))
             info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=1.0,
                              seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0)))
@@ -576,7 +646,7 @@ class MAPLensing:
                     for _ in range(max_backtrack):
                         phi_new = phi + step * p
                         J_new, G_new, aux_new = self.evaluate(phi_new, d, u0=aux["u"], cg_tol=cg_tol,
-                                                              maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+                                                              cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
                         if has_exact_J:
                             ok = (J_new <= J + 1e-4 * step * slope)
                         else:

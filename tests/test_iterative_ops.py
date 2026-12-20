@@ -119,3 +119,34 @@ def test_operator_edge_cases_and_weighted_adjoint(curved):
     lhs_f = sum(flat_dot(a, b, box) for a, b in zip(op.forward(stf, *Xf, weight=Jf), Zf))
     rhs_f = sum(flat_dot(a, b, box) for a, b in zip(Xf, op.adjoint(stf, *Zf, weight=Jf)))
     assert abs(lhs_f - rhs_f) < 1e-10 * abs(lhs_f)
+
+
+def test_thinned_grid():
+    """The Gauss-Legendre grid thinned in longitude towards the poles (the default of CurvedLensingOp) has fewer
+    points but the same quadrature of band-limited products to round-off, and gives the same lensing operator,
+    adjoint and quadratic gradient as the full grid once the band covers the remapped field (order k in the deflection
+    reaches lmax_unl + k Lmax: with band = lmax_dat + lmax_unl + 4 Lmax and a 2 arcmin deflection what is left is
+    below 1e-8; with less band the two grids alias the remainder differently, at the level of their common error)."""
+    import ducc0
+    ld, lu, Lmax = 150, 200, 150
+    band = ld + lu + 4 * Lmax
+    full, thin = maps.GLGrid(band, lu), maps.GLGrid(band, lu, thin=True)
+    assert not full.thin and thin.thin and np.all(full.geom["nphi"] == full.nphi)
+    assert len(thin.wpix) < 0.85 * len(full.wpix) and thin.geom["nphi"].max() == thin.nphi == full.nphi
+    a, b = ralm(band // 2, 1.0), ralm(band // 2, 1.0)
+    for g in (full, thin):
+        assert np.isclose(g.wpix.sum(), 4 * np.pi, rtol=1e-13)
+        geom = {k: g.geom[k] for k in ("theta", "nphi", "phi0", "ringstart")}
+        ma, mb = (ducc0.sht.synthesis(alm=x[None], spin=0, lmax=band // 2, nthreads=1, **geom)[0] for x in (a, b))
+        assert np.isclose(np.sum(g.wpix * ma * mb), alm_dot(a, b), rtol=1e-12)        # product of total band `band`
+    ops = [CurvedLensingOp(ld, lu, band=band, epsilon=1e-12, nthreads=2, thin=t) for t in (False, True)]
+    plm = ralm(Lmax, 1.5e-5)
+    X = [ralm(lu, 10), ralm(lu, 1), ralm(lu, .3)]
+    Z = [ralm(ld, 5), ralm(ld, 2), ralm(ld, 1)]
+    out = []
+    for op in ops:
+        st = op.deflection(plm)
+        out.append((op.forward(st, *X), op.adjoint(st, *Z), op.grad_qd(st, Z, X, Lmax)))
+    for i in range(3):
+        for x, y in zip(out[0][i], out[1][i]):
+            assert np.abs(x - y).max() < 1e-8 * np.abs(x).max()

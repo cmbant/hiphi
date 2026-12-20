@@ -160,12 +160,14 @@ from the measured total spectra `Chat` of the data maps entering the estimator (
 `TT`, `EE`, `BB`, `TE` and optionally `TB`, `EB`, e.g. from `maps.alm_power`, or a TEB matrix; optional `cl_model`
 replaces `rec.Ctot` as the simulation spectra); it equals `rec.N0()` for `Chat = rec.Ctot`
 and removes N0 to first order in the mismatch between the data and model spectra (also `CrossReconstruction.RDN0`,
-and `FlatSkyBiases.RDN0u` on the flat sky).
+and `FlatSkyBiases.RDN0u(Ls, cl_data, cl_model=None)` on the flat sky; a spectrum the estimators use that is missing
+from either dict raises rather than counting as zero).
 The Monte Carlo version, `4 <|x[d, S]|^2> - 2 <|x[S, S']|^2>` over simulations `S, S'`, uses `fields2`:
 `maps.mc_rdn0(rec, d, [(S1, S2), ...])` returns it and its error (also for `rec.cross(other)`).
 
 **Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions, at
-multipoles L1, L2, L3 respectively) gives the flat-sky kernels of the biases of reconstruction bispectra
+multipoles L1, L2, L3 respectively; `rec.cross(other).bispectrum(z)` is `rec.bispectrum(other, z)`) gives the
+flat-sky kernels of the biases of reconstruction bispectra
 (`flatsky.bispectrum.FlatKernels`), for any estimators (lensing, curl, non-lensing fields, bias-hardened or custom).
 On a triangle of multipoles `(L1, L2, L3)`, with `norm="kappa"` (default; `"phi"` or `"deflection"` also supported;
 non-lensing fields are left unscaled):
@@ -177,7 +179,10 @@ response of the pair cumulant, `N^(1)_{x y a} = S C^{field, a}_{L3}`; `k.T0(L1, 
 bispectrum of the reconstructions; `k.pair_kernels(L1, L2, L3, rec.clpp)` returns the normalized `(qv, wq, K, Q)`
 pair-loop kernels (`N^(2)_P = Q C^{kappa a}_{L3}`, `N^(3/2)_P = int_q K(q) B^{phi phi a}(q, -v3 - q, L3)`);
 `k.T2(L1, L2, L3, rec.clpp)` is the normalized coupled N1 triple cumulant `N^(1)_T`; and `k.N2_M(Ls, rec.clpp)`
-(also `rec.N2_M(Ls)`) is the second-order mean-squared power-spectrum bias `(1/2) int_q R2_x conj(R2_y) C^pp C^pp`.
+(also `rec.N2_M(Ls)`) is the second-order mean-squared power-spectrum bias `(1/2) int_q R2_x conj(R2_y) C^pp C^pp`,
+over lens modes to `qmax` (default max(2 lmax, lmax + 2000), as N2: stopping at 2 lmax is 5-20% low for lmax of a few
+hundred). The loop kernels (`pair_kernels`, `T2`, `N2_M`) need `clpp` to their largest lens mode and raise when it
+stops earlier (pass a smaller `qmax` to truncate deliberately).
 `k.vectors(L1, L2, L3)` constructs wavevectors `(v1, v2, v3)` of lengths `L_i + shift`
 summing to zero (`v1` along `+x`, `v2` in the upper half-plane, `v1 x v2 >= 0`): for parity-odd combinations (e.g. one
 or three curl/rotation legs) an odd permutation of `(L1, L2, L3)` reverses the triangle orientation and flips the sign
@@ -211,21 +216,12 @@ or `"newton"` / `"zero"`) and minimizes with L-BFGS:
 
 ```python
 import numpy as np, qebias as qb
-from qebias.flatsky import maps as fm
 from qebias.iterative import MAPLensing
 
 exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=3000, lmax_P=3000)
 n, box = 512, np.radians(15.0)
 mp = MAPLensing(exp, "TEB", sky="flat", n=n, box=box)                 # lmax_unl = lmax + 500, Lmax = lmax
-# Lensed simulation + noise (for accurate simulations lens CMB to higher l with a separate FlatLensingOp)
-spec = mp.spec
-T0, E0, B0 = fm.gaussian_teb(qb.spectra.matrices(spec, mp.lmax_unl, response="unl")[1], n, box, rng=1)
-Cp = np.zeros((mp.Lmax + 1, 3, 3)); Cp[:, 0, 0] = spec["pp"][:mp.Lmax + 1]
-phi_in = fm.gaussian_teb(Cp, n, box, rng=2)[0]
-lensed = mp.op.forward(mp.op.deflection(phi_in), T0, E0, B0)
-NT, NP = exp.noise(mp.lmax)
-noise = fm.gaussian_teb(qb.teb_matrix(mp.lmax, TT=NT, EE=NP, BB=NP), n, box, rng=3)
-t, e, b = [x + y for x, y in zip(lensed, noise)]
+(t, e, b), phi_in = mp.simulate(rng=1)    # lensed CMB + noise for this solver (lmax_sim: unlensed CMB to higher l)
 
 res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
 it = qb.IterativeLensing(exp, "TEB", n_iter=6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
@@ -233,10 +229,18 @@ kappa_hat = res.normalized(it.W, norm="kappa")   # unit-response kappa; noise it
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 ```
 
-On the full sky (`sky="full"`, the default), the same calls take packed `alm` arrays (`maps.gaussian_alm`,
-`CurvedLensingOp` for lensed simulations, and `maps.alm_power(kappa_hat)` to compare against
-`it.N0(norm="kappa") + it.N1(norm="kappa")`; pass `Lmax_delens=mp.Lmax` to `IterativeLensing` whenever
-`mp.Lmax < 2 * mp.lmax` so both delens the same range of L). Note that `res.b_template()` is built from the same
+`mp.simulate(rng, phi=None, lmax_sim=None)` draws the unlensed CMB and `phi` from the solver's spectra, lenses on a
+grid fine enough for the remapping and adds the noise model's beam, pixels and noise; it returns `(data, phi)` with
+`data` in the layout `run(*data)` takes (`None` for unused fields), for isotropic and pixel noise alike.
+On the full sky (`sky="full"`, the default), the same calls take packed `alm` arrays (`maps.alm_power(kappa_hat)`
+compares against `it.N0(norm="kappa") + it.N1(norm="kappa")`). `fields` defaults to `"TEB"`, as for `Reconstruction`.
+The sphere operator works on a Gauss-Legendre grid thinned in longitude towards the poles (`CurvedLensingOp(...,
+thin=True)`, a third fewer points with the same quadrature) with `ducc0`'s general-point syntheses. The remapped
+field is not band limited (order k in the deflection reaches `lmax_unl + k Lmax`): the solver's grid has band
+`lmax + lmax_unl + Lmax`, and a `CurvedLensingOp` or `FlatLensingOp` used directly for simulations needs the same
+(their default band `lmax_dat + lmax_unl` gives lensed B modes wrong by tens of percent). Pass
+`Lmax_delens=mp.Lmax` to `IterativeLensing` whenever `mp.Lmax < 2 * mp.lmax`, so that both delens the same range of
+L. Note that `res.b_template()` is built from the same
 B map used to reconstruct `phi`, so subtracting it from that map carries the usual internal-delensing bias.
 
 For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` (`CurvedPixelNoise.healpix`,
@@ -270,12 +274,7 @@ ninv_T = mask * aniso * (4.0 * np.pi / hb.npix()) / (10.0 * qb.spectra.ARCMIN) *
 noise = CurvedPixelNoise.healpix(nside, lmax, ninv_T=ninv_T, beam_T=gaussian_beam(30.0, lmax), fields="T")
 
 mp = MAPLensing(spec=qb.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl=lmax + 30, noise=noise)
-rng = np.random.default_rng(1)
-T0, _, _ = qb.maps.gaussian_alm(mp.C, rng=rng)
-Cp = np.zeros((lmax + 1, 3, 3)); Cp[:, 0, 0] = mp.spec["pp"][:lmax + 1]
-phi_in = qb.maps.gaussian_alm(Cp, rng=rng)[0]
-Tl = mp.op.forward(mp.op.deflection(phi_in), T0, None, None)[0]
-T_obs = noise.signal_to_data(Tl[None])[0] + noise.simulate_noise(rng)[0]
+(T_obs, _, _), phi_in = mp.simulate(rng=1)                               # beam, pixels and noise of `noise`
 
 res = mp.run(t=T_obs, n_iter=6, mf_sims=12, mf_seed=7)   # auto: dual_fcg + ring-block prec, mf="hybrid"
 ```

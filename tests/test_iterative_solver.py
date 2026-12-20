@@ -226,3 +226,52 @@ def test_solver_edge_cases_and_helpers(cmb):
     a_sp = mp_sp.wf.solve(st20, d24, tol=1e-6, maxiter=200, method="delens")
     assert a_ref[3]["converged"] and a_sp[3]["converged"]
     assert np.abs(a_sp[1] - a_ref[1]).max() < 1e-4 * np.abs(a_ref[1]).max()
+
+
+def test_simulate(cmb):
+    """MAPLensing.simulate: data in the layout run() takes for isotropic and pixel noise, reproducible, lensed on a
+    grid fine enough for the remapping; the default fields are TEB (as Reconstruction); evaluate's cg_maxiter."""
+    exp = qb.Experiment(delta_T=3.0, fwhm=2.0, lmin=30, lmax_T=1000, lmax_P=1000)
+    n, box = 96, np.radians(8.0)
+    mp = MAPLensing(exp, spec=cmb, sky="flat", n=n, box=box, nthreads=2)
+    assert mp.fields == "TEB"
+    data, phi = mp.simulate(rng=5)
+    assert all(d.shape == (n, n) for d in data) and phi.shape == (n, n) and not np.any(phi[~mp.keep])
+    again = mp.simulate(rng=5)
+    assert all(np.array_equal(x, y) for x, y in zip(data, again[0])) and np.array_equal(phi, again[1])
+    res = mp.run(*data, n_iter=3)
+    s = mp.keep & (mp.op.t >= 100) & (mp.op.t < 600)
+
+    def rho(p):
+        return np.sum(np.real(np.conj(p[s]) * phi[s])) / np.sqrt(np.sum(np.abs(p[s]) ** 2) * np.sum(np.abs(phi[s]) ** 2))
+    assert rho(res.phi[-1]) > max(rho(res.phi[1]), 0.6)
+    d = mp.data(*data)
+    J1, G1, _ = mp.evaluate(res.phi[1], d, cg_maxiter=300)
+    J2, G2, _ = mp.evaluate(res.phi[1], d, maxiter=300)
+    assert np.isclose(J1, J2, rtol=1e-10) and np.allclose(G1, G2, rtol=1e-8, atol=1e-8 * np.abs(G1).max())
+    # a given phi is used as it is; unlensed power beyond lmax_unl changes the lensed data only a little
+    d_hi, p_hi = mp.simulate(rng=5, phi=phi, lmax_sim=2500)
+    assert p_hi is not None and np.array_equal(p_hi, phi)
+    with pytest.raises(ValueError, match="lmax_sim"):
+        mp.simulate(lmax_sim=500)
+    with pytest.raises(ValueError, match="Fourier grid"):
+        mp.simulate(phi=phi[:10])
+    # full sky, polarization only: unused T is None; a solver with a coarse operator grid still simulates on a fine one
+    exp = qb.Experiment(delta_T=5.0, fwhm=5.0, lmin=2, lmax_T=60, lmax_P=60)
+    mc = MAPLensing(exp, "EB", spec=cmb, Lmax=60, lmax_unl=80, nthreads=2, epsilon=1e-10)
+    coarse = MAPLensing(exp, "EB", spec=cmb, Lmax=60, lmax_unl=80, nthreads=2, epsilon=1e-10, band=140)
+    (t, e, b), plm = mc.simulate(rng=6)
+    assert t is None and e.shape == b.shape == (maps.packed_index(60)[0].size,) and plm.shape == mc.keep.shape
+    (_, e2, b2), plm2 = coarse.simulate(rng=6)
+    assert np.array_equal(plm, plm2) and np.abs(b2 - b).max() < 1e-7 * np.abs(b).max()
+    # pixel noise: real maps (t, q, u) with None for the unused ones
+    from qebias.iterative import CurvedPixelNoise
+    nside = 16
+    npix = 12 * nside ** 2
+    ninv = np.full(npix, (4 * np.pi / npix) / (10.0 * qb.spectra.ARCMIN) ** 2)
+    ninv[:npix // 8] = 0.0
+    noise = CurvedPixelNoise.healpix(nside, 32, ninv_T=ninv, fields="T")
+    mpix = MAPLensing(spec=cmb, Lmax=32, lmax_unl=40, noise=noise, mf="none", nthreads=1)
+    (tp, qp, up), _ = mpix.simulate(rng=7)
+    assert tp.shape == (npix,) and np.isrealobj(tp) and qp is None and up is None
+    assert len(mpix.data(tp, qp, up)) == 1

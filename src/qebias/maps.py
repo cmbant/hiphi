@@ -122,17 +122,30 @@ def realfield_split(a, lmax):
 
 
 class GLGrid:
-    """Gauss-Legendre geometry exact for integrands of total band limit `band` (and syntheses up to `mmax`)."""
+    """Gauss-Legendre geometry exact for integrands of total band limit `band` (and syntheses up to `mmax`).
 
-    def __init__(self, band, mmax=0, nthreads=None):
+    thin=True reduces the number of points of each ring towards the poles (as the "thinned" Gauss-Legendre grids of
+    libsharp and lenspyx): a ring at colatitude theta keeps band sin(theta) + margin azimuthal modes, the modes above
+    that being negligible there (margin = 100 + band / 50 leaves the quadrature of band-filling products exact to
+    round-off).  It has about 2/pi of the pixels of the full grid for band >> margin; rings then differ in `nphi`
+    (self.nphi is the largest), which every method here and ducc0 handle."""
+
+    def __init__(self, band, mmax=0, nthreads=None, thin=False):
         self.band, self.mmax = int(band), int(mmax)
         self.nring = band // 2 + 1
-        self.nphi = ducc0.fft.good_size(max(band, 2 * mmax) + 1)
+        top = max(band, 2 * mmax)
+        self.nphi = ducc0.fft.good_size(top + 1)
         th = ducc0.misc.GL_thetas(self.nring)
-        self.geom = dict(theta=th, nphi=_u64(np.full(self.nring, self.nphi)), phi0=np.zeros(self.nring),
-                         ringstart=_u64(np.arange(self.nring) * self.nphi))
+        nphi = np.full(self.nring, self.nphi)
+        if thin:
+            need = np.minimum(top, np.ceil(top * np.sin(th) + 100.0 + top / 50.0)).astype(int) + 1
+            sizes = {k: min(ducc0.fft.good_size(int(k)), self.nphi) for k in np.unique(need)}
+            nphi = np.array([sizes[k] for k in need])
+        self.thin = bool(thin)
+        self.geom = dict(theta=th, nphi=_u64(nphi), phi0=np.zeros(self.nring),
+                         ringstart=_u64(np.concatenate([[0], np.cumsum(nphi)[:-1]])))
         # pixel weights (sum = 4 pi)
-        self.wpix = np.repeat(ducc0.misc.GL_weights(self.nring, self.nphi), self.nphi)
+        self.wpix = np.repeat(ducc0.misc.GL_weights(self.nring, 1) / nphi, nphi)
         self.nthreads = nthreads or config.NTHREADS
 
     def synth_packed(self, g, c, s, lmax):
