@@ -130,7 +130,8 @@ class MAPLensing:
       random numbers) or "none";
     band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax);
     cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
-    prec, chol_max: preconditioner mode ("auto", "iso" or "twolevel") and coarse low-l block cap (WienerFilter)."""
+    prec, chol_max: preconditioner mode ("auto", "iso", "twolevel" or "multigrid"; pixel noise only) and coarse
+    low-l block cap (WienerFilter)."""
 
     def __init__(self, exp=None, fields=None, spec=None, Lmax=None, lmax_unl=None, sky=None, n=None, box=None,
                  mf="auto", epsilon=1e-7, band=None, nthreads=None, cg_method="auto", noise=None, prec="auto",

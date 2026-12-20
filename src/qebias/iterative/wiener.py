@@ -59,6 +59,17 @@ class _DualTagged(np.ndarray):
         self._dual_b_sig = getattr(obj, "_dual_b_sig", None)
 
 
+def compact_warm_start(u):
+    """Copy of a solve() result u for storage as a later warm start, with any pixel-space dual solution y in single
+    precision (it is only a starting point, the residual being recomputed; this halves the memory of the
+    per-simulation warm starts kept by Monte Carlo mean fields, at the cost of a few extra iterations below ~1e-7)."""
+    dy = getattr(u, "_dual_y", None)
+    if dy is None:
+        return u
+    return _DualTagged(np.asarray(u), dual_y=tuple(np.asarray(a, dtype=np.float32) for a in dy),
+                       dual_fcg_bnorm=u._dual_fcg_bnorm, dual_b_sig=u._dual_b_sig)
+
+
 class PerMode:
     """Isotropic linear map (lmax + 1, 3, 3) restricted to `fields`, on the coefficients of one space of an operator:
     per multipole on the curved sky; on the flat sky interpolated linearly in |l| - shift (each spectrum zero outside
@@ -962,8 +973,8 @@ def _solve_dual_pcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200):
     Monitors the M-energy residual norm sqrt(<r, M r> / <b, M b>) ~ sqrt((||du||^2 + ||dy||^2) / (||u||^2 + ||y||^2)),
     which weights high-SNR signal modes and noise modes equally even when C/N >> 1."""
     Mb = M(b)
-    bMb = max(noise.pix_dot(b, Mb), 0.0)
-    bnorm = np.sqrt(bMb)
+    bMb = noise.pix_dot(b, Mb)
+    bnorm = np.sqrt(max(bMb, 0.0))
     if y0 is None:
         y = tuple(np.zeros_like(x) for x in b)
         r = tuple(x.copy() for x in b)
@@ -974,8 +985,12 @@ def _solve_dual_pcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200):
         Ay = A(y)
         r = tuple(bi - Ayi for bi, Ayi in zip(b, Ay))
         z = M(r)
-        rz = max(noise.pix_dot(r, z), 0.0)
-    res = [np.sqrt(rz) / bnorm if bnorm > 0 else 0.0]
+        rz = noise.pix_dot(r, z)
+    if noise.pix_dot(b, b) == 0.0:
+        return tuple(np.zeros_like(x) for x in b), tuple(np.zeros_like(x) for x in b), 0, [0.0]
+    if bMb <= 0.0 or rz < 0.0:
+        return y, r, 0, [np.inf]                      # indefinite preconditioner: report breakdown, not convergence
+    res = [np.sqrt(rz) / bnorm]
     it = 0
     if res[-1] > tol:
         p = tuple(x.copy() for x in z)
@@ -1005,24 +1020,29 @@ def _solve_dual_pcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200):
 def _solve_dual_fcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200, m_trunc=6, bnorm_cached=None):
     """Truncated Flexible CG (Notay 2000) for pixel-space dual SPD system A y = b with nonlinear/inner-CG M,
     monitoring the M-energy residual norm sqrt(<r, M r> / <b, M b>)."""
+    if noise.pix_dot(b, b) == 0.0:
+        zero = tuple(np.zeros_like(x) for x in b)
+        return zero, zero, 0, [0.0], 0.0
     if y0 is None:
         y = tuple(np.zeros_like(x) for x in b)
         r = tuple(x.copy() for x in b)
         z = M(r)
-        rz = max(noise.pix_dot(r, z), 0.0)
-        bnorm = np.sqrt(rz)
+        rz = noise.pix_dot(r, z)
+        bnorm = np.sqrt(max(rz, 0.0))
     else:
         y = tuple(x.copy() for x in y0)
         Ay = A(y)
         r = tuple(bi - Ayi for bi, Ayi in zip(b, Ay))
         z = M(r)
-        rz = max(noise.pix_dot(r, z), 0.0)
+        rz = noise.pix_dot(r, z)
         if bnorm_cached is not None and bnorm_cached > 0:
             bnorm = float(bnorm_cached)
         else:
             Mb = M(b)
             bnorm = np.sqrt(max(noise.pix_dot(b, Mb), 0.0))
-    res = [np.sqrt(rz) / bnorm if bnorm > 0 else 0.0]
+    if bnorm <= 0.0 or rz < 0.0:
+        return y, r, 0, [np.inf], bnorm               # indefinite preconditioner: report breakdown, not convergence
+    res = [np.sqrt(rz) / bnorm]
     it = 0
     if res[-1] > tol:
         Dh, ADh, dAdh = [], [], []
@@ -1228,7 +1248,7 @@ class WienerFilter:
         if u0 is not None:
             dy = getattr(u0, "_dual_y", None)
             if dy is not None and len(dy) == len(b):
-                y0 = dy
+                y0 = tuple(np.asarray(a, dtype=np.float64) for a in dy)
                 if getattr(u0, "_dual_b_sig", None) == b_sig:
                     bnorm_cached = getattr(u0, "_dual_fcg_bnorm", None)
             else:
@@ -1251,6 +1271,12 @@ class WienerFilter:
             M = _make_dual_woodbury_delens(op, noise, self._C_arr, st_eff, fields,
                                            M_low=dc["M_low_unl"], prec_epsilon=self.prec_epsilon, grad_only_P=go)
             y, r, it, res = _solve_dual_pcg(A_dual, M, b, noise, y0=y0, tol=tol, maxiter=maxiter)
+            if res[-1] > tol and it < maxiter:
+                # Breakdown (r.M r <= 0): the delensing Woodbury form is SPD only while the Jacobian-weighted remap
+                # has norm <= 1, which very large deflections can violate; continue with the static preconditioner
+                y, r, it2, res2 = _solve_dual_pcg(A_dual, dc["M_static_len"], b, noise, y0=y, tol=tol,
+                                                  maxiter=maxiter - it)
+                it, res = it + it2, res + res2
         elif method == "dual_fcg":
             A0_len = dc["A0_dual_len"]
             M_in_prec = dc["M_static_len"]
@@ -1280,7 +1306,9 @@ class WienerFilter:
 
         tol: relative preconditioned residual |M r| / |M b| (~ relative error of the solution); u0: starting guess (u
         of a previous solution with a compatible method); method: "whitened", "data", "delens", or (pixel noise)
-        "dual_fcg".  For pixel noise, info also carries r_ninv_r = r_pix^T N_pix^-1 r_pix."""
+        "dual_fcg".  For pixel noise, the dual methods monitor the M-energy residual sqrt(<r, M r> / <b, M b>), info
+        also carries r_ninv_r = r_pix^T N_pix^-1 r_pix, and at phi = 0 "dual_fcg" runs plain PCG with up to
+        min(1000, 6 maxiter) cheap iterations (no lensing transforms), so info["iters"] can exceed maxiter there."""
         op, fields, noise = self.op, self.fields, self.noise
         t0 = time.time()
         if method is None:

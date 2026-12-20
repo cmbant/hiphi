@@ -21,7 +21,7 @@ import numpy as np
 import ducc0
 
 from .. import wigner
-from .wiener import FIELDS
+from .wiener import FIELDS, compact_warm_start
 
 # spin components (T, _2X, _-2X) = M (T, E, B):  _2X = -(E + iB)
 _M = np.array([[1, 0, 0], [0, -1, -1j], [0, -1, 1j]])
@@ -444,7 +444,7 @@ class MCMeanField:
                 ntilde = noise.data_to_harm(n_sim)
                 g = op.grad_qd(st_grad, wf.unstack(ntilde), wf.unstack(xwf), self.Lmax)[0]
             if warm_start and u is not None:
-                self.u_list[k] = u
+                self.u_list[k] = compact_warm_start(u)
             cg_iters.append(info["iters"])
             if not info["converged"]:
                 cg_bad += 1

@@ -753,3 +753,26 @@ def test_dual_woodbury_positive_definite_healpix(fields, prec):
     Md = np.array([np.concatenate(M(tuple(col.reshape(nc, npix)))) for col in I])
     Md = 0.5 * (Md + Md.T)
     assert np.linalg.eigvalsh(Md)[0] > 0
+
+
+def test_delens_breakdown_falls_back_to_static(cmb, monkeypatch):
+    """If the delensing Woodbury preconditioner loses positivity (possible for very large deflections, where the
+    Jacobian-weighted remap norm exceeds 1), method="delens" continues with the static preconditioner and converges;
+    forced here with an indefinite preconditioner."""
+    from qebias.iterative import wiener as W
+    nside, ld, lu = 8, 16, 20
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th = hb.pix2ang(np.arange(npix))[:, 0]
+    ninv = (np.abs(np.cos(th)) > 0.3) * (4 * np.pi / npix) / (5.0 * spectra.ARCMIN) ** 2
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=ninv, fields="T", nthreads=1)
+    op = CurvedLensingOp(ld, lu, band=2 * ld + lu, epsilon=1e-11, nthreads=1)
+    wf = WienerFilter(op, _toy_spec(lu, ld), noise=noise)
+    rng = np.random.default_rng(5)
+    d = (rng.standard_normal(npix),)
+    st = op.deflection(_ralm(rng, lu, 1e-3))
+    ref = wf.solve(st, d, tol=1e-10, maxiter=400, method="data")[0]
+    monkeypatch.setattr(W, "_make_dual_woodbury_delens", lambda *a, **k: (lambda r: tuple(-x for x in r)))
+    xw, _, _, info = wf.solve(st, d, tol=1e-10, maxiter=400, method="delens")
+    assert info["converged"]
+    assert np.max(np.abs(xw - ref)) < 1e-7 * np.max(np.abs(ref))
