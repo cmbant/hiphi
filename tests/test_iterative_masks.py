@@ -1009,3 +1009,252 @@ def test_end_to_end_masked_curved_t_map_run(cmb):
     assert all(r["cg"] < 25 for r in res.info)
     J = [r["J"] for r in res.info[1:]]
     assert np.all(np.diff(J) <= 1e-6 * abs(J[0]))
+
+
+def test_curved_multiaxis_mask_detection_and_solver(cmb):
+    """Non-axisymmetric intersecting masks (twoband, survey: tilted dec band x Galactic cut + anisotropy):
+    automatic axis/corner detection, strict SPD symmetry of _MultiAxisRingPrecond, fast convergence at phi = 0
+    and lensed phi != 0 (cold and warm) for T, EB and TEB, and clean zero-warning MAPLensing.run()."""
+    import warnings
+    from qebias.iterative.wiener import (
+        _RingBlockPrecond, _MultiAxisRingPrecond, _detect_mask_axes, _detect_mask_corners, _detect_disjoint_caps,
+    )
+    rng = np.random.default_rng(711)
+    nside, ld, lu, Lmax = 32, 64, 80, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    wp = 4.0 * np.pi / npix
+    aniso = 0.6 + 0.8 * np.sin(ph) ** 2
+    beam = gaussian_beam(45.0, ld)
+    a60 = np.radians(60.0)
+    zd = z * np.cos(a60) + x * np.sin(a60)
+
+    def _step(val, thr, apod, w=np.radians(3.0)):
+        if not apod:
+            return (val > thr).astype(float)
+        t = np.clip((val - (thr - w)) / (2.0 * w), 0.0, 1.0)
+        return 0.5 * (1.0 - np.cos(np.pi * t))
+
+    # 1. Verify mask classification: gal -> 1 axis (_RingBlockPrecond), twoband/survey -> 2 axes + corners
+    m_gal = (np.abs(z) > np.sin(np.radians(20.0))).astype(float)
+    n_gal = CurvedPixelNoise.healpix(nside, ld, ninv_T=m_gal * aniso * wp / (15.0 * spectra.ARCMIN) ** 2,
+                                     beam_T=beam, fields="T", nthreads=2)
+    assert _detect_disjoint_caps(n_gal) is None
+    assert len(_detect_mask_axes(n_gal)) == 1
+
+    m_twoband = _step(np.abs(z), np.sin(np.radians(20.0)), True) * _step(np.abs(x), np.sin(np.radians(15.0)), True)
+    n_tb = CurvedPixelNoise.healpix(nside, ld, ninv_T=m_twoband * aniso * wp / (15.0 * spectra.ARCMIN) ** 2,
+                                    beam_T=beam, fields="T", nthreads=2)
+    ax_tb = _detect_mask_axes(n_tb)
+    assert _detect_disjoint_caps(n_tb) is None and len(ax_tb) == 2
+    assert len(_detect_mask_corners(n_tb, ax_tb)) == 8
+
+    # 2. Survey (tilted dec band x Galactic cut) for T and TEB: strict SPD symmetry + fast phi=0 & lensed solves
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+    T0, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi = maps.gaussian_alm(Cp, rng=rng)[0]
+
+    for fields, apod in [("T", True), ("TEB", True), ("T", False), ("EB", False)]:
+        m_surv = (_step(np.abs(z), np.sin(np.radians(20.0)), apod)
+                  * _step(zd, np.sin(np.radians(-60.0)), apod)
+                  * _step(-zd, -np.sin(np.radians(20.0)), apod))
+        nT = m_surv * aniso * wp / (15.0 * spectra.ARCMIN) ** 2
+        nP = nT / 2.0
+        noise = CurvedPixelNoise.healpix(
+            nside, ld, ninv_T=nT if "T" in fields else None, ninv_P=nP if "E" in fields else None,
+            beam_T=beam, beam_P=beam, fields=fields, nthreads=2,
+        )
+        mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-7, nthreads=2)
+        if fields == "EB":
+            assert mp.cg_method in ("data", "delens")
+        else:
+            assert mp.cg_method == "dual_fcg" and isinstance(mp.wf.M, _MultiAxisRingPrecond)
+            assert mp.wf.M.k_corner > 0
+            nf = len(FIELDS[fields])
+            r1 = np.stack([_ralm(rng, lu, 1.0) for _ in range(nf)])
+            r2 = np.stack([_ralm(rng, lu, 1.0) for _ in range(nf)])
+            s1, s2 = _dot(mp.op, r1, mp.wf.M(r2)), _dot(mp.op, r2, mp.wf.M(r1))
+            assert abs(s1 - s2) < 1e-11 * max(abs(s1), 1.0)
+            assert _dot(mp.op, r1, mp.wf.M(r1)) > 0.0
+
+        st = mp.op.deflection(phi)
+        x0 = np.stack([[T0, E0, B0][i] for i in FIELDS[fields]])
+        Dx = _apply_D(mp.op, st, x0, fields, grad_only_P=mp.wf._zero_B)
+        d = tuple(a + b for a, b in zip(noise.signal_to_data(Dx), noise.simulate_noise(rng)))
+
+        # phi = 0 solve
+        maxit0 = 250 if (not apod and fields == "T") else 100
+        xw0, xb0, u0, info0 = mp.wf.solve(None, d, tol=1e-6, maxiter=maxit0, method=mp.cg_method)
+        assert info0["converged"]
+        if apod or fields == "EB":
+            assert info0["iters"] < 120
+
+        # lensed cold & warm solves vs tight reference
+        xwl, xbl, ul, infol = mp.wf.solve(st, d, tol=1e-6, maxiter=40, method=mp.cg_method)
+        assert infol["converged"] and infol["iters"] <= (25 if fields == "EB" else 12)
+        xwr, xbr, _, infor = mp.wf.solve(st, d, tol=1e-9, maxiter=80, method=mp.cg_method, u0=ul)
+        assert infor["converged"]
+        assert np.max(np.abs(xwl - xwr)) / np.max(np.abs(xwr)) < 2e-4
+        assert np.max(np.abs(xbl - xbr)) / np.max(np.abs(xbr)) < 1e-4
+
+        _, _, u_prev, _ = mp.wf.solve(mp.op.deflection(0.9 * phi), d, tol=1e-6, maxiter=40, method=mp.cg_method, u0=ul)
+        xww, xbw, _, infow = mp.wf.solve(st, d, tol=1e-6, maxiter=40, method=mp.cg_method, u0=u_prev)
+        assert infow["converged"] and infow["iters"] <= infol["iters"]
+        assert np.max(np.abs(xww - xwr)) / np.max(np.abs(xwr)) < 2e-4
+
+    # 3. Clean zero-warning end-to-end MAP run on apodized survey T
+    m_s = (_step(np.abs(z), np.sin(np.radians(20.0)), True)
+           * _step(zd, np.sin(np.radians(-60.0)), True)
+           * _step(-zd, -np.sin(np.radians(20.0)), True))
+    n_s = CurvedPixelNoise.healpix(nside, ld, ninv_T=m_s * aniso * wp / (15.0 * spectra.ARCMIN) ** 2,
+                                   beam_T=beam, fields="T", nthreads=2)
+    mp_run = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=n_s, mf="hybrid", epsilon=1e-6, nthreads=2)
+    Tl = mp_run.op.forward(mp_run.op.deflection(phi), T0, None, None)[0]
+    T_obs = n_s.signal_to_data(Tl[None])[0] + n_s.simulate_noise(rng)[0]
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always", RuntimeWarning)
+        res = mp_run.run(t=T_obs, n_iter=3, init="qe", cg_tol=1e-6, cg_maxiter=40, mf_sims=2, mf_seed=5)
+    assert not rec, f"unexpected warnings: {[str(w.message) for w in rec]}"
+    assert all(r["cg_converged"] for r in res.info)
+    J = [r["J"] for r in res.info[1:]]
+    assert np.all(np.diff(J) <= 1e-5 * abs(J[0]))
+
+
+def test_curved_disjoint_caps_dual_bj(cmb):
+    """Disconnected non-coaxial axisymmetric survey caps select _DisjointCapPrecond and converge in ~10-20
+    outer iterations at phi = 0 and lensed phi != 0 (cold and warm) with anisotropic depth."""
+    from qebias.iterative.wiener import _DisjointCapPrecond
+    rng = np.random.default_rng(712)
+    nside, ld, lu, Lmax = 32, 64, 80, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    wp = 4.0 * np.pi / npix
+    c1 = np.array([0.8, 0.0, 0.6]); c1 /= np.linalg.norm(c1)
+    c2 = np.array([-0.6, 0.5, -0.62]); c2 /= np.linalg.norm(c2)
+    r1 = np.arccos(np.clip(x * c1[0] + y * c1[1] + z * c1[2], -1.0, 1.0))
+    r2 = np.arccos(np.clip(x * c2[0] + y * c2[1] + z * c2[2], -1.0, 1.0))
+    cap1 = 0.5 * (1.0 - np.cos(np.pi * np.clip((np.radians(28.0) - r1) / np.radians(5.0), 0.0, 1.0)))
+    cap2 = 0.5 * (1.0 - np.cos(np.pi * np.clip((np.radians(28.0) - r2) / np.radians(5.0), 0.0, 1.0)))
+    mask = np.maximum(cap1, cap2)
+    aniso = 0.6 + 0.8 * np.sin(ph) ** 2
+    nT = mask * aniso * wp / (15.0 * spectra.ARCMIN) ** 2
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, beam_T=gaussian_beam(45.0, ld), fields="T", nthreads=2)
+    mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-7, nthreads=2)
+    assert mp.cg_method == "dual_fcg" and isinstance(mp.wf.M, _DisjointCapPrecond)
+    v1, v2 = _ralm(rng, lu, 1.0)[None], _ralm(rng, lu, 1.0)[None]
+    s1, s2 = _dot(mp.op, v1, mp.wf.M(v2)), _dot(mp.op, v2, mp.wf.M(v1))
+    assert abs(s1 - s2) < 1e-12 * max(abs(s1), 1.0) and _dot(mp.op, v1, mp.wf.M(v1)) > 0.0
+
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+    T0, _, _ = maps.gaussian_alm(Cu, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi = maps.gaussian_alm(Cp, rng=rng)[0]
+    st = mp.op.deflection(phi)
+    Tl = mp.op.forward(st, T0, None, None)[0]
+    d = (noise.signal_to_data(Tl[None])[0] + noise.simulate_noise(rng)[0],)
+
+    xw0, xb0, _, info0 = mp.wf.solve(None, d, tol=1e-6, maxiter=35, method=mp.cg_method)
+    assert info0["converged"] and info0["iters"] <= 25
+    xwl, xbl, ul, infol = mp.wf.solve(st, d, tol=1e-6, maxiter=35, method=mp.cg_method)
+    assert infol["converged"] and infol["iters"] <= 25
+    xwr, xbr, _, infor = mp.wf.solve(st, d, tol=1e-9, maxiter=60, method=mp.cg_method, u0=ul)
+    assert infor["converged"]
+    assert np.max(np.abs(xwl - xwr)) / np.max(np.abs(xwr)) < 1e-4
+    assert np.max(np.abs(xbl - xbr)) / np.max(np.abs(xbr)) < 1e-4
+    _, _, u_prev, _ = mp.wf.solve(mp.op.deflection(0.9 * phi), d, tol=1e-6, maxiter=35, method=mp.cg_method, u0=ul)
+    _, _, _, infow = mp.wf.solve(st, d, tol=1e-6, maxiter=35, method=mp.cg_method, u0=u_prev)
+    assert infow["converged"] and infow["iters"] <= infol["iters"]
+
+
+def test_curved_congruence_sharing_and_ultra_high_cn(cmb):
+    """Congruence wrapper shares unlensed ring-block Cholesky across wf.M, CG-Woodbury Clen, and wf_qe.M
+    (strictly symmetric and accurate for TEB with C_unl^BB = 0), and ultra-high C/N_max > 1e10 converges cleanly."""
+    from qebias.iterative.wiener import _CongruenceRingPrecond
+    rng = np.random.default_rng(713)
+    nside, ld, lu, Lmax = 32, 64, 80, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    wp = 4.0 * np.pi / npix
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+    aniso = 0.6 + 0.8 * np.sin(ph) ** 2
+    nT = mask * aniso * wp / (15.0 * spectra.ARCMIN) ** 2
+    nP = nT / 2.0
+    beam = gaussian_beam(30.0, ld)
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, ninv_P=nP, beam_T=beam, beam_P=beam, fields="TEB", nthreads=2)
+    mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-7, nthreads=2)
+    _, M_len, _, _, _ = mp.wf._get_ring_len()
+    assert isinstance(M_len, _CongruenceRingPrecond)
+    assert M_len.M_unl is mp.wf.M
+    assert mp.wf_qe.M is M_len
+    # Strict symmetry and positivity of _CongruenceRingPrecond (including lmax_unl > lmax_dat padding)
+    v1 = np.stack([_ralm(rng, lu, 1.0) for _ in range(3)])
+    v2 = np.stack([_ralm(rng, lu, 1.0) for _ in range(3)])
+    s1, s2 = _dot(mp.op, v1, M_len(v2)), _dot(mp.op, v2, M_len(v1))
+    assert abs(s1 - s2) < 1e-12 * max(abs(s1), 1.0) and _dot(mp.op, v1, M_len(v1)) > 0.0
+
+    # Verify wf_qe solve with shared M_len converges fast and accurately
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+    T0, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
+    x0 = np.stack([T0, E0, B0])
+    from qebias.iterative.wiener import _cut
+    d = tuple(a + b for a, b in zip(noise.signal_to_data(np.stack([_cut(a, ld) for a in x0])),
+                                    noise.simulate_noise(rng)))
+    _, _, _, info_qe = mp.wf_qe.solve(None, d, tol=1e-6, maxiter=50, method=mp.cg_method)
+    assert info_qe["converged"] and info_qe["iters"] < 35
+
+    # Ultra-high C/N_max ~ 1.8e10 lensed CG-Woodbury convergence
+    nT_hi = mask * aniso * wp / (1.0 * spectra.ARCMIN) ** 2
+    n_hi = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT_hi, beam_T=gaussian_beam(10.0, ld), fields="T", nthreads=2)
+    mp_hi = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=n_hi, mf="none", epsilon=1e-8, nthreads=2)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi = maps.gaussian_alm(Cp, rng=rng)[0]
+    st = mp_hi.op.deflection(phi)
+    Tl = mp_hi.op.forward(st, T0, None, None)[0]
+    d_hi = (n_hi.signal_to_data(Tl[None])[0] + n_hi.simulate_noise(rng)[0],)
+    _, _, _, info_hi = mp_hi.wf.solve(st, d_hi, tol=1e-6, maxiter=80, method=mp_hi.cg_method)
+    assert info_hi["converged"] and info_hi["iters"] < 75
+
+
+def test_curved_mask_classification_guards(cmb):
+    """Disjoint-patch detection rejects masks with small observed islands (they would get no block, leaving M
+    singular) and Galactic cuts whose centroids are shifted by a large hole; wf_qe only shares a congruence-wrapped
+    preconditioner (the op_d-based fallback cannot act on lmax_unl > lmax_dat vectors)."""
+    from qebias.iterative.wiener import _detect_disjoint_caps, _make_curved_ring_precond, _RingBlockPrecond
+    nside, ld, lu = 32, 64, 80
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    V = np.column_stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    wp = 4.0 * np.pi / npix
+
+    def disc(c, rdeg):
+        c = np.asarray(c, float) / np.linalg.norm(c)
+        return np.arccos(np.clip(V @ c, -1.0, 1.0)) < np.radians(rdeg)
+
+    beam = gaussian_beam(45.0, ld)
+    caps = (disc([0.8, 0.0, 0.6], 28) | disc([-0.6, 0.5, -0.62], 28)).astype(float)
+    n_caps = CurvedPixelNoise.healpix(nside, ld, ninv_T=caps * wp, beam_T=beam, fields="T")
+    assert _detect_disjoint_caps(n_caps) is not None
+    island = np.maximum(caps, disc([0.0, -0.95, 0.1], 8).astype(float))
+    n_isl = CurvedPixelNoise.healpix(nside, ld, ninv_T=island * wp, beam_T=beam, fields="T")
+    assert _detect_disjoint_caps(n_isl) is None
+    gal = (np.abs(V[:, 2]) > np.sin(np.radians(20.0))).astype(float)
+    gal[disc([0.5, 0.3, 0.8], 12)] = 0.0
+    n_gal = CurvedPixelNoise.healpix(nside, ld, ninv_T=gal * wp / (10.0 * spectra.ARCMIN) ** 2, beam_T=beam, fields="T")
+    assert _detect_disjoint_caps(n_gal) is None
+    op = CurvedLensingOp(ld, lu, nthreads=1)
+    C = spectra.matrices(cmb, lu, response="unl")[1]
+    assert isinstance(_make_curved_ring_precond(op, n_gal, C, "T"), _RingBlockPrecond)
+
+    nT = gal * wp / (0.01 * spectra.ARCMIN) ** 2
+    n_deep = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, ninv_P=nT / 2, beam_T=beam, beam_P=beam, fields="TEB")
+    mp = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=lu, noise=n_deep, mf="none", epsilon=1e-7, prec="multigrid")
+    v = np.stack([_ralm(np.random.default_rng(k), lu) for k in range(3)])
+    out = mp.wf_qe.M(v)
+    assert out.shape == v.shape and np.all(np.isfinite(out))

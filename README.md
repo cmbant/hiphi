@@ -245,11 +245,13 @@ inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_
 pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"`, the solver chooses pixel-space dual `"data"` (peak-depth
 Woodbury with exact low-l block) for shallow regimes, Jacobian-weighted delensing dual `"delens"` for deep `"EB"`,
 truncated Flexible CG `"dual_fcg"` for high-SNR flat `"T"`/`"TEB"`, and on the curved sky for high-SNR `"T"`/`"TEB"` a
-per-m ring-block Cholesky preconditioner (with automatic SO(3) axis alignment and low-rank point-source hole Woodbury,
-`prec="multigrid"`/`"ring"`) either directly in `"whitened"` CG (beam-limited cuts) or wrapped inside a CG-Woodbury
-`"dual_fcg"` solver at high cut S/N. The ring-block preconditioner is exact for masks and depth that are axisymmetric
-about some axis (plus compact holes); general footprints, such as a survey band intersected with a Galactic cut, still
-converge slowly (the solver warns when the Wiener filter does not reach `cg_tol`). It subtracts the masked
+per-m ring-block Cholesky preconditioner (`prec="multigrid"`/`"ring"`) either directly in `"whitened"` CG (beam-limited
+cuts) or wrapped inside a CG-Woodbury `"dual_fcg"` solver at high cut S/N. Masks that are axisymmetric about some axis
+(including tilted cuts, plus compact point-source holes through a low-rank Woodbury correction) use one ring-block axis;
+two intersecting circular cuts (such as a tilted declination band intersected with a Galactic cut) use a two-axis
+multiplicative Schwarz sweep with a Galerkin correction at the corners, and 2-6 separate roughly circular patches use a
+dual block-Jacobi preconditioner. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown, and
+other footprints may still converge slowly (the solver warns when the Wiener filter does not reach `cg_tol`). It subtracts the masked
 QE mean field at the starting point, and by default (`mf="hybrid"`) combines a one-time signal-only control-variate Monte
 Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations) with the sky-averaged analytic
 linear response (`mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common random numbers at every

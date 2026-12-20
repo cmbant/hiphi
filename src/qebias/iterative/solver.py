@@ -31,7 +31,7 @@ from ..flatsky.maps import _interp
 from ..maps import packed_index
 from ..reconstruction import norm_factor
 from .operators import CurvedLensingOp, FlatLensingOp
-from .wiener import WienerFilter, FIELDS
+from .wiener import WienerFilter, FIELDS, _detect_disjoint_caps
 from .meanfield import MCMeanField, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise
 
@@ -274,6 +274,9 @@ class MAPLensing:
                     # Curved T/TEB: ring-block Cholesky + hole Woodbury handles the mask across all l; when
                     # snr_cut > 15, wrap it in the CG-Woodbury dual_fcg (much faster at lensed phi, also for lu == ld)
                     cg_method = "dual_fcg" if snr_cut > 15.0 else "whitened"
+                    if cg_method == "whitened" and _detect_disjoint_caps(noise) is not None:
+                        # disjoint patches are preconditioned by dual block-Jacobi, which only dual_fcg uses
+                        cg_method = "dual_fcg"
                     if wf_prec == "auto":
                         wf_prec = "multigrid"
                 else:
@@ -364,8 +367,17 @@ class MAPLensing:
             C_len_u = np.zeros((self.lmax_unl + 1, 3, 3))
             C_len_u[:self.lmax + 1] = self._Clen_dat
             C_len_u[:2] = 0.0
+            shared_M = None
+            if (self.sky == "full" and not self.noise.is_isotropic
+                    and not getattr(self.noise, "is_uniform", False)
+                    and self.prec in ("multigrid", "ring")
+                    and not getattr(self.wf.M, "is_disjoint", False)):
+                # share only the congruence wrapper, which maps vectors at lmax_unl to its lmax_dat factorization
+                M_len = self.wf._get_ring_len()[1]
+                if type(M_len).__name__ == "_CongruenceRingPrecond":
+                    shared_M = M_len
             self._wf_qe = WienerFilter(self.op, C_len_u, fields=self.fields, noise=self.noise,
-                                       prec=self.prec, chol_max=self.chol_max)
+                                       prec=self.prec, chol_max=self.chol_max, _shared_M=shared_M)
         return self._wf_qe
 
     def _qe_norm_inv(self):

@@ -210,14 +210,16 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
     (also for $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$: at lensed $\phi$ it needs ~9 iterations against 70–150 for
     whitened), and `"whitened"` with `prec="multigrid"` (`_RingBlockPrecond`) for beam-limited $C/N_{\rm cut} \le 15$
     with $C/N_{\max} > 10^4$.
-  - Robustness: the curved CG-Woodbury inner solve is capped at 60 iterations; if it does not reach its tolerance, the
-    correction is rescaled by $(c\cdot v)/(v^\dagger G v)$ ($G = I + K^\dagger K$), which keeps $r\cdot M(r) \ge
-    r\cdot(I+KK^\dagger)^{-1}r$ (exact positivity in floating point is otherwise lost to cancellation at high $C/N$),
-    and an outer breakdown or stagnation continues from the current iterate with the static dual Woodbury inner
-    preconditioner. Pole rings ($\sin\theta < 10^{-6}$) are dropped from the spin-2 ring blocks, the hole Woodbury is
-    skipped above $2\times10^4$ hole pixels, and the energy/$\bar X$ stopping norm is used only with the ring-block
-    preconditioner (with `"twolevel"` it tripled EB iteration counts). Convergence degrades above $C/N_{\max}\sim10^{10}$
-    (99 outer iterations at $1.8\times10^{10}$ on a small Galactic-cut test) and for non-axisymmetric footprints.
+  - Robustness: the curved CG-Woodbury inner solve is capped at `250` iterations for `_MultiAxisRingPrecond` /
+    `_DisjointCapPrecond`, `120` when $C/N_{\max} > 10^9$ (with a one-time exact residual refresh $r = b - A u$ when
+    $\mathrm{tol}_{\rm in} < 10^{-8}$ to eliminate float64 drift, reducing outer iterations at $C/N_{\max} = 2.75\times 10^{10}$
+    from `99` to `41`), and `60` otherwise; if an inner solve does not reach its tolerance, the correction is rescaled by
+    $(c\cdot v)/(v^\dagger G v)$ ($G = I + K^\dagger K$), which keeps $r\cdot M(r) \ge r\cdot(I+KK^\dagger)^{-1}r$ (exact
+    positivity in floating point is otherwise lost to cancellation at high $C/N$), and an outer breakdown or stagnation
+    continues from the current iterate with the static dual Woodbury inner preconditioner. Pole rings ($\sin\theta < 10^{-6}$)
+    are dropped from the spin-2 ring blocks, the hole Woodbury is skipped above $8\times 10^4$ hole pixels, and the
+    energy/$\bar X$ stopping norm is used only with the ring-block preconditioner family (with `"twolevel"` it tripled EB
+    iteration counts).
 
 ### 3.3 Preconditioners (`prec="auto"|"iso"|"twolevel"|"multigrid"|"ring"`)
 Prototype and final benchmarks (`agy_scratch/bench_*.py`) evaluated isotropic `full` vs `obs` mean, multi-band pixel
@@ -248,11 +250,38 @@ and exact per-$m$ ring-block Cholesky:
      the ring-block solve by unitary `ducc0.sht.rotate_alm` (binning rotated weights onto a $4\ell_{\rm mb}\times 2\ell_{\rm mb}$
      GL ring grid).
    - **Exact low-rank hole Woodbury:** detects compact point-source holes inside observed rings ($f_{\rm hole} \le 10\%$, up to
-     `max_hole_modes=1500` exact pixels or HEALPix nested super-pixels), uses the exact symmetrized ring weights factored into
-     `chols_T` so $K = I - U^\dagger M_{\rm ring} U \succ 0$ strictly, caches dense $U, M_{\rm ring} U$ in RAM when $\le 64$ MB,
-     and switches automatically to a matrix-free mode for large $\ell_{\rm mb}$ (assembling $K$ per $m$ in $O(\ell_{\rm mb}^2 m_h^2)$
-     via real Legendre recurrences + in-place BLAS `dsyrk`, and applying $U, U^\dagger$ via sparse-location
-     `ducc0.sht.synthesis_general`/`adjoint_synthesis_general` at `epsilon=1e-11` on only the hole pixels).
+     `max_hole_modes=1500` exact pixels or HEALPix nested super-pixels, skipped above $8\times 10^4$ hole pixels), uses the
+     exact symmetrized ring weights factored into `chols_T` so $K = I - U^\dagger M_{\rm ring} U \succ 0$ strictly, caches
+     dense $U, M_{\rm ring} U$ in RAM when $\le 64$ MB, and switches automatically to a matrix-free mode for large $\ell_{\rm mb}$
+     (deduplicating identical ring colatitudes $\theta$ before Legendre recurrences and triangular solves—`1e-14` exact vs
+     dense, 3.9× faster on 8 large holes at `nside=256, ld=500`—plus in-place BLAS `dsyrk`, and applying $U, U^\dagger$ via
+     sparse-location `ducc0.sht.synthesis_general`/`adjoint_synthesis_general` at `epsilon=1e-11` on only the hole pixels).
+   - **Multi-axis intersecting footprints (`_MultiAxisRingPrecond`):** when `_detect_mask_axes` (boundary-tangent RANSAC:
+     on a circle about axis $a$ the boundary tangent $t$ satisfies $t\cdot a = 0$, refined by SVD on the inliers) finds two
+     circular-cut axes (e.g. a tilted declination band intersected with a Galactic cut), `_make_curved_ring_precond` builds
+     one ring-block preconditioner $B_k$ per axis from the azimuthal average of the weights about that axis over pixels not
+     masked by the other cut (floored at a fraction 0.5 for sharp, 0.4 for apodized masks of the ring maximum). They are
+     combined in a symmetric multiplicative Schwarz sweep $B_0 \to B_1 \to B_c \to B_1 \to B_0$ with damping
+     $\omega_k = \min(1, 1.4/\lambda_k)$, where $\lambda_k \le \lambda_{\max}(B_k A_0)$ is a 15-step power-iteration estimate
+     in the $A_0$ inner product; the sweep is SPD whenever $\omega_k \lambda_{\max}(B_k A_0) < 2$ (measured $\le 1.6$). The
+     slow modes left by the two axis sweeps sit at the corners where the cuts cross, so for $\mathrm{SNR}_T > 10^4$ the sweep
+     includes the Galerkin projection $B_c = Z (Z^\top A_0 Z)^+ Z^\top$ onto spherical-cap Slepian functions centred on the
+     detected corners plus all multipoles $\ell \le 12$ ($\ell \le \ell_c = \min(\ell_{\rm mb}, 256)$). The basis is
+     $u_j = (B S)^{-1}[a_j, 0, 0]$, so $A_0 u_j$ needs only spin-0 transforms also for `TEB` (independent T and P pixel
+     noise). On dense `nside=16` tests $B_c$ reduced $\kappa(MA_0)$ from $3\times10^3$–$10^4$ to 10–30.
+   - **Disjoint survey patches (`_DisjointCapPrecond`):** when the observed (T or P) pixels form 2–6 connected components,
+     each covering at least 1% of the sky, approximately axisymmetric about its centroid, not coaxial, and with union not
+     axisymmetric about any candidate axis, curved `"dual_fcg"` uses a dual block-Jacobi CG-Woodbury preconditioner (one
+     rotated `_RingBlockPrecond` per patch); `MAPLensing` then always selects `"dual_fcg"`, since the harmonic average of the
+     patch preconditioners used by `"whitened"` is poor. Any observed pixel outside the patches would leave $M$ singular, so
+     masks with smaller islands fall back to the other preconditioners.
+   - **Sharing the factorization (`_CongruenceRingPrecond`):** the lensed-covariance preconditioner of the CG-Woodbury
+     inner solve and `MAPLensing.wf_qe.M` reuse the unlensed ring-block factorization through the per-$\ell$ congruence
+     $T M_{\rm unl} T^\dagger$, $T = S_{\rm len}^{-1} S_{\rm unl}$ (with the isotropic preconditioner on $B$ when
+     $C_{\rm unl}^{BB} = 0 < C_{\rm len}^{BB}$ and lensed-$B$ $C/N \le 30$). This is SPD and equals $(A_0^{\rm len})^{-1}$
+     where the signal dominates; where the noise dominates it differs by about $C^{\rm unl}_\ell / C^{\rm len}_\ell$. It cut
+     ring-block memory by a factor of 3 (321 MB against 962 MB for `TEB` at `nside=256, ld=500`) and the `wf_qe` set-up from
+     17 s to milliseconds.
 4. **Flat-sky harmonic multigrid (`prec="multigrid"` on flat pixel noise, `_MultigridPrecond`):**
    Smith, Zahn & Doré (2007, Eq. A.4) recursive block-LDU congruence V-cycle $M_k = L^T \mathrm{diag}(M_{cc}, M_{ff}) L$
    splitting $\ell_k \to \ell_k/2 \to \dots \to \ell_c$ on degraded grids with exact dense Cholesky at the coarsest level.
@@ -392,14 +421,20 @@ Measured on this machine (`OMP_NUM_THREADS=3`, `ducc0 0.42.0`, true errors vs ti
 | Curved `chk_cg3` `TEB` (`nside=32, ld=64, 30 uK', 60'`, sharp `|b|>20°`, $\phi=0$) | `>1000 F` (`9.25s`, old MG) | **`whitened` (`_RingBlockPrecond`)**: **`16 T`** (`0.177s`), `err_u=7.1e-8`, `err_xb=3.4e-8` | — |
 | Curved `chk_cg3` `T` (`nside=64, ld=128, 10 uK', 30'`, sharp `|b|>20°`, $\phi=0$) | `>1000 F` (old MG) | **`whitened` (`_RingBlockPrecond`)**: **`6 T`** (`0.081s`), `err_u=1.8e-10`, `err_xb=8.2e-7` | — |
 | Curved Realistic `T` (`nside=256, ld=500, lu=550, 5 uK', 5'`, Gal + 20×0.5°/1.0° holes + 3× aniso, `SNR_max=7.4e8`, `SNR_cut=3.9e4`) | did not converge in `1000` | **`dual_fcg` (CG-Woodbury + `_RingBlockPrecond`)**: $\phi=0$: **`19 T`** (`5.5s`, `err_xb=3.6e-7`); $\phi\ne 0$: **`13–14 T`** (`53.6–56.1s`, `err_u=1.0–1.6e-6`, `err_xb=1.3–2.8e-7`) | **`5–6 it`** (`22.2–26.7s`) |
-| Curved Realistic `TEB` (`nside=256, ld=500, lu=550, 5 uK' T / 7.1 uK' P, 5'`, Gal + 20×0.5° holes + 3× aniso) | did not converge in `1000` | **`dual_fcg` (CG-Woodbury + `_RingBlockPrecond`)**: $\phi=0$: **`32 T`** (`18.9s`, `err_xb=5.1e-9`); $\phi\ne 0$: **`25 it`** (`381.6s`, `res=1.02e-6`) | — |
+| Curved Realistic `TEB` (`nside=256, ld=500, lu=550, 5 uK' T / 7.1 uK' P, 5'`, Gal + 20×0.5° holes + 3× aniso) | did not converge in `1000` | **`dual_fcg` (CG-Woodbury + `_RingBlockPrecond`, shared `M_len`)**: $\phi=0$: **`32 T`** (`18.9s`, `err_xb=5.1e-9`); $\phi\ne 0$: **`23 T`** (`144.8s`, `res=5.9e-7`) | — |
+| Curved `twoband` `T` / `TEB` (`nside=64, ld=128, lu=148, 10 uK', 30'`, aniso; 2° apod / sharp) | `> 1000 F`, `err_wf=0.13` (1-axis ring) | **`dual_fcg` (`_MultiAxisRingPrecond`)**: apod $\phi=0$: **`54 / 57 T`** (`3.1 / 7.3s`, `err_wf<=3e-8`); sharp $\phi=0$: **`341 / 343 T`** (`err_wf<=1.5e-7`); lensed cold (apod & sharp): **`4–6 T`** (`err_xb<=1.0e-6`) | **`2–4 it`** (`6.6–19.8s` apod) |
+| Curved `survey` `T` / `TEB` (`nside=64, ld=128, lu=148`, tilted dec $\cap$ Gal + aniso; 2° apod / sharp) | `> 1000 F`, `err_wf=0.56` (1-axis ring) | **`dual_fcg` (`_MultiAxisRingPrecond`)**: apod $\phi=0$: **`133 / 155 T`** (`4.5 / 14.3s`, `err_wf<=7.5e-8`); sharp $\phi=0$: **`246 / 253 T`** (`err_wf<=5.9e-8`); lensed cold (apod & sharp): **`5–6 T`** (`err_xb<=1.5e-6`) | **`2–4 it`** (`7.6–39.1s` apod) |
+| Curved `disjoint` 2 caps `T` / `TEB` (`nside=64, ld=128, lu=148`, aniso; 2° apod & sharp) | `> 1000 F` (1-axis ring) | **`dual_fcg` (`_DisjointCapPrecond`)**: $\phi=0$ & lensed cold: **`14–15 T`** (`6.4–17.7s` apod, `43–47s` sharp; `err_wf<=7.7e-6`, `err_xb<=5.0e-6`) | **`6–7 it`** (`3.1–9.4s` apod) |
+| Curved Realistic Survey `nside=256, ld=500, lu=550` (`T=5 uK', P=7.1 uK', 5'`, tilted dec $\cap$ Gal + 20×0.5° holes + aniso) | did not converge in `1000` | `EB` sharp: **`delens`** $\phi=0$: **`62 T`** (`15.6s`), cold **`65 T`** (`35.9s`), warm **`45 T`** (`25.3s`); `T` 2° apod: **`dual_fcg` (`_MultiAxisRingPrecond`)** $\phi=0$: **`168 T`** (`147.9s`, `err_wf=1.0e-8`, `err_xb=2.0e-6`), lensed cold: **`6 T`** (`442.5s`) | — |
 
-Remaining open regimes on the curved sphere: (1) genuinely non-axisymmetric large multi-region masks with hole fraction
-$f_{\rm hole} > 10\%$ (e.g., two orthogonal Galactic-width bands) where no single ring axis captures the mask; (2) un-apodized
-sharply tilted cuts on coarse HEALPix pixels (`nside=32`), where pixel-staircase aliasing at the tilted boundary breaks
-azimuthal symmetry (apodizing by a few degrees immediately restores ~10–25 iterations); (3) multipoles $\ell > \ell_{\rm mb,max}$
-($600$ for `T`, $520$ for `TEB`), which fall back to $M_{\rm iso}$; and (4) spin-2 hole Woodbury for deep polarization point-source
-holes ($dP \lesssim 1\,\mu\mathrm{K}'$).
+Remaining open regimes on the curved sphere: (1) multipoles $\ell > \ell_{\rm mb,max}$ ($600$ for `T`, $520$ for `TEB`),
+which currently fall back to $M_{\rm iso}$ (a verified non-negative polynomial banded per-$m$ extension
+$W_B(\theta) = [\Pi_{\le b/2}\sqrt{W(\theta)}]^2$ reduces $m=600, \ell_{\max}=1500$ $\kappa$ by 2200× from $1.48\times 10^5$
+to $66.8$ in $O(\ell_{\max}^2 b^2)$ and is the clear path to ultra-deep $1\,\mu\mathrm{K}'$ filtering at $\ell_{\max}=3000$);
+(2) un-apodized sharply tilted cuts on coarse HEALPix pixels (where the 1-pixel HEALPix staircase causes ~170–340 $\phi=0$
+iterations; 1–2° apodization eliminates the staircase and computes the exact unbiased Wiener filter for a slightly higher-noise
+boundary strip); (3) irregular polygon boundaries not composed of circular arcs or $> 6$ disjoint patches; and (4) spin-2
+hole Woodbury for deep polarization point-source holes ($dP \lesssim 1\,\mu\mathrm{K}'$).
 
 ---
 
