@@ -18,7 +18,7 @@ from .. import config
 from ..flatsky import maps as _fm
 from ..maps import GLGrid, gaussian_alm, packed_index, truncate_alm
 from ..spectra import ARCMIN
-from .operators import _alm_l
+from .operators import _alm_l, rdot
 from .wiener import FIELDS, PerMode
 
 
@@ -542,7 +542,7 @@ class CurvedPixelNoise:
 
     def pix_dot(self, a, b):
         """Euclidean pixel inner product sum_p a_p b_p over active pixel maps."""
-        return float(sum(np.dot(x, y) for x, y in zip(a, b)))
+        return float(sum(rdot(x, y) for x, y in zip(a, b)))
 
     def apply_Ninv(self, x):
         """B^T P^T N_pix^-1 P B x on stacked harmonic coefficients (to lmax_dat)."""
@@ -557,7 +557,7 @@ class CurvedPixelNoise:
         sig = self.signal_to_data(Dx)
         res = tuple(a - b for a, b in zip(d, sig))
         nres = self.apply_ninv_pix(res)
-        r_ninv_r = float(sum(np.dot(a, b) for a, b in zip(res, nres)))
+        r_ninv_r = float(sum(rdot(a, b) for a, b in zip(res, nres)))
         return self.adj_beam(nres), r_ninv_r
 
     def data_quad(self, d, xbar, r_ninv_r=None, u=None, op=None):
@@ -902,7 +902,7 @@ class FlatPixelNoise:
 
     def pix_dot(self, a, b):
         """Euclidean pixel inner product sum_p a_p b_p over active pixel maps."""
-        return float(sum(np.sum(x * y) for x, y in zip(a, b)))
+        return float(sum(rdot(x, y) for x, y in zip(a, b)))
 
     def apply_Ninv(self, x):
         return self.adj_beam(self.apply_ninv_pix(self.signal_to_data(x)))
@@ -914,7 +914,7 @@ class FlatPixelNoise:
         sig = self.signal_to_data(Dx)
         res = tuple(a - b for a, b in zip(d, sig))
         nres = self.apply_ninv_pix(res)
-        r_ninv_r = float(sum(np.sum(a * b) for a, b in zip(res, nres)))
+        r_ninv_r = float(sum(rdot(a, b) for a, b in zip(res, nres)))
         return self.adj_beam(nres), r_ninv_r
 
     def data_quad(self, d, xbar, r_ninv_r=None, u=None, op=None):

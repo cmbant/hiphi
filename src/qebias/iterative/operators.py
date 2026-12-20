@@ -38,6 +38,19 @@ except ImportError:                   # pragma: no cover
     from ducc0.sht.experimental import synthesis_general, adjoint_synthesis_general
 
 
+def rdot(a, b):
+    """sum Re(conj(a) b) over all elements, without BLAS: the solvers take hundreds of inner products of arrays of
+    1e5 to 1e7 coefficients between ducc0 transforms, and the BLAS thread pool then competes with the ducc0 threads
+    (np.vdot costs ten times more there and slows the transforms that follow)."""
+    a, b = np.ascontiguousarray(a), np.ascontiguousarray(b)
+    if a.dtype == b.dtype and a.shape == b.shape and a.dtype.kind in "cf":
+        if a.dtype.kind == "c":
+            fl = np.float32 if a.dtype == np.complex64 else np.float64
+            a, b = a.view(fl), b.view(fl)
+        return float(np.einsum("i,i->", a.reshape(-1), b.reshape(-1)))
+    return float(np.sum(np.real(np.conj(a) * b)))
+
+
 def alm_dot(a, b):
     """Real inner product sum_{l, m=-l..l} conj(a_lm) b_lm of packed real-field coefficients (m > 0 counted twice);
     a, b may carry leading axes (summed too)."""
@@ -45,7 +58,7 @@ def alm_dot(a, b):
     lmax = _lmax(a.shape[-1])
     if a.shape == b.shape:
         # m == 0 occupies the first lmax + 1 entries of the packed ducc0/healpy layout
-        return float(2.0 * np.vdot(a, b).real - np.vdot(a[..., :lmax + 1], b[..., :lmax + 1]).real)
+        return 2.0 * rdot(a, b) - rdot(a[..., :lmax + 1], b[..., :lmax + 1])
     _, m = packed_index(lmax)
     w = np.where(m == 0, 1.0, 2.0)
     return float(np.sum(w * np.real(np.conj(a) * b)))
@@ -56,7 +69,7 @@ def flat_dot(a, b, box):
     real fields)."""
     a, b = np.asarray(a), np.asarray(b)
     if a.shape == b.shape:
-        return float(np.vdot(a, b).real) / box ** 2
+        return rdot(a, b) / box ** 2
     return float(np.sum(np.real(np.conj(a) * b))) / box ** 2
 
 

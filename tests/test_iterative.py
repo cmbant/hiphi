@@ -28,6 +28,14 @@ def test_iterative_N0():
     r = [n[Li].real / N0s[0][Li].real for n in N0s]
     assert np.all(r[1] < 1) and np.all(r[2] <= r[1] + 1e-12) and r[2][:100].max() < 0.7
     assert "pp_res" in rec.spec and np.all(rec.spec["pp_res"][2:2001] < s0["pp"][2:2001])
+    # MAPLensing.forecast: the IterativeLensing model with the solver's Lmax for the outputs and the delensing
+    from qebias.iterative import CurvedPixelNoise, MAPLensing
+    mp = MAPLensing(exp, "EB", spec=s0, Lmax=600, sky="flat", n=64, box=np.radians(5.0))
+    it = mp.forecast(n_iter=1, camb=c)
+    assert it.Lmax == it.Lmax_delens == 600 and len(it.W) == 601 and np.all((it.W[2:] > 0) & (it.W[2:] < 1))
+    noise = CurvedPixelNoise.healpix(8, 16, ninv_T=np.full(768, 1e3), fields="T")
+    with pytest.raises(ValueError, match="Experiment"):
+        MAPLensing(spec=s0, Lmax=16, lmax_unl=20, noise=noise, mf="none").forecast()
 
 
 @pytest.mark.slow

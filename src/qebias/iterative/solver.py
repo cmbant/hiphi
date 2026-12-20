@@ -461,6 +461,17 @@ class MAPLensing:
             u = b
         return self.noise.prepare_data(t=t, q=q, u=u)
 
+    def forecast(self, n_iter=6, **kw):
+        """The IterativeLensing model of this reconstruction: the same experiment and fields, with the outputs and
+        the delensing both to the solver's Lmax (IterativeLensing alone delenses to max(Lmax, 2 lmax), more than a
+        solver with a smaller Lmax can).  Its W normalizes the estimate (MAPResult.normalized(it.W)), whose noise is
+        then it.N0() + it.N1().  kw: IterativeLensing keywords (camb= or CAMB parameters when the solver's spectra
+        are not those of the fiducial model).  For isotropic noise from an Experiment."""
+        if self.exp is None or not self.noise.is_isotropic:
+            raise ValueError("forecast needs the isotropic noise of an Experiment (exp=)")
+        from ..reconstruction import IterativeLensing
+        return IterativeLensing(self.exp, self.fields, n_iter=n_iter, Lmax=self.Lmax, Lmax_delens=self.Lmax, **kw)
+
     def simulate(self, rng=None, phi=None, lmax_sim=None):
         """Simulated data for this solver: a Gaussian unlensed CMB of the solver's spectra to lmax_sim (default
         lmax_unl; larger values include the power lensed in from beyond the solver's unlensed band, within the
@@ -571,13 +582,15 @@ class MAPLensing:
 
     def run(self, t=None, e=None, b=None, n_iter=10, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
             grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=20, mf_seed=0,
-            mf_method="sig_cv", mf0=None, mf_qe=None):
+            mf_method="sig_cv", mf0=None, mf_qe=None, callback=None):
         """MAP estimate from the data (t, e, b) (isotropic harmonic) or (t, q, u) (pixel noise; unused fields may be
         None).  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
         quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi, e.g. res.phi[-1] of an earlier
         run to continue it.  For Monte Carlo mean-field modes ("hybrid", "mc0", "mc"), `mf_sims`, `mf_seed` and
         `mf_method` control the simulation ensemble, and precomputed `mf0` / `mf_qe` may be passed in to reuse across
-        data realizations.  Returns a MAPResult."""
+        data realizations.  callback(phi, info): called after each accepted L-BFGS iteration with the estimate and its
+        info dict (e.g. to save a checkpoint to continue from with init=); returning True stops the iteration.
+        Returns a MAPResult."""
         d = self.data(t, e, b, q=q, u=u)
         mc_mf = None
         if self.mf in ("hybrid", "mc0"):
@@ -680,6 +693,8 @@ class MAPLensing:
                                  seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0)))
                 if verbose:
                     print(f"iter {it + 1}: J = {J:.10e}, |g| = {gn / g0:.3e}, step = {step}, cg = {aux['cg']['iters']}")
+                if callback is not None and callback(phi, info[-1]) is True:
+                    break
                 if gn <= grad_tol * g0:
                     break
         _warn_cg("MAPLensing.run: the Wiener filter of the data", sum(not i["cg_converged"] for i in info),

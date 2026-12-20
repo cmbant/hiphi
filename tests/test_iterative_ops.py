@@ -150,3 +150,20 @@ def test_thinned_grid():
     for i in range(3):
         for x, y in zip(out[0][i], out[1][i]):
             assert np.abs(x - y).max() < 1e-8 * np.abs(x).max()
+
+
+def test_inner_products():
+    """rdot (the BLAS-free inner product of the solvers) and the alm / flat inner products built on it."""
+    from qebias.iterative.operators import rdot
+    r = np.random.default_rng(3)
+    a, b = (r.standard_normal((3, 40, 50)) + 1j * r.standard_normal((3, 40, 50)) for _ in range(2))
+    ref = np.vdot(a, b).real
+    assert np.isclose(rdot(a, b), ref, rtol=1e-13)
+    assert np.isclose(rdot(a[:, ::2], b[:, ::2]), np.vdot(a[:, ::2], b[:, ::2]).real, rtol=1e-13)      # strided
+    assert np.isclose(rdot(a.astype(np.complex64), b.astype(np.complex64)), ref, rtol=1e-5)
+    assert np.isclose(rdot(a.real, b.real), np.sum(a.real * b.real), rtol=1e-13)
+    assert np.isclose(rdot(a, b.real), np.sum(a.real * b.real), rtol=1e-13)                           # mixed types
+    assert np.isclose(flat_dot(a[0], b[0], 2.0), np.vdot(a[0], b[0]).real / 4.0, rtol=1e-13)
+    x, y = np.stack([ralm(30, 1.0), ralm(30, 2.0)]), np.stack([ralm(30, 1.0), ralm(30, 0.5)])
+    full = sum(np.sum(maps.full_from_packed(u, 30).conj() * maps.full_from_packed(v, 30)).real for u, v in zip(x, y))
+    assert np.isclose(alm_dot(x, y), full, rtol=1e-12)

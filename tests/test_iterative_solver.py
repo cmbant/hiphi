@@ -245,6 +245,11 @@ def test_simulate(cmb):
     def rho(p):
         return np.sum(np.real(np.conj(p[s]) * phi[s])) / np.sqrt(np.sum(np.abs(p[s]) ** 2) * np.sum(np.abs(phi[s]) ** 2))
     assert rho(res.phi[-1]) > max(rho(res.phi[1]), 0.6)
+    # callback: called with each accepted iterate; returning True stops the run
+    seen = []
+    res_cb = mp.run(*data, n_iter=3, callback=lambda p, info: seen.append((p, info["J"])) or len(seen) == 2)
+    assert len(seen) == 2 and len(res_cb.phi) == 4 and np.allclose(res_cb.phi[-1], res.phi[3], rtol=0, atol=1e-6 * np.abs(res.phi[3]).max())
+    assert seen[1][1] == res_cb.info[-1]["J"] and seen[1][0] is res_cb.phi[-1]
     d = mp.data(*data)
     J1, G1, _ = mp.evaluate(res.phi[1], d, cg_maxiter=300)
     J2, G2, _ = mp.evaluate(res.phi[1], d, maxiter=300)

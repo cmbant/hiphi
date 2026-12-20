@@ -226,7 +226,7 @@ mp = MAPLensing(exp, "TEB", sky="flat", n=n, box=box)                 # lmax_unl
 (t, e, b), phi_in = mp.simulate(rng=1)    # lensed CMB + noise for this solver (lmax_sim: unlensed CMB to higher l)
 
 res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
-it = qb.IterativeLensing(exp, "TEB", n_iter=6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
+it = mp.forecast(n_iter=6)                # IterativeLensing(exp, "TEB", 6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
 kappa_hat = res.normalized(it.W, norm="kappa")   # unit-response kappa; noise it.N0() + it.N1() (or norm="phi")
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 ```
@@ -240,9 +240,9 @@ The sphere operator works on a Gauss-Legendre grid thinned in longitude towards 
 thin=True)`, a third fewer points with the same quadrature) with `ducc0`'s general-point syntheses. The remapped
 field is not band limited (order k in the deflection reaches `lmax_unl + k Lmax`): the solver's grid has band
 `lmax + lmax_unl + Lmax`, and a `CurvedLensingOp` or `FlatLensingOp` used directly for simulations needs the same
-(their default band `lmax_dat + lmax_unl` gives lensed B modes wrong by tens of percent). Pass
-`Lmax_delens=mp.Lmax` to `IterativeLensing` whenever `mp.Lmax < 2 * mp.lmax`, so that both delens the same range of
-L. Note that `res.b_template()` is built from the same
+(their default band `lmax_dat + lmax_unl` gives lensed B modes wrong by tens of percent). `mp.forecast()` is the
+`IterativeLensing` model with `Lmax_delens=mp.Lmax`, needed whenever `mp.Lmax < 2 * mp.lmax` so that both delens the
+same range of L. Note that `res.b_template()` is built from the same
 B map used to reconstruct `phi`, so subtracting it from that map carries the usual internal-delensing bias.
 
 For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` (`CurvedPixelNoise.healpix`,
@@ -291,7 +291,8 @@ C^phiphi ~ L^-4 weighting leaves few effective modes in the lowest bands) and va
 seeds: 0.954 ± 0.005 vs 0.955 at 30–100; 9 full-sky seeds: 0.785 ± 0.005 vs 0.784). The unlensed band
 `lmax_unl` must exceed the data band to model the power lensed into it (essential for temperature); unused fields are
 ignored and may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`), and `cg_maxiter` adjusts the CG iteration
-limit of `run()`; `mp.run(t, e, b, n_iter=4, init=res.phi[-1])` continues an earlier run (with fresh L-BFGS memory).
+limit of `run()`; `mp.run(t, e, b, n_iter=4, init=res.phi[-1])` continues an earlier run (with fresh L-BFGS memory),
+and `callback=f` calls `f(phi, info)` after each iteration (e.g. to checkpoint a long run; return `True` to stop).
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
 rather than truncating silently: N1 needs C^phiphi to 2 lmax (all lens modes coupling the CMB multipoles; pass

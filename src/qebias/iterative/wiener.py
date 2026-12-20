@@ -143,9 +143,18 @@ class PerMode:
         return self._new(np.linalg.inv(np.eye(self.nf) + A))
 
     def __call__(self, x):
-        out = np.zeros_like(x, dtype=complex)
+        out = np.empty(np.shape(x), complex)
+        done = [False] * self.nf
         for i, j, c, direct in self._entries():
-            out[i] += (c if direct else c[self.idx]) * x[j]
+            c = c if direct else c[self.idx]
+            if done[i]:
+                out[i] += c * x[j]
+            else:
+                np.multiply(c, x[j], out=out[i])
+                done[i] = True
+        for i in range(self.nf):
+            if not done[i]:
+                out[i] = 0.0
         return out
 
 
