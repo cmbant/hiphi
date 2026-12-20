@@ -786,15 +786,22 @@ def _detect_disjoint_caps_uncached(noise):
     th_p, ph_p = hb.pix2ang(np.arange(noise.npix)).T
     V = np.column_stack([np.sin(th_p) * np.cos(ph_p), np.sin(th_p) * np.sin(ph_p), np.cos(th_p)])
 
+    # bins in cos(angle from the axis): 64, and finer ones while they still hold >= 12 pixels.  A bin that straddles a
+    # sharp edge counts as non-azimuthal variance even for an exactly axisymmetric cap (9% for a 35 degree polar cap
+    # at nside 16 with 64 bins, which made the classification depend on nside), so take the smallest value
+    nbins = [nb for nb in (64, 128, 256) if nb == 64 or noise.npix >= 12 * nb]
+
     def az_frac(f, axis):
         """Fraction of the variance of the indicator f that is not azimuthal about `axis`."""
         z_c = V @ axis
-        bins = np.clip(((z_c + 1.0) * 32.0).astype(int), 0, 63)
-        tot = np.bincount(bins, weights=noise.wpix, minlength=64)
-        mean_b = np.bincount(bins, weights=f * noise.wpix, minlength=64) / np.maximum(tot, 1e-30)
-        az_v = float(np.sum(noise.wpix * (f - mean_b[bins]) ** 2))
         fs = float(np.sum(noise.wpix * f))
-        return az_v / max(fs * (1.0 - fs / (4.0 * np.pi)), 1e-30)
+        best = np.inf
+        for nb in nbins:
+            bins = np.clip(((z_c + 1.0) * (nb / 2.0)).astype(int), 0, nb - 1)
+            tot = np.bincount(bins, weights=noise.wpix, minlength=nb)
+            mean_b = np.bincount(bins, weights=f * noise.wpix, minlength=nb) / np.maximum(tot, 1e-30)
+            best = min(best, float(np.sum(noise.wpix * (f - mean_b[bins]) ** 2)))
+        return best / max(fs * (1.0 - fs / (4.0 * np.pi)), 1e-30)
 
     out = []
     for cm in comps:
@@ -2934,8 +2941,9 @@ class WienerFilter:
         fcg_bnorm = None
         if is_zero and not use_curved_cgw:
             M = dc["M_static_unl"]
-            # For dual_fcg, each outer lensed step does up to 15 cheap inner PCG steps: allow as many at phi = 0
-            maxit0 = 15 * maxiter if method == "dual_fcg" else maxiter
+            # For dual_fcg, each outer lensed step does up to 15 cheap inner PCG steps: allow as many at phi = 0; on
+            # the flat sky these iterations are FFTs alone (20 times cheaper than lensed ones), for every method
+            maxit0 = 15 * maxiter if (method == "dual_fcg" or not curved) else maxiter
             y, r, it, res = _solve_dual_pcg(A_dual, M, b, noise, y0=y0, tol=tol, maxiter=maxit0)
         elif method == "data":
             M = dc["M_static_len"]
@@ -3022,6 +3030,17 @@ class WienerFilter:
         else:
             raise ValueError("method must be 'whitened', 'data', 'delens' or 'dual_fcg'")
 
+        if method in ("data", "delens") and not is_zero and not res[-1] <= tol:
+            # The static and delensing preconditioners can stall at a lensed phi (sharp masks at high S/N) where the
+            # flexible CG with inner unlensed solves converges: continue with it from the current iterate
+            A0_len, M_in_prec = dc["A0_dual_len"], dc["M_static_len"]
+
+            def M_fcg(r_pix):
+                return _solve_dual_pcg(A0_len, M_in_prec, r_pix, noise, tol=0.1, maxiter=15)[0]
+
+            y, r, it2, res2, _ = _solve_dual_fcg(A_dual, M_fcg, b, noise, y0=y, tol=tol, maxiter=maxiter, m_trunc=6)
+            it, res = it + it2, res + res2
+
         xbar = noise.adj_beam(noise.apply_ninv_sqrt_pix(y))
         u_wh = self.S(_apply_D(op, st_eff, xbar, fields, adjoint=True, grad_only_P=go))
         xwf = self.S(u_wh)
@@ -3037,14 +3056,16 @@ class WienerFilter:
         """X_WF (unl space), Xbar (dat space), u and info for data d at deflection state st (pass st=None for
         phi = 0, skipping the lensing transforms).
 
-        tol: relative preconditioned residual (|M r| / |M b| for isotropic noise; M-energy residual
-        sqrt(<r, M r> / <b, M b>) for all pixel dual solvers; for pixel-noise whitened the largest of the two and of
-        0.2 |r| / |u|, an upper estimate of the relative error of Xbar, which the preconditioned residuals can
-        underestimate fifty-fold under a mask); u0: starting guess (u of a
+        tol: relative preconditioned residual (|M r| / |M b| for isotropic noise, and for pixel-noise whitened
+        with polarization alone and a two-level preconditioner, where the relative error of Xbar is about 50 tol;
+        M-energy residual sqrt(<r, M r> / <b, M b>) for all pixel dual solvers; for the other pixel-noise whitened
+        solves the largest of the two and of 0.2 |r| / |u|, an upper estimate of the error of Xbar); u0: starting
+        guess (u of a
         previous solution with a compatible method); method: "whitened", "data", "delens", or (pixel noise)
-        "dual_fcg".  For pixel noise, info also carries r_ninv_r = r_pix^T N_pix^-1 r_pix, and at phi = 0 "dual_fcg"
-        runs single-level PCG (no lensing transforms) with up to 15 maxiter iterations (min(1000, 6 maxiter) with the
-        ring-block preconditioners of the sphere)."""
+        "dual_fcg".  For pixel noise, info also carries r_ninv_r = r_pix^T N_pix^-1 r_pix; at phi = 0 "dual_fcg"
+        (and every dual method on the flat sky) runs single-level PCG (no lensing transforms) with up to 15 maxiter
+        iterations (min(1000, 6 maxiter) with the ring-block preconditioners of the sphere); "data" and "delens"
+        that do not reach tol at a lensed phi continue as "dual_fcg" for up to maxiter more iterations."""
         op, fields, noise = self.op, self.fields, self.noise
         t0 = time.time()
         if method is None:
@@ -3085,9 +3106,14 @@ class WienerFilter:
             b = S(_apply_D(op, st, noise.data_to_harm(d), fields, adjoint=True, grad_only_P=go))
         else:
             raise ValueError("method must be 'data', 'delens', 'whitened' or 'dual_fcg'")
-        # Pixel noise: |M r| / |M b| alone can be small while xbar is wrong at the 10% level (masked modes have large
-        # C/N and a small preconditioned residual), so stop on the energy norm and the xbar proxy as well
-        if method == "whitened" and not noise.is_isotropic:
+        # Pixel noise: at high C/N, |M r| / |M b| alone can be small while xbar is wrong at the 10% level, so with
+        # temperature (C/N of 1e6 and more) and with the ring-block preconditioners stop on the energy norm and the
+        # xbar estimate as well.  Polarization alone with the two-level preconditioner keeps the plain criterion: the
+        # error of xbar is then about 50 tol, and the stricter one triples the iterations
+        use_energy = method == "whitened" and not noise.is_isotropic and (
+            "T" in fields
+            or isinstance(M, (_RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond)))
+        if use_energy:
             u, it, res = _solve_harm_pcg_energy(op, A, M, b, u0=u0, tol=tol, maxiter=maxiter)
         else:
             Mb = M(b)

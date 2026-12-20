@@ -636,9 +636,7 @@ def test_end_to_end_masked_curved_improves_on_qe(cmb):
     Q_obs, U_obs = Q_sig + nQ, U_sig + nU
 
     mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="hybrid", epsilon=1e-5, band=2 * ld, nthreads=3)
-    # loose Wiener filter: for pixel-noise "whitened" solves cg_tol also bounds 0.2 |r| / |u|, an upper estimate of the
-    # relative error of xbar (the preconditioned residual alone is here some 50 times smaller than that error)
-    res = mp.run(q=Q_obs, u=U_obs, n_iter=4, init="qe", cg_tol=2e-2, cg_maxiter=200, mf_sims=6, mf_seed=7)
+    res = mp.run(q=Q_obs, u=U_obs, n_iter=4, init="qe", cg_tol=1e-4, cg_maxiter=150, mf_sims=6, mf_seed=7)
     J = [r["J"] for r in res.info[1:]]
     assert np.all(np.diff(J) <= 1e-6 * abs(J[0]))
 
@@ -1317,3 +1315,32 @@ def test_pixel_noise_robustness(cmb):
         CurvedPixelNoise.healpix(8, 16, ninv_T=np.zeros(768), fields="T")
     with pytest.raises(ValueError, match="no data"):
         FlatPixelNoise(16, np.radians(5.0), 300, ninv_P=np.zeros((16, 16)), fields="EB")
+
+
+def test_dual_fallback_and_cap_classification(cmb):
+    """A 'delens' solve that stalls at a lensed phi under a sharp mask continues with the flexible CG and converges;
+    two caps are classified as disjoint patches at every resolution."""
+    from qebias.iterative.wiener import _detect_disjoint_caps
+    A = spectra.ARCMIN
+    n, box, ld = 32, np.radians(10.0), 500
+    x = (np.arange(n) + 0.5) / n
+    X, Y = np.meshgrid(x, x, indexing="ij")
+    mask = ((X > 0.12) & (X < 0.88) & (Y > 0.12) & (Y < 0.88)).astype(float)
+    noise = FlatPixelNoise(n, box, ld, ninv_P=mask * (box / n) ** 2 / (1.414 * A) ** 2, beam_P=gaussian_beam(4.0, ld),
+                           fields="EB", nthreads=2)
+    mp = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld + 150, noise=noise, mf="none", nthreads=2, epsilon=1e-10)
+    assert mp.cg_method == "delens"
+    data, phi = mp.simulate(rng=1)
+    d, st = mp.data(*data), mp.op.deflection(phi)
+    xb, info = np.asarray(mp.wf.solve(st, d, tol=1e-6, maxiter=200, method="delens")[1::2], dtype=object)
+    assert info["converged"] and 200 < info["iters"] < 400          # stalled, then finished by the flexible CG
+    xb0 = mp.wf.solve(st, d, tol=1e-9, maxiter=400, method="dual_fcg")[1]
+    assert np.sqrt(mp.op.dot(xb - xb0, xb - xb0) / mp.op.dot(xb0, xb0)) < 1e-4
+
+    for nside in (8, 16, 32):                # 64 bins straddled the edge of the polar cap at nside 16
+        hb = ducc0.healpix.Healpix_Base(nside, "RING")
+        th, ph = hb.pix2ang(np.arange(hb.npix())).T
+        caps = ((np.cos(th) > np.cos(np.radians(35.0))) | (np.sin(th) * np.cos(ph) > np.cos(np.radians(30.0))))
+        nz = CurvedPixelNoise.healpix(nside, 2 * nside, ninv_T=caps * (4 * np.pi / hb.npix()) / (30 * A) ** 2, fields="T")
+        found = _detect_disjoint_caps(nz)
+        assert found is not None and len(found) == 2

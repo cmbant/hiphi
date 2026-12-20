@@ -200,16 +200,33 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
      $\sqrt{\langle r, M r\rangle / \langle b, M b\rangle}$, the preconditioned residual $|M r|/|M b|$, and the whitened-residual
      $\bar X$ proxy $0.2\,\|r\|/\|u\|$ (minus a $10^{-13}\|b\|/\|u\|$ float64 floor). Because
      $S\mathcal{D}^\dagger(\bar X - \bar X^*) = (u - u^*) + r$, monitoring $\|r\|/\|u\|$ guarantees equal accuracy in both $u$
-     and $\bar X$ at high $C/N$ (isotropic and flat-sky whitened PCG retain exact $|M r|/|M b|$ unchanged).
+     and $\bar X$ at high $C/N$. The same stopping rule is used for every pixel-noise whitened solve that includes
+     temperature (with the two-level preconditioner $|M r|/|M b|$ alone reported convergence with $\bar X$ wrong by 12%
+     on uniform HEALPix `T` with a wide beam); isotropic noise, and polarization alone with the two-level
+     preconditioner, retain $|M r|/|M b|$ (there the error of $\bar X$ is about $50\times$ the tolerance, and the
+     stricter rule triples the iterations).
 
   **`cg_method="auto"` selection for pixel noise (`MAPLensing`):**
   - Pure `EB`: `"data"` when peak $C/N_{\rm cut} \le 15$, `"delens"` when $C/N_{\rm cut} > 15$ (falling back to
     `"whitened"` on HEALPix over-bandlimited $\ell_{\max}^{\rm dat} > 2 N_{\rm side}$ with $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$).
-  - `T` or `TEB`: `"data"` when $C/N_{\rm cut} \le 15$ and $C/N_{\max} \le 10^4$; on the **flat sky**, `"dual_fcg"` otherwise;
-    on the **curved sky**, `"dual_fcg"` with `prec="multigrid"` (`_RingBlockPrecond` + CG-Woodbury) when $C/N_{\rm cut} > 15$
-    (also for $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$: at lensed $\phi$ it needs ~9 iterations against 70–150 for
-    whitened), and `"whitened"` with `prec="multigrid"` (`_RingBlockPrecond`) for beam-limited $C/N_{\rm cut} \le 15$
-    with $C/N_{\max} > 10^4$.
+  - `T` or `TEB`: `"data"` when $C/N_{\rm cut} \le 15$ and $C/N_{\max} \le 10^4$, `"dual_fcg"` otherwise; on the
+    **curved sky** with `prec="multigrid"` (`_RingBlockPrecond` + CG-Woodbury), also for beam-limited cuts
+    ($C/N_{\rm cut} \le 15$ with $C/N_{\max} > 10^4$) and for $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$. The
+    ring-block `"whitened"` CG is identical at $\phi = 0$, but at a lensed $\phi$ it needs 100+ iterations (30 uK', 100'
+    beam, `nside=128`, `ld=256`: 112 against 5) or does not converge (5 uK': residual 70 after 200 against 5
+    iterations), so it is no longer selected. An explicit `cg_method="whitened"` or `"dual_fcg"` with `prec="auto"` also
+    gets the ring-block preconditioner in this regime (the two-level one does not converge).
+  - Uniform unmasked depth is isotropic noise (`is_uniform`, harmonic preconditioners exact) only when the pixel
+    quadrature is exact for products of two data-band fields (Gauss-Legendre with band $\ge 2\ell_{\max}$; tested
+    numerically at construction). On HEALPix it is treated as pixel noise: with the isotropic preconditioners `T` at
+    2 uK' needed 280 iterations against 7.
+  - HEALPix `T`/`TEB` with $\ell_{\max} > 2.5 N_{\rm side}$ at high S/N warns at construction (at
+    $\ell_{\max} = 3N_{\rm side} - 1$ the ring-block solvers need 500+ iterations at $\phi = 0$ and fail at a lensed
+    $\phi$).
+  - `"data"` and `"delens"` that do not reach the tolerance at a lensed $\phi$ continue as `"dual_fcg"` from the
+    current iterate (flat `EB` at 1 uK' under a sharp border mask, `n=160`, `ld=1500`: `"delens"` stalls at 200, the
+    flexible CG finishes in 75 more, the same total time as `"dual_fcg"` from the start). At $\phi = 0$ the flat-sky
+    dual PCG may use $15\times$ `maxiter` iterations (FFTs only) for every method.
   - Robustness: the curved CG-Woodbury inner solve is capped at `250` iterations for `_MultiAxisRingPrecond` /
     `_DisjointCapPrecond`, `120` when $C/N_{\max} > 10^9$ (with a one-time exact residual refresh $r = b - A u$ when
     $\mathrm{tol}_{\rm in} < 10^{-8}$ to eliminate float64 drift, reducing outer iterations at $C/N_{\max} = 2.75\times 10^{10}$
@@ -218,8 +235,8 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
     positivity in floating point is otherwise lost to cancellation at high $C/N$), and an outer breakdown or stagnation
     continues from the current iterate with the static dual Woodbury inner preconditioner. Pole rings ($\sin\theta < 10^{-6}$)
     are dropped from the spin-2 ring blocks, the hole Woodbury is skipped above $8\times 10^4$ hole pixels, and the
-    energy/$\bar X$ stopping norm is used only with the ring-block preconditioner family (with `"twolevel"` it tripled EB
-    iteration counts).
+    energy/$\bar X$ stopping norm is used with the ring-block preconditioner family and whenever temperature is
+    included (with `"twolevel"` it tripled EB iteration counts, so polarization alone keeps $|M r|/|M b|$).
 
 ### 3.3 Preconditioners (`prec="auto"|"iso"|"twolevel"|"multigrid"|"ring"`)
 Prototype and final benchmarks (`agy_scratch/bench_*.py`) evaluated isotropic `full` vs `obs` mean, multi-band pixel
