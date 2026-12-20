@@ -1,5 +1,6 @@
-"""Builds the OpenMP kernel qebias.fullsky._smaps when a C compiler is available; without one the package still
-installs and compiles the kernel at first use (qebias/fullsky/_clib.py)."""
+"""Builds the OpenMP kernels qebias.fullsky._smaps and qebias.flatsky._bispec when a C compiler is available; without
+one the package still installs and compiles the kernels at first use (qebias/fullsky/_clib.py)."""
+import hashlib
 import os
 import sys
 
@@ -17,10 +18,17 @@ class OptionalBuildExt(build_ext):
 
 omp = [] if sys.platform == "darwin" else ["-fopenmp"]
 native = ["-march=native"] if os.environ.get("QEBIAS_NATIVE", "1") == "1" else []
-exts = [
-    Extension("qebias.fullsky._smaps", ["src/qebias/fullsky/_smaps.c"], define_macros=[("QEBIAS_PYMODULE", "1")],
-              extra_compile_args=["-O3"] + native + omp, extra_link_args=omp, libraries=["m"]),
-    Extension("qebias.flatsky._bispec", ["src/qebias/flatsky/_bispec.c"], define_macros=[("QEBIAS_PYMODULE", "1")],
-              extra_compile_args=["-O3"] + native + omp, extra_link_args=omp, libraries=["m"]),
-]
+
+
+def ext(name, src):
+    """The extension with the hash of its source compiled in, so that the loader can tell a build from an edited or
+    updated source (editable installs) and recompile instead of silently using stale kernels."""
+    with open(src, "rb") as f:
+        tag = hashlib.sha1(f.read()).hexdigest()
+    return Extension(name, [src], define_macros=[("QEBIAS_PYMODULE", "1"), ("QEBIAS_SRC_HASH", f'"{tag}"')],
+                     extra_compile_args=["-O3"] + native + omp, extra_link_args=omp, libraries=["m"])
+
+
+exts = [ext("qebias.fullsky._smaps", "src/qebias/fullsky/_smaps.c"),
+        ext("qebias.flatsky._bispec", "src/qebias/flatsky/_bispec.c")]
 setup(ext_modules=exts, cmdclass={"build_ext": OptionalBuildExt})

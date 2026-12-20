@@ -51,9 +51,10 @@ def _required_spectra(ests, C):
                 W = np.zeros((lmax + 1, 3), dtype=complex)
                 for b, w in est.cW(leg).items():
                     W[:, COMPS.index(b)] = np.asarray(w)[:lmax + 1]
-                V = W @ _U
+                V = np.abs(W @ _U)
+                tol = 1e-12 * V.max(axis=1)              # round-off of a joint filter is not a used field
                 for i in range(3):
-                    used[i] |= np.abs(V[:, i]) > 0
+                    used[i] |= V[:, i] > tol
     req = set()
     for i, k in ((0, "TT"), (1, "EE"), (2, "BB")):
         if np.any(used[i] & (C[:, i, i] != 0)):
@@ -64,7 +65,7 @@ def _required_spectra(ests, C):
     return req
 
 
-def _data_cov(cl, lmax, required=None):
+def _data_cov(cl, lmax, required=None, name="cl_data"):
     """(lmax + 1, 3, 3) TEB matrix of measured spectra: an array of that shape (or longer), or a dict with any of
     TT, EE, BB, TE, TB, EB (missing ones zero; if `required` is given, missing keys in `required` raise ValueError)."""
     if isinstance(cl, dict):
@@ -74,19 +75,19 @@ def _data_cov(cl, lmax, required=None):
         if required:
             missing = sorted(set(required) - set(cl))
             if missing:
-                raise ValueError(f"cl_data is missing required spectra {missing} used by the estimator")
+                raise ValueError(f"{name} is missing required spectra {missing} used by the estimator")
         M = np.zeros((lmax + 1, 3, 3))
         for (i, j), k in (((0, 0), "TT"), ((1, 1), "EE"), ((2, 2), "BB"), ((0, 1), "TE"), ((0, 2), "TB"),
                           ((1, 2), "EB")):
             if k in cl:
                 c = np.asarray(cl[k], float)
                 if c.ndim != 1 or len(c) < lmax + 1:
-                    raise ValueError(f"cl_data[{k!r}] must be one-dimensional to at least lmax = {lmax}")
+                    raise ValueError(f"{name}[{k!r}] must be one-dimensional to at least lmax = {lmax}")
                 M[:, i, j] = M[:, j, i] = c[:lmax + 1]
         return M
     M = np.asarray(cl)
     if M.ndim != 3 or M.shape[1:] != (3, 3) or len(M) < lmax + 1:
-        raise ValueError(f"cl_data must be a dict of spectra or an (lmax + 1, 3, 3) TEB matrix to lmax = {lmax}")
+        raise ValueError(f"{name} must be a dict of spectra or an (lmax + 1, 3, 3) TEB matrix to lmax = {lmax}")
     return M[:lmax + 1]
 
 

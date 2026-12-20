@@ -280,6 +280,17 @@ def test_rdn0(cmb):
         rT.RDN0({"TT": rT.Ctot[:100, 0, 0]})
     with pytest.raises(ValueError):
         rT.RDN0(rT.Ctot[:100])
+    # a dict cl_model needs the same spectra as cl_data (a missing one is not silently zero)
+    with pytest.raises(ValueError, match="cl_model is missing"):
+        rP.RDN0(rP.Ctot, cl_model={"EE": rP.Ctot[:, 1, 1]})
+    with pytest.raises(ValueError, match="cl_model is missing"):
+        rP.flat.RDN0u(Ls_f, rP.Ctot, cl_model={"EE": rP.Ctot[:, 1, 1]})
+    full = {"EE": rP.Ctot[:, 1, 1], "BB": rP.Ctot[:, 2, 2]}
+    assert np.allclose(rP.RDN0(full, cl_model=full)[L], rP.N0()[L], rtol=1e-12)
+    # jointly filtered estimators without B do not need BB (round-off in the filters is not a requirement)
+    rJ = qb.Reconstruction(exp, "TEB", pairs="TT,TE,EE", joint=True, spec=cmb, Lmax=150)
+    dJ = {"TT": rJ.Ctot[:, 0, 0], "EE": rJ.Ctot[:, 1, 1], "TE": rJ.Ctot[:, 0, 1]}
+    assert np.allclose(rJ.RDN0(dJ)[L], rJ.N0()[L], rtol=1e-10)
 
 
 def test_mc_rdn0(cmb):

@@ -1,5 +1,7 @@
 """Convenience API: two-sky (symmetrized) map-level estimators, None and over-long inputs, the curved-sky simulation
 helpers, Reconstruction.normalize, Experiment noise options, and keyword handling of the N1 wrappers."""
+import os
+
 import numpy as np
 import pytest
 
@@ -168,3 +170,26 @@ def test_qe_alm_packed_and_conjugate_exact(lmax=30, Lmax=40):
     both = maps.qe_alm([est_lens, est_curl], *sky1, Lmax=Lmax, grid=grid)
     assert np.allclose(both[0], ref_qe(est_lens, sky1), rtol=0, atol=1e-13 * np.abs(both[0]).max())
     assert np.allclose(both[1], ref_qe(est_curl, sky1), rtol=0, atol=1e-13 * np.abs(both[1]).max())
+
+
+def test_kernel_library_freshness(tmp_path):
+    """The loader of the C kernels uses the installed extension only when it was built from the present source."""
+    import importlib
+    from qebias.fullsky._clib import library
+    import qebias.fullsky._clib as cl
+    assert library("qebias.fullsky._no_such_module", cl.__file__, lambda: "compiled") == "compiled"
+    src = os.path.join(os.path.dirname(cl.__file__), "_smaps.c")
+    try:
+        built = importlib.import_module("qebias.fullsky._smaps").__file__
+    except ImportError:
+        pytest.skip("the extension module is not built")
+    edited = tmp_path / "_smaps.c"
+    edited.write_bytes(open(src, "rb").read() + b"\n/* edited */\n")
+    assert library("qebias.fullsky._smaps", str(edited), lambda: "compiled") == "compiled"
+    assert library("qebias.fullsky._smaps", str(tmp_path / "missing.c"), lambda: "compiled") == built
+    assert library("qebias.fullsky._smaps", src, lambda: "compiled") in (built, "compiled")
+
+    def fail():
+        raise OSError("no compiler")
+    with pytest.warns(UserWarning, match="reinstall"):
+        assert library("qebias.fullsky._smaps", str(edited), fail) == built

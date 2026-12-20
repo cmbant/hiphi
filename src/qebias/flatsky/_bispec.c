@@ -12,6 +12,10 @@
 #include <Python.h>
 static struct PyModuleDef bispec_module = {PyModuleDef_HEAD_INIT, "_bispec", NULL, -1, NULL};
 PyMODINIT_FUNC PyInit__bispec(void) { return PyModule_Create(&bispec_module); }
+#ifdef QEBIAS_SRC_HASH
+/* hash of this file at build time: the loader recompiles when the source has changed since */
+const char *qebias_src_hash(void) { return QEBIAS_SRC_HASH; }
+#endif
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__)

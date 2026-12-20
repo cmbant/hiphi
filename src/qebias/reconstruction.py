@@ -26,8 +26,8 @@ import warnings
 import numpy as np
 
 from . import spectra as _spectra
-from .estimators import (_data_cov, _required_spectra, field_pairs, harden, inverse_filter, pad, pairs_fields,
-                         quadratic, teb_matrix, FIELDS)
+from .estimators import (Estimator, _data_cov, _required_spectra, field_pairs, harden, inverse_filter, pad,
+                         pairs_fields, quadratic, teb_matrix, FIELDS)
 from .flatsky import FlatSkyBiases, FlatN2
 from .flatsky.biases import _check_Ls
 from .fullsky import FullSkyBiases
@@ -377,8 +377,10 @@ class Reconstruction:
         (1/2) int_q |R2(L; q, L - q)|^2 C^phiphi_q C^phiphi_|L - q| (the counterpart of the pair bias N2 = N^(2)_P,
         lensing_bispectrum.tex Eq. (B6)).  Normalized with the kernel-grid response (cancelling quadrature error)
         and zeroed where the full-sky response vanishes.  The response spectra must extend to about lmax + 2000
-        (spec_lmax).  f2: "exact" (spec["gradgrad"], default when present) or "grad"; kw: FlatKernels grid options
-        (shift, grid, nr, nphi, dl, edge, nthreads, resp)."""
+        (spec_lmax) and the lens modes run to qmax (default max(2 lmax, lmax + 2000), as N2; C^phiphi must reach
+        it).  f2: "exact" (spec["gradgrad"], default when present) or "grad"; nq: (radial, angular) points of the
+        log-polar grid of lens modes; kw: FlatKernels grid options (shift, grid, nr, nphi, dl, edge, nthreads, resp;
+        here dl is the cell of grid="cart" for the CMB modes, not the lens-mode step of N2)."""
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
@@ -412,7 +414,14 @@ class Reconstruction:
         ests = []
         for r in (self, y, z):
             if id(r) not in padded:
-                padded[id(r)] = r.est if r.lmax == lmax else pad(r.est, lmax)
+                e = r.est if r.lmax == lmax else pad(r.est, lmax)
+                if e.field != r.field:
+                    # a custom estimator (est=) has no field of its own: the kernels normalize with the
+                    # reconstruction's, as N0, N1 and N2 do
+                    e2 = Estimator(e.terms, e.F, r.field)
+                    e2.standard = getattr(e, "standard", False)
+                    e = e2
+                padded[id(r)] = e
             ests.append(padded[id(r)])
         rec = max((self, y, z), key=lambda r: r.lmax)
         lr = min(len(np.asarray(self.spec[k])) - 1 for k in self.spec if k.startswith("grad_"))
@@ -443,7 +452,8 @@ def _check_compatible(a, b):
 def _rdn0u(x, y, Ctot, cl_data, Cresp, Lmax, cl_model=None):
     """Unnormalized semi-analytic RDN0 = N0u[Chat] - N0u[Chat - C] (N0u is bilinear in the observed spectra)."""
     lmax = x.lmax
-    C = np.asarray(Ctot)[:lmax + 1] if cl_model is None else _data_cov(cl_model, lmax)
+    C0 = np.asarray(Ctot)[:lmax + 1]
+    C = C0 if cl_model is None else _data_cov(cl_model, lmax, required=_required_spectra((x, y), C0), name="cl_model")
     Ch = _data_cov(cl_data, lmax, required=_required_spectra((x, y), C))
     n_d = FullSkyBiases(x, y, Ch, Cresp, Lmax).N0u()
     n_dd = FullSkyBiases(x, y, Ch - C, Cresp, Lmax).N0u()
@@ -539,6 +549,11 @@ class CrossReconstruction:
         m = FlatN2(self.ea, self.eb, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
         return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.a.flat.response(Ls), self.b.flat.response(Ls), Ls, norm,
                                self.a.field, self.b.field, self.a._response()[Ls] * self.b._response()[Ls])
+
+    def bispectrum(self, z=None, **kw):
+        """Flat-sky kernels of the bispectrum biases of the two estimators (at L1, L2) with the reconstruction z (at
+        L3; default the second estimator): Reconstruction.bispectrum(b, z, **kw) of the first."""
+        return self.a.bispectrum(self.b, z, **kw)
 
     def N2_M(self, Ls, norm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
         """Second-order mean-squared bias N^(2)_M of the cross-spectrum (flat sky, FlatKernels.N2_M) at the

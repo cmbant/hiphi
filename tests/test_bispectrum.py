@@ -286,7 +286,47 @@ def test_N2_M(cmb):
     with pytest.raises(ValueError, match="Lmax"):
         rT.N2_M([600], f2="grad", nq=(8, 6), nr=32, nphi=24)
     with pytest.warns(UserWarning, match="clpp"):
+        k.N2_M([300], cmb["pp"][:601], nq=(8, 6), qmax=600)
+    # the default lens modes run to max(2 lmax, lmax + 2000) (2 lmax is 5-20% low at this lmax), and clpp and the
+    # response spectra must reach what is used
+    with pytest.raises(ValueError, match="default qmax"):
         k.N2_M([300], cmb["pp"][:601], nq=(8, 6))
+    assert np.allclose(rEB.N2_M([150], f2="grad", nq=(16, 12), nr=48, nphi=32),
+                       rEB.N2_M([150], f2="grad", nq=(16, 12), nr=48, nphi=32, qmax=2300), rtol=1e-12)
+    from qebias.flatsky import FlatKernels
+    kshort = FlatKernels(rT.est, Ctot=rT.Ctot, Cresp=rT.Cresp[:rT.lmax + 1], nr=32, nphi=24)
+    with pytest.raises(ValueError, match="response spectra"):
+        kshort.N2_M([150], cmb["pp"], nq=(8, 6))
+    # the loop kernels refuse lens modes beyond clpp, and ambiguous lens-mode arguments
+    v1, v2, _ = k.vectors(150, 120, 200)
+    with pytest.raises(ValueError, match="clpp ends"):
+        k.pair_loops(v1, v2, cmb["pp"][:300], nq=(8, 6))
+    with pytest.raises(ValueError, match="clpp ends"):
+        k.T2loop(v1, v2, cmb["pp"][:300], nq=(8, 6))
+    with pytest.raises(ValueError, match="not both"):
+        k.T2loop(v1, v2, cmb["pp"], q=k.qgrid((8, 6)), qmax=300.0)
+    # only R takes arrays of multipoles
+    with pytest.raises(ValueError, match="scalars"):
+        k.S(150, np.array([120, 130]), np.array([200, 190]))
+    with pytest.raises(ValueError, match="finite"):
+        k.T0(150, float("nan"), 200)
+
+
+def test_custom_estimator_field(cmb):
+    """A custom estimator (est=, no field of its own) is normalized by the reconstruction's field in the bispectrum
+    kernels and N2_M, as in N0, N1 and N2; CrossReconstruction.bispectrum."""
+    from qebias.estimators import Estimator
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
+    for curl in (False, True):
+        r = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=300, curl=curl, perp=False)
+        r0 = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=300, est=Estimator(r.est.terms, r.est.F), curl=curl,
+                               perp=False)
+        kw = dict(f2="grad", nr=32, nphi=24)
+        assert np.allclose(r0.N2_M([120], nq=(8, 6), **kw), r.N2_M([120], nq=(8, 6), **kw), rtol=1e-12)
+        assert np.isclose(r0.bispectrum(**kw).R(200, 150, 180), r.bispectrum(**kw).R(200, 150, 180), rtol=1e-12)
+    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=300, perp=False)
+    kx = rT.cross(r).bispectrum(f2="grad", nr=32, nphi=24)
+    assert kx.x is rT.est and kx.y is r.est and kx.z is r.est
 
 
 def test_N2_M_brute(cmb):

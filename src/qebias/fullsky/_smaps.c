@@ -9,6 +9,10 @@
 #include <Python.h>
 static struct PyModuleDef smaps_module = {PyModuleDef_HEAD_INIT, "_smaps", NULL, -1, NULL};
 PyMODINIT_FUNC PyInit__smaps(void) { return PyModule_Create(&smaps_module); }
+#ifdef QEBIAS_SRC_HASH
+/* hash of this file at build time: the loader recompiles when the source has changed since */
+const char *qebias_src_hash(void) { return QEBIAS_SRC_HASH; }
+#endif
 #endif
 #include <math.h>
 #include <complex.h>

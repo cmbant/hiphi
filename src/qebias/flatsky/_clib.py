@@ -1,5 +1,6 @@
-"""Loader of the flat-sky bispectrum C/OpenMP kernels (_bispec.c): the extension module built at install time,
-or else a shared library compiled at run time with $CC (default cc) into config.cache_dir()."""
+"""Loader of the flat-sky bispectrum C/OpenMP kernels (_bispec.c): the extension module built at install time when
+it was built from the present source, or else a shared library compiled at run time with $CC (default cc) into
+config.cache_dir()."""
 import ctypes
 import hashlib
 import os
@@ -9,7 +10,7 @@ import sysconfig
 import threading
 
 from .. import config
-from ..fullsky._clib import _cpu_id
+from ..fullsky._clib import _cpu_id, library
 
 _LIB = None
 _LOCK = threading.Lock()
@@ -137,12 +138,8 @@ def lib():
 
 
 def _load():
-    try:
-        from . import _bispec
-        path = _bispec.__file__
-    except ImportError:
-        path = _compile()
-    dll = ctypes.CDLL(path)
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bispec.c")
+    dll = ctypes.CDLL(library("qebias.flatsky._bispec", src, _compile))
     for name in (
         "eval_G_grid_c", "r2u_single_c", "r2u_c", "su_c", "t0u_c", "pair_loops_c", "ring110_c", "response_c",
         "eval_G_grid_real_c", "r2u_single_real_c", "r2u_real_c", "su_real_c", "t0u_real_c",

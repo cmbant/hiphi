@@ -65,11 +65,12 @@ import warnings
 import numpy as np
 
 from .. import config
-from ..estimators import COMPS, MODULATIONS, _U, _UI, cov_to_spin, lens_lmax
+from ..estimators import COMPS, MODULATIONS, _U, _UI, cov_to_spin
 from ._clib import EstDataC, EstDataRealC, SpecDataC, SpecDataRealC, lib as _bispec_lib
 from .n2 import gradgrad_frame
 
 NEG = [0, 2, 1]          # index of the component -b
+N2M_QMAX_MARGIN = 2000   # N2_M: default lens modes to max(2 lmax, lmax + this), response spectra to lmax + this
 _B = np.array(COMPS)
 _FIELD_CODE = {"lens": 0, "curl": 1, "amp": 2, "tau": 3, "rot": 4, "src": 5}
 
@@ -184,6 +185,7 @@ class FlatKernels:
         self._nt = nthreads
         self._spec_cache = {}
         self._est_cache = {}
+        self._act_cache = {}
         self._spec_real_cache = {}
         self._est_real_cache = {}
         if (edge is not None and not edge > 0) or (dl is not None and not dl > 0) or not (nr > 0 and nphi > 0):
@@ -268,11 +270,39 @@ class FlatKernels:
             ws.append(0.5 * (b_ - a_) * w_)
         return np.concatenate(rs), np.concatenate(ws)
 
+    def _lens_modes(self, clpp, nq, qmin, qmax, q):
+        """Lens modes and weights of the loop kernels: qgrid(nq, qmin, qmax), or q = (modes, weights).  C^phiphi must
+        reach the largest mode (as for N1 and N2: a shorter clpp raises rather than silently dropping lens modes)."""
+        clpp = np.asarray(clpp)
+        if clpp.ndim != 1 or np.iscomplexobj(clpp):
+            raise ValueError("clpp must be a real one-dimensional array")
+        if q is None:
+            qv, wq = self.qgrid(nq, qmin, qmax)
+        else:
+            if qmax is not None:
+                raise ValueError("give either the lens modes q = (modes, weights) or qmax, not both")
+            qv, wq = self._vec(q[0]).reshape(-1, 2), np.atleast_1d(np.asarray(q[1], float))
+            if wq.shape != (len(qv),):
+                raise ValueError(f"q = (modes, weights) needs one weight per mode, not {wq.shape} for {len(qv)} modes")
+        top = float(np.max(np.hypot(qv[:, 0], qv[:, 1]))) - self.shift if len(qv) else 0.0
+        if top > len(clpp) - 1:
+            raise ValueError(f"clpp ends at L' = {len(clpp) - 1} < the largest lens mode {top:.0f}: give C^phiphi to "
+                             "there (or a smaller qmax to truncate the lens modes deliberately)")
+        return qv, wq
+
     # ---- C kernel helpers (active-component packing & caching) -------------------------------------------------
-    @staticmethod
-    def _active(*ests):
-        return tuple(sorted({COMPS.index(b) for est in ests for t in est.terms for leg in (t.A, t.B)
-                             for b, w in est.cW(leg).items() if np.any(w != 0)}))
+    def _active(self, *ests):
+        """Indices of the spin components any leg of the estimators uses (cached per estimator, which is kept alive
+        in the cache so that its id is not reused)."""
+        out = set()
+        for est in ests:
+            hit = self._act_cache.get(id(est))
+            if hit is None or hit[0] is not est:
+                hit = (est, frozenset(COMPS.index(b) for t in est.terms for leg in (t.A, t.B)
+                                      for b, w in est.cW(leg).items() if np.any(w != 0)))
+                self._act_cache[id(est)] = hit
+            out |= hit[1]
+        return tuple(sorted(out))
 
     def _spec_c(self, act):
         """Build/cache SpecDataC and backing arrays for the active component subset `act`."""
@@ -1236,7 +1266,7 @@ class FlatKernels:
         _check_kinds(kinds, tuple(_FIELD_CODE))
         k0, k1 = self._field_code(kinds[0]), self._field_code(kinds[1])
         L1, L2 = self._vec(L1), self._vec(L2)
-        qv, wq = self.qgrid(nq, qmin, qmax) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
+        qv, wq = self._lens_modes(clpp, nq, qmin, qmax, q)
         qv_c = np.ascontiguousarray(qv, dtype=np.float64)
         nq_ = len(qv_c)
         act = self._active(self.x, self.y)
@@ -1333,7 +1363,7 @@ class FlatKernels:
         by the C/OpenMP kernel)."""
         L1, L2 = self._vec(L1), self._vec(L2)
         L3 = -L1 - L2
-        qv, wq = self.qgrid(nq, qmin, qmax) if q is None else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float))
+        qv, wq = self._lens_modes(clpp, nq, qmin, qmax, q)
         wq = wq * _interp(np.asarray(clpp, float), self._t(qv))
         x, y, z = self.x, self.y, self.z
         return sum(self._ring110(a, b, c, e, qv, wq, chunk) for a, b, c, e in
@@ -1348,8 +1378,10 @@ class FlatKernels:
     def _check_L(self, Ls, ests):
         """Multipoles of the kernels: 1 <= L, and within the estimator's h_L."""
         for L, e in zip(Ls, ests):
-            if L < 1:
-                raise ValueError(f"the multipoles must be >= 1, not {L}")
+            if np.ndim(L) != 0:
+                raise ValueError("the multipoles must be scalars (only R takes arrays of L2 and L3)")
+            if not np.isfinite(L) or L < 1:
+                raise ValueError(f"the multipoles must be finite and >= 1, not {L}")
             if e is not None:
                 Lh = max((len(np.atleast_1d(t_.h)) - 1 for t_ in e.terms), default=-1)
                 if L > Lh:
@@ -1483,17 +1515,32 @@ class FlatKernels:
           N^(2)u_{M,xy}(L) = (1/2) int_q R2u_x(L; q, L - q) conj(R2u_y(L; q, L - q)) C^phiphi_q C^phiphi_|L - q|.
 
         Uses the symmetry q <-> L - q with the partition of unity |L - q|^4 / (|q|^4 + |L - q|^4) on the log-polar
-        grid qgrid(nq, qmin, qmax) so that only the peak at q ~ 0 needs fine resolution (qmax defaults to 2 lmax;
-        clpp must reach qmax).  R2u reads the response spectra to lmax + qmax and treats them as zero beyond their
-        end (as FlatN2; the lens modes that reach there carry negligible weight).  Divide by R_x(L) conj(R_y(L)) and
-        apply field_norm per leg to normalize (or call N2_M)."""
+        grid qgrid(nq, qmin, qmax) so that only the peak at q ~ 0 needs fine resolution.  qmax defaults to
+        max(2 lmax, lmax + 2000), as FlatN2 (the lens modes of the second-order response are not bounded by 2 lmax:
+        stopping there is 5-20% low for lmax of a few hundred); clpp must reach qmax and the response spectra
+        lmax + min(qmax, 2000) (both raise otherwise; R2u treats the response spectra as zero beyond their end, where
+        the lens modes carry negligible weight).  Divide by R_x(L) conj(R_y(L)) and apply field_norm per leg to
+        normalize (or call N2_M)."""
         Ls = np.atleast_1d(np.asarray(Ls, float))
         if Ls.ndim != 1:
             raise ValueError("Ls must be a 1D sequence of multipoles")
         if np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
             raise ValueError("multipoles Ls must be finite and non-negative")
         clpp = np.asarray(clpp, float)
-        qm = lens_lmax(clpp, qmax, self.lmax)
+        if clpp.ndim != 1:
+            raise ValueError("clpp must be a real one-dimensional array")
+        qm = max(2 * self.lmax, self.lmax + N2M_QMAX_MARGIN) if qmax is None else float(qmax)
+        if qm > len(clpp) - 1:
+            what = f"qmax = {qm:g}"
+            if qmax is None:
+                what = f"the default qmax = max(2 lmax, lmax + {N2M_QMAX_MARGIN}) = {qm}"
+            raise ValueError(f"clpp ends at L' = {len(clpp) - 1} < {what}: give C^phiphi to there (or a smaller "
+                             "qmax to truncate the lens modes deliberately)")
+        need = self.lmax + min(int(np.ceil(qm)), N2M_QMAX_MARGIN)
+        have = min(len(self.Cg), len(self.Ht) if self.Ht is not None else len(self.Cg)) - 1
+        if have < need:
+            raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, "
+                             "needed for the second-order response of N2_M (Cresp / gradgrad, or spec_lmax)")
         if not 0 < float(qmin) < float(qm):
             raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qm}")
         if len(Ls) == 0:

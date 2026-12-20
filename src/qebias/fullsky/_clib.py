@@ -1,13 +1,15 @@
-"""Loader of the C kernels (_smaps.c): the extension module built at install time, or else a shared library compiled
-at run time with the C compiler ($CC, default cc) into config.cache_dir()."""
+"""Loader of the C kernels (_smaps.c): the extension module built at install time when it was built from the present
+source, or else a shared library compiled at run time with the C compiler ($CC, default cc) into config.cache_dir()."""
 import ctypes
 import hashlib
+import importlib
 import os
 import platform
 import shlex
 import subprocess
 import sysconfig
 import threading
+import warnings
 
 from .. import config
 
@@ -60,13 +62,37 @@ def lib():
     return _LIB
 
 
-def _load():
+def library(module, src, compile):
+    """Path of the kernels: the extension module built at install time, unless the C source beside it is not the one
+    it was built from (an editable install whose source was edited or updated since), when the source is compiled
+    at run time instead of silently using the stale build."""
     try:
-        from . import _smaps
-        path = _smaps.__file__
+        path = importlib.import_module(module).__file__
     except ImportError:
-        path = _compile()
-    dll = ctypes.CDLL(path)
+        return compile()
+    try:
+        with open(src, "rb") as f:
+            tag = hashlib.sha1(f.read()).hexdigest()
+    except OSError:
+        return path                     # installed without the source
+    try:
+        built = ctypes.CDLL(path).qebias_src_hash
+        built.restype = ctypes.c_char_p
+        if built().decode() == tag:
+            return path
+    except (AttributeError, OSError):
+        pass                            # built before the hash was recorded
+    try:
+        return compile()
+    except (subprocess.CalledProcessError, OSError):
+        warnings.warn(f"{module} was not built from the present {os.path.basename(src)} and compiling it failed: "
+                      "using the installed build; reinstall qebias (pip install -e .) to rebuild it", stacklevel=2)
+        return path
+
+
+def _load():
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_smaps.c")
+    dll = ctypes.CDLL(library("qebias.fullsky._smaps", src, _compile))
     for f in (dll.s_maps_r, dll.s_maps_r_flat, dll.s_maps_cart, dll.contract_cart, dll.accum_auto_c):
         f.restype = None
     return dll
