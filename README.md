@@ -245,11 +245,14 @@ inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_
 pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"`, the solver chooses pixel-space dual `"data"` (peak-depth
 Woodbury with exact low-l block) for shallow regimes, Jacobian-weighted delensing dual `"delens"` for deep `"EB"`,
 truncated Flexible CG `"dual_fcg"` for high-SNR flat `"T"`/`"TEB"`, and on the curved sky for high-SNR `"T"`/`"TEB"` a
-per-m ring-block Cholesky preconditioner (`prec="multigrid"`/`"ring"`) either directly in `"whitened"` CG (beam-limited
-cuts) or wrapped inside a CG-Woodbury `"dual_fcg"` solver at high cut S/N. Masks that are axisymmetric about some axis
+per-m ring-block preconditioner (`prec="multigrid"`/`"ring"`, with dense blocks at low l and a hierarchical low-rank (HODLR)
+factorization covering all multipoles with C_l/N_l > 2 up to `lmax_dat`, capped by `ring_lmax`) either directly in `"whitened"` CG
+(beam-limited cuts) or wrapped inside `"dual_fcg"` at high cut S/N (at lensed `phi` as a restarted flexible GMRES for the perturbation
+about the `phi = 0` solution, which is cached per data map across MAP iterations; CG-Woodbury otherwise, e.g. for
+disjoint patches). Masks that are axisymmetric about some axis
 (including tilted cuts, plus compact point-source holes through a low-rank Woodbury correction) use one ring-block axis;
 two intersecting circular cuts (such as a tilted declination band intersected with a Galactic cut) use a two-axis
-multiplicative Schwarz sweep with a Galerkin correction at the corners, and 2-6 separate roughly circular patches use a
+multiplicative Schwarz sweep with a matrix-free corner Galerkin correction, and 2-6 separate roughly circular patches use a
 dual block-Jacobi preconditioner. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown, and
 other footprints may still converge slowly (the solver warns when the Wiener filter does not reach `cg_tol`). It subtracts the masked
 QE mean field at the starting point, and by default (`mf="hybrid"`) combines a one-time signal-only control-variate Monte

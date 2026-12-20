@@ -1258,3 +1258,162 @@ def test_curved_mask_classification_guards(cmb):
     v = np.stack([_ralm(np.random.default_rng(k), lu) for k in range(3)])
     out = mp.wf_qe.M(v)
     assert out.shape == v.shape and np.all(np.isfinite(out))
+
+
+def test_curved_hodlr_ring_block_and_holes(cmb):
+    """HODLR _RingBlockPrecond is SPD, matches exact dense blocks across T/TEB
+    and N-S symmetric/asymmetric masks, and works identically with both dense and matrix-free hole Woodbury."""
+    from qebias.iterative.wiener import _RingBlockPrecond
+    rng = np.random.default_rng(901)
+    nside, ld, lu = 32, 64, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    wp = 4.0 * np.pi / npix
+    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    beam = gaussian_beam(30.0, ld)
+    C = spectra.matrices(cmb, lu, response="unl")[1]
+    op = CurvedLensingOp(ld, lu, nthreads=2)
+
+    # 1. N-S symmetric Galactic cut with point-source holes (T and TEB; dense & matfree hole Woodbury)
+    mask = (np.abs(z) > np.sin(np.radians(20.0))).astype(float)
+    for c in rng.standard_normal((12, 3)):
+        c /= np.linalg.norm(c)
+        mask *= ((x * c[0] + y * c[1] + z * c[2]) < np.cos(np.radians(3.0))).astype(float)
+    nT = mask * (0.6 + 0.8 * np.sin(ph) ** 2) * wp / (5.0 * spectra.ARCMIN) ** 2
+    nP = nT / 2.0
+    noise_T = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, beam_T=beam, fields="T", nthreads=2)
+    M_dense = _RingBlockPrecond(op, noise_T, C, "T", hodlr_n0=1000, hole_cache_mb=64.0)
+    M_hodlr_d = _RingBlockPrecond(op, noise_T, C, "T", hodlr_n0=12, hole_cache_mb=64.0)
+    M_hodlr_mf = _RingBlockPrecond(op, noise_T, C, "T", hodlr_n0=12, hole_cache_mb=0.0)
+    # Confirm internal HODLR nodes were actually constructed on m=0
+    assert M_hodlr_d.chols_T[0][0][0] == "node"
+    assert M_hodlr_d._hole_mode == "dense" and M_hodlr_mf._hole_mode == "matfree"
+    v1, v2 = _ralm(rng, lu, 1.0)[None], _ralm(rng, lu, 1.0)[None]
+    for M_h in (M_hodlr_d, M_hodlr_mf):
+        s1, s2 = _dot(op, v1, M_h(v2)), _dot(op, v2, M_h(v1))
+        assert abs(s1 - s2) < 1e-12 * max(abs(s1), 1.0)
+        assert _dot(op, v1, M_h(v1)) > 0.0
+        yd, yh = M_dense(v1), M_h(v1)
+        rel = np.sqrt(_dot(op, yh - yd, yh - yd) / _dot(op, yd, yd))
+        assert rel < 1e-4
+
+    # 2. N-S asymmetric mask + TEB with HODLR
+    mask_asym = ((z > -0.6) & (z < 0.8) & (np.abs(z) > 0.25)).astype(float)
+    nT_a = mask_asym * wp / (10.0 * spectra.ARCMIN) ** 2
+    noise_teb = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT_a, ninv_P=nT_a / 2.0,
+                                         beam_T=beam, beam_P=beam, fields="TEB", nthreads=2)
+    M_teb_d = _RingBlockPrecond(op, noise_teb, C, "TEB", hodlr_n0=1000, hole_correction=False)
+    M_teb_h = _RingBlockPrecond(op, noise_teb, C, "TEB", hodlr_n0=16, hole_correction=False)
+    assert not M_teb_h.ns_sym_T and M_teb_h.chols_T[0][0] == "node"
+    vt1 = np.stack([_ralm(rng, lu, 1.0) for _ in range(3)])
+    vt2 = np.stack([_ralm(rng, lu, 1.0) for _ in range(3)])
+    st1, st2 = _dot(op, vt1, M_teb_h(vt2)), _dot(op, vt2, M_teb_h(vt1))
+    assert abs(st1 - st2) < 1e-12 * max(abs(st1), 1.0) and _dot(op, vt1, M_teb_h(vt1)) > 0.0
+    yt_d, yt_h = M_teb_d(vt1), M_teb_h(vt1)
+    assert np.sqrt(_dot(op, yt_h - yt_d, yt_h - yt_d) / _dot(op, yt_d, yt_d)) < 5e-3
+
+
+def test_curved_phi0_pert_fgmres_and_variational_J(cmb):
+    """Zero-cancellation phi = 0 perturbation FGMRES matches tight reference in X_WF, Xbar and variational J_data
+    (including TEB with C_unl^BB = 0), caches (u_0, Xbar_0) across phi, warm-starts via _pert_eta (returning 0 iters
+    at the same phi), preserves _pert_eta in compact_warm_start, and falls back cleanly when Clen is omitted."""
+    from qebias.iterative.wiener import WienerFilter, compact_warm_start
+    rng = np.random.default_rng(902)
+    nside, ld, lu, Lmax = 32, 64, 80, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    wp = 4.0 * np.pi / npix
+    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    a60 = np.radians(60.0)
+    zd = z * np.cos(a60) + x * np.sin(a60)
+    ap = np.radians(3.0)
+    mg = 0.5 * (1.0 - np.cos(np.pi * np.clip((np.arcsin(np.abs(z)) - np.radians(20.0)) / ap, 0.0, 1.0)))
+    md1 = 0.5 * (1.0 - np.cos(np.pi * np.clip((np.arcsin(zd) - np.radians(-60.0)) / ap, 0.0, 1.0)))
+    md2 = 0.5 * (1.0 - np.cos(np.pi * np.clip((np.radians(20.0) - np.arcsin(zd)) / ap, 0.0, 1.0)))
+    mask = mg * md1 * md2
+    nT = mask * (0.6 + 0.8 * np.sin(ph) ** 2) * wp / (15.0 * spectra.ARCMIN) ** 2
+    beam = gaussian_beam(30.0, ld)
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, ninv_P=nT / 2.0,
+                                     beam_T=beam, beam_P=beam, fields="TEB", nthreads=2)
+    mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-8, nthreads=2)
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+    T0, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi = maps.gaussian_alm(Cp, rng=rng)[0]
+    st = mp.op.deflection(phi)
+    st2 = mp.op.deflection(0.9 * phi)
+    xl = np.stack(mp.op.forward(st, T0, E0, B0))
+    d = tuple(a + b for a, b in zip(noise.signal_to_data(xl), noise.simulate_noise(rng)))
+
+    # Tight reference at tol=1e-9 (the recomputed residual has a floor ~1e-10 set by the lensing epsilon=1e-8)
+    xwf_ref, xbar_ref, u_ref, info_ref = mp.wf.solve(st, d, tol=1e-9, maxiter=40, method="dual_fcg")
+    assert info_ref["converged"] and getattr(u_ref, "_pert_eta", None) is not None
+    assert len(mp.wf._phi0_pert_cache) == 1
+    J_ref = noise.data_quad(d, xbar_ref, r_ninv_r=info_ref["r_ninv_r"], u=u_ref, op=mp.op)
+
+    # Cold solve at tol=1e-6 (cache already warm from same data d)
+    xwf, xbar, u1, info1 = mp.wf.solve(st, d, tol=1e-6, maxiter=30, method="dual_fcg")
+    assert info1["converged"] and info1["iters"] <= 8
+    J1 = noise.data_quad(d, xbar, r_ninv_r=info1["r_ninv_r"], u=u1, op=mp.op)
+    assert np.max(np.abs(xwf - xwf_ref)) / np.max(np.abs(xwf_ref)) < 1e-4
+    assert np.max(np.abs(xbar - xbar_ref)) / np.max(np.abs(xbar_ref)) < 1e-5
+    assert abs(J1 - J_ref) / abs(J_ref) < 1e-9
+
+    # Warm start at same phi returns 0 iterations, and compact_warm_start preserves _pert_eta
+    u1_c = compact_warm_start(u1)
+    assert getattr(u1_c, "_pert_eta", None) is not None
+    _, _, _, info_same = mp.wf.solve(st, d, u0=u1_c, tol=1e-6, maxiter=30, method="dual_fcg")
+    assert info_same["converged"] and info_same["iters"] == 0
+
+    # Warm start from nearby phi (0.9 * phi -> phi) reuses cache without adding a new cache entry
+    _, _, u2, _ = mp.wf.solve(st2, d, tol=1e-6, maxiter=30, method="dual_fcg")
+    assert len(mp.wf._phi0_pert_cache) == 1
+    _, _, _, info_w = mp.wf.solve(st, d, u0=u2, tol=1e-6, maxiter=30, method="dual_fcg")
+    assert info_w["converged"] and info_w["iters"] <= info1["iters"]
+
+    # Omitting Clen with C_unl^BB = 0 falls back cleanly to standard CG-Woodbury dual_fcg
+    wf_nolen = WienerFilter(mp.op, Cu, noise=noise, prec="multigrid")
+    xwf_nl, xbar_nl, u_nl, info_nl = wf_nolen.solve(st, d, tol=1e-6, maxiter=30, method="dual_fcg")
+    assert info_nl["converged"] and getattr(u_nl, "_pert_eta", None) is None
+    assert np.max(np.abs(xbar_nl - xbar_ref)) / np.max(np.abs(xbar_ref)) < 1e-4
+
+    # A beam with response at l < 2 (where S_len vanishes) must not use the perturbation identity
+    beam0 = gaussian_beam(30.0, ld, lmin=0)
+    noise0 = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, ninv_P=nT / 2.0, beam_T=beam0, beam_P=beam,
+                                      fields="TEB", nthreads=2)
+    wf0 = WienerFilter(mp.op, Cu, noise=noise0, Clen=mp.wf._Clen_arr, prec="multigrid")
+    _, _, u_b0, info_b0 = wf0.solve(st, d, tol=1e-6, maxiter=30, method="dual_fcg")
+    assert info_b0["converged"] and getattr(u_b0, "_pert_eta", None) is None
+
+
+def test_curved_corner_galerkin_matfree_and_gl_proj(cmb):
+    """Matrix-free corner Galerkin operator in _MultiAxisRingPrecond is strictly symmetric positive semi-definite
+    and exercises exact GL(4*l_c, 2*l_c) projection when noise.npix > (2*l_c + 1)*(4*l_c + 1)."""
+    from qebias.iterative.wiener import _MultiAxisRingPrecond
+    rng = np.random.default_rng(903)
+    # nside=32 -> npix=12288 > (2*32+1)*(4*32+1)=8385, exercising the exact GL projection branch cleanly
+    nside, ld = 32, 32
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    wp = 4.0 * np.pi / npix
+    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    a60 = np.radians(60.0)
+    zd = z * np.cos(a60) + x * np.sin(a60)
+    mask = ((np.abs(z) > np.sin(np.radians(20.0))) & (zd > np.sin(np.radians(-60.0)))
+            & (zd < np.sin(np.radians(20.0)))).astype(float)
+    nT = mask * wp / (5.0 * spectra.ARCMIN) ** 2
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, beam_T=gaussian_beam(45.0, ld), fields="T", nthreads=2)
+    op = CurvedLensingOp(ld, ld, nthreads=2)
+    Cu = spectra.matrices(cmb, ld, response="unl")[1]
+    M = _MultiAxisRingPrecond(op, noise, Cu, "T")
+    assert M.active and M._Bc is not None and M.k_corner > 0
+    v1, v2 = _ralm(rng, ld, 1.0)[None], _ralm(rng, ld, 1.0)[None]
+    s1 = _dot(op, v1, M._Bc(v2))
+    s2 = _dot(op, v2, M._Bc(v1))
+    assert abs(s1 - s2) < 1e-12 * max(abs(s1), 1.0)
+    assert _dot(op, v1, M._Bc(v1)) >= -1e-14
+    sm1, sm2 = _dot(op, v1, M(v2)), _dot(op, v2, M(v1))
+    assert abs(sm1 - sm2) < 1e-12 * max(abs(sm1), 1.0) and _dot(op, v1, M(v1)) > 0.0

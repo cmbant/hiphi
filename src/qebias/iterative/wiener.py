@@ -30,7 +30,11 @@ Supported conjugate-gradient formulations:
 Spectra are (lmax + 1, 3, 3) TEB matrices (estimators.teb_matrix); harmonic vectors are stacked arrays of the used
 fields ("T", "EB" or "TEB") in the coefficient layout of the operator (packed coefficients, or n x n Fourier grids).
 """
+import contextlib
+import ctypes
+import hashlib
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import scipy.linalg
@@ -44,19 +48,22 @@ FIELDS = {"T": (0,), "EB": (1, 2), "TEB": (0, 1, 2)}
 
 
 class _DualTagged(np.ndarray):
-    """Harmonic whitened vector u carrying the pixel-space dual solution y for zero-overhead warm starts."""
+    """Harmonic whitened vector u carrying the pixel-space dual solution y (and perturbation FGMRES iterate
+    _pert_eta) for zero-overhead warm starts."""
 
-    def __new__(cls, u, dual_y=None, dual_fcg_bnorm=None, dual_b_sig=None):
+    def __new__(cls, u, dual_y=None, dual_fcg_bnorm=None, dual_b_sig=None, pert_eta=None):
         out = np.asarray(u).view(cls)
         out._dual_y = dual_y
         out._dual_fcg_bnorm = dual_fcg_bnorm
         out._dual_b_sig = dual_b_sig
+        out._pert_eta = pert_eta
         return out
 
     def __array_finalize__(self, obj):
         self._dual_y = getattr(obj, "_dual_y", None)
         self._dual_fcg_bnorm = getattr(obj, "_dual_fcg_bnorm", None)
         self._dual_b_sig = getattr(obj, "_dual_b_sig", None)
+        self._pert_eta = getattr(obj, "_pert_eta", None)
 
 
 def compact_warm_start(u):
@@ -67,7 +74,8 @@ def compact_warm_start(u):
     if dy is None:
         return u
     return _DualTagged(np.asarray(u), dual_y=tuple(np.asarray(a, dtype=np.float32) for a in dy),
-                       dual_fcg_bnorm=u._dual_fcg_bnorm, dual_b_sig=u._dual_b_sig)
+                       dual_fcg_bnorm=u._dual_fcg_bnorm, dual_b_sig=u._dual_b_sig,
+                       pert_eta=getattr(u, "_pert_eta", None))
 
 
 class PerMode:
@@ -928,27 +936,211 @@ def _spin2_leg_chunk(lmax, theta, mvals):
     return L0, Fp, Fm
 
 
-class _RingBlockPrecond:
-    """Strictly symmetric positive-definite per-m ring-block Cholesky preconditioner for masked curved-sky
-    whitened systems A_0 = I + S B^T P^T N_pix^-1 P B S (T, EB, TEB; HEALPix, Gauss-Legendre or custom rings).
+_OPENBLAS_HANDLES = None
 
-    For each m <= l_mb (l_mb = min(lmax_dat, l_mb_max)), factors the exact azimuthally-averaged ring coupling
-    matrix per field in O(l_mb^3) exploiting half-hemisphere parity (exact decoupling of even/odd l - m when
-    the ring weights are North-South symmetric to within 3%), decouples T and E in X-space via exact per-l
-    2x2 S^{-1} S_diag congruence (kappa <= (1+rho)/(1-rho) ~ 3.5 for TEB at all C/N), automatically aligns
-    tilted masks with the z-axis via unitary ducc0.sht.rotate_alm, and adds an exact low-rank Woodbury
+
+def _get_openblas_handles():
+    global _OPENBLAS_HANDLES
+    if _OPENBLAS_HANDLES is not None:
+        return _OPENBLAS_HANDLES
+    handles = []
+    try:
+        with open("/proc/self/maps") as f:
+            paths = []
+            for line in f:
+                if "openblas" in line and ".so" in line:
+                    p = line.strip().split()[-1]
+                    if p not in paths:
+                        paths.append(p)
+        for p in paths:
+            lib = ctypes.CDLL(p)
+            for get_n, set_n in (
+                ("scipy_openblas_get_num_threads64_", "scipy_openblas_set_num_threads64_"),
+                ("scipy_openblas_get_num_threads", "scipy_openblas_set_num_threads"),
+                ("openblas_get_num_threads", "openblas_set_num_threads"),
+            ):
+                if hasattr(lib, get_n) and hasattr(lib, set_n):
+                    handles.append((getattr(lib, get_n), getattr(lib, set_n)))
+                    break
+    except Exception:
+        pass
+    _OPENBLAS_HANDLES = handles
+    return handles
+
+
+@contextlib.contextmanager
+def _blas_single_thread():
+    """Temporarily set OpenBLAS to 1 thread to prevent spin-wait contention during batched small-matrix work
+    and outer ThreadPoolExecutor parallelism across m."""
+    try:
+        from threadpoolctl import threadpool_limits
+    except ImportError:
+        threadpool_limits = None
+    if threadpool_limits is not None:
+        with threadpool_limits(limits=1, user_api="blas"):
+            yield
+        return
+    # fallback (Linux): call the set_num_threads entry points of the loaded OpenBLAS libraries directly
+    handles = _get_openblas_handles()
+    prev = []
+    for g, s in handles:
+        prev.append(g())
+        s(1)
+    try:
+        yield
+    finally:
+        for (g, s), n in zip(handles, prev):
+            s(n)
+
+
+def _hodlr_factor(F_list, snr_vec, n0=160, r_max=28, sigma_tol=1e-7, oversample=6, n_power=1, rng=None):
+    """SPD hierarchical (HODLR) approximation of A = I + sum_c F_c F_c^T, built to be an approximate upper bound.
+
+    For leaf blocks (N <= n0), stores exact lower-triangular L^{-1} directly (contiguous float64) so application is
+    a single BLAS dgemm.  For internal splits, compresses K_12 = L_1^{-1} A_12 L_2^{-T} by randomized SVD with
+    n_power subspace iterations and scales the dropped orthogonal complement by alpha = 1 + 1.2 sigma_drop, so
+    that M_hodlr >= A and ||K_12||_2 < 1 hold approximately (sigma_drop comes from the randomized range and can be
+    underestimated; the result is SPD in any case)."""
+    if rng is None:
+        rng = np.random.default_rng(1234)
+    N = F_list[0].shape[0]
+    if N <= n0:
+        A = np.eye(N, dtype=np.float64)
+        for F in F_list:
+            A = scipy.linalg.blas.dsyrk(1.0, F, beta=1.0, c=A, lower=1, overwrite_c=True)
+        L = scipy.linalg.cholesky(A, lower=True, overwrite_a=True, check_finite=False)
+        L_inv = scipy.linalg.solve_triangular(L, np.eye(N, dtype=np.float64), lower=True, check_finite=False)
+        return ("leaf", np.ascontiguousarray(L_inv, dtype=np.float64))
+
+    mid = N // 2
+    F1 = [F[:mid] for F in F_list]
+    F2 = [F[mid:] for F in F_list]
+    f1 = _hodlr_factor(F1, snr_vec[:mid], n0=n0, r_max=r_max, sigma_tol=sigma_tol,
+                       oversample=oversample, n_power=n_power, rng=rng)
+    f2 = _hodlr_factor(F2, snr_vec[mid:], n0=n0, r_max=r_max, sigma_tol=sigma_tol,
+                       oversample=oversample, n_power=n_power, rng=rng)
+
+    loc_snr = float(np.max(snr_vec)) if len(snr_vec) else 0.0
+    stol_use = sigma_tol if loc_snr > 1e3 else (min(1e-5, max(sigma_tol, 1e-6)) if loc_snr > 1e2 else max(sigma_tol, 1e-4))
+    rmax_use = r_max if loc_snr > 1e2 else max(18, r_max // 2)
+
+    def apply_K12(X):
+        Z = _hodlr_apply_LTinv(f2, X)
+        acc = F1[0] @ (F2[0].T @ Z)
+        for a, b in zip(F1[1:], F2[1:]):
+            acc += a @ (b.T @ Z)
+        return _hodlr_apply_Linv(f1, acc)
+
+    def apply_K12T(X):
+        Z = _hodlr_apply_LTinv(f1, X)
+        acc = F2[0] @ (F1[0].T @ Z)
+        for a, b in zip(F1[1:], F2[1:]):
+            acc += b @ (a.T @ Z)
+        return _hodlr_apply_Linv(f2, acc)
+
+    q = min(rmax_use + oversample, mid, N - mid)
+    Om = rng.standard_normal((N - mid, q))
+    Q, _ = np.linalg.qr(apply_K12(Om), mode="reduced")
+    for _ in range(n_power):
+        Qz, _ = np.linalg.qr(apply_K12T(Q), mode="reduced")
+        Q, _ = np.linalg.qr(apply_K12(Qz), mode="reduced")
+    B = apply_K12T(Q).T
+    Ub, s, Vt = np.linalg.svd(B, full_matrices=False)
+    U = Q @ Ub
+    s = np.minimum(s, 1.0 - 1e-12)
+    keep = min(rmax_use, int(np.sum(s > stol_use)))
+    s_drop = float(s[keep]) if keep < len(s) else 0.0
+    alpha = 1.0 + min(max(1.2 * s_drop, 0.0), 0.5)
+    sqrt_a = float(np.sqrt(alpha))
+    U_r = np.ascontiguousarray(U[:, :keep])
+    V_r = np.ascontiguousarray(Vt[:keep, :].T)
+    s_r = np.ascontiguousarray(s[:keep])
+    c_r = np.sqrt(np.maximum(1.0 - s_r * s_r, 1e-24))
+    return ("node", mid, f1, f2, U_r, V_r, s_r, c_r, sqrt_a)
+
+
+def _hodlr_apply_Linv(fac, X):
+    """Apply L_h^{-1} to 2D matrix X (N, K) where M_hodlr = L_h L_h^T >= A."""
+    if fac[0] == "leaf":
+        return fac[1] @ X
+    _, mid, f1, f2, U, V, s, c, sqrt_a = fac
+    inv_sa = 1.0 / sqrt_a
+    x1 = _hodlr_apply_Linv(f1, X[:mid])
+    x2 = _hodlr_apply_Linv(f2, X[mid:])
+    if len(s) > 0:
+        ux1 = U.T @ x1
+        y1 = inv_sa * x1 + U @ ((1.0 - inv_sa) * ux1)
+        vx2 = V.T @ x2
+        vrhs2 = vx2 - s[:, None] * ux1
+        y2 = inv_sa * x2 + V @ (vrhs2 / c[:, None] - inv_sa * vx2)
+    else:
+        y1 = inv_sa * x1
+        y2 = inv_sa * x2
+    return np.vstack([y1, y2])
+
+
+def _hodlr_apply_LTinv(fac, X):
+    """Apply L_h^{-T} to 2D matrix X (N, K)."""
+    if fac[0] == "leaf":
+        return fac[1].T @ X
+    _, mid, f1, f2, U, V, s, c, sqrt_a = fac
+    inv_sa = 1.0 / sqrt_a
+    y1 = X[:mid]
+    y2 = X[mid:]
+    if len(s) > 0:
+        vy2 = V.T @ y2
+        vz2 = vy2 / c[:, None]
+        z2 = inv_sa * y2 + V @ (vz2 - inv_sa * vy2)
+        uy1 = U.T @ y1
+        z1 = inv_sa * y1 + U @ ((uy1 - s[:, None] * vz2) - inv_sa * uy1)
+    else:
+        z1 = inv_sa * y1
+        z2 = inv_sa * y2
+    x1 = _hodlr_apply_LTinv(f1, z1)
+    x2 = _hodlr_apply_LTinv(f2, z2)
+    return np.vstack([x1, x2])
+
+
+def _hodlr_solve(fac, X):
+    """Apply M_hodlr^{-1} = L_h^{-T} L_h^{-1} to 2D matrix X (N, K)."""
+    return _hodlr_apply_LTinv(fac, _hodlr_apply_Linv(fac, X))
+
+
+def _auto_l_mb(noise, C_arr, fields, ld, l_mb_max):
+    """Select ring-block multipole cap l_mb <= ld: when l_mb_max is None, cover all multipoles where peak
+    signal-to-noise C_l N_inv,max(l) > 2 (floored at min(ld, 256) so small problems stay exact)."""
+    if l_mb_max is not None:
+        return min(int(ld), int(l_mb_max))
+    Npeak = noise.max_Ninv_spec(int(ld))
+    l_need = min(int(ld), 256)
+    for i in FIELDS[fields]:
+        snr_l = C_arr[:ld + 1, i, i] * Npeak[:ld + 1, i, i]
+        nz = np.flatnonzero(snr_l > 2.0)
+        if len(nz):
+            l_need = max(l_need, int(nz[-1]))
+    return min(int(ld), l_need)
+
+
+class _RingBlockPrecond:
+    """Strictly symmetric positive-definite per-m ring-block preconditioner for masked curved-sky whitened
+    systems A_0 = I + S B^T P^T N_pix^-1 P B S (T, EB, TEB; HEALPix, Gauss-Legendre or custom rings).
+
+    For each m <= l_mb (automatically covering all multipoles with peak C/N > 2 up to lmax_dat when
+    l_mb_max=None), factors the azimuthally-averaged ring coupling matrix per field exploiting half-hemisphere
+    parity (exact decoupling of even/odd l - m when ring weights are North-South symmetric to within 3%), using
+    exact dense Cholesky (storing L^{-1}) on blocks N <= n0 and an approximate-upper-bound HODLR factorization
+    (M_hodlr >~ A_ring, O(N log N) memory and setup per m) on larger blocks.  Decouples T and E in X-space via
+    exact per-l 2x2 S^{-1} S_diag congruence (kappa <= (1+rho)/(1-rho) ~ 3.5 for TEB at all C/N), automatically
+    aligns tilted masks with the z-axis via unitary ducc0.sht.rotate_alm, and adds an exact low-rank Woodbury
     correction for compact point-source holes inside observed rings (cached in RAM for small l_mb, matrix-free
     via ducc0.sht.synthesis_general / adjoint_synthesis_general on only the hole pixels for large l_mb)."""
 
-    def __init__(self, op, noise, C, fields, M_iso=None, l_mb_max=600, auto_rotate=True,
-                 hole_correction=True, max_hole_modes=1500, ns_sym_tol=0.03, hole_cache_mb=64.0):
+    def __init__(self, op, noise, C, fields, M_iso=None, l_mb_max=None, auto_rotate=True,
+                 hole_correction=True, max_hole_modes=1500, ns_sym_tol=0.03, hole_cache_mb=64.0,
+                 hodlr_n0=None, _ring_override=None):
         self.op, self.noise, self.fields = op, noise, fields
         ld, lu = int(op.lmax_dat), int(op.lmax_unl)
         self.ld, self.lu = ld, lu
-        # Slightly lower cap for TEB to keep memory bounded (~400 MB worst case)
-        cap = int(l_mb_max) if fields == "T" else min(int(l_mb_max), 520)
-        self.l_mb = min(ld, cap)
-        lmb = self.l_mb
         idx = list(FIELDS[fields])
         nf = len(idx)
         self.nf = nf
@@ -957,6 +1149,8 @@ class _RingBlockPrecond:
         if M_iso is None:
             M_iso = self.S.one_plus_inv(PerMode(op, noise.mean_Ninv_spec("full"), "unl", fields))
         self.M_iso = M_iso
+        self.l_mb = _auto_l_mb(noise, C_arr, fields, ld, l_mb_max)
+        lmb = self.l_mb
         active_c = [k for k, i in enumerate(idx) if np.any(C_arr[:lmb + 1, i, i] > 0)]
         self.active = bool(active_c) and (lmb >= 2) and not getattr(noise, "is_uniform", False)
         if not self.active:
@@ -979,12 +1173,16 @@ class _RingBlockPrecond:
             self._lidx_mb = _alm_l(lmb)
 
         self.euler = None
-        if auto_rotate:
+        if _ring_override is None and auto_rotate:
             rot = _find_mask_axis(noise)
             if rot is not None:
                 self.euler, best_ax = rot
 
-        if self.euler is None:
+        has_compact_holes = False
+        if _ring_override is not None:
+            theta, W_T, W_P = _ring_override
+            nring = len(theta)
+        elif self.euler is None:
             theta = noise.geom["theta"]
             nphi = noise.geom["nphi"].astype(int)
             rs = noise.geom["ringstart"].astype(int)
@@ -998,19 +1196,51 @@ class _RingBlockPrecond:
 
             W_T = get_ring_w(noise.ninv_T) if "T" in fields else None
             W_P = get_ring_w(0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) if "E" in fields else None
+
+            # When compact point-source holes are present inside observed rings, smoothly interpolate W_T across
+            # hole-affected rings (0 < frac_zero < 0.35) so the ring operator stays low-rank for HODLR while
+            # _build_hole_woodbury subtracts the exact delta_w = W_T_sm/nphi - ninv_T >= 0 on the hole pixels.
+            if hole_correction and W_T is not None:
+                wp = noise.wpix
+                dens = np.empty(nring, dtype=np.float64)
+                has_hole_r = np.zeros(nring, dtype=bool)
+                for r in range(nring):
+                    sl = slice(rs[r], rs[r] + nphi[r])
+                    nr = noise.ninv_T[sl]
+                    wsum = float(np.sum(wp[sl]))
+                    dens[r] = float(np.sum(nr)) / max(wsum, 1e-300)
+                    fz = float(np.mean(nr <= 0.0))
+                    if 0.0 < fz < 0.35:
+                        has_hole_r[r] = True
+                clean_obs = (~has_hole_r) & (dens > 0.0)
+                if np.any(has_hole_r) and np.any(clean_obs):
+                    dens_sm = dens.copy()
+                    dens_sm[has_hole_r] = np.interp(
+                        np.flatnonzero(has_hole_r), np.flatnonzero(clean_obs), dens[clean_obs]
+                    )
+                    W_T_sm = np.empty(nring, dtype=np.float64)
+                    w_ring_pix = np.empty(noise.npix, dtype=np.float64)
+                    for r in range(nring):
+                        sl = slice(rs[r], rs[r] + nphi[r])
+                        W_T_sm[r] = dens_sm[r] * float(np.sum(wp[sl]))
+                        w_ring_pix[sl] = W_T_sm[r] / nphi[r]
+                    hole_pix = np.flatnonzero((noise.ninv_T <= 1e-6 * w_ring_pix) & (w_ring_pix > 0))
+                    f_hole = float(np.sum(wp[hole_pix])) / (4.0 * np.pi)
+                    if 0 < len(hole_pix) <= 80000 and f_hole <= 0.10:
+                        W_T = W_T_sm
+                        has_compact_holes = True
         else:
-            gl = GLGrid(4 * lmb, 2 * lmb, nthreads=noise.nthreads)
-            order = np.argsort(gl.geom["theta"])
-            theta = gl.geom["theta"][order]
-            gl_rs = gl.geom["ringstart"].astype(int)[order]
-            gl_nphi = gl.geom["nphi"].astype(int)[order]
-            nring = len(theta)
-            gl_ring_w = np.array([float(np.sum(gl.wpix[gl_rs[r]:gl_rs[r] + gl_nphi[r]])) for r in range(nring)])
+            # 1D Gauss-Legendre quadrature rings (2*lmb + 4 points, ~50 KB instead of a full 2D GLGrid)
+            nring = 2 * lmb + 4
+            xg, wg = np.polynomial.legendre.leggauss(nring)
+            theta = np.arccos(np.clip(xg[::-1], -1.0, 1.0))
+            gl_ring_w = 2.0 * np.pi * wg[::-1]
             th_p = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
             ph_p = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
                                    for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
             V = np.column_stack([np.sin(th_p) * np.cos(ph_p), np.sin(th_p) * np.sin(ph_p), np.cos(th_p)])
             th_rot = np.arccos(np.clip(V @ best_ax, -1.0, 1.0))
+            del th_p, ph_p, V
             r_idx = np.clip(np.searchsorted(theta, th_rot), 0, nring - 1)
             r_prev = np.maximum(r_idx - 1, 0)
             r_idx = np.where(np.abs(th_rot - theta[r_prev]) < np.abs(th_rot - theta[r_idx]), r_prev, r_idx)
@@ -1046,149 +1276,244 @@ class _RingBlockPrecond:
                 is_sym = np.max(np.abs(wm_)) <= float(ns_sym_tol) * max(np.max(np.abs(wp_)), 1e-30)
                 return wp_, wm_, is_sym
 
-            WT_p, WT_m, sym_T = split_ns(W_T)
-            WP_p, WP_m, sym_P = split_ns(W_P)
+            WT_p, _, sym_T = split_ns(W_T)
+            WP_p, _, sym_P = split_ns(W_P)
         else:
             th_eval = theta
             sym_T = sym_P = False
+
+        # If either active field is N-S asymmetric on a symmetric grid, evaluate both on the full sphere
+        if sym_th and ((W_T is not None and not sym_T) or (W_P is not None and not sym_P)):
+            self.ns_sym_T = False
+            self.ns_sym_P = False
+            nz_mask = np.zeros(nring, dtype=bool)
+            if W_T is not None:
+                nz_mask |= W_T > 0
+            if W_P is not None:
+                nz_mask |= W_P > 0
+            th_nz = theta[nz_mask]
+            swT_nz = np.sqrt(np.maximum(W_T[nz_mask], 0.0)) if W_T is not None else None
+            swP_nz = np.sqrt(np.maximum(W_P[nz_mask], 0.0)) if W_P is not None else None
+        else:
+            self.ns_sym_T = sym_th and sym_T
+            self.ns_sym_P = sym_th and sym_P
+            nz_mask = np.zeros(len(th_eval), dtype=bool)
+            if W_T is not None:
+                nz_mask |= (WT_p > 0) if sym_th else (W_T > 0)
+            if W_P is not None:
+                nz_mask |= (WP_p > 0) if sym_th else (W_P > 0)
+            th_nz = th_eval[nz_mask]
+            swT_nz = np.sqrt(np.maximum((WT_p if sym_th else W_T)[nz_mask], 0.0)) if W_T is not None else None
+            swP_nz = np.sqrt(np.maximum((WP_p if sym_th else W_P)[nz_mask], 0.0)) if W_P is not None else None
+        sin_nz = np.sin(th_nz)
 
         self._m_starts = np.zeros(lmb + 2, dtype=int)
         for m in range(lmb + 1):
             self._m_starts[m + 1] = self._m_starts[m] + (lmb + 1 - m)
 
+        Npeak = noise.max_Ninv_spec(lmb)
         sT = np.sqrt(np.maximum(C_arr[:lmb + 1, 0, 0], 0.0)) * noise.beam_T[:lmb + 1]
         sE = np.sqrt(np.maximum(C_arr[:lmb + 1, 1, 1], 0.0)) * noise.beam_P[:lmb + 1]
         sB = np.sqrt(np.maximum(C_arr[:lmb + 1, 2, 2], 0.0)) * noise.beam_P[:lmb + 1] if self.has_B else None
+        snr_T = C_arr[:lmb + 1, 0, 0] * Npeak[:lmb + 1, 0, 0] if "T" in fields else np.zeros(lmb + 1)
+        snr_E = C_arr[:lmb + 1, 1, 1] * Npeak[:lmb + 1, 1, 1] if "E" in fields else np.zeros(lmb + 1)
+        snr_B = C_arr[:lmb + 1, 2, 2] * Npeak[:lmb + 1, 2, 2] if self.has_B else np.zeros(lmb + 1)
 
-        self.chols_T = [] if "T" in fields else None
-        self.chols_E = [] if "E" in fields else None
-        self.chols_B = [] if self.has_B else None
-        self.ns_sym_T = sym_th and sym_T
-        self.ns_sym_P = sym_th and sym_P
-        self.m_dims = []
+        # Adaptive HODLR leaf size: exact dense leaves for small/moderate l_mb, O(N log N) HODLR above.
+        if hodlr_n0 is not None:
+            n0 = int(hodlr_n0)
+        elif lmb <= 512:
+            n0 = 256
+        elif lmb <= 1500:
+            n0 = 160
+        else:
+            n0 = 112
+        # Tight HODLR tolerance on T when hole Woodbury will be built (since K = I - U^T M_ring U has small
+        # eigenvalues on resolved holes); 1e-4 otherwise.  Double r_max when N-S asymmetric (even+odd coupled).
+        stol_T = 1e-7 if has_compact_holes else 1e-4
+        rmax_T = (28 if has_compact_holes else 18) * (1 if self.ns_sym_T else 2)
+        stol_P = 1e-4
+        rmax_P = 18 * (1 if self.ns_sym_P else 2)
 
-        def factor_blocks(H_ev, H_od, H_eo, s_vec, is_sym):
-            nl = len(s_vec)
-            ev = np.arange(0, nl, 2)
-            od = np.arange(1, nl, 2)
-            if is_sym:
-                se = s_vec[ev]
-                A_ee = se[:, None] * H_ev * se[None, :]
-                A_ee[np.diag_indices(len(ev))] += 1.0
-                cf_e = scipy.linalg.cho_factor(0.5 * (A_ee + A_ee.T))
-                if len(od):
-                    so = s_vec[od]
-                    A_oo = so[:, None] * H_od * so[None, :]
-                    A_oo[np.diag_indices(len(od))] += 1.0
-                    cf_o = scipy.linalg.cho_factor(0.5 * (A_oo + A_oo.T))
-                else:
-                    cf_o = None
-                return (cf_e, cf_o)
-            H = np.empty((nl, nl), dtype=np.float64)
-            H[np.ix_(ev, ev)] = H_ev
-            if len(od):
-                H[np.ix_(od, od)] = H_od
-                H[np.ix_(ev, od)] = H_eo
-                H[np.ix_(od, ev)] = H_eo.T
-            A = s_vec[:, None] * H * s_vec[None, :]
-            A[np.diag_indices(nl)] += 1.0
-            return scipy.linalg.cho_factor(0.5 * (A + A.T))
+        self.m_dims = [(max(m, 2), lmb + 1 - max(m, 2)) for m in range(lmb + 1)]
+        self.chols_T = [None] * (lmb + 1) if "T" in fields else None
+        self.chols_E = [None] * (lmb + 1) if "E" in fields else None
+        self.chols_B = [None] * (lmb + 1) if self.has_B else None
 
-        chunk = 64
-        for m0 in range(0, lmb + 1, chunk):
-            m1 = min(lmb + 1, m0 + chunk)
+        chunk = 32 if lmb >= 256 else 64
+        chunks = [(m0, min(lmb + 1, m0 + chunk)) for m0 in range(0, lmb + 1, chunk)]
+
+        def build_chunk(m0, m1):
             mvals = np.arange(m0, m1, dtype=int)
+            # Conservative turning-point pruning: Y_{l,m}(theta) decays exponentially for sin(theta) < m/lmax
+            margin = 6.0 * (m0 ** (1.0 / 3.0)) + 40.0
+            s_cut = max(0.0, (m0 - margin) / max(lmb, 1)) if m0 > 80 else 0.0
+            keep_r = sin_nz >= s_cut
+            res_T, res_E, res_B = [], [], []
+            if not np.any(keep_r):
+                for m in range(m0, m1):
+                    _, nl = self.m_dims[m]
+                    if nl <= 0:
+                        if self.chols_T is not None:
+                            res_T.append(None)
+                        if self.chols_E is not None:
+                            res_E.append(None)
+                        if self.has_B:
+                            res_B.append(None)
+                        continue
+                    ne = (nl + 1) // 2
+                    no = nl // 2
+                    id_e = ("leaf", np.eye(ne, dtype=np.float64))
+                    id_o = ("leaf", np.eye(no, dtype=np.float64)) if no else None
+                    id_f = ("leaf", np.eye(nl, dtype=np.float64))
+                    if self.chols_T is not None:
+                        res_T.append((id_e, id_o) if self.ns_sym_T else id_f)
+                    if self.chols_E is not None:
+                        res_E.append((id_e, id_o) if self.ns_sym_P else id_f)
+                        if self.has_B:
+                            res_B.append((id_e, id_o) if self.ns_sym_P else id_f)
+                return m0, m1, res_T, res_E, res_B
+
+            th_c = th_nz[keep_r]
+            swT_c = swT_nz[keep_r] if swT_nz is not None else None
+            swP_c = swP_nz[keep_r] if swP_nz is not None else None
             if "E" in fields:
-                L0, Fp, Fm = _spin2_leg_chunk(lmb, th_eval, mvals)
+                L0, Fp, Fm = _spin2_leg_chunk(lmb, th_c, mvals)
             else:
-                L0 = _spin0_leg_chunk(lmb, th_eval, mvals)
+                L0 = _spin0_leg_chunk(lmb, th_c, mvals)
+            rng_c = np.random.default_rng(10007 + m0)
             for j, m in enumerate(range(m0, m1)):
-                l_start = max(m, 2)
-                nl = lmb + 1 - l_start
-                self.m_dims.append((l_start, nl))
+                l_start, nl = self.m_dims[m]
                 if nl <= 0:
                     if self.chols_T is not None:
-                        self.chols_T.append(None)
+                        res_T.append(None)
                     if self.chols_E is not None:
-                        self.chols_E.append(None)
-                    if self.chols_B is not None:
-                        self.chols_B.append(None)
+                        res_E.append(None)
+                    if self.has_B:
+                        res_B.append(None)
                     continue
                 sl = slice(l_start - m0, lmb + 1 - m0)
                 ev = np.arange(0, nl, 2)
                 od = np.arange(1, nl, 2)
                 if self.chols_T is not None:
                     A0 = L0[sl, :, j]
-                    if sym_th:
-                        A_ev, A_od = A0[ev], A0[od]
-                        H_ev = (A_ev * WT_p[None, :]) @ A_ev.T
-                        H_od = (A_od * WT_p[None, :]) @ A_od.T if len(od) else None
-                        H_eo = (A_ev * WT_m[None, :]) @ A_od.T if (not sym_T and len(od)) else None
-                        self.chols_T.append(factor_blocks(H_ev, H_od, H_eo, sT[l_start:lmb + 1], sym_T))
+                    sm = sT[l_start:lmb + 1]
+                    snm = snr_T[l_start:lmb + 1]
+                    if self.ns_sym_T:
+                        fe = _hodlr_factor([(sm[ev, None] * A0[ev]) * swT_c[None, :]], snm[ev],
+                                           n0=n0, r_max=rmax_T, sigma_tol=stol_T, rng=rng_c)
+                        fo = _hodlr_factor([(sm[od, None] * A0[od]) * swT_c[None, :]], snm[od],
+                                           n0=n0, r_max=rmax_T, sigma_tol=stol_T, rng=rng_c) if len(od) else None
+                        res_T.append((fe, fo))
                     else:
-                        HT = (A0 * W_T[None, :]) @ A0.T
-                        A = sT[l_start:lmb + 1, None] * HT * sT[None, l_start:lmb + 1]
-                        A[np.diag_indices(nl)] += 1.0
-                        self.chols_T.append(scipy.linalg.cho_factor(0.5 * (A + A.T)))
+                        res_T.append(_hodlr_factor([(sm[:, None] * A0) * swT_c[None, :]], snm,
+                                                   n0=n0, r_max=rmax_T, sigma_tol=stol_T, rng=rng_c))
                 if self.chols_E is not None:
-                    ep_all, em_all = Fp[sl, :, j], Fm[sl, :, j]
-                    if sym_th:
-                        ep_ev, ep_od = ep_all[ev], ep_all[od]
-                        em_ev, em_od = em_all[ev], em_all[od]
-                        H_ev = (ep_ev * WP_p[None, :]) @ ep_ev.T + (em_ev * WP_p[None, :]) @ em_ev.T
-                        H_od = ((ep_od * WP_p[None, :]) @ ep_od.T + (em_od * WP_p[None, :]) @ em_od.T) if len(od) else None
-                        H_eo = ((ep_ev * WP_m[None, :]) @ ep_od.T + (em_ev * WP_m[None, :]) @ em_od.T) if (not sym_P and len(od)) else None
-                        self.chols_E.append(factor_blocks(H_ev, H_od, H_eo, sE[l_start:lmb + 1], sym_P))
+                    fp_m, fm_m = Fp[sl, :, j], Fm[sl, :, j]
+                    sm = sE[l_start:lmb + 1]
+                    snm = snr_E[l_start:lmb + 1]
+                    if self.ns_sym_P:
+                        fe = _hodlr_factor([(sm[ev, None] * fp_m[ev]) * swP_c[None, :],
+                                            (sm[ev, None] * fm_m[ev]) * swP_c[None, :]], snm[ev],
+                                           n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c)
+                        fo = _hodlr_factor([(sm[od, None] * fp_m[od]) * swP_c[None, :],
+                                            (sm[od, None] * fm_m[od]) * swP_c[None, :]], snm[od],
+                                           n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c) if len(od) else None
+                        res_E.append((fe, fo))
                         if self.has_B:
-                            self.chols_B.append(factor_blocks(H_ev, H_od, H_eo, sB[l_start:lmb + 1], sym_P))
+                            smb = sB[l_start:lmb + 1]
+                            snb = snr_B[l_start:lmb + 1]
+                            fbe = _hodlr_factor([(smb[ev, None] * fp_m[ev]) * swP_c[None, :],
+                                                 (smb[ev, None] * fm_m[ev]) * swP_c[None, :]], snb[ev],
+                                                n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c)
+                            fbo = _hodlr_factor([(smb[od, None] * fp_m[od]) * swP_c[None, :],
+                                                 (smb[od, None] * fm_m[od]) * swP_c[None, :]], snb[od],
+                                                n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c) if len(od) else None
+                            res_B.append((fbe, fbo))
                     else:
-                        HP = (ep_all * W_P[None, :]) @ ep_all.T + (em_all * W_P[None, :]) @ em_all.T
-                        AE = sE[l_start:lmb + 1, None] * HP * sE[None, l_start:lmb + 1]
-                        AE[np.diag_indices(nl)] += 1.0
-                        self.chols_E.append(scipy.linalg.cho_factor(0.5 * (AE + AE.T)))
+                        res_E.append(_hodlr_factor([(sm[:, None] * fp_m) * swP_c[None, :],
+                                                    (sm[:, None] * fm_m) * swP_c[None, :]], snm,
+                                                   n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c))
                         if self.has_B:
-                            AB = sB[l_start:lmb + 1, None] * HP * sB[None, l_start:lmb + 1]
-                            AB[np.diag_indices(nl)] += 1.0
-                            self.chols_B.append(scipy.linalg.cho_factor(0.5 * (AB + AB.T)))
+                            smb = sB[l_start:lmb + 1]
+                            snb = snr_B[l_start:lmb + 1]
+                            res_B.append(_hodlr_factor([(smb[:, None] * fp_m) * swP_c[None, :],
+                                                        (smb[:, None] * fm_m) * swP_c[None, :]], snb,
+                                                       n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c))
+            return m0, m1, res_T, res_E, res_B
+
+        nt = max(1, int(noise.nthreads))
+        with _blas_single_thread():
+            if nt > 1 and len(chunks) > 1 and lmb >= 128:
+                with ThreadPoolExecutor(max_workers=nt) as ex:
+                    for m0, m1, rT, rE, rB in ex.map(lambda c: build_chunk(c[0], c[1]), chunks):
+                        if self.chols_T is not None:
+                            self.chols_T[m0:m1] = rT
+                        if self.chols_E is not None:
+                            self.chols_E[m0:m1] = rE
+                        if self.chols_B is not None:
+                            self.chols_B[m0:m1] = rB
+            else:
+                for m0, m1 in chunks:
+                    m0, m1, rT, rE, rB = build_chunk(m0, m1)
+                    if self.chols_T is not None:
+                        self.chols_T[m0:m1] = rT
+                    if self.chols_E is not None:
+                        self.chols_E[m0:m1] = rE
+                    if self.chols_B is not None:
+                        self.chols_B[m0:m1] = rB
 
         self._hole_mode = None
-        if hole_correction and "T" in fields and self.euler is None:
+        if hole_correction and "T" in fields and self.euler is None and _ring_override is None:
             # Must use the exact ring weights factored into chols_T (N-S symmetrized when ns_sym_T is True)
-            # so A_ring - U U^T >= I and the Woodbury capacitance K = I - U^T A_ring^-1 U stays strictly SPD.
+            # so M_ring - U U^T >= I and the Woodbury capacitance K = I - U^T M_ring^-1 U stays SPD (up to the
+            # HODLR approximation, hence the eigenvalue floor on K).
             W_T_used = 0.5 * (W_T + W_T[::-1]) if self.ns_sym_T else W_T
             self._build_hole_woodbury(noise, W_T_used, sT, int(max_hole_modes), float(hole_cache_mb))
 
     def _solve_chols_batch(self, chols, ns_sym, X_batch):
         K = X_batch.shape[0]
         out = X_batch.copy()
-        for m in range(self.l_mb + 1):
-            l_start, nl = self.m_dims[m]
-            if nl <= 0:
-                continue
-            cf = chols[m]
-            s0 = self._m_starts[m] + (l_start - m)
-            s1 = s0 + nl
-            rhs = X_batch[:, s0:s1].T
-            if ns_sym:
-                cf_e, cf_o = cf
-                ev = np.arange(0, nl, 2)
-                od = np.arange(1, nl, 2)
-                if m == 0:
-                    out[:, s0 + ev] = scipy.linalg.cho_solve(cf_e, rhs[ev].real.copy(), overwrite_b=True, check_finite=False).T
-                    if cf_o is not None:
-                        out[:, s0 + od] = scipy.linalg.cho_solve(cf_o, rhs[od].real.copy(), overwrite_b=True, check_finite=False).T
+        nt = max(1, int(self.noise.nthreads))
+
+        def work(m0, m1):
+            for m in range(m0, m1):
+                l_start, nl = self.m_dims[m]
+                if nl <= 0:
+                    continue
+                cf = chols[m]
+                if cf is None:
+                    continue
+                s0 = self._m_starts[m] + (l_start - m)
+                s1 = s0 + nl
+                rhs = X_batch[:, s0:s1].T
+                if ns_sym:
+                    fe, fo = cf
+                    if m == 0:
+                        out[:, s0:s1:2] = _hodlr_solve(fe, np.ascontiguousarray(rhs[0::2].real)).T
+                        if fo is not None:
+                            out[:, s0 + 1:s1:2] = _hodlr_solve(fo, np.ascontiguousarray(rhs[1::2].real)).T
+                    else:
+                        re = _hodlr_solve(fe, np.hstack([rhs[0::2].real, rhs[0::2].imag]))
+                        out[:, s0:s1:2] = (re[:, :K] + 1j * re[:, K:]).T
+                        if fo is not None:
+                            ro = _hodlr_solve(fo, np.hstack([rhs[1::2].real, rhs[1::2].imag]))
+                            out[:, s0 + 1:s1:2] = (ro[:, :K] + 1j * ro[:, K:]).T
                 else:
-                    re = scipy.linalg.cho_solve(cf_e, np.hstack([rhs[ev].real, rhs[ev].imag]), overwrite_b=True, check_finite=False)
-                    out[:, s0 + ev] = (re[:, :K] + 1j * re[:, K:]).T
-                    if cf_o is not None:
-                        ro = scipy.linalg.cho_solve(cf_o, np.hstack([rhs[od].real, rhs[od].imag]), overwrite_b=True, check_finite=False)
-                        out[:, s0 + od] = (ro[:, :K] + 1j * ro[:, K:]).T
+                    if m == 0:
+                        out[:, s0:s1] = _hodlr_solve(cf, np.ascontiguousarray(rhs.real)).T
+                    else:
+                        r2 = _hodlr_solve(cf, np.hstack([rhs.real, rhs.imag]))
+                        out[:, s0:s1] = (r2[:, :K] + 1j * r2[:, K:]).T
+
+        with _blas_single_thread():
+            if nt > 1 and self.l_mb >= 256:
+                blk = max(32, (self.l_mb + 1) // (4 * nt))
+                ranges = [(s, min(self.l_mb + 1, s + blk)) for s in range(0, self.l_mb + 1, blk)]
+                with ThreadPoolExecutor(max_workers=nt) as ex:
+                    list(ex.map(lambda r: work(r[0], r[1]), ranges))
             else:
-                if m == 0:
-                    out[:, s0:s1] = scipy.linalg.cho_solve(cf, rhs.real.copy(), overwrite_b=True, check_finite=False).T
-                else:
-                    r2 = scipy.linalg.cho_solve(cf, np.hstack([rhs.real, rhs.imag]), overwrite_b=True, check_finite=False)
-                    out[:, s0:s1] = (r2[:, :K] + 1j * r2[:, K:]).T
+                work(0, self.l_mb + 1)
         return out
 
     def _apply_mblock_batch(self, R_batch):
@@ -1365,72 +1690,104 @@ class _RingBlockPrecond:
                 np.log((2.0 * m_arr + 1.0) / (4.0 * np.pi))
                 + gammaln(m_arr + 0.5) - 0.5 * np.log(np.pi) - gammaln(m_arr + 1.0)
             )
-            K = np.asfortranarray(np.eye(mh))
+            K = np.eye(mh, dtype=np.float64)
             dsyrk = scipy.linalg.blas.dsyrk
 
             def _solve_T_m(m_i, rhs_m):
+                cf = self.chols_T[m_i]
+                if cf is None:
+                    return rhs_m
                 if self.ns_sym_T:
-                    ce, co = self.chols_T[m_i]
-                    Ye = scipy.linalg.solve_triangular(ce[0], rhs_m[0::2], trans="T", lower=ce[1], check_finite=False)
-                    if co is not None:
-                        Yo = scipy.linalg.solve_triangular(co[0], rhs_m[1::2], trans="T", lower=co[1], check_finite=False)
+                    fe, fo = cf
+                    Ye = _hodlr_apply_Linv(fe, rhs_m[0::2])
+                    if fo is not None:
+                        Yo = _hodlr_apply_Linv(fo, rhs_m[1::2])
                         return np.vstack([Ye, Yo])
                     return Ye
-                c0 = self.chols_T[m_i]
-                return scipy.linalg.solve_triangular(c0[0], rhs_m, trans="T", lower=c0[1], check_finite=False)
+                return _hodlr_apply_Linv(cf, rhs_m)
 
-            for m in range(lmb + 1):
-                l_start, nl = self.m_dims[m]
-                if m > 0:
-                    cm_new = cm * c_ph - sm * s_ph
-                    sm = sm * c_ph + cm * s_ph
-                    cm = cm_new
-                if nl <= 0:
-                    continue
-                lp = log_pref[m] + m * log_sin
-                need_sc = bool(np.any(lp < -650.0))
-                if need_sc:
-                    sc = np.clip(-500.0 - lp, 0.0, 680.0)
-                    p0 = np.where(lp > -1180.0, np.exp(np.maximum(lp + sc, -700.0)), 0.0)
+            def _hole_worker(m_start, m_end):
+                K_loc = np.asfortranarray(np.zeros((mh, mh), dtype=np.float64))
+                cm_w = np.cos(m_start * ph_h)
+                sm_w = np.sin(m_start * ph_h)
+                c_sz = 32
+                xv = x[:, None]
+                for m0 in range(m_start, m_end, c_sz):
+                    m1 = min(m_end, m0 + c_sz)
+                    mvals = np.arange(m0, m1, dtype=int)
+                    nm = len(mvals)
+                    lp = log_pref[mvals][None, :] + log_sin[:, None] * mvals[None, :]
+                    sc = np.where(lp < -650.0, np.clip(-500.0 - lp, 0.0, 680.0), 0.0)
+                    p_mm = np.where(lp > -1180.0, np.exp(np.maximum(lp + sc, -700.0)), 0.0)
                     exp_nsc = np.exp(-sc)
+                    V_chunk = np.zeros((lmb + 1 - m0, nu, nm), dtype=np.float64)
+                    p_prev2 = np.zeros((nu, nm), dtype=np.float64)
+                    p_prev1 = np.zeros((nu, nm), dtype=np.float64)
+                    for l in range(m0, lmb + 1):
+                        act = mvals <= l
+                        is_mm = (mvals == l)
+                        if np.any(is_mm):
+                            V_chunk[l - m0, :, is_mm] = p_mm[:, is_mm].T
+                            p_prev1[:, is_mm] = p_mm[:, is_mm]
+                        step = act & (~is_mm)
+                        if np.any(step):
+                            ms = mvals[step].astype(np.float64)
+                            c1 = np.sqrt((4.0 * l * l - 1.0) / (l * l - ms * ms))
+                            lm1 = l - 1.0
+                            denom = np.where(lm1 > ms, lm1 * lm1 - ms * ms, 1.0)
+                            denom_4 = np.where(lm1 > ms, 4.0 * lm1 * lm1 - 1.0, 1.0)
+                            inv_c_prev = np.where(lm1 > ms, np.sqrt(denom / denom_4), 0.0)
+                            cur = c1[None, :] * (xv * p_prev1[:, step] - inv_c_prev * p_prev2[:, step])
+                            V_chunk[l - m0, :, step] = cur.T
+                            p_prev2[:, step] = p_prev1[:, step]
+                            p_prev1[:, step] = cur
+                    for j, m in enumerate(range(m0, m1)):
+                        l_start, nl = self.m_dims[m]
+                        if m > m_start:
+                            cm_new = cm_w * c_ph - sm_w * s_ph
+                            sm_w = sm_w * c_ph + cm_w * s_ph
+                            cm_w = cm_new
+                        if nl <= 0:
+                            continue
+                        Vu = V_chunk[l_start - m0:lmb + 1 - m0, :, j] * sT[l_start:lmb + 1, None]
+                        Yu = _solve_T_m(m, Vu)
+                        w_p = pix_wt * exp_nsc[inv_th, j]
+                        if not grouped:
+                            if m == 0:
+                                Y = Yu[:, inv_th] * w_p[None, :]
+                                K_loc = dsyrk(-1.0, Y, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                            else:
+                                Yc = Yu[:, inv_th] * (w_p * cm_w)[None, :]
+                                Ys = Yu[:, inv_th] * (w_p * sm_w)[None, :]
+                                K_loc = dsyrk(-2.0, Yc, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                                K_loc = dsyrk(-2.0, Ys, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                        else:
+                            if m == 0:
+                                W0 = np.zeros((nu, mh), dtype=np.float64)
+                                np.add.at(W0, (inv_th, grp_id), w_p)
+                                Y = Yu @ W0
+                                K_loc = dsyrk(-1.0, Y, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                            else:
+                                Wc = np.zeros((nu, mh), dtype=np.float64)
+                                Ws = np.zeros((nu, mh), dtype=np.float64)
+                                np.add.at(Wc, (inv_th, grp_id), w_p * cm_w)
+                                np.add.at(Ws, (inv_th, grp_id), w_p * sm_w)
+                                Yc = Yu @ Wc
+                                Ys = Yu @ Ws
+                                K_loc = dsyrk(-2.0, Yc, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                                K_loc = dsyrk(-2.0, Ys, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                return K_loc
+
+            n_w = max(1, int(nt))
+            with _blas_single_thread():
+                if n_w > 1 and lmb >= 32:
+                    blk = max(16, (lmb + 1) // (4 * n_w))
+                    ranges = [(s, min(lmb + 1, s + blk)) for s in range(0, lmb + 1, blk)]
+                    with ThreadPoolExecutor(max_workers=n_w) as ex:
+                        for Kl in ex.map(lambda r: _hole_worker(r[0], r[1]), ranges):
+                            K += Kl
                 else:
-                    p0 = np.exp(lp)
-                V_full = np.empty((lmb - m + 1, nu), dtype=np.float64)
-                V_full[0] = p0
-                if lmb > m:
-                    V_full[1] = x * np.sqrt(2.0 * m + 3.0) * p0
-                    for k in range(2, lmb - m + 1):
-                        l = m + k
-                        a = np.sqrt((4.0 * l * l - 1.0) / (l * l - m * m))
-                        b = np.sqrt(((l - 1.0) ** 2 - m * m) / (4.0 * (l - 1.0) ** 2 - 1.0))
-                        V_full[k] = a * (x * V_full[k - 1] - b * V_full[k - 2])
-                Vu = V_full[l_start - m:] * sT[l_start:lmb + 1, None]
-                Yu = _solve_T_m(m, Vu)
-                w_p = (pix_wt * exp_nsc[inv_th]) if need_sc else pix_wt
-                if not grouped:
-                    if m == 0:
-                        Y = Yu[:, inv_th] * w_p[None, :]
-                        K = dsyrk(-1.0, Y, beta=1.0, c=K, trans=1, lower=0, overwrite_c=True)
-                    else:
-                        Yc = Yu[:, inv_th] * (w_p * cm)[None, :]
-                        Ys = Yu[:, inv_th] * (w_p * sm)[None, :]
-                        K = dsyrk(-2.0, Yc, beta=1.0, c=K, trans=1, lower=0, overwrite_c=True)
-                        K = dsyrk(-2.0, Ys, beta=1.0, c=K, trans=1, lower=0, overwrite_c=True)
-                else:
-                    if m == 0:
-                        W0 = np.zeros((nu, mh), dtype=np.float64)
-                        np.add.at(W0, (inv_th, grp_id), w_p)
-                        Y = Yu @ W0
-                        K = dsyrk(-1.0, Y, beta=1.0, c=K, trans=1, lower=0, overwrite_c=True)
-                    else:
-                        Wc = np.zeros((nu, mh), dtype=np.float64)
-                        Ws = np.zeros((nu, mh), dtype=np.float64)
-                        np.add.at(Wc, (inv_th, grp_id), w_p * cm)
-                        np.add.at(Ws, (inv_th, grp_id), w_p * sm)
-                        Yc = Yu @ Wc
-                        Ys = Yu @ Ws
-                        K = dsyrk(-2.0, Yc, beta=1.0, c=K, trans=1, lower=0, overwrite_c=True)
-                        K = dsyrk(-2.0, Ys, beta=1.0, c=K, trans=1, lower=0, overwrite_c=True)
+                    K += _hole_worker(0, lmb + 1)
 
             iu = np.triu_indices(mh, 1)
             K[iu[1], iu[0]] = K[iu]
@@ -1534,14 +1891,13 @@ class _MultiAxisRingPrecond:
 
     is_multi_axis = True
 
-    def __init__(self, op, noise, C, fields, M_iso=None, axes=None, l_mb_max=600):
+    def __init__(self, op, noise, C, fields, M_iso=None, axes=None, l_mb_max=None):
         self.op, self.noise, self.fields = op, noise, fields
         ld, lu = int(op.lmax_dat), int(op.lmax_unl)
         self.ld, self.lu = ld, lu
-        cap = int(l_mb_max) if fields == "T" else min(int(l_mb_max), 520)
-        self.l_mb = min(ld, cap)
-        lmb = self.l_mb
         C_arr = np.asarray(C, float)
+        self.l_mb = _auto_l_mb(noise, C_arr, fields, ld, l_mb_max)
+        lmb = self.l_mb
         self.S = PerMode(op, C_arr[:lu + 1], "unl", fields).sqrt()
         if M_iso is None:
             M_iso = self.S.one_plus_inv(PerMode(op, noise.mean_Ninv_spec("full"), "unl", fields))
@@ -1554,23 +1910,22 @@ class _MultiAxisRingPrecond:
         if not self.active:
             return
 
-        # Build blended conditional azimuthal ring-block preconditioner for each axis
+        # Build blended conditional azimuthal ring-block preconditioner for each axis using 1D ring weights
         sharp = _is_mask_sharp(noise)
         ff = 0.50 if sharp else 0.40
         th_p = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
         ph_p = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
                                for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
         Vp = np.column_stack([np.sin(th_p) * np.cos(ph_p), np.sin(th_p) * np.sin(ph_p), np.cos(th_p)])
+        del th_p, ph_p
         w_ref = (noise.ninv_T if "T" in fields else 0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) / noise.wpix
         w_pos = w_ref[w_ref > 1e-6 * float(np.max(w_ref))]
         interior = w_ref > 0.4 * float(np.median(w_pos)) if len(w_pos) else np.zeros(noise.npix, dtype=bool)
 
-        gl = GLGrid(4 * lmb, 2 * lmb, nthreads=noise.nthreads)
-        order = np.argsort(gl.geom["theta"])
-        theta_gl = gl.geom["theta"][order]
-        nring_gl = len(theta_gl)
-        gl_nphi = gl.geom["nphi"].astype(int)
-        gl_rs = gl.geom["ringstart"].astype(int)
+        nring_gl = 2 * lmb + 4
+        xg_gl, wg_gl = np.polynomial.legendre.leggauss(nring_gl)
+        theta_gl = np.arccos(np.clip(xg_gl[::-1], -1.0, 1.0))
+        gl_ring_w = 2.0 * np.pi * wg_gl[::-1]
 
         nbin_m = min(128, max(32, 2 * (noise.nside or 64)))
         edges_m = np.linspace(0.0, np.pi, nbin_m + 1)
@@ -1582,7 +1937,6 @@ class _MultiAxisRingPrecond:
             m_int.append(has_int[b_idx])
 
         self.Bs = []
-        from .noise import CurvedPixelNoise
         for k, ax in enumerate(self.axes):
             other_ok = np.ones(noise.npix, dtype=bool)
             for j in range(len(self.axes)):
@@ -1590,35 +1944,35 @@ class _MultiAxisRingPrecond:
                     other_ok &= m_int[j]
             beta = float(np.arccos(np.clip(ax[2], -1.0, 1.0)))
             if beta < np.radians(0.5):
+                theta_z = noise.geom["theta"]
                 nphi = noise.geom["nphi"].astype(int)
                 rs = noise.geom["ringstart"].astype(int)
 
-                def make_z(ninv):
+                def make_z_rings(ninv):
                     dens = ninv / noise.wpix
-                    out = np.empty_like(ninv)
+                    out = np.empty(len(nphi), dtype=np.float64)
                     for r in range(len(nphi)):
                         sl = slice(rs[r], rs[r] + nphi[r])
                         sel = other_ok[sl]
                         val_avg = float(np.sum(ninv[sl][sel]) / np.sum(noise.wpix[sl][sel])) if np.any(sel) else 0.0
                         val_max = float(np.max(dens[sl]))
-                        out[sl] = max(val_avg, ff * val_max) * noise.wpix[sl]
+                        out[r] = max(val_avg, ff * val_max) * float(np.sum(noise.wpix[sl]))
                     return out
 
-                nT_k = make_z(noise.ninv_T) if "T" in fields else None
-                nP_k = make_z(0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) if "E" in fields else None
-                nm_k = CurvedPixelNoise(noise.geom, ld, ninv_T=nT_k, ninv_P=nP_k,
-                                        beam_T=noise.beam_T if "T" in fields else None,
-                                        beam_P=noise.beam_P if "E" in fields else None,
-                                        fields=fields, wpix=noise.wpix, nthreads=noise.nthreads, nside=noise.nside)
-                self.Bs.append(_RingBlockPrecond(self.op_d, nm_k, C_arr[:ld + 1], fields, self.M_iso_d,
-                                                 l_mb_max=lmb, auto_rotate=False, hole_correction=False))
+                WT_k = make_z_rings(noise.ninv_T) if "T" in fields else None
+                WP_k = make_z_rings(0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) if "E" in fields else None
+                self.Bs.append(_RingBlockPrecond(
+                    self.op_d, noise, C_arr[:ld + 1], fields, self.M_iso_d,
+                    l_mb_max=lmb, auto_rotate=False, hole_correction=False,
+                    _ring_override=(theta_z, WT_k, WP_k),
+                ))
             else:
                 th_r = np.arccos(np.clip(Vp @ ax, -1.0, 1.0))
                 r_idx = np.clip(np.searchsorted(theta_gl, th_r), 0, nring_gl - 1)
                 r_prev = np.maximum(r_idx - 1, 0)
                 r_idx = np.where(np.abs(th_r - theta_gl[r_prev]) < np.abs(th_r - theta_gl[r_idx]), r_prev, r_idx)
 
-                def make_gl(ninv):
+                def make_gl_rings(ninv):
                     dens = ninv / noise.wpix
                     sw = np.bincount(r_idx[other_ok], weights=noise.wpix[other_ok], minlength=nring_gl)
                     sn = np.bincount(r_idx[other_ok], weights=ninv[other_ok], minlength=nring_gl)
@@ -1629,25 +1983,19 @@ class _MultiAxisRingPrecond:
                     val_max = np.zeros(nring_gl, dtype=np.float64)
                     np.maximum.at(val_max, r_idx, dens)
                     val = np.maximum(np.maximum(val_avg, 0.0), ff * val_max)
-                    val_uns = np.empty(nring_gl, dtype=np.float64)
-                    val_uns[order] = val
-                    out = np.empty(len(gl.wpix), dtype=np.float64)
-                    for r in range(nring_gl):
-                        sl = slice(gl_rs[r], gl_rs[r] + gl_nphi[r])
-                        out[sl] = val_uns[r] * gl.wpix[sl]
-                    return out
+                    return val * gl_ring_w
 
-                nT_k = make_gl(noise.ninv_T) if "T" in fields else None
-                nP_k = make_gl(0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) if "E" in fields else None
-                nm_k = CurvedPixelNoise(gl.geom, ld, ninv_T=nT_k, ninv_P=nP_k,
-                                        beam_T=noise.beam_T if "T" in fields else None,
-                                        beam_P=noise.beam_P if "E" in fields else None,
-                                        fields=fields, wpix=gl.wpix, nthreads=noise.nthreads)
-                Mk = _RingBlockPrecond(self.op_d, nm_k, C_arr[:ld + 1], fields, self.M_iso_d,
-                                       l_mb_max=lmb, auto_rotate=False, hole_correction=False)
+                WT_k = make_gl_rings(noise.ninv_T) if "T" in fields else None
+                WP_k = make_gl_rings(0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) if "E" in fields else None
+                Mk = _RingBlockPrecond(
+                    self.op_d, noise, C_arr[:ld + 1], fields, self.M_iso_d,
+                    l_mb_max=lmb, auto_rotate=False, hole_correction=False,
+                    _ring_override=(theta_gl, WT_k, WP_k),
+                )
                 alpha = float(np.arctan2(ax[1], ax[0]))
                 Mk.euler = (-alpha, -beta, 0.0)
                 self.Bs.append(Mk)
+        del Vp, m_int, interior
 
         def A0_d(u_v):
             return u_v + self.S_d(noise.apply_Ninv(self.S_d(u_v)))
@@ -1675,6 +2023,7 @@ class _MultiAxisRingPrecond:
 
     def _build_corner_subspace(self, C_arr, corners):
         noise, fields, ld, lmb = self.noise, self.fields, self.ld, self.l_mb
+        nt = noise.nthreads
         # Cap corner Slepian l_max at 256 so assembly and RAM stay compact even at lmax_dat=500..3000
         l_c = min(lmb, 256)
         li, mi = packed_index(l_c)
@@ -1705,63 +2054,158 @@ class _MultiAxisRingPrecond:
         nc = len(corners)
         R_deg = float(np.clip(800.0 / max(l_c, 16), 1.5, 12.0))
         modes_z = _cap_slepian_modes_z(l_c, np.radians(R_deg), thresh=0.30)
-        # Count real modes per corner
         n_per_c = sum(1 if m == 0 else 2 for m, _, _ in modes_z)
         while n_per_c * nc > max_corner_total and R_deg > 1.5:
             R_deg *= 0.8
             modes_z = _cap_slepian_modes_z(l_c, np.radians(R_deg), thresh=0.30)
             n_per_c = sum(1 if m == 0 else 2 for m, _, _ in modes_z)
 
-        A_alms = []
+        s2_l = np.sum(inv_S_col0 ** 2, axis=1)
+        m_starts = np.zeros(l_c + 2, dtype=int)
+        for m in range(l_c + 1):
+            m_starts[m + 1] = m_starts[m] + (l_c + 1 - m)
+
+        # 1. Coarse low-l modes (2 <= l <= lc_coarse)
+        coarse_info = []
         if lc_coarse >= 2:
             for k in range(nalm_c):
                 if 2 <= li[k] <= lc_coarse:
-                    for ph in ((1.0,) if mi[k] == 0 else (1.0 / np.sqrt(2.0), 1j / np.sqrt(2.0))):
-                        a = np.zeros(nalm_c, dtype=np.complex128)
-                        a[k] = ph
-                        A_alms.append(a)
-        for c_vec in corners:
-            for a in _slepian_modes_to_alms(modes_z, l_c, c_vec, nthreads=noise.nthreads):
-                if lc_coarse >= 2:
-                    a = a.copy()
-                    a[li <= lc_coarse] = 0.0
-                if np.any(a):
-                    A_alms.append(a)
-        if not A_alms:
-            return None, 0
+                    nu = float(np.sqrt(s2_l[li[k]]))
+                    if nu > 1e-12:
+                        for ph in ((1.0,) if mi[k] == 0 else (1.0 / np.sqrt(2.0), 1j / np.sqrt(2.0))):
+                            coarse_info.append((k, ph, 1.0 / nu))
+        n_coarse = len(coarse_info)
 
-        wt1 = np.sqrt(np.where(mi == 0, 1.0, 2.0))
-        inv_wt1 = 1.0 / wt1
-        inv_S_li = [inv_S_col0[li, f_i] if np.any(inv_S_col0[:, f_i]) else None for f_i in range(nf)]
-        s2_norm = np.sum(inv_S_col0 ** 2, axis=1)[li]
-        w_s2 = np.concatenate([s2_norm, s2_norm])
-
-        A_rows, A_scaled = [], []
-        for a in A_alms:
-            ar = np.concatenate([a.real * wt1, a.imag * wt1])
-            nu = float(np.sqrt(np.dot(ar * ar, w_s2)))
+        # 2. North-pole corner Slepian modes (zeroing l <= lc_coarse and normalizing by s2_l is rotationally invariant)
+        z_modes_norm = []
+        for m, _, vl in modes_z:
+            l_start = max(m, 2)
+            vl_c = vl.copy()
+            if lc_coarse >= l_start:
+                vl_c[:lc_coarse + 1 - l_start] = 0.0
+            nu = float(np.sqrt(np.dot(vl_c * vl_c, s2_l[l_start:l_c + 1])))
             if nu > 1e-12:
-                A_rows.append(ar / nu)
-                A_scaled.append(a / nu)
-        if not A_rows:
+                z_modes_norm.append((m, l_start, vl_c / nu))
+        n_per_corner = sum(1 if m == 0 else 2 for m, _, _ in z_modes_norm)
+        n_tot = n_coarse + nc * n_per_corner
+        if n_tot == 0:
             return None, 0
 
-        A_mat = np.ascontiguousarray(np.vstack(A_rows))
-        del A_rows, A_alms
-        Ac = (A_mat * w_s2[None, :]) @ A_mat.T
-        for j, a in enumerate(A_scaled):
-            m_p = ducc0.sht.synthesis(alm=np.ascontiguousarray(a)[None], spin=0, lmax=l_c,
-                                      nthreads=noise.nthreads, **noise.geom)[0]
-            h_j = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(noise.ninv_T * m_p)[None], spin=0, lmax=l_c,
-                                              nthreads=noise.nthreads, **noise.geom)[0]
-            Ac[:, j] += A_mat @ np.concatenate([h_j.real * wt1, h_j.imag * wt1])
-        del A_scaled
+        corner_angles = []
+        for c_vec in corners:
+            c = np.asarray(c_vec, float)
+            c = c / np.linalg.norm(c)
+            beta = float(np.arccos(np.clip(c[2], -1.0, 1.0)))
+            alpha = float(np.arctan2(c[1], c[0]))
+            corner_angles.append((alpha, beta, beta > 1e-10))
+
+        # 3. Project noise.ninv_T once onto exact GL(4*l_c, 2*l_c) when fine grid is larger (nside-independent assembly)
+        n_gl_est = (2 * l_c + 1) * (4 * l_c + 1)
+        if noise.npix <= n_gl_est:
+            eval_geom = noise.geom
+            w_eval = noise.ninv_T
+        else:
+            gl = GLGrid(4 * l_c, 2 * l_c, nthreads=nt)
+            alm_w = ducc0.sht.adjoint_synthesis(
+                map=np.ascontiguousarray(noise.ninv_T, dtype=np.float64)[None],
+                spin=0, lmax=2 * l_c, nthreads=nt, **noise.geom,
+            )[0]
+            w_eval = ducc0.sht.synthesis(alm=alm_w[None], spin=0, lmax=2 * l_c, nthreads=nt, **gl.geom)[0] * gl.wpix
+            eval_geom = gl.geom
+
+        # 4. Assemble Ac corner-by-corner (< 60 MB temp RAM, ~2 MB persistent RAM via matrix-free apply_Bc)
+        Ac = np.zeros((n_tot, n_tot), dtype=np.float64)
+        wt1 = np.sqrt(np.where(mi == 0, 1.0, 2.0))
+        w_s2 = np.concatenate([s2_l[li], s2_l[li]])
+
+        if n_coarse > 0:
+            Ac[np.arange(n_coarse), np.arange(n_coarse)] = 1.0
+            nalm_s = (lc_coarse + 1) * (lc_coarse + 2) // 2
+            k_small_arr = np.empty(n_coarse, dtype=int)
+            ph_c_arr = np.empty(n_coarse, dtype=np.complex128)
+            inv_nu_arr = np.empty(n_coarse, dtype=np.float64)
+            wm_c_arr = np.empty(n_coarse, dtype=np.float64)
+            for j, (k, ph, inv_nu) in enumerate(coarse_info):
+                l_k, m_k = int(li[k]), int(mi[k])
+                k_small_arr[j] = m_k * (lc_coarse + 1) - m_k * (m_k - 1) // 2 + (l_k - m_k)
+                ph_c_arr[j] = ph
+                inv_nu_arr[j] = inv_nu
+                wm_c_arr[j] = 1.0 if m_k == 0 else 2.0
+            gl_s = GLGrid(4 * lc_coarse, 2 * lc_coarse, nthreads=nt)
+            alm_ws = ducc0.sht.adjoint_synthesis(
+                map=np.ascontiguousarray(w_eval, dtype=np.float64)[None],
+                spin=0, lmax=2 * lc_coarse, nthreads=nt, **eval_geom,
+            )[0]
+            w_s = ducc0.sht.synthesis(alm=alm_ws[None], spin=0, lmax=2 * lc_coarse, nthreads=nt, **gl_s.geom)[0] * gl_s.wpix
+            for j in range(n_coarse):
+                a_s = np.zeros(nalm_s, dtype=np.complex128)
+                a_s[k_small_arr[j]] = ph_c_arr[j] * inv_nu_arr[j]
+                m_p = ducc0.sht.synthesis(alm=a_s[None], spin=0, lmax=lc_coarse, nthreads=nt, **gl_s.geom)[0]
+                h_s = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(w_s * m_p)[None], spin=0, lmax=lc_coarse,
+                                                  nthreads=nt, **gl_s.geom)[0]
+                Ac[:n_coarse, j] += wm_c_arr * inv_nu_arr * np.real(np.conj(ph_c_arr) * h_s[k_small_arr])
+            c_k_idx = np.array([x[0] for x in coarse_info], dtype=int)
+        else:
+            c_k_idx = np.zeros(0, dtype=int)
+            ph_c_arr = np.zeros(0, dtype=np.complex128)
+            inv_nu_arr = np.zeros(0, dtype=np.float64)
+            wm_c_arr = np.zeros(0, dtype=np.float64)
+
+        def build_corner_A(c_i):
+            alpha, beta, need_rot = corner_angles[c_i]
+            A_ci = np.empty((n_per_corner, 2 * nalm_c), dtype=np.float64)
+            alms = []
+            row = 0
+            for m, l_start, vl_s in z_modes_norm:
+                s0 = m_starts[m] + (l_start - m)
+                for ph in ((1.0,) if m == 0 else (1.0 / np.sqrt(2.0), 1j / np.sqrt(2.0))):
+                    a = np.zeros(nalm_c, dtype=np.complex128)
+                    a[s0:s0 + len(vl_s)] = ph * vl_s
+                    if need_rot:
+                        a = ducc0.sht.rotate_alm(np.ascontiguousarray(a), l_c, 0.0, beta, alpha, nthreads=nt)
+                    A_ci[row, :nalm_c] = a.real * wt1
+                    A_ci[row, nalm_c:] = a.imag * wt1
+                    alms.append(a)
+                    row += 1
+            return A_ci, alms
+
+        for c_i in range(nc):
+            r0 = n_coarse + c_i * n_per_corner
+            r1 = r0 + n_per_corner
+            A_ci, alms_i = build_corner_A(c_i)
+            H_ci = A_ci * w_s2[None, :]
+            for j, a in enumerate(alms_i):
+                m_p = ducc0.sht.synthesis(alm=a[None], spin=0, lmax=l_c, nthreads=nt, **eval_geom)[0]
+                h_j = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(w_eval * m_p)[None], spin=0, lmax=l_c,
+                                                  nthreads=nt, **eval_geom)[0]
+                H_ci[j, :nalm_c] += h_j.real * wt1
+                H_ci[j, nalm_c:] += h_j.imag * wt1
+                if n_coarse > 0:
+                    Ac[:n_coarse, r0 + j] = wm_c_arr * inv_nu_arr * np.real(np.conj(ph_c_arr) * h_j[c_k_idx])
+            del alms_i
+            Ac[r0:r1, r0:r1] = A_ci @ H_ci.T
+            del A_ci
+            if n_coarse > 0:
+                Ac[r0:r1, :n_coarse] = Ac[:n_coarse, r0:r1].T
+            for c_j in range(c_i):
+                q0 = n_coarse + c_j * n_per_corner
+                q1 = q0 + n_per_corner
+                A_cj, _ = build_corner_A(c_j)
+                blk = A_cj @ H_ci.T
+                Ac[q0:q1, r0:r1] = blk
+                Ac[r0:r1, q0:q1] = blk.T
+                del A_cj
+            del H_ci
+
         Ac = 0.5 * (Ac + Ac.T)
         ev, V = np.linalg.eigh(Ac)
         keep = ev > 1e-10 * ev[-1]
         Ac_pinv = np.ascontiguousarray((V[:, keep] * (1.0 / ev[keep])[None, :]) @ V[:, keep].T)
         need_cut = (l_c < ld)
         keep_lc = (_alm_l(ld) <= l_c) if need_cut else None
+        inv_S_li = [inv_S_col0[li, f_i] if np.any(inv_S_col0[:, f_i]) else None for f_i in range(nf)]
+        sq2 = np.sqrt(2.0)
+        inv_sq2 = 1.0 / sq2
 
         def apply_Bc(r_dat):
             rc = np.stack([_cut(a, l_c) for a in r_dat]) if need_cut else r_dat
@@ -1769,9 +2213,41 @@ class _MultiAxisRingPrecond:
             for f_i, col in enumerate(inv_S_li):
                 if col is not None:
                     r_proj += col * rc[f_i]
-            rr = np.concatenate([r_proj.real * wt1, r_proj.imag * wt1])
-            out_a = (Ac_pinv @ (A_mat @ rr)) @ A_mat
-            ac = (out_a[:nalm_c] * inv_wt1) + 1j * (out_a[nalm_c:] * inv_wt1)
+            proj = np.empty(n_tot, dtype=np.float64)
+            if n_coarse > 0:
+                proj[:n_coarse] = wm_c_arr * inv_nu_arr * np.real(np.conj(ph_c_arr) * r_proj[c_k_idx])
+            pos = n_coarse
+            for alpha, beta, need_rot in corner_angles:
+                hr = (ducc0.sht.rotate_alm(np.ascontiguousarray(r_proj), l_c, -alpha, -beta, 0.0, nthreads=nt)
+                      if need_rot else r_proj)
+                for m, l_start, vl_s in z_modes_norm:
+                    s0 = m_starts[m] + (l_start - m)
+                    sl = hr[s0:s0 + len(vl_s)]
+                    if m == 0:
+                        proj[pos] = float(np.dot(vl_s, sl.real))
+                        pos += 1
+                    else:
+                        proj[pos] = sq2 * float(np.dot(vl_s, sl.real))
+                        proj[pos + 1] = sq2 * float(np.dot(vl_s, sl.imag))
+                        pos += 2
+            coeffs = Ac_pinv @ proj
+            ac = np.zeros(nalm_c, dtype=np.complex128)
+            if n_coarse > 0:
+                np.add.at(ac, c_k_idx, coeffs[:n_coarse] * inv_nu_arr * ph_c_arr)
+            pos = n_coarse
+            for alpha, beta, need_rot in corner_angles:
+                a_loc = np.zeros(nalm_c, dtype=np.complex128)
+                for m, l_start, vl_s in z_modes_norm:
+                    s0 = m_starts[m] + (l_start - m)
+                    if m == 0:
+                        a_loc[s0:s0 + len(vl_s)] += coeffs[pos] * vl_s
+                        pos += 1
+                    else:
+                        a_loc[s0:s0 + len(vl_s)] += ((coeffs[pos] + 1j * coeffs[pos + 1]) * inv_sq2) * vl_s
+                        pos += 2
+                if need_rot:
+                    a_loc = ducc0.sht.rotate_alm(np.ascontiguousarray(a_loc), l_c, 0.0, beta, alpha, nthreads=nt)
+                ac += a_loc
             xc = np.zeros((nf, nalm_c), dtype=np.complex128)
             for f_i, col in enumerate(inv_S_li):
                 if col is not None:
@@ -1822,14 +2298,13 @@ class _DisjointCapPrecond:
 
     is_disjoint = True
 
-    def __init__(self, op, noise, C, fields, M_iso=None, comps=None, l_mb_max=600):
+    def __init__(self, op, noise, C, fields, M_iso=None, comps=None, l_mb_max=None):
         self.op, self.noise, self.fields = op, noise, fields
         ld, lu = int(op.lmax_dat), int(op.lmax_unl)
         self.ld, self.lu = ld, lu
-        cap = int(l_mb_max) if fields == "T" else min(int(l_mb_max), 520)
-        self.l_mb = min(ld, cap)
-        lmb = self.l_mb
         C_arr = np.asarray(C, float)
+        self.l_mb = _auto_l_mb(noise, C_arr, fields, ld, l_mb_max)
+        lmb = self.l_mb
         self.S = PerMode(op, C_arr[:lu + 1], "unl", fields).sqrt()
         if M_iso is None:
             M_iso = self.S.one_plus_inv(PerMode(op, noise.mean_Ninv_spec("full"), "unl", fields))
@@ -1966,20 +2441,20 @@ class _CongruenceRingPrecond:
         return out
 
 
-def _make_curved_ring_precond(op, noise, C, fields, M_iso=None):
+def _make_curved_ring_precond(op, noise, C, fields, M_iso=None, l_mb_max=None):
     """Select the appropriate curved-sky ring-block preconditioner for `noise`:
     - _DisjointCapPrecond for 2..6 disconnected axisymmetric survey caps;
     - _MultiAxisRingPrecond for non-axisymmetric intersections (e.g. Galactic cut + declination band);
     - _RingBlockPrecond for axisymmetric masks (including tilted cuts and point-source holes)."""
     if getattr(noise, "is_uniform", False):
-        return _RingBlockPrecond(op, noise, C, fields, M_iso)
+        return _RingBlockPrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
     comps = _detect_disjoint_caps(noise)
     if comps is not None:
-        return _DisjointCapPrecond(op, noise, C, fields, M_iso, comps=comps)
+        return _DisjointCapPrecond(op, noise, C, fields, M_iso, comps=comps, l_mb_max=l_mb_max)
     axes = _detect_mask_axes(noise)
     if len(axes) >= 2:
-        return _MultiAxisRingPrecond(op, noise, C, fields, M_iso, axes=axes)
-    return _RingBlockPrecond(op, noise, C, fields, M_iso)
+        return _MultiAxisRingPrecond(op, noise, C, fields, M_iso, axes=axes, l_mb_max=l_mb_max)
+    return _RingBlockPrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
 
 
 class _DualLowLSqrt:
@@ -2650,10 +3125,12 @@ class WienerFilter:
     automatic SO(3) axis alignment and low-rank hole Woodbury; on flat pixel noise: Smith-Zahn-Dore block-LDU V-cycle
     harmonic multigrid), or "auto" (default: "iso" for isotropic or uniform noise, "twolevel" for masked or anisotropic
     pixel noise).
-    chol_max: maximum real degrees of freedom in the coarse low-l block of prec="twolevel" (default 400)."""
+    chol_max: maximum real degrees of freedom in the coarse low-l block of prec="twolevel" (default 400).
+    ring_lmax: highest multipole of the curved-sky ring-block factorizations (default None: all multipoles up to
+    lmax_dat where the peak C_l/N_l exceeds 2; set it to bound set-up time and memory at high lmax)."""
 
     def __init__(self, op, C, Ninv=None, fields=None, Clen=None, N_unl=None, prec_epsilon=1e-2, noise=None,
-                 prec="auto", chol_max=400, _shared_M=None):
+                 prec="auto", chol_max=400, ring_lmax=None, _shared_M=None):
         if noise is None:
             if Ninv is None:
                 raise ValueError("need either Ninv or noise")
@@ -2679,6 +3156,7 @@ class WienerFilter:
                 raise ValueError(f"Clen ends at l = {len(Clen) - 1} < lmax_dat = {op.lmax_dat}")
             self._Clen_arr = np.asarray(Clen, float)[:ld + 1].copy()
         self._chol_max = int(chol_max)
+        self._ring_lmax = None if ring_lmax is None else int(ring_lmax)
         self.C = PerMode(op, C_arr, "unl", fields)
         self.S = self.C.sqrt()
         # Safe GRAD_ONLY fast path when unlensed B is identically decoupled/zero
@@ -2693,7 +3171,7 @@ class WienerFilter:
             if _shared_M is not None:
                 self.M = _shared_M
             elif curved:
-                self.M = _make_curved_ring_precond(op, noise, C_arr, fields, self.M_iso)
+                self.M = _make_curved_ring_precond(op, noise, C_arr, fields, self.M_iso, l_mb_max=self._ring_lmax)
             else:
                 self.M = _MultigridPrecond(op, noise, C_arr, fields, self.M_iso, chol_max=chol_max)
         else:
@@ -2722,6 +3200,7 @@ class WienerFilter:
         self._dual_cache = None
         self._ring_unl_cache = None
         self._ring_len_cache = None
+        self._phi0_pert_cache = {}
         if noise.is_isotropic:
             if N_unl is None:
                 N_unl = _extrapolate_noise(Ninv_mean, lu, fields)
@@ -2774,7 +3253,8 @@ class WienerFilter:
         if isinstance(self.M, (_RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond)):
             return self.M
         if self._ring_unl_cache is None:
-            self._ring_unl_cache = _make_curved_ring_precond(self.op, self.noise, self._C_arr, self.fields, self.M_iso)
+            self._ring_unl_cache = _make_curved_ring_precond(self.op, self.noise, self._C_arr, self.fields, self.M_iso,
+                                                             l_mb_max=self._ring_lmax)
         return self._ring_unl_cache
 
     def _get_ring_len(self):
@@ -2809,7 +3289,7 @@ class WienerFilter:
             # reuse the unlensed ring-block factorization through the per-ell congruence (no extra memory or set-up)
             M_ring_len = _CongruenceRingPrecond(M_unl, op_d, noise, self._C_arr[:ld + 1], C_len_dat, fields)
         else:
-            M_ring_len = _make_curved_ring_precond(op_d, noise, C_len_dat, fields)
+            M_ring_len = _make_curved_ring_precond(op_d, noise, C_len_dat, fields, l_mb_max=self._ring_lmax)
 
         S_len = PerMode(op_d, C_len_dat, "dat", fields).sqrt()
         # Choose inner PCG tolerance so inner Woodbury error e^T A0 e <= 1e-6 * r^T (I + K K^T)^{-1} r
@@ -2950,6 +3430,7 @@ class WienerFilter:
 
                     def M_fcg(r_pix):
                         return M_ring_len.apply_dual_bj(r_pix, S_use, tol_in, maxiter_in=250, cong_fn=cong_fn)
+                    run_cgw_fcg = True
                 else:
                     def A0_wh_len(u_v):
                         return u_v + S_len(noise.apply_Ninv(S_len(u_v)))
@@ -2957,35 +3438,206 @@ class WienerFilter:
                     is_multi = getattr(M_ring_len, "is_multi_axis", False)
                     maxiter_in = 250 if is_multi else (120 if snr_max > 1e9 else 60)
 
-                    def M_fcg(r_pix):
-                        Wr = noise.apply_ninv_sqrt_pix(r_pix)
-                        kt_r = S_len(noise.adj_beam(Wr))
-                        v, _, res_in = _solve_harm_pcg_energy(op_d, A0_wh_len, M_ring_len, kt_r, tol=tol_in,
-                                                              maxiter=maxiter_in, both_norms=False)
-                        if not res_in[-1] <= tol_in:
-                            # Unconverged inner solve: r.M(r) = |r|^2 - c.v can lose positivity to cancellation at high
-                            # C/N; rescaling v by (c.v)/(v.G v), G = I + K^T K, gives r.M(r) >= r.(I + K K^T)^-1 r for any v
-                            vGv = _dot(op_d, v, A0_wh_len(v))
-                            cv = _dot(op_d, kt_r, v)
-                            v = v * (cv / vGv) if vGv > 0 else np.zeros_like(v)
-                        Kv = noise.apply_ninv_sqrt_pix(noise.signal_to_data(S_len(v)))
-                        return tuple(ri - ki for ri, ki in zip(r_pix, Kv))
+                    # Zero-cancellation phi = 0 perturbation FGMRES (when S_len is full-rank on 2..ld):
+                    # Write y(phi) = (b - K_0 u_0) + K_0 eta in harmonic dat space.  Then for ANY u_0,
+                    #   A_dual(phi) y = b  <==>  (I + R(phi) H_0) eta = u_0 - R(phi)(S_len Xbar_0),
+                    # with H_0 = S_len N_eff^-1 S_len = G - I and R(phi) = S_len^-1 D C_unl D^T S_len^-1 ~ I.
+                    # Right-preconditioning by G^-1 inside FGMRES evaluates w + R(phi)(H_0 w) with ZERO
+                    # subtraction (no sqrt(C/N) cancellation), allowing loose inner PCG tolerances (~5e-3)
+                    # and caching (u_0, Xbar_0) across all phi for the same data map d.
+                    ld_i = int(op.lmax_dat)
+                    ev_s = np.linalg.eigvalsh(S_len.table[2:]) if ld_i >= 2 else np.zeros(0)
+                    s_max_v = float(np.max(ev_s)) if ev_s.size else 0.0
+                    can_pert = (s_max_v > 0.0) and bool(np.all(ev_s > 1e-12 * s_max_v))
+                    # the identity needs S_len^-1 S_len = 1 on everything the data see: no beam response at l < 2
+                    if "T" in fields and np.any(noise.beam_T[:2] != 0):
+                        can_pert = False
+                    if "E" in fields and np.any(noise.beam_P[:2] != 0):
+                        can_pert = False
+                    if can_pert and b_sig[0] != 0.0:
+                        # (u_0, Xbar_0) at phi = 0, cached per data map; key on the exact data bytes, since a
+                        # stale entry from another map would give a wrong y
+                        hsh = hashlib.blake2b(digest_size=16)
+                        for xi in d:
+                            hsh.update(np.ascontiguousarray(xi).view(np.uint8))
+                        d_sig = (b_sig[1], hsh.hexdigest())
+                        cached_p0 = self._phi0_pert_cache.pop(d_sig, None)
+                        if cached_p0 is None:
+                            b_wh0 = S_len(noise.data_to_harm(d))
+                            maxit0 = 400 if is_multi else 150
+                            u0_len, _, res0 = _solve_harm_pcg_energy(
+                                op_d, A0_wh_len, M_ring_len, b_wh0, tol=1e-4, maxiter=maxit0, both_norms=True
+                            )
+                            if res0[-1] <= 1e-4:
+                                sig0_p = noise.signal_to_data(S_len(u0_len))
+                                y0_p = noise.apply_ninv_sqrt_pix(tuple(di - si for di, si in zip(d, sig0_p)))
+                                cached_p0 = (u0_len, noise.adj_beam(noise.apply_ninv_sqrt_pix(y0_p)))
+                            else:
+                                # an inaccurate u_0 inflates the perturbation; use CG-Woodbury instead
+                                can_pert = False
+                        if cached_p0 is not None:
+                            u0_len, xbar0 = cached_p0
+                            # bounded LRU cache: at most 32 maps and about 1 GB of harmonic vectors
+                            n_keep = int(max(1, min(32, 1e9 // max(u0_len.nbytes + xbar0.nbytes, 1))))
+                            while len(self._phi0_pert_cache) >= n_keep:
+                                self._phi0_pert_cache.pop(next(iter(self._phi0_pert_cache)))
+                            self._phi0_pert_cache[d_sig] = cached_p0
+                    run_cgw_fcg = not can_pert
 
-                y, r, it, res, fcg_bnorm = _solve_dual_fcg(
-                    A_dual, M_fcg, b, noise, y0=y0, tol=tol, maxiter=maxiter, m_trunc=8, bnorm_cached=bnorm_cached
-                )
-                if res[-1] > tol and it < maxiter:
-                    # Breakdown or stagnation of the CG-Woodbury FCG: continue from the current iterate with the
-                    # static dual Woodbury inner preconditioner (always SPD with dual_quad_norm)
-                    dc = self._ensure_dual_cache()
-                    A0_len, M_in_prec = dc["A0_dual_len"], dc["M_static_len"]
+                    if can_pert:
+                        if b_sig[0] == 0.0:
+                            z_u = np.zeros((len(FIELDS[fields]), len(_alm_l(int(op.lmax_unl)))), dtype=np.complex128)
+                            z_x = np.zeros((len(FIELDS[fields]), len(_alm_l(ld_i))), dtype=np.complex128)
+                            z_y = tuple(np.zeros_like(xi) for xi in b)
+                            u = _DualTagged(z_u, dual_y=z_y, dual_b_sig=b_sig, pert_eta=z_x)
+                            info = dict(iters=0, residuals=[0.0], converged=True,
+                                        seconds=time.time() - t0, r_ninv_r=0.0)
+                            return z_u.copy(), z_x, u, info
 
-                    def M_fcg2(r_pix):
-                        return _solve_dual_pcg(A0_len, M_in_prec, r_pix, noise, tol=0.1, maxiter=15)[0]
+                        S_len_inv = S_len.pinv(rcond=1e-12)
 
-                    y, r, it2, res2, fcg_bnorm = _solve_dual_fcg(A_dual, M_fcg2, b, noise, y0=y, tol=tol,
-                                                                 maxiter=maxiter - it, m_trunc=6)
-                    it, res = it + it2, res + res2
+                        def apply_R(x_v):
+                            sx = S_len_inv(x_v)
+                            dt = _apply_D(op, st_eff, sx, fields, adjoint=True, grad_only_P=go)
+                            dc_v = _apply_D(op, st_eff, self.C(dt), fields, grad_only_P=go)
+                            return S_len_inv(dc_v)
+
+                        def apply_B(x_v):
+                            return x_v + apply_R(S_len(noise.apply_Ninv(S_len(x_v))))
+
+                        def hnorm(a_v):
+                            return np.sqrt(max(_dot(op_d, a_v, a_v), 0.0))
+
+                        sx0 = S_len(xbar0)
+                        rhs = u0_len - apply_R(sx0)
+                        # u_0 sets the scale of the solution; |rhs| (the residual of the phi = 0 solve plus the lensing
+                        # change) must not enter, or an inaccurate u_0 would loosen the stopping test
+                        ref_scale = max(hnorm(u0_len), 1e-300)
+
+                        eta0 = None
+                        if u0 is not None and getattr(u0, "_dual_b_sig", None) == b_sig:
+                            pe = getattr(u0, "_pert_eta", None)
+                            if pe is not None and np.asarray(pe).shape == u0_len.shape:
+                                eta0 = np.asarray(pe, dtype=np.complex128)
+
+                        if eta0 is None:
+                            eta = np.zeros_like(rhs)
+                            r_p = rhs.copy()
+                        else:
+                            eta = eta0.copy()
+                            r_p = rhs - apply_B(eta)
+
+                        tol_out = 0.5 * tol
+                        tol_in_fg = float(np.clip(5e-3 if tol >= 1e-7 else min(5e-3, 1e4 * tol), 1e-6, 5e-3))
+                        res = [hnorm(r_p) / ref_scale]
+                        it = 0
+                        m_rs = 40      # restart length (bounds the stored Krylov basis)
+                        stalled = False
+                        res_true_prev = np.inf
+                        while True:
+                            while res[-1] > tol_out and it < maxiter and not stalled:
+                                beta = hnorm(r_p)
+                                res_cycle0 = res[-1]
+                                m_cur = min(m_rs, maxiter - it)
+                                V_fg = [r_p / beta]
+                                Z_fg = []
+                                H_fg = np.zeros((m_cur + 1, m_cur), dtype=np.float64)
+                                c_ls = np.zeros(0)
+                                for j in range(m_cur):
+                                    w_fg, _, _ = _solve_harm_pcg_energy(
+                                        op_d, A0_wh_len, M_ring_len, V_fg[j], tol=tol_in_fg,
+                                        maxiter=maxiter_in, both_norms=False
+                                    )
+                                    if not hnorm(w_fg) > 0.0:
+                                        stalled = True      # inner breakdown: stop and fall back below
+                                        break
+                                    it += 1
+                                    Z_fg.append(w_fg)
+                                    u_vec = apply_B(w_fg)
+                                    for _ in range(2):
+                                        for i_g in range(j + 1):
+                                            hij = _dot(op_d, u_vec, V_fg[i_g])
+                                            H_fg[i_g, j] += hij
+                                            u_vec = u_vec - hij * V_fg[i_g]
+                                    h_next = hnorm(u_vec)
+                                    H_fg[j + 1, j] = h_next
+                                    V_fg.append(u_vec / h_next if h_next > 1e-15 * beta else np.zeros_like(r_p))
+                                    e1 = np.zeros(j + 2, dtype=np.float64)
+                                    e1[0] = beta
+                                    c_ls, _, _, _ = np.linalg.lstsq(H_fg[:j + 2, :j + 1], e1, rcond=None)
+                                    res.append(float(np.linalg.norm(e1 - H_fg[:j + 2, :j + 1] @ c_ls)) / ref_scale)
+                                    if res[-1] <= tol_out or not h_next > 1e-15 * beta:
+                                        break
+                                for ci, zi in zip(c_ls, Z_fg):
+                                    eta = eta + ci * zi
+                                if res[-1] > tol_out and it < maxiter and not stalled:
+                                    r_p = rhs - apply_B(eta)       # true residual for the restart
+                                    res.append(hnorm(r_p) / ref_scale)
+                                    stalled = res[-1] > 0.9 * res_cycle0
+
+                            sig_eta = noise.signal_to_data(S_len(u0_len - eta))
+                            y = noise.apply_ninv_sqrt_pix(tuple(di - si for di, si in zip(d, sig_eta)))
+                            xbar = noise.adj_beam(noise.apply_ninv_sqrt_pix(y))
+                            u_wh = self.S(_apply_D(op, st_eff, xbar, fields, adjoint=True, grad_only_P=go))
+                            xwf = self.S(u_wh)
+                            # Exact algebraic residual: r_dual = K_0 r_B with r_B = u_0 - eta - S_len^-1 D(phi) X_wf
+                            r_B = u0_len - eta - S_len_inv(_apply_D(op, st_eff, xwf, fields, grad_only_P=go))
+                            r_ninv_r = noise.pix_dot(y, y) + 2.0 * _dot(op_d, S_len(xbar), r_B)
+                            # report the recomputed residual r_B (= rhs - B eta in exact arithmetic)
+                            res.append(hnorm(r_B) / ref_scale)
+                            # stop when the recomputed residual meets tol; otherwise restart from it while it improves
+                            if res[-1] <= tol or it >= maxiter or stalled or res[-1] > 0.5 * res_true_prev:
+                                break
+                            res_true_prev = res[-1]
+                            r_p = r_B
+                        if res[-1] <= tol or it >= maxiter:
+                            u = _DualTagged(u_wh, dual_y=y, dual_b_sig=b_sig, pert_eta=eta)
+                            info = dict(iters=it, residuals=res, converged=res[-1] <= tol,
+                                        seconds=time.time() - t0, r_ninv_r=r_ninv_r)
+                            return xwf, xbar, u, info
+                        # Unconverged with budget remaining: fall through to static dual FCG from current y
+                        y0 = y
+                        dc = self._ensure_dual_cache()
+                        A0_len, M_in_prec = dc["A0_dual_len"], dc["M_static_len"]
+
+                        def M_fcg2(r_pix):
+                            return _solve_dual_pcg(A0_len, M_in_prec, r_pix, noise, tol=0.1, maxiter=15)[0]
+
+                        y, r, it2, res2, fcg_bnorm = _solve_dual_fcg(
+                            A_dual, M_fcg2, b, noise, y0=y0, tol=tol, maxiter=maxiter - it, m_trunc=6
+                        )
+                        it, res = it + it2, res + res2
+                    else:
+                        def M_fcg(r_pix):
+                            Wr = noise.apply_ninv_sqrt_pix(r_pix)
+                            kt_r = S_len(noise.adj_beam(Wr))
+                            v, _, res_in = _solve_harm_pcg_energy(op_d, A0_wh_len, M_ring_len, kt_r, tol=tol_in,
+                                                                  maxiter=maxiter_in, both_norms=False)
+                            if not res_in[-1] <= tol_in:
+                                # Unconverged inner solve: r.M(r) = |r|^2 - c.v can lose positivity to cancellation at high
+                                # C/N; rescaling v by (c.v)/(v.G v), G = I + K^T K, gives r.M(r) >= r.(I + K K^T)^-1 r for any v
+                                vGv = _dot(op_d, v, A0_wh_len(v))
+                                cv = _dot(op_d, kt_r, v)
+                                v = v * (cv / vGv) if vGv > 0 else np.zeros_like(v)
+                            Kv = noise.apply_ninv_sqrt_pix(noise.signal_to_data(S_len(v)))
+                            return tuple(ri - ki for ri, ki in zip(r_pix, Kv))
+
+                if run_cgw_fcg:
+                    y, r, it, res, fcg_bnorm = _solve_dual_fcg(
+                        A_dual, M_fcg, b, noise, y0=y0, tol=tol, maxiter=maxiter, m_trunc=8, bnorm_cached=bnorm_cached
+                    )
+                    if res[-1] > tol and it < maxiter:
+                        # Breakdown or stagnation of the CG-Woodbury FCG: continue from the current iterate with the
+                        # static dual Woodbury inner preconditioner (always SPD with dual_quad_norm)
+                        dc = self._ensure_dual_cache()
+                        A0_len, M_in_prec = dc["A0_dual_len"], dc["M_static_len"]
+
+                        def M_fcg2(r_pix):
+                            return _solve_dual_pcg(A0_len, M_in_prec, r_pix, noise, tol=0.1, maxiter=15)[0]
+
+                        y, r, it2, res2, fcg_bnorm = _solve_dual_fcg(A_dual, M_fcg2, b, noise, y0=y, tol=tol,
+                                                                     maxiter=maxiter - it, m_trunc=6)
+                        it, res = it + it2, res + res2
             else:
                 A0_len = dc["A0_dual_len"]
                 M_in_prec = dc["M_static_len"]
