@@ -130,8 +130,8 @@ class MAPLensing:
       random numbers) or "none";
     band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax);
     cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
-    prec, chol_max: preconditioner mode ("auto", "iso", "twolevel" or "multigrid"; pixel noise only) and coarse
-    low-l block cap (WienerFilter)."""
+    prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid" or "ring"; pixel noise only) and
+    coarse low-l block cap (WienerFilter)."""
 
     def __init__(self, exp=None, fields=None, spec=None, Lmax=None, lmax_unl=None, sky=None, n=None, box=None,
                  mf="auto", epsilon=1e-7, band=None, nthreads=None, cg_method="auto", noise=None, prec="auto",
@@ -271,8 +271,9 @@ class MAPLensing:
                 elif snr_cut <= 15.0 and snr_max <= 1e4:
                     cg_method = "data"
                 elif sky == "full":
-                    # On curved T/TEB with SNR_max > 1e4 across l = 2..250, SZD harmonic multigrid beats lc<=20 dual
-                    cg_method = "whitened"
+                    # Curved T/TEB: ring-block Cholesky + hole Woodbury handles the mask across all l; when
+                    # snr_cut > 15, wrap it in the CG-Woodbury dual_fcg (much faster at lensed phi, also for lu == ld)
+                    cg_method = "dual_fcg" if snr_cut > 15.0 else "whitened"
                     if wf_prec == "auto":
                         wf_prec = "multigrid"
                 else:
@@ -414,7 +415,9 @@ class MAPLensing:
         d = self.data(t, e, b, q=q, u=u)
         wf_qe = self.wf_qe
         st0 = self.op.deflection(self._zero_phi())
-        qe_method = "whitened" if self.cg_method == "whitened" else "data"
+        qe_method = "whitened" if self.cg_method == "whitened" else (
+            "dual_fcg" if (self.sky == "full" and self.cg_method == "dual_fcg") else "data"
+        )
         xwf, xbar, _, qinfo = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
         _warn_cg("qe_start: the Wiener filter of the data", 0 if qinfo["converged"] else 1, 1)
         gqd, _ = self.op.grad_qd(st0, wf_qe.unstack(xbar), wf_qe.unstack(xwf), self.Lmax)

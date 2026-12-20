@@ -794,3 +794,218 @@ def test_flat_pixel_noise_stokes_sign():
         t, q, u = noise.signal_to_data(np.stack([a, a, 0 * a]))
         assert np.max(np.abs(q - sign * t)) < 1e-13 * np.max(np.abs(t))
         assert np.max(np.abs(u)) < 1e-13 * np.max(np.abs(t))
+
+
+# ---------------------------------------------------------------------------
+# 7. Fast curved-sky T and TEB Wiener filtering (ring-block + CG-Woodbury dual_fcg)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("geom_kind", ["healpix", "gl"])
+@pytest.mark.parametrize("fields", ["T", "TEB"])
+@pytest.mark.parametrize("apod", [False, True])
+def test_curved_t_teb_ring_block_and_cgw_fast(cmb, geom_kind, fields, apod):
+    """Masked + anisotropic curved-sky T and TEB (with point-source holes, HEALPix and GL, sharp and apodized)
+    converge in tens of iterations at phi = 0 and at lensed phi != 0 (cold and warm) with accurate u and xbar."""
+    rng = np.random.default_rng(701)
+    ld, lu, Lmax, nside = 64, 84, 64, 32
+    dT, fwhm = 30.0, 60.0
+    if geom_kind == "healpix":
+        hb = ducc0.healpix.Healpix_Base(nside, "RING")
+        npix = hb.npix()
+        th, ph = hb.pix2ang(np.arange(npix)).T
+        wp = np.full(npix, 4.0 * np.pi / npix)
+    else:
+        gl = maps.GLGrid(2 * ld, ld, nthreads=2)
+        npix = len(gl.wpix)
+        th = np.repeat(gl.geom["theta"], gl.geom["nphi"].astype(int))
+        ph = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
+                             for p0, np_ in zip(gl.geom["phi0"], gl.geom["nphi"])])
+        wp = gl.wpix
+    vec = np.column_stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    s_b = np.abs(np.cos(th))
+    if apod:
+        t = np.clip((s_b - np.sin(np.radians(17.0))) / (np.sin(np.radians(23.0)) - np.sin(np.radians(17.0))), 0.0, 1.0)
+        mask = 0.5 * (1.0 - np.cos(np.pi * t))
+    else:
+        mask = (s_b > np.sin(np.radians(20.0))).astype(float)
+    # Add 5 point-source holes outside the Galactic cut
+    for hth, hph in [(0.6, 0.5), (0.8, 2.0), (2.4, 1.2), (2.2, 4.0), (1.0, 5.0)]:
+        hv = np.array([np.sin(hth) * np.cos(hph), np.sin(hth) * np.sin(hph), np.cos(hth)])
+        mask *= (np.arccos(np.clip(vec @ hv, -1.0, 1.0)) > np.radians(2.0)).astype(float)
+    aniso = 0.5 + 1.0 * (0.5 * (1.0 + np.sin(th) * np.cos(ph)))
+    nT = mask * aniso * wp / (dT * spectra.ARCMIN) ** 2
+    nP = mask * aniso * wp / (dT * 1.414 * spectra.ARCMIN) ** 2
+    beam = gaussian_beam(fwhm, ld)
+    if geom_kind == "healpix":
+        noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, ninv_P=nP if "E" in fields else None,
+                                         beam_T=beam, beam_P=beam, fields=fields, nthreads=2)
+    else:
+        noise = CurvedPixelNoise.gl(2 * ld, ld, ninv_T=nT, ninv_P=nP if "E" in fields else None,
+                                    beam_T=beam, beam_P=beam, fields=fields, nthreads=2)
+
+    mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-7, nthreads=2)
+    assert mp.cg_method == "dual_fcg" and mp.prec == "multigrid"
+
+    # Verify strict symmetry and positivity of _RingBlockPrecond
+    nf = len(FIELDS[fields])
+    r1 = np.stack([_ralm(rng, lu, 1.0) for _ in range(nf)])
+    r2 = np.stack([_ralm(rng, lu, 1.0) for _ in range(nf)])
+    s1, s2 = _dot(mp.op, r1, mp.wf.M(r2)), _dot(mp.op, r2, mp.wf.M(r1))
+    assert abs(s1 - s2) < 1e-12 * max(abs(s1), 1.0)
+    assert _dot(mp.op, r1, mp.wf.M(r1)) > 0.0
+
+    # Simulate lensed pixel sky + noise
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi = maps.gaussian_alm(Cp, rng=rng)[0]
+    st = mp.op.deflection(phi)
+    T0, E0, B0 = maps.gaussian_alm(mp.C, rng=rng)
+    x0 = np.stack([[T0, E0, B0][i] for i in FIELDS[fields]])
+    Dx = _apply_D(mp.op, st, x0, fields, grad_only_P=mp.wf._zero_B)
+    d = tuple(a + b for a, b in zip(noise.signal_to_data(Dx), noise.simulate_noise(rng)))
+
+    # 1. phi = 0 fast solve (both dual_fcg and whitened should converge in < 30 iterations)
+    xw0, xb0, u0, info0 = mp.wf.solve(None, d, tol=1e-6, maxiter=50, method="dual_fcg")
+    assert info0["converged"] and info0["iters"] < 30
+    xw0_ref, xb0_ref, u0_ref, info0_ref = mp.wf.solve(None, d, tol=1e-10, maxiter=80, method="whitened")
+    assert info0_ref["converged"]
+    assert np.sqrt(_dot(mp.op, u0 - u0_ref, u0 - u0_ref) / _dot(mp.op, u0_ref, u0_ref)) < 1e-4
+    assert np.sqrt(_dot(mp.op, xb0 - xb0_ref, xb0 - xb0_ref) / _dot(mp.op, xb0_ref, xb0_ref)) < 1e-4
+
+    # 2. Lensed phi != 0 solve via CG-Woodbury dual_fcg (cold and warm-started)
+    xw, xb, u_l, info_l = mp.wf.solve(st, d, tol=1e-6, maxiter=30, method="dual_fcg")
+    assert info_l["converged"] and info_l["iters"] < 20
+    xw_ref, xb_ref, u_ref, info_ref = mp.wf.solve(st, d, u0=u_l, tol=1e-9, maxiter=30, method="dual_fcg")
+    assert info_ref["converged"]
+    assert np.sqrt(_dot(mp.op, u_l - u_ref, u_l - u_ref) / _dot(mp.op, u_ref, u_ref)) < 1e-4
+    assert np.sqrt(_dot(mp.op, xb - xb_ref, xb - xb_ref) / _dot(mp.op, xb_ref, xb_ref)) < 1e-4
+    # Warm-started solve at 0.9 * phi converges in even fewer iterations
+    st2 = mp.op.deflection(0.9 * phi)
+    _, _, _, info_w = mp.wf.solve(st2, d, u0=u_l, tol=1e-6, maxiter=30, method="dual_fcg")
+    assert info_w["converged"] and info_w["iters"] <= max(info_l["iters"], 10)
+
+
+def test_curved_auto_method_selection_and_special_masks(cmb):
+    """Verify auto cg_method selection across curved T regimes, N-S asymmetric declination strips,
+    tilted masks (automatic SO(3) rotation), and matrix-free hole Woodbury symmetry."""
+    rng = np.random.default_rng(702)
+    ld, nside = 48, 32
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    vec = np.column_stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    wp = 4.0 * np.pi / npix
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+
+    # 1. Auto selection across regimes:
+    # (a) Shallow (snr_cut <= 15, snr_max <= 1e4) -> data
+    n_sh = CurvedPixelNoise.healpix(nside, ld, ninv_T=mask * wp / (1500.0 * spectra.ARCMIN) ** 2,
+                                    beam_T=gaussian_beam(120.0, ld), fields="T", nthreads=2)
+    mp_sh = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld + 10, noise=n_sh, mf="none", nthreads=2)
+    assert mp_sh.cg_method == "data"
+    # (b) High-SNR at low l, beam-limited at cut (snr_cut <= 15, snr_max > 1e4) -> whitened + multigrid
+    n_bl = CurvedPixelNoise.healpix(nside, ld, ninv_T=mask * wp / (150.0 * spectra.ARCMIN) ** 2,
+                                    beam_T=gaussian_beam(500.0, ld), fields="T", nthreads=2)
+    mp_bl = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld + 10, noise=n_bl, mf="none", nthreads=2)
+    assert mp_bl.cg_method == "whitened" and mp_bl.prec == "multigrid"
+    # (c) High-SNR at cut with lu == ld -> dual_fcg + multigrid (CG-Woodbury is much faster at lensed phi)
+    n_hi = CurvedPixelNoise.healpix(nside, ld, ninv_T=mask * wp / (30.0 * spectra.ARCMIN) ** 2,
+                                    beam_T=gaussian_beam(60.0, ld), fields="T", nthreads=2)
+    mp_eq = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld, noise=n_hi, mf="none", nthreads=2)
+    assert mp_eq.cg_method == "dual_fcg" and mp_eq.prec == "multigrid"
+    # (d) High-SNR at cut with lu > ld -> dual_fcg + multigrid
+    mp_gt = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld + 10, noise=n_hi, mf="none", nthreads=2)
+    assert mp_gt.cg_method == "dual_fcg" and mp_gt.prec == "multigrid"
+
+    # 2. N-S asymmetric declination strip mask (cos theta in [-0.7, +0.3])
+    mask_ns = ((np.cos(th) > -0.7) & (np.cos(th) < 0.3)).astype(float)
+    n_ns = CurvedPixelNoise.healpix(nside, ld, ninv_T=mask_ns * wp / (30.0 * spectra.ARCMIN) ** 2,
+                                    beam_T=gaussian_beam(60.0, ld), fields="T", nthreads=2)
+    mp_ns = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld, noise=n_ns, mf="none", nthreads=2)
+    assert not mp_ns.wf.M.ns_sym_T
+    T, _, _ = maps.gaussian_alm(spectra.matrices(cmb, ld, response="unl")[1], rng=rng)
+    d_ns = (n_ns.signal_to_data(T[None])[0] + n_ns.simulate_noise(rng)[0],)
+    _, _, _, info_ns = mp_ns.wf.solve(None, d_ns, tol=1e-6, maxiter=40, method="whitened")
+    assert info_ns["converged"] and info_ns["iters"] < 15
+
+    # 3. Tilted apodized Galactic cut -> triggers automatic SO(3) rotation, strictly symmetric and fast
+    axis = np.array([np.sin(np.radians(50.0)), 0.0, np.cos(np.radians(50.0))])
+    s_b = np.abs(vec @ axis)
+    t_ap = np.clip((s_b - np.sin(np.radians(15.0))) / (np.sin(np.radians(25.0)) - np.sin(np.radians(15.0))), 0.0, 1.0)
+    mask_tilt = 0.5 * (1.0 - np.cos(np.pi * t_ap))
+    n_tilt = CurvedPixelNoise.healpix(nside, ld, ninv_T=mask_tilt * wp / (30.0 * spectra.ARCMIN) ** 2,
+                                      beam_T=gaussian_beam(60.0, ld), fields="T", nthreads=2)
+    mp_tilt = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld, noise=n_tilt, mf="none", nthreads=2)
+    assert mp_tilt.wf.M.euler is not None
+    r1, r2 = _ralm(rng, ld, 1.0)[None], _ralm(rng, ld, 1.0)[None]
+    s1, s2 = _dot(mp_tilt.op, r1, mp_tilt.wf.M(r2)), _dot(mp_tilt.op, r2, mp_tilt.wf.M(r1))
+    assert abs(s1 - s2) < 1e-12 * max(abs(s1), 1.0)
+    d_tilt = (n_tilt.signal_to_data(T[None])[0] + n_tilt.simulate_noise(rng)[0],)
+    _, _, _, info_tilt = mp_tilt.wf.solve(None, d_tilt, tol=1e-6, maxiter=60, method="whitened")
+    assert info_tilt["converged"] and info_tilt["iters"] < 30
+
+    # 4. Verify matrix-free hole Woodbury (per-m dsyrk) matches dense cached hole Woodbury and is symmetric
+    #    for both T and TEB (including grouped hole pixels)
+    from qebias.iterative.wiener import _RingBlockPrecond
+    mask_h = mask.copy()
+    for hth, hph in [(0.7, 0.5), (2.3, 1.5), (0.9, 3.5)]:
+        hv = np.array([np.sin(hth) * np.cos(hph), np.sin(hth) * np.sin(hph), np.cos(hth)])
+        mask_h *= (np.arccos(np.clip(vec @ hv, -1.0, 1.0)) > np.radians(2.5)).astype(float)
+    op_h = CurvedLensingOp(ld, ld, band=3 * ld, epsilon=1e-7, nthreads=2)
+    C_h = spectra.matrices(cmb, ld, response="unl")[1]
+    for flds, mh_cap in [("T", 1500), ("TEB", 1500), ("T", 8)]:
+        nP_h = (mask_h * wp / (45.0 * spectra.ARCMIN) ** 2) if "E" in flds else None
+        n_h = CurvedPixelNoise.healpix(nside, ld, ninv_T=mask_h * wp / (30.0 * spectra.ARCMIN) ** 2,
+                                       ninv_P=nP_h, beam_T=gaussian_beam(60.0, ld),
+                                       beam_P=gaussian_beam(60.0, ld) if "E" in flds else None,
+                                       fields=flds, nthreads=2)
+        M_dense = _RingBlockPrecond(op_h, n_h, C_h, flds, max_hole_modes=mh_cap)
+        M_matfree = _RingBlockPrecond(op_h, n_h, C_h, flds, max_hole_modes=mh_cap, hole_cache_mb=0.0)
+        assert M_dense._hole_mode == "dense" and M_matfree._hole_mode == "matfree"
+        nf_h = len(FIELDS[flds])
+        v1 = np.stack([_ralm(rng, ld, 1.0) for _ in range(nf_h)])
+        v2 = np.stack([_ralm(rng, ld, 1.0) for _ in range(nf_h)])
+        y_d, y_m = M_dense(v1), M_matfree(v1)
+        assert np.sqrt(_dot(op_h, y_d - y_m, y_d - y_m) / _dot(op_h, y_d, y_d)) < 1e-10
+        for M_op in (M_dense, M_matfree):
+            sh1, sh2 = _dot(op_h, v1, M_op(v2)), _dot(op_h, v2, M_op(v1))
+            assert abs(sh1 - sh2) < 1e-10 * max(abs(sh1), 1.0)
+            assert _dot(op_h, v1, M_op(v1)) > 0.0
+
+
+def test_end_to_end_masked_curved_t_map_run(cmb):
+    """End-to-end warm-started MAPLensing.run() on masked + anisotropic curved-sky HEALPix T
+    (Galactic cut + point-source holes + anisotropy, mf='hybrid') converges cleanly with zero warnings."""
+    import warnings
+    rng = np.random.default_rng(703)
+    nside, ld, lu, Lmax = 32, 64, 84, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    vec = np.column_stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    wp = 4.0 * np.pi / npix
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+    for hth, hph in [(0.6, 0.5), (0.8, 2.0), (2.4, 1.2), (2.2, 4.0)]:
+        hv = np.array([np.sin(hth) * np.cos(hph), np.sin(hth) * np.sin(hph), np.cos(hth)])
+        mask *= (np.arccos(np.clip(vec @ hv, -1.0, 1.0)) > np.radians(2.0)).astype(float)
+    aniso = 0.6 + 0.8 * (0.5 * (1.0 + np.sin(th) * np.cos(ph)))
+    ninv_T = mask * aniso * wp / (30.0 * spectra.ARCMIN) ** 2
+    beam = gaussian_beam(60.0, ld)
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=ninv_T, beam_T=beam, fields="T", nthreads=2)
+
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+    T0, _, _ = maps.gaussian_alm(Cu, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi_in = maps.gaussian_alm(Cp, rng=rng)[0]
+    opsim = CurvedLensingOp(ld, lu, band=ld + lu + Lmax, epsilon=1e-7, nthreads=2)
+    Tl, _, _ = opsim.forward(opsim.deflection(phi_in), T0, None, None)
+    T_obs = noise.signal_to_data(Tl[None])[0] + noise.simulate_noise(rng)[0]
+
+    mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="hybrid", epsilon=1e-6, nthreads=2)
+    assert mp.cg_method == "dual_fcg" and mp.prec == "multigrid"
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always", RuntimeWarning)
+        res = mp.run(t=T_obs, n_iter=4, init="qe", cg_tol=1e-6, cg_maxiter=40, mf_sims=4, mf_seed=3)
+    assert not rec, f"unexpected warnings: {[str(w.message) for w in rec]}"
+    assert all(r["cg_converged"] for r in res.info)
+    assert all(r["cg"] < 25 for r in res.info)
+    J = [r["J"] for r in res.info[1:]]
+    assert np.all(np.diff(J) <= 1e-6 * abs(J[0]))

@@ -144,10 +144,12 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
   - **Eliminates both nullspaces:** masked pixels ($W_p = 0$) decouple trivially with eigenvalue $1$, and the operator
     lives in observed-pixel space so $\ell_{\max}^{\rm unl} > \ell_{\max}^{\rm dat}$ creates no nullspace; preserves
     `grad_only_P=True` when $C_\ell^{BB} = 0$ and supports sharp/apodized masks and full $2\times 2$ Stokes noise.
-  - **Zero-overhead exact variational objective:** for any iterate $y$ with dual residual $r_{\rm dual} = W d - A_{\rm dual} y$,
-    $W r_{\rm pix} = W(d - P B \mathcal{D} X_{\rm WF}) = y + r_{\rm dual}$ identically, so
-    $r_{\rm pix}^\dagger N_{\rm pix}^{-1} r_{\rm pix} = \|y + r_{\rm dual}\|^2$ with zero extra transforms, feeding
-    directly into `noise.data_quad(..., r_ninv_r=..., u=u, op=op)`.
+  - **Zero-overhead exact dual variational objective:** for any iterate $y$ with dual residual $r_{\rm dual} = W d - A_{\rm dual} y$,
+    $b^\dagger y - \frac{1}{2} y^\dagger A_{\rm dual} y = \frac{1}{2}(\|y\|^2 + 2 y^\dagger r_{\rm dual} + \|u\|^2) =
+    \frac{1}{2} d^\dagger \mathrm{Cov}^{-1} d - \frac{1}{2} e_y^\dagger A_{\rm dual} e_y$ with zero extra transforms
+    (storing `r_ninv_r` $= \|y\|^2 + 2 y^\dagger r_{\rm dual}$ into `noise.data_quad(..., r_ninv_r=..., u=u, op=op)`).
+    This avoids the extra $+\frac{1}{2}\|r_{\rm dual}\|^2 = O(\mathrm{SNR}_{\max}\,\mathrm{tol}^2 J)$ error of
+    $\|y + r_{\rm dual}\|^2$ at high $C/N$, preserving $O(\mathrm{tol}^2 J)$ accuracy for L-BFGS line search.
   - **$M$-energy stopping criterion:** dual PCG/FCG monitors $\sqrt{\langle r, M r\rangle / \langle b, M b\rangle}
     \approx \sqrt{(\|\delta u\|^2 + \|\delta y\|^2)/(\|u\|^2 + \|y\|^2)}$, which weights signal and noise modes
     equally even at $C/N \sim 10^8$ (unlike $|M r|/|M b|$, which suppresses high-$C/N$ signal residuals by $(C/N)^{-1}$).
@@ -178,42 +180,90 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
      after a few iterations on masked curved `T`). `noise.dual_quad_norm(ramp)` (40-step Lanczos per spin, cached; exactly 1
      on GL and flat grids) gives $\lambda_{\rm q}$, and both forms use $X = \lambda_{\rm q} W_{\max} C$ with $Q/\lambda_{\rm q}$. The
      quadrature Gram spread ($0.87$–$1.04$ at $2N_{\rm side}$) still limits these preconditioners at very high $C/N$ on HEALPix.
-  3. **`"dual_fcg"`:** Truncated Flexible CG (Notay 2000, `m_trunc=6`) on $A_{\rm dual}(\phi) y = W d$, preconditioned
-     by capped inner PCG (`tol=0.1, maxiter=15`) on the cheap $\phi = 0$ lensed-covariance operator
-     $A_{0, \rm dual}(C_{\rm len})$ (zero lensing transforms in the inner loop). Ideal for high-$C/N$ flat `T` and `TEB`.
-  4. **`"whitened"`:** Existing whitened harmonic PCG with `prec="iso"`, `"twolevel"`, or `"multigrid"`.
+  3. **`"dual_fcg"`:** Truncated Flexible CG (Notay 2000) on $A_{\rm dual}(\phi) y = W d$:
+     - On the **flat sky** (or `prec="iso"`): `m_trunc=6`, inner preconditioner is capped dual PCG (`tol=0.1, maxiter=15`) on
+       the cheap $\phi = 0$ lensed-covariance operator $A_{0, \rm dual}(C_{\rm len})$ (zero lensing transforms in the inner
+       loop). At $\phi = 0$, dispatches directly to single-level `"data"` PCG.
+     - On the **curved sky** (`prec != "iso"`, non-uniform pixel noise): `m_trunc=8`, inner preconditioner is the
+       **CG-Woodbury operator** (SPD in exact arithmetic; see the robustness note below)
+       $$M_{\rm cgw}(r) = r - K\,\mathrm{PCG}\!\left(A_{0,\rm wh}(C_{\rm len}),\, M_{\rm ring},\, K^\dagger r;\, \mathrm{tol}_{\rm in}\right), \qquad K = W P B S_{\rm len},$$
+       with $\mathrm{tol}_{\rm in} = \mathrm{clip}(10^{-3} / \sqrt{\mathrm{SNR}_{\max}}, 10^{-11}, 10^{-3})$ and `maxiter=60`.
+       Because $k \ge 1$ steps of zero-initialized PCG on $A_{0,\rm wh} = I + K^\dagger K$ with any SPD preconditioner satisfy
+       $v_k^\dagger (I + K^\dagger K) v_k \le (K^\dagger r)^\dagger (I + K^\dagger K)^{-1} (K^\dagger r)$, it follows that
+       $r^\dagger M_{\rm cgw}(r) \ge r^\dagger (I + K K^\dagger)^{-1} r > 0$ unconditionally on **any** quadrature
+       (HEALPix at $2 N_{\rm side}$, $3 N_{\rm side}$, or Gauss-Legendre) with no $\lambda_{\rm q}$ scaling and no quadrature
+       Gram-matrix ceiling. At $\phi = 0$, curved `"dual_fcg"` solves $A_{0,\rm wh}(C_{\rm unl})$ directly with
+       `_RingBlockPrecond` (no lensing transforms and no $\ell_{\max}^{\rm unl} > \ell_{\max}^{\rm dat}$ nullspace) and
+       attaches $y = W(d - P B S u)$ for warm-starting subsequent $\phi \ne 0$ calls.
+  4. **`"whitened"`:** Whitened harmonic PCG with `prec="iso"`, `"twolevel"`, or `"multigrid"` (`"ring"` alias on curved sky).
+     On curved non-uniform pixel noise, whitened PCG (`_solve_harm_pcg_energy`) monitors the maximum of the $M$-energy norm
+     $\sqrt{\langle r, M r\rangle / \langle b, M b\rangle}$, the preconditioned residual $|M r|/|M b|$, and the whitened-residual
+     $\bar X$ proxy $0.2\,\|r\|/\|u\|$ (minus a $10^{-13}\|b\|/\|u\|$ float64 floor). Because
+     $S\mathcal{D}^\dagger(\bar X - \bar X^*) = (u - u^*) + r$, monitoring $\|r\|/\|u\|$ guarantees equal accuracy in both $u$
+     and $\bar X$ at high $C/N$ (isotropic and flat-sky whitened PCG retain exact $|M r|/|M b|$ unchanged).
 
   **`cg_method="auto"` selection for pixel noise (`MAPLensing`):**
   - Pure `EB`: `"data"` when peak $C/N_{\rm cut} \le 15$, `"delens"` when $C/N_{\rm cut} > 15$ (falling back to
     `"whitened"` on HEALPix over-bandlimited $\ell_{\max}^{\rm dat} > 2 N_{\rm side}$ with $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$).
-  - `T` or `TEB`: `"data"` when $C/N_{\rm cut} \le 15$ and $C/N_{\max} \le 10^4$; `"dual_fcg"` on flat sky when
-    high-$C/N$; `"whitened"` with `prec="multigrid"` on curved sky when $C/N_{\max} > 10^4$.
+  - `T` or `TEB`: `"data"` when $C/N_{\rm cut} \le 15$ and $C/N_{\max} \le 10^4$; on the **flat sky**, `"dual_fcg"` otherwise;
+    on the **curved sky**, `"dual_fcg"` with `prec="multigrid"` (`_RingBlockPrecond` + CG-Woodbury) when $C/N_{\rm cut} > 15$
+    (also for $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$: at lensed $\phi$ it needs ~9 iterations against 70–150 for
+    whitened), and `"whitened"` with `prec="multigrid"` (`_RingBlockPrecond`) for beam-limited $C/N_{\rm cut} \le 15$
+    with $C/N_{\max} > 10^4$.
+  - Robustness: the curved CG-Woodbury inner solve is capped at 60 iterations; if it does not reach its tolerance, the
+    correction is rescaled by $(c\cdot v)/(v^\dagger G v)$ ($G = I + K^\dagger K$), which keeps $r\cdot M(r) \ge
+    r\cdot(I+KK^\dagger)^{-1}r$ (exact positivity in floating point is otherwise lost to cancellation at high $C/N$),
+    and an outer breakdown or stagnation continues from the current iterate with the static dual Woodbury inner
+    preconditioner. Pole rings ($\sin\theta < 10^{-6}$) are dropped from the spin-2 ring blocks, the hole Woodbury is
+    skipped above $2\times10^4$ hole pixels, and the energy/$\bar X$ stopping norm is used only with the ring-block
+    preconditioner (with `"twolevel"` it tripled EB iteration counts). Convergence degrades above $C/N_{\max}\sim10^{10}$
+    (99 outer iterations at $1.8\times10^{10}$ on a small Galactic-cut test) and for non-axisymmetric footprints.
 
-### 3.3 Preconditioners (`prec="auto"|"iso"|"twolevel"|"multigrid"`)
+### 3.3 Preconditioners (`prec="auto"|"iso"|"twolevel"|"multigrid"|"ring"`)
 Prototype and final benchmarks (`agy_scratch/bench_*.py`) evaluated isotropic `full` vs `obs` mean, multi-band pixel
 diagonals, cooled Elsner–Wandelt messenger fields, Galerkin Laplace/biharmonic inpainting, Ritz deflation, recursive
-nested-CG `qcinv`, linear V-cycle multigrid, and symmetric two-level dual Woodbury preconditioners:
+nested-CG `qcinv`, linear V-cycle harmonic multigrid, sparse pixel-space Laplacians, symmetric two-level dual Woodbury,
+and exact per-$m$ ring-block Cholesky:
 1. **Sky-averaged (`full`) beats observed-averaged (`obs`)** for `M_iso` (`mean_Ninv_spec("full")` equals the exact
    $m$-averaged harmonic diagonal of $B^\dagger P^\dagger N_{\rm pix}^{-1} P B$).
-2. **Exact low-$\ell$ symmetric square-root Woodbury (`_DualLowLSqrt`, used by dual `"data"`, `"delens"`, `"dual_fcg"`):**
+2. **Exact low-$\ell$ symmetric square-root Woodbury (`_DualLowLSqrt`, used by dual `"data"`, `"delens"`, flat `"dual_fcg"`):**
    $$M_{\rm low}^{1/2} = (I + K_{\rm low} K_{\rm low}^\dagger)^{-1/2} = I - K_{\rm low} E_{1/2} K_{\rm low}^\dagger,
    \qquad E_{1/2} = V\,\mathrm{diag}\!\left(\frac{1}{\sqrt{1+\sigma}(\sqrt{1+\sigma}+1)}\right) V^T,$$
    where $H = K_{\rm low}^\dagger K_{\rm low} = V \mathrm{diag}(\sigma) V^T$ (`m <= chol_max`, ~1 MB storage regardless
    of fine resolution) is assembled to machine precision ($\sim 10^{-14}$) in ~140–280 ms via a tiny exact
    `GLGrid(4*lc, 2*lc)` spin-0/spin-4 projection (curved sky, exact for $2\times 2$ Stokes) or aliasing-free Fourier
    truncation (`nc2 >= 4 * kmax + 2`, flat sky), and applied with tiny $\ell \le \ell_c$ SHTs (~1 ms).
-3. **Strictly linear SPD harmonic multigrid (`prec="multigrid"`, `_MultigridPrecond`):**
+3. **Curved-sky per-$m$ ring-block Cholesky (`prec="multigrid"` or `"ring"` on curved pixel noise, `_RingBlockPrecond`):**
+   Exact dense eigen-analysis showed that any sharp harmonic coarse/fine split at $\ell_c < \ell_{\max}^{\rm dat}$ suffers a
+   fundamental Gibbs principal-angle barrier ($\cos\theta \approx 0.99998$ across a sharp mask boundary, $\kappa \gtrsim 2\times 10^4$
+   even with exact $A_{cc}^{-1}$ and $A_{ff}^{-1}$) whenever $C/N_{\rm cut} \gg 1$. `_RingBlockPrecond` eliminates the harmonic
+   split altogether by solving all $\ell \le \ell_{\rm mb}$ ($\ell_{\rm mb} = \min(\ell_{\max}^{\rm dat}, 600)$ for `T`, $520$ for
+   `TEB`) simultaneously per azimuthal order $m$ in $O(\ell_{\rm mb}^3)$:
+   - **Half-hemisphere parity:** when ring weights are North–South symmetric to within 3%, even and odd $\ell - m$ decouple
+     exactly (4× faster Cholesky, 2× less memory).
+   - **Decoupled `TEB` congruence:** exact per-$\ell$ $2\times 2$ congruence $T_\ell = S_\ell^{-1} S_{{\rm diag},\ell}$ reduces
+     coupled `TEB` to independent `T`, `E`, (and `B` when $C_\ell^{BB}>0$) ring-block solves with $\kappa \le (1+\rho)/(1-\rho)
+     \approx 3.5$ independent of $C/N$.
+   - **Automatic SO(3) alignment:** detects tilted axisymmetric masks (via the second-moment axis of masked pixels) and conjugates
+     the ring-block solve by unitary `ducc0.sht.rotate_alm` (binning rotated weights onto a $4\ell_{\rm mb}\times 2\ell_{\rm mb}$
+     GL ring grid).
+   - **Exact low-rank hole Woodbury:** detects compact point-source holes inside observed rings ($f_{\rm hole} \le 10\%$, up to
+     `max_hole_modes=1500` exact pixels or HEALPix nested super-pixels), uses the exact symmetrized ring weights factored into
+     `chols_T` so $K = I - U^\dagger M_{\rm ring} U \succ 0$ strictly, caches dense $U, M_{\rm ring} U$ in RAM when $\le 64$ MB,
+     and switches automatically to a matrix-free mode for large $\ell_{\rm mb}$ (assembling $K$ per $m$ in $O(\ell_{\rm mb}^2 m_h^2)$
+     via real Legendre recurrences + in-place BLAS `dsyrk`, and applying $U, U^\dagger$ via sparse-location
+     `ducc0.sht.synthesis_general`/`adjoint_synthesis_general` at `epsilon=1e-11` on only the hole pixels).
+4. **Flat-sky harmonic multigrid (`prec="multigrid"` on flat pixel noise, `_MultigridPrecond`):**
    Smith, Zahn & Doré (2007, Eq. A.4) recursive block-LDU congruence V-cycle $M_k = L^T \mathrm{diag}(M_{cc}, M_{ff}) L$
-   splitting $\ell_k \to \ell_k/2 \to \dots \to \ell_c$ on degraded pixel grids with exact dense Cholesky at the coarsest
-   level (`~175 ms` setup; zero nested CG loops; strictly linear & SPD by congruence, verified to $< 10^{-12}$).
-4. **Existing two-level coarse Cholesky (`prec="twolevel"`):** exact coarse-grid Cholesky on $\ell \le \ell_c$ plus
+   splitting $\ell_k \to \ell_k/2 \to \dots \to \ell_c$ on degraded grids with exact dense Cholesky at the coarsest level.
+5. **Existing two-level coarse Cholesky (`prec="twolevel"`):** exact coarse-grid Cholesky on $\ell \le \ell_c$ plus
    $M_{\rm iso}$ above (`chol_max = 400`, setup ~140–350 ms, `< 0.1 ms`/iter).
-5. **Methods tested and rejected:** cooled Elsner–Wandelt messenger (equivalent to Richardson with $M_{\rm iso}(w_{\max})$,
-   155 iters vs 8 on shallow `EB`, stalls at 11–37% on deep `EB`/`T`); multi-band pixel diagonals (mask-edge Gibbs
-   ringing explodes at high $C/N$); Galerkin Laplace/biharmonic inpainting (helps sharp `T` slightly but hurts blue `EB`);
-   unwhitened pixel-Jacobi MG (indefinite due to bandlimit projection); recursive multi-level nested CG (exponential
-   inner-iteration blowup across levels); small-rank Ritz deflation (broad spectrum $[1, 1300]$ without isolated outliers).
-6. **`grad_only_P=True`:** For `CurvedLensingOp`, when $C_\ell^{BB} \equiv 0$, both `"whitened"` and all dual methods
+6. **Methods tested and rejected:** cooled Elsner–Wandelt messenger; multi-band pixel diagonals; Galerkin Laplace/biharmonic
+   inpainting; unwhitened/sparse pixel-space Laplacians $(Q + N_{\rm pix}^{-1})^{-1}$ (super-bandlimit pixel modes cheat across
+   sharp mask edges at $C/N_{\rm cut} \gg 1$); recursive multi-level nested `qcinv` FCG (exponential inner-iteration blowup when
+   $C/N(\ell_c) \gg 1$); direct axisymmetric dual Woodbury without inner CG (indefinite on HEALPix due to polar-cap $m$-aliasing);
+   small-rank Ritz deflation.
+7. **`grad_only_P=True`:** For `CurvedLensingOp`, when $C_\ell^{BB} \equiv 0$, both `"whitened"` and all dual methods
    pass `grad_only_P=True` to `ducc0` `synthesis_general`/`adjoint_synthesis_general` (~15–20% faster per CG step).
 
 ---
@@ -338,8 +388,18 @@ Measured on this machine (`OMP_NUM_THREADS=3`, `ducc0 0.42.0`, true errors vs ti
 | Curved Shallow `EB` (`nside=256, ld=500, lu=600, dP=20`, Galactic cut + 2 holes, 3× aniso) | `20 T` (`6.2s`), `err_u=4.2e-4` | **`data` (`M_2lvl`)**: `14 T` (`6.1s`), `err_u=1.5e-4` | `8 it` (`4.0s`) |
 | Curved Deep `EB` (`nside=256, ld=500, lu=600, dP=2.0, SNR_cut=313, SNR_max=8.8e4`, apodized / sharp) | `120 F` (`35.6s`), `err_u=7.2%`, `err_gqd=3.2%` | **`delens` (`M_del_2l`)**: `119 T` (`69.4s`), `err_u=2.2e-4`, `err_gqd=3.0e-4` | `86 it` (`53.1s`) |
 | Curved `lmax=800` Deep `EB` (`nside=512, ld=800, lu=900, dP=3.0, fwhm=10', SNR_cut=65, SNR_max=3.9e4`) | `80 F` (`58.4s`), `err_u=3.4%`, `err_gqd=1.1%` | **`delens` (`M_del_2l`)**: `85 T` (`126.3s`), `err_u=1.6e-4`, `err_gqd=2.3e-4`, `err_J=6.8e-7` | `59 it` (`91.5s`) |
+| Curved `chk_cg3` `T` (`nside=32, ld=64, 30 uK', 60'`, sharp `|b|>20°`, $\phi=0$) | `720 T` (`3.00s`, old MG) / `>1000 F` (`data`) | **`whitened` (`_RingBlockPrecond`)**: **`7 T`** (`0.029s`), `err_u=2.1e-9`, `err_xb=3.6e-6` | — |
+| Curved `chk_cg3` `TEB` (`nside=32, ld=64, 30 uK', 60'`, sharp `|b|>20°`, $\phi=0$) | `>1000 F` (`9.25s`, old MG) | **`whitened` (`_RingBlockPrecond`)**: **`16 T`** (`0.177s`), `err_u=7.1e-8`, `err_xb=3.4e-8` | — |
+| Curved `chk_cg3` `T` (`nside=64, ld=128, 10 uK', 30'`, sharp `|b|>20°`, $\phi=0$) | `>1000 F` (old MG) | **`whitened` (`_RingBlockPrecond`)**: **`6 T`** (`0.081s`), `err_u=1.8e-10`, `err_xb=8.2e-7` | — |
+| Curved Realistic `T` (`nside=256, ld=500, lu=550, 5 uK', 5'`, Gal + 20×0.5°/1.0° holes + 3× aniso, `SNR_max=7.4e8`, `SNR_cut=3.9e4`) | did not converge in `1000` | **`dual_fcg` (CG-Woodbury + `_RingBlockPrecond`)**: $\phi=0$: **`19 T`** (`5.5s`, `err_xb=3.6e-7`); $\phi\ne 0$: **`13–14 T`** (`53.6–56.1s`, `err_u=1.0–1.6e-6`, `err_xb=1.3–2.8e-7`) | **`5–6 it`** (`22.2–26.7s`) |
+| Curved Realistic `TEB` (`nside=256, ld=500, lu=550, 5 uK' T / 7.1 uK' P, 5'`, Gal + 20×0.5° holes + 3× aniso) | did not converge in `1000` | **`dual_fcg` (CG-Woodbury + `_RingBlockPrecond`)**: $\phi=0$: **`32 T`** (`18.9s`, `err_xb=5.1e-9`); $\phi\ne 0$: **`25 it`** (`381.6s`, `res=1.02e-6`) | — |
 
-Remaining open regime: on the **curved sphere** for deep **`T`** with simultaneously very high low-$\ell$ $C/N \sim 10^7\text{–}10^8$ across $\ell = 2\text{–}250$ **and** high cut $C/N_{\rm cut} > 100$ with $\ell_{\max}^{\rm unl} > \ell_{\max}^{\rm dat}$, `M_low^{1/2}` ($\ell_c \le 19$) does not reach the first acoustic peak while whitened multigrid still sees the $\ell_{\max}^{\rm unl} > \ell_{\max}^{\rm dat}$ band-edge nullspace; beam-limiting the data ($\ell_{\max}^{\rm dat}$ past the beam roll-off) or using $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$ with tight `cg_tol` mitigates this, while a scalable mid-$\ell$ curved-sky dual preconditioner remains future work.
+Remaining open regimes on the curved sphere: (1) genuinely non-axisymmetric large multi-region masks with hole fraction
+$f_{\rm hole} > 10\%$ (e.g., two orthogonal Galactic-width bands) where no single ring axis captures the mask; (2) un-apodized
+sharply tilted cuts on coarse HEALPix pixels (`nside=32`), where pixel-staircase aliasing at the tilted boundary breaks
+azimuthal symmetry (apodizing by a few degrees immediately restores ~10–25 iterations); (3) multipoles $\ell > \ell_{\rm mb,max}$
+($600$ for `T`, $520$ for `TEB`), which fall back to $M_{\rm iso}$; and (4) spin-2 hole Woodbury for deep polarization point-source
+holes ($dP \lesssim 1\,\mu\mathrm{K}'$).
 
 ---
 

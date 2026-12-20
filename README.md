@@ -242,11 +242,41 @@ B map used to reconstruct `phi`, so subtracting it from that map carries the usu
 For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` (`CurvedPixelNoise.healpix`,
 `CurvedPixelNoise.gl`, custom `ducc0` ring geometries, or `FlatPixelNoise`, with diagonal or 2x2 Stokes pixel
 inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_beam`) to `MAPLensing` and pass real
-pixel maps `t=T, q=Q, u=U` to `run()`. The solver uses whitened CG with a two-level coarse-Cholesky preconditioner
-(`prec="auto"`), subtracts the masked QE mean field at the starting point, and by default (`mf="hybrid"`) combines a
-one-time signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across
-realizations) with the sky-averaged analytic linear response (`mf="mc"` evaluates a `phi`-dependent Monte Carlo mean
-field with common random numbers at every iteration).
+pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"`, the solver chooses pixel-space dual `"data"` (peak-depth
+Woodbury with exact low-l block) for shallow regimes, Jacobian-weighted delensing dual `"delens"` for deep `"EB"`,
+truncated Flexible CG `"dual_fcg"` for high-SNR flat `"T"`/`"TEB"`, and on the curved sky for high-SNR `"T"`/`"TEB"` a
+per-m ring-block Cholesky preconditioner (with automatic SO(3) axis alignment and low-rank point-source hole Woodbury,
+`prec="multigrid"`/`"ring"`) either directly in `"whitened"` CG (beam-limited cuts) or wrapped inside a CG-Woodbury
+`"dual_fcg"` solver at high cut S/N. The ring-block preconditioner is exact for masks and depth that are axisymmetric
+about some axis (plus compact holes); general footprints, such as a survey band intersected with a Galactic cut, still
+converge slowly (the solver warns when the Wiener filter does not reach `cg_tol`). It subtracts the masked
+QE mean field at the starting point, and by default (`mf="hybrid"`) combines a one-time signal-only control-variate Monte
+Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations) with the sky-averaged analytic
+linear response (`mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common random numbers at every
+iteration):
+
+```python
+import ducc0, numpy as np, qebias as qb
+from qebias.iterative import CurvedPixelNoise, MAPLensing, gaussian_beam
+
+nside, lmax = 64, 128
+hb = ducc0.healpix.Healpix_Base(nside, "RING")
+th, ph = hb.pix2ang(np.arange(hb.npix())).T
+mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)      # |b| > 20 deg Galactic cut
+aniso = 0.6 + 0.8 * (0.5 * (1.0 + np.sin(th) * np.cos(ph)))               # anisotropic scan depth
+ninv_T = mask * aniso * (4.0 * np.pi / hb.npix()) / (10.0 * qb.spectra.ARCMIN) ** 2
+noise = CurvedPixelNoise.healpix(nside, lmax, ninv_T=ninv_T, beam_T=gaussian_beam(30.0, lmax), fields="T")
+
+mp = MAPLensing(spec=qb.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl=lmax + 30, noise=noise)
+rng = np.random.default_rng(1)
+T0, _, _ = qb.maps.gaussian_alm(mp.C, rng=rng)
+Cp = np.zeros((lmax + 1, 3, 3)); Cp[:, 0, 0] = mp.spec["pp"][:lmax + 1]
+phi_in = qb.maps.gaussian_alm(Cp, rng=rng)[0]
+Tl = mp.op.forward(mp.op.deflection(phi_in), T0, None, None)[0]
+T_obs = noise.signal_to_data(Tl[None])[0] + noise.simulate_noise(rng)[0]
+
+res = mp.run(t=T_obs, n_iter=6, mf_sims=12, mf_seed=7)   # auto: dual_fcg + ring-block prec, mf="hybrid"
+```
 
 On a 15-degree box with 1 muK-arcmin, 1-arcmin noise and lmax 3000, setup takes ~1–3 s and a full 8-iteration `run()`
 takes ~23 s for EB (~19 s for the 8 L-BFGS steps), ~3 s for T and ~57 s for TEB (~47 s for the 8 L-BFGS steps) on
