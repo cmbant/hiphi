@@ -28,11 +28,11 @@ import numpy as np
 from .. import config
 from .. import spectra as _spectra
 from ..flatsky import maps as _fm
-from ..flatsky.maps import _interp
-from ..maps import gaussian_alm, packed_index
+from ..flatsky.maps import _interp, annular_power
+from ..maps import alm_power, gaussian_alm, packed_index
 from ..reconstruction import norm_factor
 from .operators import CurvedLensingOp, FlatLensingOp
-from .wiener import WienerFilter, FIELDS, _detect_disjoint_caps
+from .wiener import WienerFilter, FIELDS
 from .meanfield import MCMeanField, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise
 
@@ -247,44 +247,41 @@ class MAPLensing:
         self._Clen_dat = Clen
         if not noise.is_isotropic:
             wf_prec = prec
+            Ninv_peak = noise.max_Ninv_spec(ld)
+            snrs_cut, snrs_max = [], []
+            for used, i in ((used_T, 0), (used_P, 1)):
+                nz = np.flatnonzero(Ninv_peak[:, i, i] > 0)
+                if used and len(nz):
+                    s = Clen[nz, i, i] * Ninv_peak[nz, i, i]
+                    snrs_cut.append(float(s[-1]))
+                    snrs_max.append(float(np.max(s)))
+            snr_cut = max(snrs_cut) if snrs_cut else 0.0
+            snr_max = max(snrs_max) if snrs_max else 0.0
+            shallow = snr_cut <= 15.0 and snr_max <= 1e4
             if cg_method == "auto":
-                Ninv_peak = noise.max_Ninv_spec(ld)
-                snrs_cut, snrs_max = [], []
-                if used_T:
-                    nz = np.flatnonzero(Ninv_peak[:, 0, 0] > 0)
-                    if len(nz):
-                        s = Clen[nz, 0, 0] * Ninv_peak[nz, 0, 0]
-                        snrs_cut.append(float(s[-1]))
-                        snrs_max.append(float(np.max(s)))
-                if used_P:
-                    nz = np.flatnonzero(Ninv_peak[:, 1, 1] > 0)
-                    if len(nz):
-                        s = Clen[nz, 1, 1] * Ninv_peak[nz, 1, 1]
-                        snrs_cut.append(float(s[-1]))
-                        snrs_max.append(float(np.max(s)))
-                snr_cut = max(snrs_cut) if snrs_cut else 0.0
-                snr_max = max(snrs_max) if snrs_max else 0.0
                 healpix_over = getattr(noise, "nside", None) is not None and ld > 2 * int(noise.nside)
                 if fields == "EB":
                     if healpix_over and lu == ld:
                         cg_method = "whitened"
                     else:
                         cg_method = "data" if snr_cut <= 15.0 else "delens"
-                elif snr_cut <= 15.0 and snr_max <= 1e4:
+                elif shallow:
                     cg_method = "data"
-                elif sky == "full":
-                    # Curved T/TEB: ring-block Cholesky + hole Woodbury handles the mask across all l; when
-                    # snr_cut > 15, wrap it in the CG-Woodbury dual_fcg (much faster at lensed phi, also for lu == ld)
-                    cg_method = "dual_fcg" if snr_cut > 15.0 else "whitened"
-                    if cg_method == "whitened" and _detect_disjoint_caps(noise) is not None:
-                        # disjoint patches are preconditioned by dual block-Jacobi, which only dual_fcg uses
-                        cg_method = "dual_fcg"
-                    if wf_prec == "auto":
-                        wf_prec = "multigrid"
                 else:
+                    # T/TEB at high S/N: Flexible CG in the pixel dual; on the sphere its inner preconditioner is the
+                    # CG-Woodbury form of the ring-block Cholesky (+ hole Woodbury), which handles the mask at all l.
+                    # (The ring-block "whitened" CG is equivalent at phi = 0 but needs 100+ iterations, or fails, at
+                    # a lensed phi even for beam-limited cuts.)
                     cg_method = "dual_fcg"
+            if wf_prec == "auto" and sky == "full" and fields != "EB" and not shallow \
+                    and cg_method in ("whitened", "dual_fcg") and not getattr(noise, "is_uniform", False):
+                wf_prec = "multigrid"                              # the two-level preconditioner fails in this regime
             if cg_method not in ("whitened", "data", "delens", "dual_fcg"):
                 raise ValueError("cg_method must be 'auto', 'whitened', 'data', 'delens' or 'dual_fcg'")
+            if getattr(noise, "nside", None) is not None and fields != "EB" and not shallow and ld > 2.5 * noise.nside:
+                warnings.warn(f"MAPLensing: lmax = {ld} > 2.5 nside = {2.5 * noise.nside:g}: the T / TEB Wiener filter "
+                              "converges slowly or not at all on HEALPix maps this coarse at high S/N (the ring-block "
+                              "preconditioner assumes lmax <~ 2 nside); use a finer map", RuntimeWarning, stacklevel=2)
             self.cg_method = cg_method
             self.prec = wf_prec
             self.wf = WienerFilter(self.op, self.C, fields=fields, Clen=Clen, noise=noise,
@@ -342,6 +339,42 @@ class MAPLensing:
     def _norm_scale(self, norm):
         L = self._lidx.astype(float) if self.sky == "full" else np.maximum(self.op.t, 0.0)
         return np.sqrt(norm_factor(L, norm))
+
+    def band_power(self, a, b=None, edges=None):
+        """Band powers of lensing coefficients in the layout of this solver (packed alm to Lmax or n x n Fourier grid:
+        estimates res.phi[i], res.normalized(...), the input of simulate): the cross-power of a and b (default the
+        power of a) averaged over the modes with edges[i] <= L < edges[i + 1].  Returns (mean L of the modes of each
+        band, band power), with nan in empty bands; on the full sky, edges=None gives (L, spectrum) at every
+        multipole."""
+        a = np.asarray(a)
+        b = a if b is None else np.asarray(b)
+        if a.shape != self.keep.shape or b.shape != self.keep.shape:
+            raise ValueError(f"expected lensing coefficients of shape {self.keep.shape}, not {a.shape} and {b.shape}")
+        if self.sky == "flat":
+            if edges is None:
+                raise ValueError("the flat sky needs band edges")
+            return annular_power(a, self.op.box, np.asarray(edges, float), b=b, shift=self.op.shift)
+        cl = alm_power(a, b)
+        L = np.arange(self.Lmax + 1.0)
+        if edges is None:
+            return L, cl
+        edges = np.asarray(edges, float)
+        k = np.digitize(L, edges) - 1
+        ok = (k >= 0) & (k < len(edges) - 1)
+        w = 2 * L + 1
+        cnt = np.bincount(k[ok], w[ok], len(edges) - 1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return (np.bincount(k[ok], (w * L)[ok], len(edges) - 1) / cnt,
+                    np.bincount(k[ok], (w * cl)[ok], len(edges) - 1) / cnt)
+
+    def correlation(self, a, b, edges):
+        """Cross-correlation coefficient C^ab / sqrt(C^aa C^bb) of two sets of lensing coefficients in the bands of
+        band_power, e.g. of an estimate with the input potential (independent of the normalization of either; its
+        square compares with C^pp / (C^pp + N0 + N1) of forecast()).  Returns (mean L, coefficient)."""
+        Lc, pab = self.band_power(a, b, edges)
+        paa, pbb = self.band_power(a, None, edges)[1], self.band_power(b, None, edges)[1]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return Lc, pab / np.sqrt(paa * pbb)
 
     @property
     def rec0(self):
@@ -560,7 +593,7 @@ class MAPLensing:
         gqd, _ = self.op.grad_qd(st, xb, xw, self.Lmax)
         gqd = np.where(self.keep, gqd, 0)
         if self.noise.is_isotropic:
-            J_data = self.noise.data_quad(d, xbar)
+            J_data = self.noise.data_quad(d, xbar) + info.get("j_corr", 0.0)
         else:
             J_data = self.noise.data_quad(d, xbar, r_ninv_r=info.get("r_ninv_r"), u=u, op=self.op)
         if self.mf == "mc":

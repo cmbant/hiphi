@@ -636,7 +636,9 @@ def test_end_to_end_masked_curved_improves_on_qe(cmb):
     Q_obs, U_obs = Q_sig + nQ, U_sig + nU
 
     mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="hybrid", epsilon=1e-5, band=2 * ld, nthreads=3)
-    res = mp.run(q=Q_obs, u=U_obs, n_iter=4, init="qe", cg_tol=1e-4, cg_maxiter=150, mf_sims=6, mf_seed=7)
+    # loose Wiener filter: for pixel-noise "whitened" solves cg_tol also bounds 0.2 |r| / |u|, an upper estimate of the
+    # relative error of xbar (the preconditioned residual alone is here some 50 times smaller than that error)
+    res = mp.run(q=Q_obs, u=U_obs, n_iter=4, init="qe", cg_tol=2e-2, cg_maxiter=200, mf_sims=6, mf_seed=7)
     J = [r["J"] for r in res.info[1:]]
     assert np.all(np.diff(J) <= 1e-6 * abs(J[0]))
 
@@ -901,11 +903,19 @@ def test_curved_auto_method_selection_and_special_masks(cmb):
                                     beam_T=gaussian_beam(120.0, ld), fields="T", nthreads=2)
     mp_sh = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld + 10, noise=n_sh, mf="none", nthreads=2)
     assert mp_sh.cg_method == "data"
-    # (b) High-SNR at low l, beam-limited at cut (snr_cut <= 15, snr_max > 1e4) -> whitened + multigrid
+    # (b) High-SNR at low l, beam-limited at cut (snr_cut <= 15, snr_max > 1e4) -> dual_fcg + multigrid (the
+    #     ring-block whitened CG is the same at phi = 0 but slow or failing at a lensed phi); an explicit method
+    #     gets the ring-block preconditioner too, and the lensed solve converges fast
     n_bl = CurvedPixelNoise.healpix(nside, ld, ninv_T=mask * wp / (150.0 * spectra.ARCMIN) ** 2,
                                     beam_T=gaussian_beam(500.0, ld), fields="T", nthreads=2)
     mp_bl = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld + 10, noise=n_bl, mf="none", nthreads=2)
-    assert mp_bl.cg_method == "whitened" and mp_bl.prec == "multigrid"
+    assert mp_bl.cg_method == "dual_fcg" and mp_bl.prec == "multigrid"
+    mp_wh = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld + 10, noise=n_bl, mf="none", nthreads=2, cg_method="whitened")
+    assert mp_wh.prec == "multigrid" and isinstance(mp_wh.wf.M, type(mp_bl.wf.M))
+    data_bl, phi_bl = mp_bl.simulate(rng=4)
+    info_bl = mp_bl.wf.solve(mp_bl.op.deflection(phi_bl), mp_bl.data(*data_bl), tol=1e-6, maxiter=50,
+                             method="dual_fcg")[3]
+    assert info_bl["converged"] and info_bl["iters"] < 15
     # (c) High-SNR at cut with lu == ld -> dual_fcg + multigrid (CG-Woodbury is much faster at lensed phi)
     n_hi = CurvedPixelNoise.healpix(nside, ld, ninv_T=mask * wp / (30.0 * spectra.ARCMIN) ** 2,
                                     beam_T=gaussian_beam(60.0, ld), fields="T", nthreads=2)
@@ -1258,3 +1268,52 @@ def test_curved_mask_classification_guards(cmb):
     v = np.stack([_ralm(np.random.default_rng(k), lu) for k in range(3)])
     out = mp.wf_qe.M(v)
     assert out.shape == v.shape and np.all(np.isfinite(out))
+
+
+def test_pixel_noise_robustness(cmb):
+    """Uniform HEALPix noise is not isotropic (inexact quadrature), so the pixel-noise preconditioners stay on;
+    non-power-of-two nside; inverse-variance maps without data; a pixel-noise 'whitened' solve reported as
+    converged has an accurate xbar."""
+    A = spectra.ARCMIN
+    nside, lmax = 16, 32
+    npix = 12 * nside ** 2
+    wp = 4 * np.pi / npix
+    uni = CurvedPixelNoise.healpix(nside, lmax, ninv_T=np.full(npix, wp / (2 * A) ** 2), fields="T", nthreads=2)
+    gl = maps.GLGrid(2 * lmax, lmax)
+    assert not uni.is_uniform
+    assert CurvedPixelNoise.gl(2 * lmax, lmax, ninv_T=gl.wpix / (2 * A) ** 2, fields="T").is_uniform
+    mp = MAPLensing(spec=cmb, Lmax=lmax, lmax_unl=lmax + 8, noise=uni, mf="none", nthreads=2)
+    data, phi = mp.simulate(rng=1)
+    d = mp.data(*data)
+    for st in (None, mp.op.deflection(phi)):
+        info = mp.wf.solve(st, d, tol=1e-6, maxiter=200, method=mp.cg_method)[3]
+        assert info["converged"] and info["iters"] < 40          # hundreds with the isotropic preconditioner
+
+    # whitened with the two-level preconditioner: |M r| / |M b| alone stopped with xbar wrong by 10%
+    noise = CurvedPixelNoise.healpix(nside, lmax, ninv_T=np.full(npix, wp / (30 * A) ** 2), fields="T", nthreads=2,
+                                     beam_T=gaussian_beam(1100.0, lmax))
+    kw = dict(spec=cmb, Lmax=lmax, lmax_unl=lmax + 12, noise=noise, mf="none", nthreads=2)
+    mw = MAPLensing(cg_method="whitened", prec="twolevel", **kw)
+    ref = MAPLensing(cg_method="dual_fcg", **kw)
+    data, phi = mw.simulate(rng=1)
+    d, st = mw.data(*data), mw.op.deflection(phi)
+    xb, info = np.asarray(mw.wf.solve(st, d, tol=1e-6, maxiter=300, method="whitened")[1::2], dtype=object)
+    xb0 = ref.wf.solve(st, d, tol=1e-10, maxiter=300, method="dual_fcg")[1]
+    assert info["converged"]
+    assert np.sqrt(_dot(mw.op, xb - xb0, xb - xb0) / _dot(mw.op, xb0, xb0)) < 1e-4
+
+    # non-power-of-two nside: coarsening by pixel centres (the NESTED sums need a hierarchical nside)
+    nside, lmax = 24, 48
+    npix = 12 * nside ** 2
+    nv = np.full(npix, (4 * np.pi / npix) / (30 * A) ** 2)
+    nv[:npix // 10] = 0.0
+    noise = CurvedPixelNoise.healpix(nside, lmax, ninv_P=nv, beam_P=gaussian_beam(60.0, lmax), fields="EB", nthreads=2)
+    deg = noise.degrade(16)
+    assert deg.nside == 8 and np.isclose(deg.ninv_P[0].sum(), nv.sum(), rtol=1e-12)
+    mp = MAPLensing(spec=cmb, Lmax=lmax, lmax_unl=lmax + 8, noise=noise, mf="none", nthreads=2)
+    assert len(mp.run(*mp.simulate(rng=1)[0], n_iter=1).phi) >= 2
+
+    with pytest.raises(ValueError, match="no data"):
+        CurvedPixelNoise.healpix(8, 16, ninv_T=np.zeros(768), fields="T")
+    with pytest.raises(ValueError, match="no data"):
+        FlatPixelNoise(16, np.radians(5.0), 300, ninv_P=np.zeros((16, 16)), fields="EB")

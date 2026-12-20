@@ -229,11 +229,14 @@ res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L
 it = mp.forecast(n_iter=6)                # IterativeLensing(exp, "TEB", 6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
 kappa_hat = res.normalized(it.W, norm="kappa")   # unit-response kappa; noise it.N0() + it.N1() (or norm="phi")
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
+Lb, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   # rho^2 ~ C^pp / (C^pp + N0 + N1)
 ```
 
 `mp.simulate(rng, phi=None, lmax_sim=None)` draws the unlensed CMB and `phi` from the solver's spectra, lenses on a
 grid fine enough for the remapping and adds the noise model's beam, pixels and noise; it returns `(data, phi)` with
 `data` in the layout `run(*data)` takes (`None` for unused fields), for isotropic and pixel noise alike.
+`mp.band_power(a, b, edges)` and `mp.correlation(a, b, edges)` give band powers and cross-correlation coefficients
+of lensing coefficients in the solver's layout on either sky.
 On the full sky (`sky="full"`, the default), the same calls take packed `alm` arrays (`maps.alm_power(kappa_hat)`
 compares against `it.N0(norm="kappa") + it.N1(norm="kappa")`). `fields` defaults to `"TEB"`, as for `Reconstruction`.
 The sphere operator works on a Gauss-Legendre grid thinned in longitude towards the poles (`CurvedLensingOp(...,
@@ -250,9 +253,10 @@ For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` 
 inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_beam`) to `MAPLensing` and pass real
 pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"`, the solver chooses pixel-space dual `"data"` (peak-depth
 Woodbury with exact low-l block) for shallow regimes, Jacobian-weighted delensing dual `"delens"` for deep `"EB"`,
-truncated Flexible CG `"dual_fcg"` for high-SNR flat `"T"`/`"TEB"`, and on the curved sky for high-SNR `"T"`/`"TEB"` a
-per-m ring-block Cholesky preconditioner (`prec="multigrid"`/`"ring"`) either directly in `"whitened"` CG (beam-limited
-cuts) or wrapped inside a CG-Woodbury `"dual_fcg"` solver at high cut S/N. Masks that are axisymmetric about some axis
+truncated Flexible CG `"dual_fcg"` for high-SNR `"T"`/`"TEB"`, on the curved sky with a per-m ring-block Cholesky
+preconditioner (`prec="multigrid"`/`"ring"`) wrapped in a CG-Woodbury inner solve (HEALPix maps need `nside` of at
+least `lmax / 2` there; an unmasked constant depth on HEALPix is treated as pixel noise, since its quadrature is not
+exact). Masks that are axisymmetric about some axis
 (including tilted cuts, plus compact point-source holes through a low-rank Woodbury correction) use one ring-block axis;
 two intersecting circular cuts (such as a tilted declination band intersected with a Galactic cut) use a two-axis
 multiplicative Schwarz sweep with a Galerkin correction at the corners, and 2-6 separate roughly circular patches use a

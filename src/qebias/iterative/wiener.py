@@ -2934,8 +2934,8 @@ class WienerFilter:
         fcg_bnorm = None
         if is_zero and not use_curved_cgw:
             M = dc["M_static_unl"]
-            # For dual_fcg, each outer lensed step does up to 15 cheap inner PCG steps, so scale maxiter at phi = 0
-            maxit0 = max(maxiter, min(1000, 6 * maxiter)) if method == "dual_fcg" else maxiter
+            # For dual_fcg, each outer lensed step does up to 15 cheap inner PCG steps: allow as many at phi = 0
+            maxit0 = 15 * maxiter if method == "dual_fcg" else maxiter
             y, r, it, res = _solve_dual_pcg(A_dual, M, b, noise, y0=y0, tol=tol, maxiter=maxit0)
         elif method == "data":
             M = dc["M_static_len"]
@@ -3005,8 +3005,9 @@ class WienerFilter:
                     def M_fcg2(r_pix):
                         return _solve_dual_pcg(A0_len, M_in_prec, r_pix, noise, tol=0.1, maxiter=15)[0]
 
-                    y, r, it2, res2, fcg_bnorm = _solve_dual_fcg(A_dual, M_fcg2, b, noise, y0=y, tol=tol,
-                                                                 maxiter=maxiter - it, m_trunc=6)
+                    # (the cached |b|_M stays that of the primary preconditioner, which warm starts reuse)
+                    y, r, it2, res2, _ = _solve_dual_fcg(A_dual, M_fcg2, b, noise, y0=y, tol=tol,
+                                                         maxiter=maxiter - it, m_trunc=6)
                     it, res = it + it2, res + res2
             else:
                 A0_len = dc["A0_dual_len"]
@@ -3036,11 +3037,14 @@ class WienerFilter:
         """X_WF (unl space), Xbar (dat space), u and info for data d at deflection state st (pass st=None for
         phi = 0, skipping the lensing transforms).
 
-        tol: relative preconditioned residual (|M r| / |M b| for isotropic / flat whitened; M-energy residual
-        sqrt(<r, M r> / <b, M b>) for curved pixel whitened and all pixel dual solvers); u0: starting guess (u of a
+        tol: relative preconditioned residual (|M r| / |M b| for isotropic noise; M-energy residual
+        sqrt(<r, M r> / <b, M b>) for all pixel dual solvers; for pixel-noise whitened the largest of the two and of
+        0.2 |r| / |u|, an upper estimate of the relative error of Xbar, which the preconditioned residuals can
+        underestimate fifty-fold under a mask); u0: starting guess (u of a
         previous solution with a compatible method); method: "whitened", "data", "delens", or (pixel noise)
         "dual_fcg".  For pixel noise, info also carries r_ninv_r = r_pix^T N_pix^-1 r_pix, and at phi = 0 "dual_fcg"
-        runs single-level PCG (no lensing transforms) with up to min(1000, 6 maxiter) iterations."""
+        runs single-level PCG (no lensing transforms) with up to 15 maxiter iterations (min(1000, 6 maxiter) with the
+        ring-block preconditioners of the sphere)."""
         op, fields, noise = self.op, self.fields, self.noise
         t0 = time.time()
         if method is None:
@@ -3081,13 +3085,9 @@ class WienerFilter:
             b = S(_apply_D(op, st, noise.data_to_harm(d), fields, adjoint=True, grad_only_P=go))
         else:
             raise ValueError("method must be 'data', 'delens', 'whitened' or 'dual_fcg'")
-        use_energy = (
-            method == "whitened"
-            and not noise.is_isotropic
-            and np.issubdtype(op.ells("dat").dtype, np.integer)
-            and isinstance(M, (_RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond))
-        )
-        if use_energy:
+        # Pixel noise: |M r| / |M b| alone can be small while xbar is wrong at the 10% level (masked modes have large
+        # C/N and a small preconditioned residual), so stop on the energy norm and the xbar proxy as well
+        if method == "whitened" and not noise.is_isotropic:
             u, it, res = _solve_harm_pcg_energy(op, A, M, b, u0=u0, tol=tol, maxiter=maxiter)
         else:
             Mb = M(b)
@@ -3131,4 +3131,9 @@ class WienerFilter:
         info = dict(iters=it, residuals=res, converged=res[-1] <= tol, seconds=time.time() - t0)
         if r_ninv_r is not None:
             info["r_ninv_r"] = r_ninv_r
+        if noise.is_isotropic:
+            # 1/2 d.xbar is first order in the CG error; with this term it is the variational value of the quadratic
+            # form (b.u - u.A u / 2 at the iterate), second order in the error: a warm start that already meets tol
+            # would otherwise leave J unchanged along a line search
+            info["j_corr"] = (0.5 if method in ("data", "delens") else -0.5) * _dot(op, u, r)
         return xwf, xbar, u, info

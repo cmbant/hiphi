@@ -43,6 +43,14 @@ def _validate_ninv_T(ninv_T, shape):
     return a
 
 
+def _check_some_data(ninv_T, ninv_P):
+    """Reject inverse-variance maps that are zero everywhere (no data at all)."""
+    some_T = ninv_T is not None and np.any(ninv_T)
+    some_P = ninv_P is not None and (np.any(ninv_P[0]) or np.any(ninv_P[2]))
+    if not (some_T or some_P):
+        raise ValueError("the pixel inverse-variance maps are zero everywhere: there are no data")
+
+
 def _parse_ninv_P(ninv_P, shape):
     """Parse polarization pixel inverse noise into (nQQ, nQU, nUU), with nQU=None when diagonal."""
     if ninv_P is None:
@@ -285,11 +293,13 @@ class CurvedPixelNoise:
         self._lidx = _alm_l(self.lmax_dat)
         self.ninv_T = _validate_ninv_T(ninv_T, (self.npix,)) if "T" in fields else None
         self.ninv_P = _parse_ninv_P(ninv_P, (self.npix,)) if "E" in fields else None
+        _check_some_data(self.ninv_T, self.ninv_P)
         self.beam_T = _parse_beam(beam_T, self.lmax_dat, "beam_T") if "T" in fields else np.zeros(self.lmax_dat + 1)
         self.beam_P = _parse_beam(beam_P, self.lmax_dat, "beam_P") if "E" in fields else np.zeros(self.lmax_dat + 1)
         self._bT = self.beam_T[self._lidx]
         self._bP = self.beam_P[self._lidx]
-        self.fsky, self.is_uniform = self._sky_stats()
+        self.fsky, uniform = self._sky_stats()
+        self.is_uniform = uniform and self._exact_quadrature()
 
     @classmethod
     def healpix(cls, nside, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB",
@@ -306,6 +316,20 @@ class CurvedPixelNoise:
         grid = GLGrid(int(band), int(lmax_dat), nthreads=nthreads)
         return cls(grid.geom, lmax_dat, ninv_T=ninv_T, ninv_P=ninv_P, beam_T=beam_T, beam_P=beam_P,
                    fields=fields, wpix=grid.wpix, nthreads=nthreads)
+
+    def _exact_quadrature(self, tol=1e-8):
+        """Whether the pixel weights integrate products of two fields of the data band exactly, P^T W P = 1 (tested
+        on a random field): true for a Gauss-Legendre grid of band >= 2 lmax_dat, not for HEALPix.  Only then is
+        an unmasked constant depth an isotropic noise (is_uniform), for which the harmonic preconditioners are
+        exact; on HEALPix the quadrature error of a uniform depth needs the pixel-noise preconditioners."""
+        rng = np.random.default_rng(20261220)
+        nf = len(FIELDS[self.fields])
+        x = rng.standard_normal((nf, self._lidx.size)) + 1j * rng.standard_normal((nf, self._lidx.size))
+        x[:, :self.lmax_dat + 1] = x[:, :self.lmax_dat + 1].real
+        if "E" in self.fields:
+            x[-2:, self._lidx < 2] = 0.0
+        y = self.unbeamed_adj(tuple(m * self.wpix for m in self.unbeamed_synth(x)))
+        return bool(np.max(np.abs(y - x)) <= tol * np.max(np.abs(x)))
 
     def _sky_stats(self):
         fskys = []
@@ -612,7 +636,7 @@ class CurvedPixelNoise:
             nside_c *= 2
         if self.nside is not None and nside_c > self.nside:
             nside_c = self.nside
-        if self.nside is not None and nside_c < self.nside and (self.nside % nside_c == 0):
+        if self.nside is not None and nside_c < self.nside and self.nside & (self.nside - 1) == 0:   # NESTED sums
             hb_old = ducc0.healpix.Healpix_Base(self.nside, "RING")
             hb_new = ducc0.healpix.Healpix_Base(nside_c, "RING")
             ratio = (self.nside // nside_c) ** 2
@@ -680,6 +704,7 @@ class FlatPixelNoise:
         shape = (self.n, self.n)
         self.ninv_T = _validate_ninv_T(ninv_T, shape) if "T" in fields else None
         self.ninv_P = _parse_ninv_P(ninv_P, shape) if "E" in fields else None
+        _check_some_data(self.ninv_T, self.ninv_P)
         self.beam_T = _parse_beam(beam_T, self.lmax_dat, "beam_T") if "T" in fields else np.zeros(self.lmax_dat + 1)
         self.beam_P = _parse_beam(beam_P, self.lmax_dat, "beam_P") if "E" in fields else np.zeros(self.lmax_dat + 1)
         k = 2.0 * np.pi * np.fft.fftfreq(self.n, 1.0 / self.n) / self.box

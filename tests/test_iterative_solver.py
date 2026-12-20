@@ -245,6 +245,16 @@ def test_simulate(cmb):
     def rho(p):
         return np.sum(np.real(np.conj(p[s]) * phi[s])) / np.sqrt(np.sum(np.abs(p[s]) ** 2) * np.sum(np.abs(phi[s]) ** 2))
     assert rho(res.phi[-1]) > max(rho(res.phi[1]), 0.6)
+    # band powers and cross-correlation coefficients in the solver's layout
+    Lc, r = mp.correlation(res.phi[-1], phi, [100, 600])
+    assert 100 < Lc[0] < 600 and np.isclose(r[0], rho(res.phi[-1]), rtol=1e-12)
+    Lb, pb = mp.band_power(phi, edges=[100, 300, 600])
+    assert np.allclose(pb, fm.annular_power(phi, box, [100, 300, 600])[1])
+    assert np.all(np.abs(pb / fm.annular_average(cmb["pp"], n, box, [100, 300, 600]) - 1) < 0.5)
+    with pytest.raises(ValueError, match="band edges"):
+        mp.band_power(phi)
+    with pytest.raises(ValueError, match="shape"):
+        mp.band_power(phi[:10], edges=[100, 600])
     # callback: called with each accepted iterate; returning True stops the run
     seen = []
     res_cb = mp.run(*data, n_iter=3, callback=lambda p, info: seen.append((p, info["J"])) or len(seen) == 2)
@@ -269,6 +279,13 @@ def test_simulate(cmb):
     assert t is None and e.shape == b.shape == (maps.packed_index(60)[0].size,) and plm.shape == mc.keep.shape
     (_, e2, b2), plm2 = coarse.simulate(rng=6)
     assert np.array_equal(plm, plm2) and np.abs(b2 - b).max() < 1e-7 * np.abs(b).max()
+    L, cl = mc.band_power(plm)
+    assert np.array_equal(L, np.arange(61)) and np.allclose(cl, maps.alm_power(plm))
+    Lb, pb = mc.band_power(plm, 2.0 * plm, edges=[2, 10, 61, 80])
+    w = 2 * L + 1
+    assert np.allclose(pb[:2], [2 * np.sum((w * cl)[2:10]) / w[2:10].sum(), 2 * np.sum((w * cl)[10:]) / w[10:].sum()])
+    assert np.isclose(Lb[0], np.sum((w * L)[2:10]) / w[2:10].sum()) and np.isnan(pb[2])
+    assert np.allclose(mc.correlation(plm, -3.0 * plm, [2, 30, 61])[1], -1.0)
     # pixel noise: real maps (t, q, u) with None for the unused ones
     from qebias.iterative import CurvedPixelNoise
     nside = 16
@@ -280,3 +297,22 @@ def test_simulate(cmb):
     (tp, qp, up), _ = mpix.simulate(rng=7)
     assert tp.shape == (npix,) and np.isrealobj(tp) and qp is None and up is None
     assert len(mpix.data(tp, qp, up)) == 1
+
+
+def test_line_search_low_information(cmb):
+    """A warm-started Wiener filter that already meets cg_tol takes no CG iterations; J must still change along the
+    line search (variational value of the quadratic form), or every step is rejected at the QE start."""
+    import warnings
+    exp = qb.Experiment(delta_T=30.0, fwhm=60.0, lmin=2, lmax_T=24, lmax_P=24)
+    for fields in ("EB", "TEB"):
+        mp = MAPLensing(exp, fields, spec=cmb, Lmax=24, lmax_unl=32, nthreads=2)
+        data, _ = mp.simulate(rng=2)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            res = mp.run(*data, n_iter=6)
+        assert len(res.phi) > 2 and res.info[-1]["gnorm"] < 1e-3 * res.info[0]["gnorm"]
+        # J is second order in the CG error: a loose tolerance changes it by much less than the tolerance
+        d = mp.data(*data)
+        J0 = mp.evaluate(res.phi[1], d, cg_tol=1e-11)[0]
+        J1 = mp.evaluate(res.phi[1], d, cg_tol=1e-3)[0]
+        assert abs(J1 - J0) < 1e-6 * abs(J0)

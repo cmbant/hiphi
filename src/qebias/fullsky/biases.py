@@ -918,12 +918,17 @@ class FullSkyBiases:
                 wc = {}
                 w_arr = (wg, wo)
                 if not matrix:
+                    # Re sum a w (s1 = 1) or Re sum conj(a) w as sums of products of the real and imaginary parts,
+                    # not np.dot / np.vdot: the BLAS thread pool competes with the OpenMP and ducc0 threads around
+                    # it, which costs more than the products themselves
                     xv = np.empty(len(unique_pairs))
+                    Av = A.view(float)
                     for iu, (i1, i2, odd, s1) in enumerate(unique_pairs):
                         wk = (i2, odd)
                         if wk not in wc:
-                            wc[wk] = A[i2] * w_arr[odd]
-                        xv[iu] = np.dot(A[i1], wc[wk]).real if s1 == 1 else np.vdot(A[i1], wc[wk]).real
+                            w_ = A[i2] * w_arr[odd]
+                            wc[wk] = (w_.view(float), np.conj(w_).view(float))
+                        xv[iu] = np.einsum("i,i->", Av[i1], wc[wk][1 if s1 == 1 else 0])
                     for it, sS, u1, u2 in t_terms:
                         Xi[it, ib] += bw_ib * sS * (xv[u1] + xv[u2])
                 else:
