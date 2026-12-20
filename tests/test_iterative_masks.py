@@ -603,6 +603,7 @@ def test_end_to_end_masked_flat_improves_on_qe(cmb):
     assert float(np.corrcoef(k_in, k_mc)[0, 1]) > rho_qe + 0.01
 
 
+@pytest.mark.filterwarnings("ignore:qe_start:RuntimeWarning")  # loose cg_maxiter on the QE starting point
 def test_end_to_end_masked_curved_improves_on_qe(cmb):
     """Masked + anisotropic curved-sky HEALPix EB reconstruction (lmax=380) improves kappa cross-correlation
     with the input inside the observed region over the masked QE starting point."""
@@ -711,3 +712,44 @@ def test_high_snr_masked_flat_eb_and_t_auto_converge(cmb):
     assert not rec, f"unexpected warnings: {[str(w.message) for w in rec]}"
     assert all(r["cg_converged"] for r in res_t.info)
     assert np.all(np.diff([r["J"] for r in res_t.info[1:]]) <= 1e-6 * abs(res_t.info[1]["J"]))
+
+
+@pytest.mark.parametrize("fields", ["T", "EB"])
+@pytest.mark.parametrize("prec", ["iso", "twolevel"])
+def test_dual_woodbury_positive_definite_healpix(fields, prec):
+    """On HEALPix at lmax_dat = 2 nside the quadrature Gram norm exceeds 1 (~4%); dual_quad_norm must bound it, so
+    the static dual Woodbury preconditioner stays positive definite even at very high S/N (it was indefinite when
+    the Gram norm was taken to be 1)."""
+    nside, ld, lu = 8, 16, 20
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    wp = 4 * np.pi / npix
+    th = hb.pix2ang(np.arange(npix))[:, 0]
+    mask = (np.abs(np.cos(th)) > 0.3).astype(float)
+    ninv = mask * wp / (1.0 * spectra.ARCMIN) ** 2
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=ninv if "T" in fields else None,
+                                     ninv_P=ninv if "E" in fields else None, fields=fields, nthreads=1)
+    # exact Gram norm from dense synthesis columns (orthonormal real alm basis)
+    l, m = maps.packed_index(ld)
+    spin = 0 if fields == "T" else 2
+    cols = []
+    for k in range(len(l)):
+        if l[k] < spin:
+            continue
+        for comp in range(1 if spin == 0 else 2):
+            for ph in ((1.0,) if m[k] == 0 else (1 / np.sqrt(2), 1j / np.sqrt(2))):
+                a = np.zeros((1 if spin == 0 else 2, len(l)), complex)
+                a[comp, k] = ph
+                cols.append(ducc0.sht.synthesis(alm=a, spin=spin, lmax=ld, **hb.sht_info()).ravel())
+    F = np.sqrt(wp) * np.array(cols)
+    g_max = np.linalg.eigvalsh(F @ F.T)[-1]
+    lam = noise.dual_quad_norm()
+    assert g_max > 1.01 and g_max <= lam < g_max * (1 + 1e-5)
+    op = CurvedLensingOp(ld, lu, band=2 * ld + lu, epsilon=1e-11, nthreads=1)
+    wf = WienerFilter(op, _toy_spec(lu, ld) * 1e4, noise=noise, prec=prec)
+    M = wf._ensure_dual_cache()["M_static_unl"]
+    nc = len(FIELDS[fields])
+    I = np.eye(nc * npix)
+    Md = np.array([np.concatenate(M(tuple(col.reshape(nc, npix)))) for col in I])
+    Md = 0.5 * (Md + Md.T)
+    assert np.linalg.eigvalsh(Md)[0] > 0

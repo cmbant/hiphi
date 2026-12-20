@@ -142,6 +142,30 @@ def _sim_noise_P(nP, rng):
     return c * a1 - s * a2, s * a1 + c * a2
 
 
+def _lanczos_max(apply, n, k=40, seed=12345):
+    """Largest eigenvalue of a symmetric PSD operator on R^n by k-step Lanczos (three-term recurrence, no stored
+    basis): the top Ritz value plus its residual bound beta_k |s_k|."""
+    rng = np.random.default_rng(seed)
+    q = rng.standard_normal(n)
+    q /= np.linalg.norm(q)
+    q_prev = np.zeros(n)
+    beta = 0.0
+    alphas, betas = [], []
+    for _ in range(int(k)):
+        w = apply(q) - beta * q_prev
+        a = float(q @ w)
+        w -= a * q
+        alphas.append(a)
+        beta = float(np.linalg.norm(w))
+        betas.append(beta)
+        if beta <= 1e-14 * max(abs(a), 1.0):
+            break
+        q_prev, q = q, w / beta
+    T = np.diag(alphas) + np.diag(betas[:-1], 1) + np.diag(betas[:-1], -1)
+    theta, S = np.linalg.eigh(T)
+    return float(theta[-1] + betas[-1] * abs(S[-1, -1]))
+
+
 def _parse_beam(beam, lmax, name):
     if beam is None:
         b = np.ones(lmax + 1, dtype=np.float64)
@@ -437,6 +461,38 @@ class CurvedPixelNoise:
             out.extend(_apply_ninv_P(self._alpha_P, pix[k], pix[k + 1]))
         return tuple(out)
 
+    def dual_quad_norm(self, ramp=None):
+        """Upper estimate of ||sqrt(wpix) P R^1/2||^2 (P the unbeamed synthesis to lmax_dat, R an optional per-l
+        ramp), i.e. the largest eigenvalue of the pixel quadrature Gram matrix.  It is exactly 1 for an exact
+        quadrature (Gauss-Legendre with band >= 2 lmax_dat) but exceeds 1 on HEALPix (by ~1e-3 at lmax_dat = nside
+        and ~4% at lmax_dat = 2 nside), which would make the dual Woodbury preconditioners indefinite at high S/N;
+        they divide by this factor.  Computed once (40-step Lanczos per spin, cached)."""
+        key = None if ramp is None else hash(np.asarray(ramp, float).tobytes())
+        cache = self.__dict__.setdefault("_quad_norm_cache", {})
+        if key in cache:
+            return cache[key]
+        ld, nt = self.lmax_dat, self.nthreads
+        sw = np.sqrt(self.wpix)
+        r_alm = None if ramp is None else np.asarray(ramp, float)[:ld + 1][self._lidx]
+        lam = 0.0
+        spins = ([0] if "T" in self.fields else []) + ([2] if "E" in self.fields else [])
+        for spin in spins:
+            ncomp = 1 if spin == 0 else 2
+
+            def apply(v, spin=spin, ncomp=ncomp):
+                m = (v.reshape(ncomp, -1) * sw).astype(np.float64)
+                alm = ducc0.sht.adjoint_synthesis(map=m, spin=spin, lmax=ld, nthreads=nt, **self.geom)
+                if r_alm is not None:
+                    alm = alm * r_alm
+                out = ducc0.sht.synthesis(alm=alm, spin=spin, lmax=ld, nthreads=nt, **self.geom)
+                return (out * sw).ravel()
+
+            lam = max(lam, _lanczos_max(apply, ncomp * self.npix))
+        # exact quadratures give lam = 1 to rounding; otherwise add a small margin over the Lanczos estimate
+        lam = 1.0 if lam <= 1.0 + 1e-10 else lam * (1.0 + 1e-6)
+        cache[key] = lam
+        return lam
+
     def max_Ninv_spec(self, lmax=None):
         """Peak-depth isotropic harmonic Ninv ((lmax + 1, 3, 3)) using w_max and (extrapolated) beams."""
         self._ensure_sqrt_cache()
@@ -599,8 +655,10 @@ class CurvedPixelNoise:
 class FlatPixelNoise:
     """Pixel-space inverse noise, mask and beam on an (n, n) periodic flat box of side `box` radians.
 
-    Data maps are real (n, n) pixel arrays: T and/or (Q, U) in CMB temperature units (conventions of FlatLensingOp
-    and flatsky.maps).  ninv_T: (n, n) inverse variance per pixel (zero in masked pixels); ninv_P: (n, n),
+    Data maps are real (n, n) pixel arrays: T and/or (Q, U) in CMB temperature units, in the conventions of
+    FlatLensingOp: T = box^-2 sum_l T(l) exp(i l.x) and Q + iU = box^-2 sum_l (E + iB)(l) exp(2 i phi_l) exp(i l.x),
+    with the E, B Fourier coefficients of flatsky.maps (whose spin-2 components are -(E + iB), so maps made with that
+    sign convention need Q, U -> -Q, -U).  ninv_T: (n, n) inverse variance per pixel (zero in masked pixels); ninv_P: (n, n),
     (ninv_Q, ninv_U) or (ninv_QQ, ninv_QU, ninv_UU); beam_T, beam_P: 1D multipole transfer arrays (length >=
     lmax_dat + 1; default 1 on l >= 2)."""
 
@@ -791,6 +849,10 @@ class FlatPixelNoise:
         if "E" in self.fields:
             out.extend(_apply_ninv_P(self._alpha_P, pix[k], pix[k + 1]))
         return tuple(out)
+
+    def dual_quad_norm(self, ramp=None):
+        """||dx P||^2 for the dual Woodbury preconditioners: 1 on the periodic box (exact FFT quadrature)."""
+        return 1.0
 
     def max_Ninv_spec(self, lmax=None):
         """Peak-depth isotropic harmonic Ninv ((lmax + 1, 3, 3)) using w_max and (extrapolated) beams."""

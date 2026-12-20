@@ -864,8 +864,9 @@ class _DualLowLSqrt:
 
 
 def _healpix_quad_ramp(noise):
-    """Per-ell safety factor <= 1 on dat space ensuring ||sqrt(wpix) P diag(ramp)^{1/2}||_2 < 1 on HEALPix
-    when lmax_dat > 2 * nside (where HEALPix quadrature norm exceeds 1); returns None when unnecessary."""
+    """Per-ell taper <= 1 on dat space limiting the HEALPix quadrature Gram norm ||sqrt(wpix) P diag(ramp)^{1/2}||^2
+    when lmax_dat > 2 * nside, where aliasing makes it large; the remaining excess over 1 is divided out with
+    noise.dual_quad_norm.  Returns None when lmax_dat <= 2 nside."""
     nside = getattr(noise, "nside", None)
     if nside is None or int(noise.lmax_dat) <= 2 * int(nside):
         return None
@@ -889,10 +890,13 @@ def _make_dual_woodbury_static(op, noise, C_dat, fields, M_low=None):
         C_hi_pm = C_hi_pm._new(tbl)
     N_max_pm = PerMode(op, noise.max_Ninv_spec(ld), "dat", fields)
     eye = np.eye(C_hi_pm.nf)
-    w_s = np.sqrt(np.clip(np.einsum("kii->ki", N_max_pm.table), 0.0, None))
-    A_s = eye + w_s[:, :, None] * C_hi_pm.table * w_s[:, None, :]
-    Q_tab = eye - np.linalg.inv(A_s)
+    # With lam >= ||sqrt(wpix) P R^1/2||^2 (pixel quadrature Gram norm), X = lam N_max C >= K^T K for K = W P R^1/2 C^1/2,
+    # so M = I - K (I + X)^-1 K^T >= (I + K K^T)^-1 > 0 (the Woodbury form with an over-estimated K^T K)
     ramp = _healpix_quad_ramp(noise)
+    lam = noise.dual_quad_norm(ramp)
+    w_s = np.sqrt(lam * np.clip(np.einsum("kii->ki", N_max_pm.table), 0.0, None))
+    A_s = eye + w_s[:, :, None] * C_hi_pm.table * w_s[:, None, :]
+    Q_tab = (eye - np.linalg.inv(A_s)) / lam
     if ramp is not None:
         Q_tab = Q_tab * ramp[:, None, None]
     Q_h = C_hi_pm._new(Q_tab)
@@ -922,10 +926,11 @@ def _make_dual_woodbury_delens(op, noise, C_unl, st, fields, M_low=None, prec_ep
         C_hi_pm = C_hi_pm._new(tbl)
     N_max_u = PerMode(op, noise.max_Ninv_spec(lu), "unl", fields)
     eye = np.eye(C_hi_pm.nf)
-    wu_s = np.sqrt(np.clip(np.einsum("kii->ki", N_max_u.table), 0.0, None))
-    Au_s = eye + wu_s[:, :, None] * C_hi_pm.table * wu_s[:, None, :]
-    Qu_h = C_hi_pm._new(eye - np.linalg.inv(Au_s))
     ramp = _healpix_quad_ramp(noise)
+    lam = noise.dual_quad_norm(ramp)
+    wu_s = np.sqrt(lam * np.clip(np.einsum("kii->ki", N_max_u.table), 0.0, None))
+    Au_s = eye + wu_s[:, :, None] * C_hi_pm.table * wu_s[:, None, :]
+    Qu_h = C_hi_pm._new((eye - np.linalg.inv(Au_s)) / lam)
     sqrt_ramp = None if ramp is None else np.sqrt(ramp)[_alm_l(int(op.lmax_dat))][None, :]
     is_zero = (st is None) or bool(st.get("is_zero", False))
     sqrtJ = None if is_zero else np.sqrt(op.jacobian(st))
@@ -1067,11 +1072,12 @@ class WienerFilter:
     or "auto" (default: "iso" for isotropic or uniform noise, "twolevel" for masked or anisotropic pixel noise).
     chol_max: maximum real degrees of freedom in the coarse low-l block of prec="twolevel" (default 400)."""
 
-    def __init__(self, op, C, Ninv=None, fields="TEB", Clen=None, N_unl=None, prec_epsilon=1e-2, noise=None,
+    def __init__(self, op, C, Ninv=None, fields=None, Clen=None, N_unl=None, prec_epsilon=1e-2, noise=None,
                  prec="auto", chol_max=400):
         if noise is None:
             if Ninv is None:
                 raise ValueError("need either Ninv or noise")
+            fields = "TEB" if fields is None else fields
             if fields not in FIELDS:
                 raise ValueError(f"fields must be one of {list(FIELDS)}")
             from .noise import IsotropicNoise

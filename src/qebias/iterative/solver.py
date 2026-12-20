@@ -61,7 +61,8 @@ class MAPResult:
         and phi[2:] are the L-BFGS iterates; with init="zero", phi[1:] are the L-BFGS iterates);
       xwf, xbar: final Wiener-filtered unlensed CMB and inverse-variance-filtered lensed residual (stacked used
         fields; unpack to (T, E, B) with solver.wf.unstack);
-      info: per-iteration dicts with keys J, gnorm, cg, cg_converged, step, seconds;
+      info: per-iteration dicts with keys J, gnorm, cg, cg_converged, step, seconds, mf_cg_bad (unconverged
+        mean-field simulation solves with mf="mc");
       mf0, mf_qe: phi = 0 MAP and QE mean-field estimates used (when applicable; may be passed to subsequent runs
         to avoid recomputing them)."""
     phi: list
@@ -91,6 +92,13 @@ class MAPResult:
             raise ValueError("the B template needs polarization data (fields 'EB' or 'TEB')")
         e = mp.wf.unstack(self.xwf)[1]
         return mp.op.forward(mp.op.deflection(self.phi[step]), None, e, None)[2]
+
+
+def _warn_cg(what, n_bad, n, of="solves"):
+    """Warn when n_bad of n conjugate-gradient solves stopped at cg_maxiter before reaching cg_tol."""
+    if n_bad:
+        warnings.warn(f"{what} did not reach cg_tol in {n_bad} of {n} {of}; raise cg_maxiter or use "
+                      "cg_method='auto'", RuntimeWarning, stacklevel=3)
 
 
 def _iso_inv_cov(C, Ninv, fields):
@@ -406,11 +414,13 @@ class MAPLensing:
         wf_qe = self.wf_qe
         st0 = self.op.deflection(self._zero_phi())
         qe_method = "whitened" if self.cg_method == "whitened" else "data"
-        xwf, xbar, _, _ = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
+        xwf, xbar, _, qinfo = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
+        _warn_cg("qe_start: the Wiener filter of the data", 0 if qinfo["converged"] else 1, 1)
         gqd, _ = self.op.grad_qd(st0, wf_qe.unstack(xbar), wf_qe.unstack(xwf), self.Lmax)
         if mf_qe is None and self.mf != "none":
-            mf_qe, _ = mc_mean_field(self.op, wf_qe, None, self.Lmax, n_sims=mf_sims, seed=mf_seed + 1000003,
-                                     method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=qe_method)
+            mf_qe, minfo = mc_mean_field(self.op, wf_qe, None, self.Lmax, n_sims=mf_sims, seed=mf_seed + 1000003,
+                                         method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=qe_method)
+            _warn_cg("qe_start: the Wiener filter of the mean-field simulations", minfo["cg_bad"], minfo["n_sims"])
         if mf_qe is not None:
             gqd = gqd - np.asarray(mf_qe)
         phi = np.where(self.keep, self._qe_norm_inv() * gqd, 0)
@@ -486,8 +496,11 @@ class MAPLensing:
         mc_mf = None
         if self.mf in ("hybrid", "mc0"):
             if mf0 is None:
-                mf0, _ = mc_mean_field(self.op, self.wf, None, self.Lmax, n_sims=mf_sims, seed=mf_seed,
-                                       method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=self.cg_method)
+                mf0, minfo = mc_mean_field(self.op, self.wf, None, self.Lmax, n_sims=mf_sims, seed=mf_seed,
+                                           method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter,
+                                           cg_method=self.cg_method)
+                _warn_cg("MAPLensing.run: the Wiener filter of the phi = 0 mean-field simulations", minfo["cg_bad"],
+                         minfo["n_sims"])
             mf0 = np.where(self.keep, mf0, 0)
         elif self.mf == "mc":
             mc_mf = MCMeanField(self.op, self.wf, self.Lmax, n_sims=mf_sims, seed=mf_seed, method=mf_method)
@@ -496,7 +509,7 @@ class MAPLensing:
         J, G, aux = self.evaluate(phi, d, cg_tol=cg_tol, maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
         gn = np.sqrt(self.dot(G, self.H0inv * G))
         info = [dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=0.0,
-                     seconds=time.time() - t0)]
+                     seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0))]
         g0 = gn
         phis = [phi]
         start = not isinstance(init, str)
@@ -516,7 +529,7 @@ class MAPLensing:
             J, G, aux = self.evaluate(phi, d, u0=None, cg_tol=cg_tol, maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
             gn = np.sqrt(self.dot(G, self.H0inv * G))
             info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=1.0,
-                             seconds=time.time() - t0))
+                             seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0)))
             phis.append(phi)
         elif init != "zero":
             raise ValueError("init must be 'qe', 'newton', 'zero' or an array")
@@ -578,14 +591,15 @@ class MAPLensing:
                 phis.append(phi)
                 gn = np.sqrt(self.dot(G, self.H0inv * G))
                 info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=step,
-                                 seconds=time.time() - t0))
+                                 seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0)))
                 if verbose:
                     print(f"iter {it + 1}: J = {J:.10e}, |g| = {gn / g0:.3e}, step = {step}, cg = {aux['cg']['iters']}")
                 if gn <= grad_tol * g0:
                     break
-        bad = sum(not i["cg_converged"] for i in info)
-        if bad:
-            warnings.warn(f"MAPLensing.run: the Wiener filter did not reach cg_tol in {bad} of {len(info)} accepted "
-                          "evaluations (J and its gradient are then inaccurate); raise cg_maxiter or use "
-                          "cg_method='auto'", RuntimeWarning, stacklevel=2)
+        _warn_cg("MAPLensing.run: the Wiener filter of the data", sum(not i["cg_converged"] for i in info),
+                 len(info), "accepted evaluations (J and its gradient are then inaccurate)")
+        if self.mf == "mc":
+            _warn_cg("MAPLensing.run: the Wiener filter of the mean-field simulations",
+                     sum(i.get("mf_cg_bad", 0) for i in info), len(info) * mc_mf.n_sims,
+                     "simulation solves of accepted evaluations")
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe)

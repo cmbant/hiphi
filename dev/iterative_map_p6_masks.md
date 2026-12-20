@@ -33,7 +33,7 @@ where:
     via `ducc0.sht.synthesis(..., spin=0|2)`.
   - **Flat periodic box** ($n \times n$ pixels of side $\Delta x = \mathrm{box}/n$, pixel area $\Omega_p = \Delta x^2$):
     $$T(\mathbf{x}_p) = \frac{1}{\mathrm{box}^2}\sum_{\mathbf{l}} T(\mathbf{l}) e^{i\mathbf{l}\cdot\mathbf{x}_p}, \qquad (Q + iU)(\mathbf{x}_p) = \frac{1}{\mathrm{box}^2}\sum_{\mathbf{l}} (E(\mathbf{l}) + iB(\mathbf{l})) e^{2i\varphi_l} e^{i\mathbf{l}\cdot\mathbf{x}_p},$$
-    via `ducc0.fft.c2c` (matching `FlatLensingOp` and `flatsky.maps`).
+    via `ducc0.fft.c2c` (matching `FlatLensingOp`: Q + iU = +(E + iB) e^{2i phi_l}, the opposite sign to the spin-2 components -(E + iB) of `flatsky.maps`).
 - $N_{\rm pix}^{-1}$ is the pixel-space inverse noise covariance (units $\mu\text{K}^{-2}$):
   - For uniform white noise of spectrum $N_0 = (\Delta \cdot \mathrm{arcmin})^2$ ($\mu\text{K}^2\,\mathrm{sr}$) on pixels
     of area $\Omega_p$ ($\mathrm{sr}$), pixel noise variance is $\sigma_p^2 = N_0 / \Omega_p$ ($\mu\text{K}^2$) and
@@ -170,7 +170,14 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
      on curved skies (preserving strict positivity of $I - K Q K^\dagger$; $M_{\rm low}^{1/2}$ removes the curved-sky
      $\ell \le 13\text{–}19$ reionization/Sachs-Wolfe plateau, cutting 60-iter residuals by 60×, and is omitted on
      flat pure `EB` where $C_\ell^{EE}$ is blue). On HEALPix with $\ell_{\max}^{\rm dat} > 2 N_{\rm side}$, a smooth
-     quadrature safety ramp on $\ell \in [1.7 N_{\rm side}, 2.2 N_{\rm side}]$ keeps $\| \Omega_p^{1/2} P D_{\rm ramp}^{1/2} \|_2 < 1$.
+     quadrature taper on $\ell \in [1.7 N_{\rm side}, 2.2 N_{\rm side}]$ limits $\| \Omega_p^{1/2} P D_{\rm ramp}^{1/2} \|_2^2$.
+     **Positivity on inexact quadratures:** both Woodbury forms are $I - K(I+X)^{-1}K^\dagger$ with $X$ an estimate of
+     $K^\dagger K$, and are SPD (indeed $\ge (I+KK^\dagger)^{-1}$) only if $X \ge K^\dagger K$. HEALPix has
+     $\lambda_{\rm q} = \|\Omega_p^{1/2} P D_{\rm ramp}^{1/2}\|_2^2 > 1$ (about $1+10^{-3}$ at $\ell_{\max}^{\rm dat} = N_{\rm side}$, $1.04$ at
+     $2N_{\rm side}$), which made the preconditioners indefinite whenever $C/N \gtrsim 1/(\lambda_{\rm q}-1)$ (PCG broke down
+     after a few iterations on masked curved `T`). `noise.dual_quad_norm(ramp)` (40-step Lanczos per spin, cached; exactly 1
+     on GL and flat grids) gives $\lambda_{\rm q}$, and both forms use $X = \lambda_{\rm q} W_{\max} C$ with $Q/\lambda_{\rm q}$. The
+     quadrature Gram spread ($0.87$–$1.04$ at $2N_{\rm side}$) still limits these preconditioners at very high $C/N$ on HEALPix.
   3. **`"dual_fcg"`:** Truncated Flexible CG (Notay 2000, `m_trunc=6`) on $A_{\rm dual}(\phi) y = W d$, preconditioned
      by capped inner PCG (`tol=0.1, maxiter=15`) on the cheap $\phi = 0$ lensed-covariance operator
      $A_{0, \rm dual}(C_{\rm len})$ (zero lensing transforms in the inner loop). Ideal for high-$C/N$ flat `T` and `TEB`.
