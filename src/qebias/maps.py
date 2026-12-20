@@ -148,6 +148,12 @@ class GLGrid:
         self.wpix = np.repeat(ducc0.misc.GL_weights(self.nring, 1) / nphi, nphi)
         self.nthreads = nthreads or config.NTHREADS
 
+    def _cmap(self):
+        """Complex pixel buffer and its (2, npix) real view of the real and imaginary parts (ducc0 reads and writes
+        the two components of a map through the view, without copies)."""
+        f = np.empty(self.wpix.shape, complex)
+        return f, f.view(float).reshape(-1, 2).T
+
     def synth_packed(self, g, c, s, lmax):
         """Complex spin-s map f(n) = sum_lm (g_lm + i c_lm) sY_lm(n) from packed real-field coefficients g, c
         (either may be None for zero)."""
@@ -156,24 +162,25 @@ class GLGrid:
         if not has_g and not has_c:
             return np.zeros(self.wpix.shape, complex)
         kw = dict(lmax=lmax, nthreads=self.nthreads, **self.geom)
+        f, v = self._cmap()
         if s == 0:
-            if not has_c:
-                return ducc0.sht.synthesis(alm=np.ascontiguousarray(g, complex)[None, :], spin=0, **kw)[0]
-            if not has_g:
-                return 1j * ducc0.sht.synthesis(alm=np.ascontiguousarray(c, complex)[None, :], spin=0, **kw)[0]
-            return (ducc0.sht.synthesis(alm=np.ascontiguousarray(g, complex)[None, :], spin=0, **kw)[0]
-                    + 1j * ducc0.sht.synthesis(alm=np.ascontiguousarray(c, complex)[None, :], spin=0, **kw)[0])
+            for a, has, part in ((g, has_g, v[0:1]), (c, has_c, v[1:2])):
+                if has:
+                    ducc0.sht.synthesis(alm=np.ascontiguousarray(a, complex)[None, :], spin=0, map=part, **kw)
+                else:
+                    part[...] = 0.0
+            return f
         k = abs(s)
         if lmax < k:
             return np.zeros(self.wpix.shape, complex)
         g_ = np.zeros_like(c, complex) if not has_g else np.asarray(g, complex)
         c_ = np.zeros_like(g, complex) if not has_c else np.asarray(c, complex)
         if s > 0:   # Q + iU = -sum (G + iC) sY
-            QU = ducc0.sht.synthesis(alm=np.stack([-g_, -c_]), spin=k, **kw)
-            return QU[0] + 1j * QU[1]
+            ducc0.sht.synthesis(alm=np.stack([-g_, -c_]), spin=k, map=v, **kw)
+            return f
         sg = (-1.0) ** k       # Q - iU = -(-1)^k sum (G - iC) (-k)Y
-        QU = ducc0.sht.synthesis(alm=np.stack([-sg * g_, sg * c_]), spin=k, **kw)
-        return QU[0] - 1j * QU[1]
+        ducc0.sht.synthesis(alm=np.stack([-sg * g_, sg * c_]), spin=k, map=v, **kw)
+        return np.conj(f, out=f)
 
     def synth(self, a, s):
         """Complex spin-s map f(n) = sum_lm a_lm sY_lm(n) from full coefficients a[l, lmax + m]."""
@@ -183,27 +190,22 @@ class GLGrid:
 
     def coeffs(self, f, s, lmax):
         """Full spin-s coefficients int d^2n conj(sY_lm(n)) f(n), l <= lmax, of a complex spin-s map f."""
-        fw = f * self.wpix
         kw = dict(lmax=lmax, nthreads=self.nthreads, **self.geom)
-        if s == 0:
-            has_r = np.any(fw.real)
-            has_i = np.iscomplexobj(fw) and np.any(fw.imag)
-            if not has_r and not has_i:
-                return np.zeros((lmax + 1, 2 * lmax + 1), complex)
-            out = np.zeros((lmax + 1, 2 * lmax + 1), complex)
-            if has_r:
-                g = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(fw.real)[None], spin=0, **kw)[0]
-                out += full_from_packed(g, lmax)
-            if has_i:
-                c = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(fw.imag)[None], spin=0, **kw)[0]
-                out += 1j * full_from_packed(c, lmax)
-            return out
         k = abs(s)
+        out = np.zeros((lmax + 1, 2 * lmax + 1), complex)
         if lmax < k:
-            return np.zeros((lmax + 1, 2 * lmax + 1), complex)
-        fw_im = np.zeros_like(fw.real) if not np.iscomplexobj(fw) else fw.imag
-        QU = np.stack([fw.real, fw_im if s > 0 else -fw_im])
-        G, C = ducc0.sht.adjoint_synthesis(map=QU, spin=k, **kw)
+            return out
+        fw = np.multiply(f, self.wpix, dtype=complex)                    # a weighted complex copy, read through views
+        v = fw.view(float).reshape(-1, 2).T
+        if s == 0:
+            for part, fac in ((v[0:1], 1.0), (v[1:2], 1j)):
+                if np.any(part):
+                    a = ducc0.sht.adjoint_synthesis(map=part, spin=0, **kw)[0]
+                    out += fac * full_from_packed(a, lmax)
+            return out
+        if s < 0:
+            np.conj(fw, out=fw)
+        G, C = ducc0.sht.adjoint_synthesis(map=v, spin=k, **kw)
         G, C = full_from_packed(G, lmax), full_from_packed(C, lmax)
         if s > 0:
             out = -(G + 1j * C)
@@ -331,7 +333,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     if grid is not None and grid.band < 2 * lmax + Lmax:      # (nphi >= band + 1 by construction)
         raise ValueError(f"grid must be a GLGrid(band >= 2 lmax + Lmax = {2 * lmax + Lmax}), not GLGrid({grid.band}):"
                          " the products would alias")
-    grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads)
+    grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads, thin=True)
     l_idx, _ = packed_index(lmax)
     F_real = not (np.iscomplexobj(ests[0].F[:lmax + 1]) and np.any(ests[0].F[:lmax + 1].imag))
     Xs = [_spin_components_packed(ests[0], tlm, elm, blm, l_idx)]
@@ -393,10 +395,18 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
             legs_by_spin.setdefault((i, leg.s), []).append((w_clean, m))
         return m
 
-    def product(t):
+    def add_product(acc, t):
+        """acc + the product of the leg maps of term t (symmetrized over the two skies), in place when acc exists."""
         if len(Xs) == 1:
-            return leg_map(t.A) * leg_map(t.B)
-        return 0.5 * (leg_map(t.A, 0) * leg_map(t.B, 1) + leg_map(t.A, 1) * leg_map(t.B, 0))
+            p = leg_map(t.A) * leg_map(t.B)
+        else:
+            p = leg_map(t.A, 0) * leg_map(t.B, 1)
+            p += leg_map(t.A, 1) * leg_map(t.B, 0)
+            p *= 0.5
+        if acc is None:
+            return p
+        acc += p
+        return acc
 
     # group terms sharing spin and h (one analysis per group); groups of different estimators with the same leg
     # products share the analysis
@@ -419,7 +429,9 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     outs = [np.zeros((Lmax + 1, 2 * Lmax + 1), complex) for _ in ests]
     for (S, _), (terms, uses) in work.items():
         rem_spin[S] -= 1
-        pmap = sum(product(t) for t in terms)
+        pmap = None
+        for t in terms:
+            pmap = add_product(pmap, t)
         c = None
         if S != 0 and -S in saved_by_spin:
             for prev_m, prev_c in saved_by_spin[-S]:
@@ -451,7 +463,7 @@ def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None):
     Lmax = rec.Lmax
     lmax = max(a.lmax, b.lmax)
     if grid is None:
-        grid = GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads)
+        grid = GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads, thin=True)
     shared = (a.lmax == b.lmax and np.array_equal(a.est.F[:a.lmax + 1], b.est.F[:b.lmax + 1]))
 
     def power(X, Y):

@@ -1508,7 +1508,7 @@ class FlatKernels:
         return _real(n * t2 / denom)
 
     # ---- second-order mean-squared power-spectrum bias N^(2)_M ----------------------------------------------------
-    def N2_Mu(self, Ls, clpp, nq=(40, 32), qmin=2.0, qmax=None):
+    def N2_Mu(self, Ls, clpp, nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """Unnormalized second-order mean-squared power-spectrum bias of estimators x and y at the multipoles Ls
         (flat sky; the counterpart of FlatN2.N2u, lensing_bispectrum.tex Eq. (B6)):
 
@@ -1519,8 +1519,9 @@ class FlatKernels:
         max(2 lmax, lmax + 2000), as FlatN2 (the lens modes of the second-order response are not bounded by 2 lmax:
         stopping there is 5-20% low for lmax of a few hundred); clpp must reach qmax and the response spectra
         lmax + min(qmax, 2000) (both raise otherwise; R2u treats the response spectra as zero beyond their end, where
-        the lens modes carry negligible weight).  Divide by R_x(L) conj(R_y(L)) and apply field_norm per leg to
-        normalize (or call N2_M)."""
+        the lens modes carry negligible weight).  mirror: compute only the lens modes on one side of L and take the
+        others from the reflection symmetry of the kernels (checked for each L; an even number of angles nq[1]).
+        Divide by R_x(L) conj(R_y(L)) and apply field_norm per leg to normalize (or call N2_M)."""
         Ls = np.atleast_1d(np.asarray(Ls, float))
         if Ls.ndim != 1:
             raise ValueError("Ls must be a 1D sequence of multipoles")
@@ -1555,18 +1556,46 @@ class FlatKernels:
         qn4 = qn ** 4
         out = np.zeros(len(Ls), complex)
         same = self.y is self.x
+        # With L along x the kernels of estimators of definite parity obey R2u(L; q reflected in the x axis) =
+        # +- conj(R2u(L; q)) (+ lensing-like, - curl-like), so half of the lens modes suffice: the relation is
+        # checked on a subset of the reflected modes for each L and estimator, and the rest are computed when it
+        # does not hold (estimators of mixed parity).
+        nth = int(nq[1])
+        up = mir = probe = None
+        if mirror and nth % 2 == 0 and nth >= 4:
+            j = np.arange(len(qv)) % nth
+            up = np.flatnonzero(j < nth // 2)
+            mir = up + (nth - 1 - 2 * j[up])                                 # the reflected modes, theta -> -theta
+            probe = np.arange(0, len(up), nth // 2 + 1)                      # one per ring, cycling in angle
+
+        def r2(Lv, est):
+            if up is None:
+                return self.R2u(Lv, qv, est=est)
+            r = np.empty(len(qv), complex)
+            both = self.R2u(Lv, qv[np.concatenate([up, mir[probe]])], est=est)
+            r[up] = both[:len(up)]
+            a, b = both[len(up):], np.conj(r[up[probe]])
+            tol = 1e-9 * max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+            if np.all(np.abs(a - b) <= tol):
+                r[mir] = np.conj(r[up])
+            elif np.all(np.abs(a + b) <= tol):
+                r[mir] = -np.conj(r[up])
+            else:
+                r[mir] = self.R2u(Lv, qv[mir], est=est)
+            return r
+
         for i, L in enumerate(Ls):
             Lv = np.array([float(L) + self.shift, 0.0])
             d = np.hypot(Lv[0] - qv[:, 0], -qv[:, 1])
             d4 = d ** 4
             w_pou = d4 / np.maximum(qn4 + d4, 1e-300)
             cl_d = _interp(clpp, d - self.shift)
-            rx = self.R2u(Lv, qv, est=self.x)
-            ry = rx if same else self.R2u(Lv, qv, est=self.y)
+            rx = r2(Lv, self.x)
+            ry = rx if same else r2(Lv, self.y)
             out[i] = np.sum(w_pou * wq * rx * np.conj(ry) * cl_q * cl_d)
         return _real_arr(out)
 
-    def N2_M(self, Ls, clpp, norm="kappa", nq=(40, 32), qmin=2.0, qmax=None):
+    def N2_M(self, Ls, clpp, norm="kappa", nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """Normalized second-order mean-squared power-spectrum bias N^(2)_M of estimators x and y at the multipoles
         Ls (flat sky; returns 0 where L < 1 or a normalizing response vanishes: the grid response does not vanish
         where the full-sky one does, e.g. temperature curl at L = 1, so pass resp= or use Reconstruction.N2_M)."""
@@ -1582,7 +1611,7 @@ class FlatKernels:
         if not np.any(pos):
             return out.real
         Lp = Ls[pos]
-        nu = self.N2_Mu(Lp, clpp, nq=nq, qmin=qmin, qmax=qmax)
+        nu = self.N2_Mu(Lp, clpp, nq=nq, qmin=qmin, qmax=qmax, mirror=mirror)
         den = np.array([self._norm(0, self.x, L) * np.conj(self._norm(1, self.y, L)) for L in Lp])
         nf = _fnorm(Lp, norm, self.x.field) * _fnorm(Lp, norm, self.y.field)
         with np.errstate(divide="ignore", invalid="ignore"):

@@ -403,3 +403,58 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
         for ie, h_arr in uses:
             outs[ie] += grid.hl_in(h_arr) * Q_in
     return outs if many else outs[0]
+
+
+def normalize_flat(rec, xbar, box, norm="phi", shift=0.5):
+    """Normalized estimate on the (n, n) Fourier grid from the unnormalized xbar of qe_flat for the Reconstruction
+    rec: xbar(L) / R at |L| - shift (the response rec.response(), interpolated), times L(L+1)/2 for norm="kappa"
+    (sqrt(L(L+1)) for "deflection") for lensing and curl; zero where the response vanishes or beyond rec.Lmax.  Its
+    band powers (annular_power) have the mean of annular_average(rec.N0(norm)) plus signal: the flat-sky counterpart
+    of Reconstruction.normalize."""
+    from ..reconstruction import field_norm
+    xbar = np.asarray(xbar)
+    lx, ly = lgrid(xbar.shape[0], box)
+    t = np.hypot(lx, ly) - shift
+    R = np.asarray(rec.response())
+    r = _interp(R, t, band=False)
+    ok = (t >= 0) & (t < len(R) - 0.5) & (np.abs(r) > 0)
+    f = field_norm(np.where(ok, t, 1.0), norm, rec.field)
+    return np.where(ok, xbar * f / np.where(ok, r, 1.0), 0.0)
+
+
+def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=None):
+    """Monte Carlo realization-dependent N0 on a periodic box, the flat-sky counterpart of maps.mc_rdn0: band powers
+    (annular_power in the annuli `edges`) of 4 <C[d, S]> - 2 <C[S, S']>, where C[X, Y] is the power (for rec =
+    a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X and Y (qe_flat with fields2,
+    normalize_flat).  rec: a Reconstruction or CrossReconstruction; data: the data (T, E, B), (n, n) Fourier arrays;
+    sims: an iterable of pairs (S, S') of independent simulations (T, E, B) with the model spectra (e.g.
+    gaussian_teb(rec.Ctot, n, box)).  Returns the mean multipoles of the annuli, the mean over pairs and its standard
+    error; the semi-analytic counterpart is FlatSkyBiases.RDN0u (rec.flat) or rec.RDN0 of the measured data spectra."""
+    cross = hasattr(rec, "a") and hasattr(rec, "b")
+    a, b = (rec.a, rec.b) if cross else (rec, rec)
+    n = np.shape(next(x for x in data if x is not None))[0]
+    Lmax = max(a.Lmax, b.Lmax)
+    grids = {}
+
+    def estimate(r, X, Y):
+        if r.lmax not in grids:
+            grids[r.lmax] = FlatGrid(n, box, r.lmax, Lmax, shift=shift, nthreads=nthreads)
+        x = qe_flat(r, *X, box, Lmax=Lmax, shift=shift, nthreads=nthreads, fields2=Y, grid=grids[r.lmax])
+        return normalize_flat(r, x, box, norm, shift)
+
+    def power(X, Y):
+        xa = estimate(a, X, Y)
+        return annular_power(xa, box, edges, b=None if a is b else estimate(b, X, Y), shift=shift)
+
+    est, Lc = [], None
+    for pair in sims:
+        if len(pair) != 2:
+            raise ValueError("sims must be pairs (S, S') of simulations, each (T, E, B)")
+        S1, S2 = pair
+        (Lc, p1), (_, p2), (_, p12) = power(data, S1), power(data, S2), power(S1, S2)
+        est.append(2 * (p1 + p2) - 2 * p12)
+    if not est:
+        raise ValueError("need at least one pair of simulations")
+    est = np.array(est)
+    err = est.std(0, ddof=1) / np.sqrt(len(est)) if len(est) > 1 else np.full(est.shape[1], np.nan)
+    return Lc, est.mean(0), err

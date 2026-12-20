@@ -158,3 +158,39 @@ def test_flat_no_reference_cycles():
         assert gc.collect() == 0
     finally:
         gc.enable()
+
+
+def test_mc_rdn0_flat(cmb):
+    """Flat-sky Monte Carlo RDN0 (mc_rdn0_flat, normalize_flat) agrees with the semi-analytic RDN0 of the measured
+    spectra for data with 1.3 times the model spectra (RDN0 = 1.6 N0), for an auto- and a cross-spectrum, within the
+    simulation noise; the normalized quadratic estimate of a model simulation has the band powers of N0."""
+    import qebias as qb
+    from qebias.flatsky import annular_average, annular_power, gaussian_teb, mc_rdn0_flat, normalize_flat
+    exp = qb.Experiment(delta_T=40.0, fwhm=5.0, lmin=2, lmax_T=120, lmax_P=120)
+    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
+    rP = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=100)
+    n, box = 288, 2 * np.pi
+    d = gaussian_teb(1.3 * rT.Ctot, n, box, rng=5)
+    cl = {}
+    for k, (i, j) in {"TT": (0, 0), "EE": (1, 1), "BB": (2, 2), "TE": (0, 1)}.items():
+        c = annular_power(d[i], box, np.arange(122) - 0.5, b=d[j])[1]         # one band per multipole
+        cl[k] = np.where(np.isfinite(c), c, 0.0)
+    sims = [(gaussian_teb(rT.Ctot, n, box, rng=100 + 2 * i), gaussian_teb(rT.Ctot, n, box, rng=101 + 2 * i))
+            for i in range(8)]
+    edges = np.array([2, 40, 100])
+    x = rT.cross(rP)
+    for r in (rT, rP, x):
+        Lc, m, e = mc_rdn0_flat(r, d, sims, box, edges)
+        an = annular_average(r.RDN0(cl), n, box, edges)
+        assert np.all(edges[:-1] < Lc) and np.all(Lc < edges[1:])
+        assert np.all(np.abs(m - an) < 4 * e)
+        if r is not x:
+            assert np.all(e < 0.03 * an) and np.all(an > 1.4 * annular_average(r.N0(), n, box, edges))
+    # kappa-normalized estimate of model simulations: band powers N0 (phi signal is absent)
+    p = np.mean([annular_power(normalize_flat(rT, qe_flat(rT, *s, box), box, "kappa"), box, edges)[1]
+                 for pair in sims for s in pair], 0)
+    assert np.allclose(p, annular_average(rT.N0(), n, box, edges), rtol=0.03)
+    with pytest.raises(ValueError, match="pairs"):
+        mc_rdn0_flat(rT, d, [sims[0][0]], box, edges)
+    with pytest.raises(ValueError, match="at least one"):
+        mc_rdn0_flat(rT, d, [], box, edges)

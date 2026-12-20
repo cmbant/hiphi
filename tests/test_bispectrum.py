@@ -5,6 +5,8 @@ import numpy as np
 import pytest
 
 import qebias as qb
+from qebias.estimators import Estimator
+from qebias.flatsky import FlatKernels
 
 
 @pytest.fixture(scope="module")
@@ -276,6 +278,17 @@ def test_N2_M(cmb):
     assert mX[0] == 0.0 and np.all(np.abs(mX[1:]) <= np.sqrt(mT[1:] * mEB[1:]) * (1 + 1e-12))
     mLO = rEB.cross(rCurl).N2_M([150, 300], f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
     assert np.all(np.abs(mLO) < 1e-12 * np.sqrt(mEB[1:] * mO[1:]))
+    # the reflection symmetry of the kernels (half of the lens modes) changes nothing, for lensing-like and curl-like
+    # estimators, the general complex kernels and an estimator of mixed parity (where the other half is computed)
+    kE, kO = (r.bispectrum(f2="grad", nr=48, nphi=32) for r in (rEB, rCurl))
+    kmix = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=500, perp=False,
+                             est=Estimator(rEB.est.terms + rCurl.est.terms, rEB.est.F)).bispectrum(f2="grad", nr=48,
+                                                                                                   nphi=32)
+    kcplx = rEB.bispectrum(f2="grad", nr=48, nphi=32)
+    kcplx.real_fast = False
+    for kk in (kE, kO, kmix, kcplx, rT.bispectrum(rEB, f2="grad", nr=48, nphi=32)):
+        m_half, m_full = (kk.N2_Mu([150, 300], cmb["pp"], nq=(16, 12), mirror=mi) for mi in (True, False))
+        assert np.allclose(m_half, m_full, rtol=1e-11, atol=1e-13 * np.abs(m_full).max())
     # T curl at L=1 has vanishing full-sky response -> 0
     mCT = rCurlT.N2_M([0, 1, 200], f2="grad", nq=(12, 8), nr=32, nphi=24)
     assert mCT[0] == 0.0 and mCT[1] == 0.0 and mCT[2] > 0
@@ -293,7 +306,6 @@ def test_N2_M(cmb):
         k.N2_M([300], cmb["pp"][:601], nq=(8, 6))
     assert np.allclose(rEB.N2_M([150], f2="grad", nq=(16, 12), nr=48, nphi=32),
                        rEB.N2_M([150], f2="grad", nq=(16, 12), nr=48, nphi=32, qmax=2300), rtol=1e-12)
-    from qebias.flatsky import FlatKernels
     kshort = FlatKernels(rT.est, Ctot=rT.Ctot, Cresp=rT.Cresp[:rT.lmax + 1], nr=32, nphi=24)
     with pytest.raises(ValueError, match="response spectra"):
         kshort.N2_M([150], cmb["pp"], nq=(8, 6))
@@ -315,7 +327,6 @@ def test_N2_M(cmb):
 def test_custom_estimator_field(cmb):
     """A custom estimator (est=, no field of its own) is normalized by the reconstruction's field in the bispectrum
     kernels and N2_M, as in N0, N1 and N2; CrossReconstruction.bispectrum."""
-    from qebias.estimators import Estimator
     exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
     for curl in (False, True):
         r = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=300, curl=curl, perp=False)
