@@ -321,7 +321,8 @@ int contract_cart(int N, double D, int npair, const double complex *H, int nquad
         double *acc = (double *)calloc((size_t)nquad * nb + 1, sizeof(double));
         double *buf = (double *)malloc(((size_t)16 * npair + 1) * sizeof(double));
         if (!acc || !buf) status = 1;
-        double *Pr = buf, *Pi = buf + 4 * npair, *Mr = buf + 8 * npair, *Mi = buf + 12 * npair;
+        double *Pr = buf, *Pi = buf ? buf + 4 * npair : NULL, *Mr = buf ? buf + 8 * npair : NULL,
+               *Mi = buf ? buf + 12 * npair : NULL;
         #pragma omp for schedule(dynamic, 4)
         for (int ix = 0; ix < nk; ix++) {
             if (status) continue;

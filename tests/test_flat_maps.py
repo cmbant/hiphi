@@ -283,46 +283,71 @@ def test_mc_n1_flat(cmb):
 
 
 def test_flat_response_lattice(cmb):
-    """flatsky.flat_response: the flat-sky response at the lattice modes, against a direct sum over the modes of a
-    coarse lattice (temperature, |L| = 1.5 on a box of side 2 pi / 1.5, where the spherical response of L = 1 is about
-    half as large), the node spline against the response at every multipole, and response="flat" in
-    normalize_flat."""
+    """flatsky.flat_response: the flat-sky response at the lattice modes against a direct sum over the modes of a
+    coarse lattice (temperature; the lowest modes, also at non-integer |L| - 1/2, where the steep low-L response
+    must not be interpolated linearly), against the response at every multipole up to 2 lmax for lensing and curl,
+    the L = 0 mode of a modulation estimator for shift = 0, and response="flat" in normalize_flat."""
     import qebias as qb
     from qebias.flatsky import flat_response, normalize_flat
     from qebias.flatsky.biases import FlatSkyBiases
     exp = qb.Experiment(delta_T=10.0, fwhm=3.0, lmin=2, lmax_T=120, lmax_P=120)
     a = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
-    L, dk = 1, 1.5
-    box = 2 * np.pi / dk
-    n = 2 * int(125 / dk) + 3
-    x, y = lgrid(n, box)
-    X, Y = L + 0.5 - x, -y
-    t1, t2 = np.hypot(x, y) - 0.5, np.hypot(X, Y) - 0.5
-    G = 0
-    for tm in a.est.terms:
-        G = G + (tm.h[L] * _interp(a.est.cW(tm.A)[0], t1) * _interp(a.est.cW(tm.B)[0], t2)
-                 * np.exp(1j * tm.B.s * np.arctan2(Y, X)))
-    f = (L + 0.5) * (x * _interp(a.Cresp[:, 0, 0], t1, False) + X * _interp(a.Cresp[:, 0, 0], t2, False))
-    R_lat = np.sum(np.real(G) * f) / box ** 2
-    fr = flat_response()
-    R = fr(a, n, box, 0.5)
-    assert R.shape == (n, n)
-    assert abs(R[1, 0] / R_lat - 1) < 5e-3            # lattice mode (1, 0), |L| = 1.5 (3e-3 from the lattice)
-    assert abs(np.real(a.response()[1]) / R_lat - 1) > 0.3         # the spherical L = 1 response is about half
-    # the spline through the nodes against every multipole
-    fb = FlatSkyBiases(a.est, a.est, a.Ctot, a.Cresp, shift=0.5, Lmax=a.Lmax)
-    Ls = np.arange(1, 101)
-    Rd = np.real(fb.response(Ls, dl=2.0))
-    box2 = 2 * np.pi
-    n2 = 2 * 101 + 3
-    tab = flat_response(dense=10, ratio=1.25)(a, n2, box2, 0.5)
-    lx, ly = lgrid(n2, box2)
-    on = (np.abs(ly) < 1e-9) & (lx > 1.5) & (lx < 100.5)          # |L| = 2..100 on the axis, t = |L| - 1/2
-    Lax = np.rint(lx[on])
-    assert np.allclose(tab[on], np.interp(Lax - 0.5, Ls, Rd), rtol=1e-3)
-    xbar = np.zeros((n2, n2), complex)
-    xbar[on] = 1.0
-    out = normalize_flat(a, xbar, box2, response="flat")
-    assert np.allclose(out[on] * np.interp(Lax - 0.5, Ls, Rd), 1.0, rtol=1e-3)
+
+    def lattice(dk, kx, ky):
+        box = 2 * np.pi / dk
+        n = 2 * int(130 / dk) + 3
+        x, y = lgrid(n, box)
+        Lx, Ly = x[kx, ky], y[kx, ky]
+        t = np.hypot(Lx, Ly) - 0.5
+        X, Y = Lx - x, Ly - y
+        t1, t2 = np.hypot(x, y) - 0.5, np.hypot(X, Y) - 0.5
+        aL, a1, a2 = np.arctan2(Ly, Lx), np.arctan2(y, x), np.arctan2(Y, X)
+        G = 0
+        for tm in a.est.terms:
+            h = _interp(np.asarray(tm.h), np.array([t]), band=False)[0]
+            G = G + (h * _interp(a.est.cW(tm.A)[0], t1) * _interp(a.est.cW(tm.B)[0], t2)
+                     * np.exp(1j * (tm.A.s * a1 + tm.B.s * a2 - tm.S * aL)))
+        f = ((Lx * x + Ly * y) * _interp(a.Cresp[:, 0, 0], t1, False)
+             + (Lx * X + Ly * Y) * _interp(a.Cresp[:, 0, 0], t2, False))
+        R = flat_response()(a, n, box, 0.5)
+        assert R.shape == (n, n)
+        return np.sum(np.real(G * f)) / box ** 2, R[kx, ky], _interp(np.real(a.response()), np.array([t]), band=False)[0]
+
+    # |L| = 1.5 (integer t), 2 (t = 3/2), 2 sqrt 2, 4 and 1 (t = 1/2, where h vanishes linearly towards t = 0)
+    for (dk, kx, ky), tol in (((1.5, 1, 0), 5e-3), ((2.0, 1, 0), 5e-3), ((2.0, 1, 1), 5e-3), ((2.0, 2, 0), 5e-3),
+                              ((1.0, 1, 0), 2e-2)):
+        R_lat, R_fl, R_sph = lattice(dk, kx, ky)
+        assert abs(R_fl / R_lat - 1) < tol                    # (a few 1e-3 from the discreteness of the lattice)
+        assert abs(R_sph / R_lat - 1) > 3 * tol               # the spherical default is far off at these modes
+    # lensing and curl towards 2 lmax on a lattice of spacing 1 (the interpolant against the direct response)
+    exp1 = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=150, lmax_P=150)
+    for fields, curl in (("T", False), ("EB", True)):
+        r = qb.Reconstruction(exp1, fields, curl=curl, spec=cmb, Lmax=300)
+        fb = FlatSkyBiases(r.est, r.est, r.Ctot, r.Cresp, shift=0.5, Lmax=300)
+        n2, box2 = 605, 2 * np.pi
+        tab = flat_response(dense=20)(r, n2, box2, 0.5)
+        lx, ly = lgrid(n2, box2)
+        # (to 2 lmax - 40: nearer the integration on the grid of spacing dl = 2 alternates by 1-3% between even and
+        # odd L)
+        on = (np.abs(ly) < 1e-9) & (lx > 25.5) & (lx < 260.5)
+        Lax = np.rint(lx[on]).astype(int)
+        Ld = np.arange(20, 300)
+        Rd = np.real(fb.response(Ld, field=r.field, dl=2.0))
+        ref = np.interp(Lax - 0.5, Ld, Rd)                    # (linear between integers is accurate here)
+        assert np.max(np.abs(np.real(tab[on]) / ref - 1)) < 5e-3, (fields, curl)
+    # shift = 0 keeps the mode L = 0, which a modulation estimator responds to: its response is R(0)
+    am = qb.Reconstruction(exp, "T", field="amp", spec=cmb, Lmax=100)
+    fb0 = FlatSkyBiases(am.est, am.est, am.Ctot, am.Cresp, shift=0.0, Clen=am.Clen, Lmax=100)
+    R0 = np.real(fb0.response([0], field="amp", dl=2.0))[0]
+    box3 = 2 * np.pi / 18.0
+    R = flat_response()(am, 15, box3, 0.0)
+    assert abs(np.real(R[0, 0]) / R0 - 1) < 1e-10
+    # response="flat" in normalize_flat divides by the same response
+    xbar = np.ones((n2, n2), complex)
+    out = normalize_flat(r, xbar, box2, response="flat")
+    ok = out != 0
+    assert np.allclose((out * flat_response()(r, n2, box2, 0.5))[ok], 1.0)
     with pytest.raises(ValueError, match="response must be"):
         normalize_flat(a, xbar, box2, response="lattice")
+    with pytest.raises(ValueError, match="dense"):
+        flat_response(dense=-1)

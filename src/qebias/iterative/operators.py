@@ -81,7 +81,7 @@ def _frozen(a):
 # (these index arrays have about lmax^2 / 2 entries each, so only a few are kept)
 @lru_cache(maxsize=8)
 def _alm_l(lmax):
-    return _frozen(np.array(packed_index(lmax)[0]))
+    return _frozen(packed_index(lmax)[0])
 
 
 @lru_cache(maxsize=8)

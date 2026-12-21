@@ -139,7 +139,9 @@ q_mf = {"none": "zero", "pert": "analytic linear response (unlensed-CMB filters)
         "mc": f"phi-dependent Monte Carlo ({args.mf_sims} sims)"}[args.mf]
 d_mf = ("zero (iterator_cstmf)" if args.mf == "none" else
         f"linear response, {'lensed' if args.dl_mf_len else 'unlensed'}-CMB filters (iterator_pertmf)")
-print(f"  qebias:     mean field {q_mf}; CG tolerance adaptive (Eisenstat-Walker), tightened to {args.cg_tol:g}; "
+q_cg = (f"CG tolerance {args.cg_tol:g}" if args.mf == "mc" else
+        f"CG tolerance adaptive (Eisenstat-Walker), tightened to {args.cg_tol:g}")
+print(f"  qebias:     mean field {q_mf}; {q_cg}; "
       f"L-BFGS with line search; remapping grid band lmax + lmax_unl + Lmax")
 print(f"  delensalot: mean field {d_mf}; CG tolerance {args.cg_tol:g} at iteration 1, then {0.1 * args.cg_tol:g}; "
       f"harmonic-bump step; remapping grid lmax_unl + 300")

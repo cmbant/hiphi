@@ -1425,7 +1425,7 @@ def mf_noise_bias(mp, res, W=None, *, cal=None, it=None, spec_res=None, res_spli
             dphi = dphi * mp._norm_scale(norm)
     raw = map_power(mp, dphi, edges=edges)
     n_mf = getattr(res, "mf0_n", None)
-    if n_mf:
+    if n_mf and int(n_mf) >= 2:
         # The halves hold 2 (n // 2) simulations: rescale their noise to that of the n-simulation mean field
         raw = raw * (2 * (int(n_mf) // 2) / int(n_mf))
     if np.ndim(denom) > 0:

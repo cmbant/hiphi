@@ -1003,6 +1003,7 @@ def _w3j_1(m, m1, d, lmax):
             i = l2 - lo
             if 0 <= i < len(v):
                 out[ll] = v[i]                                 # cyclic: (1 ll j; m m1 -m-m1)
+        out.setflags(write=False)           # (shared: read-only)
         _W3J1[key] = out
     return _W3J1[key]
 

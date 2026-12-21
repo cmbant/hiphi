@@ -64,7 +64,7 @@ def test_lowL_L0_and_edge_cases(cmb, lmax=8):
     assert r_sub.shape == (7,)
     ref_T = lb.full.N1u_exact(clpp)
     assert np.abs(r_sub[1:7] - ref_T[1:7]).max() < 1e-10 * np.abs(ref_T[1:7]).max()
-    r_fl = lb.N1u_flat(clpp, nodes=[4.0, 8.0, 12.0])
+    r_fl = lb.N1u_flat(clpp, nodes=[4.0, 8.0, 12.0], Lswitch=4)   # (Lswitch below Lmax: the flat nodes are used)
     assert r_fl.shape == (2 * lmax + 1,) and np.all(np.isfinite(r_fl))
     # 3. FullSkyBiases.N1u validation and zero-filter per_beta
     ez = Estimator(eT.terms, 0 * F)
