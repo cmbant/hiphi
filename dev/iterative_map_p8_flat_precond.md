@@ -1,0 +1,160 @@
+# Plan: flat-sky masked Wiener filter (strip blocks), and schemes shared with the sphere
+
+Status: plan, with prototype evidence. Nothing in the package is changed. The prototypes are
+`dev/proto_flat_dense.py` (small dense boxes, no package dependence) and `dev/proto_flat_congruence.py` (the package
+solvers with one preconditioner replaced).
+
+## 1. Where the two skies stand
+
+| | sphere | flat box |
+|---|---|---|
+| `phi = 0`, high-S/N `T`/`TEB` | harmonic PCG with per-m ring blocks (`_RingBlockPrecond`), HODLR, C kernel | pixel dual PCG with the peak-depth Woodbury, up to 1500 iterations |
+| compact holes | low-rank Woodbury (per pixel or per-hole KL basis) | left to CG |
+| two cuts / separate patches | two-axis Schwarz sweep with corner term; block-Jacobi | none |
+| lensed `phi` | perturbation FGMRES about the cached `phi = 0` solution, delensing correction for P | flexible CG, inner capped dual PCG on `A_0(C_len)` |
+| mean-field simulations | batched through the shared ring factorization (`solve_zero_batch`) | one at a time |
+| depth variation | ring profile exact; the rest left to CG | left to CG |
+
+The flat sky therefore fails on the patch edge (over 2000 iterations at 3 muK-arcmin), and separately on depth
+variation (about 1900).
+
+## 2. Three results from the prototypes
+
+**(a) Depth variation is an artefact of the dual preconditioner, not a hard problem.** For any reference weight
+$w_{\rm ref}$ with $r_{\min} \le w / w_{\rm ref} \le r_{\max}$ on the observed pixels, write $W = D\,W_{\rm ref}$
+($D^2 = w/w_{\rm ref}$). Then
+
+- harmonic (whitened) form: $A = I + K^\dagger D^2 K$ with $K = W_{\rm ref} P B S^{1/2}$ lies between
+  $I + r_{\min} K^\dagger K$ and $I + r_{\max} K^\dagger K$, so the exact reference inverse gives
+  $\kappa \le \max(1, r_{\max}) / \min(1, r_{\min})$;
+- dual form: $A = I + D (K K^\dagger) D = D\,(K K^\dagger + D^{-2})\,D$, so
+  $M = D^{-1} (I + K K^\dagger)^{-1} D^{-1}$ gives the same bound, on observed pixels (the dual vector is zero on
+  masked ones).
+
+Both hold at any S/N and any `phi`, on either sky. The present `_make_dual_woodbury_static` is instead
+$I - \tilde\alpha P Q P^\dagger \tilde\alpha$ with $\tilde\alpha = D \le 1$ *inside*: an SPD Woodbury form, but not
+the inverse of anything close to $A$ where $\tilde\alpha < 1$ and the signal dominates. Measured:
+
+| unmasked box, depth varying by 2.3, `T`, 3 muK-arcmin, 4' beam, lmax 1500, n = 256, 15 deg | `phi = 0` | lensed `phi` |
+|---|---|---|
+| package `"data"`, `prec="iso"` | 1500, not converged (7.5e-4) | 400, not converged |
+| package `"data"`, `prec="twolevel"` | 1097 | 391 (29 s) |
+| package `"whitened"`, `prec="iso"` | **16** | 300, not converged (residual 5) |
+| `"data"` with $D^{-1}(I - P Q P^\dagger)D^{-1}$ (`proto_flat_congruence.py depth`) | **9** (0.1 s) | **12** (0.3 s) |
+
+The lensed solution changes by 4e-7 when the tolerance is tightened to 1e-9. With the same change, point-source
+holes take 398 / 257 iterations (the package does not converge in 1500 / 400), a sharp square patch 1246 / 342, and
+a patch apodized to zero is not helped (the ratio is unbounded): those need (b) and the hole correction. On the dense
+boxes the count follows the bound (9 at a ratio 2.3, smooth or random per pixel; 30 at a ratio 20).
+
+**(b) The edge is solved by the two-strip sweep.** On dense boxes (`T`, uniform-depth square covering 0.6 of each
+side, exact strip inverses $B_x$, $B_y$ for the weights $1_X(x)$ and $1_Y(y)$, symmetric multiplicative sweep
+$B_x \to B_y \to B_x$, PCG to 1e-6):
+
+| | isotropic | one strip | sweep x, y, x | additive |
+|---|---|---|---|---|
+| n = 32, 3 muK-arcmin (C/N at cut 310) | 619 | 469 | **15** | 27 |
+| n = 48, 3 muK-arcmin | 1359 | 991 | **17** | 28 |
+| n = 48, 1 muK-arcmin | > 1500 | > 1500 | **31** | 55 |
+| n = 32, 3 muK-arcmin, square with six 2 x 2 holes | 826 | 504 | **17** | 31 |
+
+A strip alone is solved exactly by its blocks (one iteration). No corner term was used; the growth with S/N (17 to
+31) is where the sphere needed one. These boxes are small (800 modes): the count at production size is the first
+thing to measure in stage 2.
+
+**(c) The strip block is cheap and exact.** With $w_{\rm ref}(x)$, Fourier modes of different $l_y$ decouple, and
+the noise coupling in $l_x$ is the same circulant for every $l_y$; there is no quadrature error (unlike HEALPix
+rings). Pairing $\pm l_y$ gives one real symmetric block per $l_y \ge 0$ in the $\cos/\sin(l_x x)$ basis, applied to
+the real and imaginary parts alike, exactly as one m-block acts on $a_{\ell m}$. With $R = l_{\max}\,{\rm box}/2\pi$
+the dense blocks need about $21 R^3$ bytes and $\pi R^4/2$ flops to factor (half and a quarter with the parity split
+of a symmetric profile):
+
+| box, lmax | R | dense memory | factor |
+|---|---|---|---|
+| 15 deg, 1500 | 62 | 5 MB | ms |
+| 15 deg, 3000 | 125 | 41 MB | < 1 s |
+| 30 deg, 3000 | 250 | 330 MB | seconds |
+| 60 deg, 3000 | 500 | 2.6 GB | tens of seconds; use HODLR |
+
+So dense Cholesky covers almost all flat use, and the HODLR path is only for the largest boxes.
+
+## 3. Stages
+
+Each stage is usable alone and has an acceptance test on the README case (15 deg box, n = 256 or 512, 4' beam,
+lmax 1500, `T` then `TEB`), at `phi = 0` and at a lensed `phi`.
+
+**Stage 0. Congruence form of the dual preconditioners (both skies; small).**
+`_make_dual_woodbury_static` and `_make_dual_woodbury_delens` become $D^{-1}(\cdot)D^{-1}$ on observed pixels with
+the same inner $I - P Q P^\dagger/\lambda_q$ (still SPD for $\lambda_q \ge \|P\|^2$, so the HEALPix argument is
+unchanged). To settle by test:
+- 2 x 2 Stokes weights ($D$ is then the per-pixel 2 x 2 square root; `_alpha_P` already holds it);
+- the floor for faint pixels: $D^2 \ge 1/\kappa_0$ with $\kappa_0$ about 10 to 30, which leaves apodized borders to
+  the strip profile of stage 1;
+- whether `_DualLowLSqrt` still helps once the form is right (the 9 / 12 iterations above are without it);
+- `"delens"` on deep flat `EB`, and curved `"data"`, `_DisjointCapPrecond.apply_dual_bj` and the CG-Woodbury
+  fallback, which all use the static form.
+Acceptance: the unmasked 2.3 depth box in at most 15 iterations at both `phi`; no regression in
+`tests/test_iterative_masks.py` iteration counts. Then `cg_method="auto"` no longer needs a separate rule for
+unmasked variable depth.
+
+**Stage 1. `_StripBlockPrecond`: the flat ring block.** Harmonic, in data-band space, with the interface of
+`_RingBlockPrecond` (`apply_dat`, `apply_dat_batch`, `apply_batch`, `factor_nbytes`, per-field caps).
+- Reference profile along x or y: the mean of $w$ over observed pixels of each column, chosen by (a) to minimize
+  the spread of $w / w_{\rm ref}$ rather than as a plain mean that counts masked pixels.
+- Blocks from the factor form $A = I + F^\top F$, $F = w_{\rm ref}^{1/2}(x)\,[\cos, \sin](l_x x)\,s(l_x, l_y)$, the
+  same form `_hodlr_factor(F_list, snr_vec)` takes, so the dense and HODLR paths, the packed forest and `_hodlr.c`
+  are reused unchanged. Parity split when the profile is symmetric about its centre (the N-S parity of the sphere).
+- Polarization: $Q \propto \cos 2\varphi_l$, $U \propto \sin 2\varphi_l$ columns. Start as the sphere does (E and B
+  blocks apart, TEB through the per-mode congruence); the joint E-B block is affordable here (twice the size) and
+  is worth testing, since the sphere could then copy it.
+- Lensed covariance through `_CongruenceRingPrecond`, unchanged.
+Acceptance: a strip of any profile (sharp or apodized) at `phi = 0` in a few iterations, at 1 muK-arcmin too.
+
+**Stage 2. Rectangular patches: the two-strip sweep.** `_MultiAxisRingPrecond` already is the sweep over
+approximate inverses $B_k$ with damping; split off its combinator from the curved set-up and give it the two strip
+preconditioners. Detection is trivial on the box (bounding rectangle of the observed pixels; separable fit
+$w \approx a(x) b(y)$, with (a) covering the remainder). Measure at production size before adding anything:
+iterations against R and S/N, separable apodization, and only then the corner term ($Z$ = low-l modes localized at
+the four corners) if 1 muK-arcmin needs it.
+Acceptance: uniform square patch at 3 muK-arcmin in at most 30 iterations (now over 2000).
+
+**Stage 3. Holes.** The hole Woodbury is algebra on top of any reference inverse: columns
+$U = S^{1/2} B P^\dagger \Delta w^{1/2} e_p$, capacitance $I - U^\dagger M U$. Move it (per-pixel form, per-hole KL
+basis, clustering) out of `_RingBlockPrecond` into a class that takes the reference `M` and a column generator;
+the flat generator is an FFT, and the KL kernel is the FFT of $C b^2 / (1 + C b^2 w)$ in place of the Legendre sum.
+Acceptance: the README hole case (200 iterations) in at most 20; holes on a patch as in the last row of 2(b).
+
+**Stage 4. Lensed `phi` and mean fields.** The perturbation FGMRES is written in harmonic data space with a
+reference solve $G^{-1}$ and never refers to the geometry: lift the `curved` condition once stage 1 provides
+$G^{-1}$, with the `phi = 0` cache, the delensing correction for polarization and `solve_zero_batch` for the
+Monte Carlo mean field. The flat inner capped PCG then goes.
+
+**Stage 5. One structure for both skies** (can run alongside 1 to 4).
+- `wiener.py` (5760 lines) into modules: block factorization (HODLR, forest, C calls), symmetric-reference
+  preconditioner with two geometry back ends (ring: Legendre tables, rotation, ring quadrature; strip: cos/sin
+  tables), hole Woodbury, Schwarz and block-Jacobi combinators, dual solvers, perturbation solver.
+- `op.is_curved` in place of the repeated `np.issubdtype(op.ells("dat").dtype, np.integer)`.
+- One `cg_method="auto"` rule for both skies, by S/N at the cut and at the peak, then by footprint class (uniform;
+  variable depth; one symmetric reference; two; holes; other).
+- README: replace the "no counterpart" paragraph as stages land.
+
+## 4. Schemes useful to both skies
+
+1. **The reference-weight bound** (2a) as the rule for the whole family: a footprint is easy when some reference
+   with an exact inverse keeps $w / w_{\rm ref}$ bounded on the observed pixels; where the ratio drops to zero on a
+   compact set use the low-rank correction; where it does so on an extended set add a second reference and sweep.
+   On the sphere this gives the choice of the ring profile under scan-strategy depth variation, and tells in
+   advance which footprints will be slow (now a warning after the fact).
+2. **Sweeps over several symmetric references.** On the box any lattice direction $(p, q)$ gives exact blocks, so
+   $(1, \pm 1)$ strips give octagons for rounded patches; on the sphere, more than two axes. Whether the count
+   stays small with three or four references is untested.
+3. **The flat box as the test bed.** Strip blocks are exact and take milliseconds, so the corner term, the joint
+   E-B block, the faint-pixel floor and hole bases can be developed there on dense problems and then ported.
+4. **Not proposed again:** Ritz deflation, messenger fields, nested multigrid and pixel-space Laplacians were
+   tested and rejected (`iterative_map_p6_masks.md`, Sec. 3.3). The depth-binned prototype is superseded by (a).
+
+## 5. Not yet tested
+
+Polarization and `TEB` for (a) and (b); (a) on HEALPix; the sweep beyond 800 modes and with apodized or
+non-rectangular patches; holes together with strip blocks in the package; a disc patch (polar blocks about its
+centre do not fit the Fourier band and are not planned).
