@@ -359,7 +359,8 @@ class MAPLensing:
             self.prior_curl = np.where(keep_c, 1.0 / np.where(keep_c, coo_mode, 1.0), 0.0)
             self.RF_curl = per_c(RF_c)
             self.Rmf_curl = per_c(Rmf_c) if mf in ("analytic", "hybrid") else np.zeros_like(self.prior_curl)
-            self.H0inv_curl = np.where(keep_c, 1.0 / (self.RF_curl + self.prior_curl + ~keep_c), 0.0)
+            H0c = self.RF_curl + self.prior_curl
+            self.H0inv_curl = np.where(keep_c, 1.0 / (np.maximum(H0c + self.Rmf_curl, 0.5 * H0c) + ~keep_c), 0.0)
         else:
             self.cloo = None
             self.keep_curl = self.prior_curl = self.RF_curl = self.Rmf_curl = self.H0inv_curl = None
