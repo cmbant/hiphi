@@ -1,8 +1,45 @@
 # Plan: flat-sky masked Wiener filter (strip blocks), and schemes shared with the sphere
 
-Status: plan, with prototype evidence. Nothing in the package is changed. The prototypes are
-`dev/proto_flat_dense.py` (small dense boxes, no package dependence) and `dev/proto_flat_congruence.py` (the package
-solvers with one preconditioner replaced).
+Status: stages 1, 2 and 4 implemented (`iterative/flatstrip.py`, the flat branches of
+`WienerFilter._solve_pixel_dual`, `tests/test_iterative_flatstrip.py`); stages 0, 3 and 5 are not. The plan below
+is as first written, apart from this section. The prototypes are `dev/proto_flat_dense.py` (small dense boxes, no
+package dependence) and `dev/proto_flat_congruence.py` (the package solvers with one preconditioner replaced).
+
+## 0. Outcome, and what an independent review changed
+
+Implemented:
+- `_StripBlockPrecond`: one complex Hermitian block per l_y >= 0 over the l_x of the data band and over all active
+  fields jointly (T, E, B: the TE correlation and the E-B coupling of the mask are exact, with no congruence),
+  assembled from the circulant of the weight profile and stored as explicit inverses. Exact for a weight depending
+  on one axis (2 iterations).
+- `_StripSweepPrecond`: x, y, x sweep of the strips of the column-wise and row-wise *peak* weights. With references
+  that dominate the weight each strip has spectrum in (0, 1], so the sweep is SPD without damping (the plan's "mean
+  over observed pixels" would have needed damping).
+- Flat `"dual_fcg"`: harmonic PCG with these at `phi = 0`, and at a lensed `phi` the perturbation FGMRES of the
+  sphere (with its polarization delensing correction), which needed only three flat-specific changes. Without a
+  patch edge the reference is the isotropic preconditioner, bounded by 2(a).
+- A footprint guard (`strip_footprint_ok`): patches that do not fill their bounding rectangle to 95% keep the
+  earlier solver.
+
+Measured (15 deg, n = 256, 4' beam, lmax 1500, tolerance 1e-6): sharp patch `T` 3 muK-arcmin 39 iterations at
+`phi = 0` and 8 outer at a lensed `phi` (4 s); 1 muK-arcmin 89 and 8; `TEB` 39 and 15 (26 s); depth variation alone
+16 and 8; holes alone 20 and 8; a 4-iteration masked MAP run without solver warnings for `T` and `TEB`.
+
+Changes from the review:
+- **Stage 0 is not implemented.** The congruence form is right for an unmasked box at high S/N but is worse than
+  the present form on noise-dominated modes (there M A is about D^-2): apodized borders and shallow data, which are
+  the default paths of `"data"` and `"delens"`, lose up to a factor 4 in iterations, and no fixed floor works at all
+  depths. It would need an adaptive choice at set-up and a no-regression grid over depth and footprint. With the
+  flat `"dual_fcg"` path above, high-S/N depth variation no longer goes through the static dual form, so the gain
+  left is for curved `"data"` only.
+- The dense prototype boxes are 316 modes (n = 32) and 796 (n = 48), 1 to 2 degrees wide. The reviewer's exact
+  strip blocks at 10 degrees and lmax 3000 gave 13 iterations at 3 muK-arcmin (26 at 1), independent of box size.
+- A joint E-B block costs 4 times the memory of an E block and TEB 9 times, not "twice".
+- **Stage 3 (hole Woodbury) is not needed on the flat sky at these depths:** holes add a few iterations.
+
+Open: a corner term for 1 muK-arcmin (89 iterations at `phi = 0`); footprints that are not rectangles (a disc does
+not converge; lattice-direction strips are untested); real cos/sin blocks, per-field caps and HODLR for boxes where
+the dense complex blocks are too large; batched mean-field simulations; stage 5.
 
 ## 1. Where the two skies stand
 
