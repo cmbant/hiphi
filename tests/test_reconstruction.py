@@ -383,3 +383,50 @@ def test_qe_alm_conjugate_groups(cmb):
         maps.qe_alm(r, *d, _legs=[st])
         assert len(st[0]) == n
 
+
+def test_mc_n1(cmb):
+    """maps.mc_n1 is 2 (C[same pair] - C[diff pair]) of the normalized two-sky estimates, for an auto- and a
+    cross-spectrum, with or without grouping and the leg-map cache (the agreement with the analytic N1 is tested on
+    the flat sky, test_flat_maps.test_mc_n1_flat)."""
+    from qebias import maps
+    exp = qb.Experiment(delta_T=40.0, fwhm=5.0, lmin=2, lmax_T=120, lmax_P=120)
+    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
+    rP = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=100)
+    x = rT.cross(rP)
+    S = [maps.gaussian_alm(rT.Ctot, rng=40 + i) for i in range(6)]
+    same = [(S[0], S[1]), (S[2], S[3]), (S[4], S[5]), (S[0], S[3])]
+    diff = [(S[0], S[3]), (S[2], S[1]), (S[4], S[1]), (S[5], S[2])]
+
+    def C(r, X, Y):
+        a, b = (r.a, r.b) if r is x else (r, r)
+        ka = a.normalize(maps.qe_alm(a, *X, Lmax=r.Lmax, fields2=Y), "kappa")
+        kb = b.normalize(maps.qe_alm(b, *X, Lmax=r.Lmax, fields2=Y), "kappa")
+        return maps.alm_power(ka, kb)
+
+    for r in (rT, rP, x):
+        ref = np.array([2 * (C(r, *p) - C(r, *q)) for p, q in zip(same, diff)])
+        scale = np.abs(ref).max()
+        m, e = maps.mc_n1(r, same, diff)
+        assert np.allclose(m, ref.mean(0), rtol=1e-10, atol=1e-13 * scale)
+        assert np.allclose(e, ref.std(0, ddof=1) / 2, rtol=1e-8, atol=1e-13 * scale)
+        m2, e2 = maps.mc_n1(r, same, diff, group=2)
+        g = ref.reshape(2, 2, -1).mean(1)
+        assert np.allclose(m2, m, rtol=1e-10, atol=1e-13 * scale)
+        assert np.allclose(e2, g.std(0, ddof=1) / np.sqrt(2), rtol=1e-8, atol=1e-13 * scale)
+        m0, e0 = maps.mc_n1(r, same, diff, group=2, cache=False)
+        assert np.allclose(m0, m2, rtol=1e-10, atol=1e-13 * scale)
+        # skies given as new objects each time (no shared leg maps) and as generators
+        m3, _ = maps.mc_n1(r, (tuple(tuple(s) for s in p) for p in same), (list(map(list, p)) for p in diff))
+        assert np.allclose(m3, m, rtol=1e-10, atol=1e-13 * scale)
+    assert np.all(np.isnan(maps.mc_n1(rT, same[:1], diff[:1])[1]))
+    with pytest.raises(ValueError, match="same number"):
+        maps.mc_n1(rT, same, diff[:-1])
+    with pytest.raises(ValueError, match="same number"):
+        maps.mc_n1(rT, same[:3], diff, group=2)
+    with pytest.raises(ValueError, match="pairs"):
+        maps.mc_n1(rT, [S[0]], [S[1]])
+    with pytest.raises(ValueError, match="at least one"):
+        maps.mc_n1(rT, [], [])
+    with pytest.raises(ValueError, match="group"):
+        maps.mc_n1(rT, same, diff, group=0)
+

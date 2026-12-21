@@ -18,6 +18,8 @@ Coefficient layouts
 Quadrature: Gauss-Legendre rings with nring = band // 2 + 1 and nphi > band, band = 2 lmax + Lmax, integrate all the
 products exactly, so qe_alm is exact up to round-off for band-limited inputs.
 """
+import itertools
+
 import numpy as np
 import ducc0
 
@@ -523,17 +525,9 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     return outs if many else outs[0]
 
 
-def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True):
-    """Monte Carlo realization-dependent N0 of a reconstruction power spectrum, 4 <C[d, S]> - 2 <C[S, S']>, where
-    C[X, Y] is the power (for rec = a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X
-    and Y (qe_alm with fields2).  rec: a Reconstruction or CrossReconstruction; data: the data (tlm, elm, blm);
-    sims: an iterable of pairs (S, S') of independent simulations (tlm, elm, blm) with the model spectra (e.g.
-    gaussian_alm(rec.Ctot), or lensed simulations with independent lenses).  Each pair gives
-    2 (C[d, S] + C[d, S']) - 2 C[S, S'].  Returns the mean over pairs and its standard error, L = 0..Lmax, in the
-    normalization norm; the semi-analytic counterpart is rec.RDN0 of the measured data spectra.  cache: keep the
-    filtered leg maps of the data (for all pairs) and of the two simulations (for their pair) instead of
-    recomputing them for each of the three products, which saves two thirds of the syntheses at the cost of
-    holding the maps of three skies rather than two (cache=False for the lower memory use)."""
+def _pair_power(rec, grid, norm, nthreads, cache):
+    """power(X, Y, sx, sy), the (cross-)power C[X, Y] of the normalized symmetrized estimates of two skies for a
+    Reconstruction or CrossReconstruction, and store(), a new leg-map store for one sky (None without cache)."""
     cross = hasattr(rec, "ea") and hasattr(rec, "a")
     a, b = (rec.a, rec.b) if cross else (rec, rec)
     Lmax = rec.Lmax
@@ -557,6 +551,22 @@ def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True)
             xb = qe_alm(b, *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[1])
         return alm_power(a.normalize(xa, norm), b.normalize(xb, norm))
 
+    return power, store
+
+
+def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True):
+    """Monte Carlo realization-dependent N0 of a reconstruction power spectrum, 4 <C[d, S]> - 2 <C[S, S']>, where
+    C[X, Y] is the power (for rec = a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X
+    and Y (qe_alm with fields2).  rec: a Reconstruction or CrossReconstruction; data: the data (tlm, elm, blm);
+    sims: an iterable of pairs (S, S') of independent simulations (tlm, elm, blm) with the model spectra (e.g.
+    gaussian_alm(rec.Ctot), or lensed simulations with independent lenses).  Each pair gives
+    2 (C[d, S] + C[d, S']) - 2 C[S, S'].  Returns the mean over pairs and its standard error, L = 0..Lmax, in the
+    normalization norm; the semi-analytic counterpart is rec.RDN0 of the measured data spectra.  cache: keep the
+    filtered leg maps of the data (for all pairs) and of the two simulations (for their pair) instead of
+    recomputing them for each of the three products, which saves two thirds of the syntheses at the cost of
+    holding the maps of three skies rather than two (cache=False for the lower memory use)."""
+    power, store = _pair_power(rec, grid, norm, nthreads, cache)
+
     est = []
     sd = store()
     for pair in sims:
@@ -565,6 +575,63 @@ def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True)
         S1, S2 = pair
         s1, s2 = store(), store()
         est.append(2 * (power(data, S1, sd, s1) + power(data, S2, sd, s2)) - 2 * power(S1, S2, s1, s2))
+    if not est:
+        raise ValueError("need at least one pair of simulations")
+    est = np.array(est)
+    err = est.std(0, ddof=1) / np.sqrt(len(est)) if len(est) > 1 else np.full(est.shape[1], np.nan)
+    return est.mean(0), err
+
+
+def _chunks(it, n):
+    it = iter(it)
+    while True:
+        c = list(itertools.islice(it, n))
+        if not c:
+            return
+        yield c
+
+
+def mc_n1(rec, same, diff, grid=None, norm="kappa", nthreads=None, cache=True, group=1):
+    """Monte Carlo N1 of a reconstruction power spectrum, 2 <C[S_phi, S'_phi]> - 2 <C[S, S']>, with C[X, Y] as in
+    mc_rdn0: for two skies with independent CMB and noise the power of the symmetrized estimate is N0 / 2 (of the
+    lensed spectra), and a common lens adds N1 / 2 (plus higher orders in C^phiphi).  same: an iterable of pairs
+    (S_phi, S'_phi) of simulations (tlm, elm, blm) lensed by the same phi with independent unlensed CMB and noise
+    (e.g. MAPLensing.simulate(rng, phi=phi) for two rng; the lenses to 2 lmax, the modes that source N1, or
+    compare with rec.N1(clpp=) of the simulated lensing power); diff: as many pairs with independent lenses as well.
+    The scatter is smallest when both lists pair the same skies differently: from X_ak = lens(u_k, phi_a) + n_k
+    (a, k = 1, 2), same = (X_11, X_12), (X_21, X_22) and diff = (X_11, X_22), (X_21, X_12), in which the Gaussian
+    part of the power cancels.  group: the number of consecutive pairs of each list that belong together (2 for
+    that construction): each group gives one estimate, and skies that are the same objects within a group share
+    their leg maps (cache).  Returns the mean over groups and its standard error, L = 0..Lmax, in the normalization
+    norm; the analytic counterpart is rec.N1()."""
+    power, store = _pair_power(rec, grid, norm, nthreads, cache)
+    group = int(group)
+    if group < 1:
+        raise ValueError("group must be at least 1")
+    est = []
+    for cs, cd in itertools.zip_longest(_chunks(same, group), _chunks(diff, group)):
+        if cs is None or cd is None or len(cs) != len(cd):
+            raise ValueError("same and diff must have the same number of pairs")
+        stores = {}
+
+        def legs(X):
+            # the leg maps of a sky, shared within the group when it is the same object (kept here, so that its id
+            # is not reused)
+            hit = stores.get(id(X))
+            if hit is None or hit[0] is not X:
+                hit = stores[id(X)] = (X, store())
+            return hit[1]
+
+        def mean_power(pairs):
+            tot = 0.0
+            for pair in pairs:
+                if len(pair) != 2:
+                    raise ValueError("same and diff must be pairs (S, S') of simulations, each (tlm, elm, blm)")
+                X, Y = pair
+                tot = tot + power(X, Y, legs(X), legs(Y))
+            return tot / len(pairs)
+
+        est.append(2 * (mean_power(cs) - mean_power(cd)))
     if not est:
         raise ValueError("need at least one pair of simulations")
     est = np.array(est)

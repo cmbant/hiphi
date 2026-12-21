@@ -169,6 +169,14 @@ of the data and of each pair are kept over the three products, which is 1.3-2 ti
 15-35% less memory); on a periodic box
 `flatsky.mc_rdn0_flat(rec, d, sims, box, edges)` gives its band powers, and `flatsky.normalize_flat(rec, xbar, box)`
 normalizes the output of `qe_flat` like `rec.normalize`.
+`maps.mc_n1(rec, same, diff)` (`flatsky.mc_n1_flat` on a box) is the Monte Carlo N1, `2 <|x[S_phi, S'_phi]|^2> -
+2 <|x[S, S']|^2>`, from pairs of simulations with independent CMB and noise that share the lenses (`same`) or do not
+(`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and
+`group=2` the Gaussian part of the power cancels within each group (`MAPLensing.simulate(rng, phi=phi)` makes such
+skies); the lenses must reach `2 lmax`, the modes that source N1, or the comparison is with `rec.N1(clpp=...)` of the
+simulated lensing power. For polarization at 0.3 muK-arcmin and lmax 700, where N1 is 10-20% of N0, 60 groups on a
+16 degree box agree with `rec.N1()` within their 5% errors in every band, as do 24 groups on the full sky at lmax 300
+(errors of 4-10%).
 
 **Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions, at
 multipoles L1, L2, L3 respectively; `rec.cross(other).bispectrum(z)` is `rec.bispectrum(other, z)`) gives the
@@ -352,8 +360,8 @@ N_L / (R^x_L conj(R^y_L)).
 | `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response (`R`, scalar or batched in `(L2, L3)`), first-order response of the pair cumulant (`S`), Gaussian triple cumulant (`T0`), normalized and unnormalized loop terms (`pair_kernels` / `pair_loops`, `T2` / `T2loop`), and the second-order mean-squared power bias (`N2_M` / `N2_Mu`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
-| `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
-| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies; `normalize_flat`, `mc_rdn0_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
+| `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0, `mc_n1`: Monte Carlo N1); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
+| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies; `normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
 | `iterative` | map-level MAP lensing reconstruction (`MAPLensing`): exact lensing operators on the sphere and the flat sky (`CurvedLensingOp`, `FlatLensingOp`), Wiener filters, quadratic gradient, analytic mean-field response |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 

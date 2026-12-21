@@ -16,6 +16,8 @@ With <xbar(L) conj(ybar(L))> = box^2 N_L for the unnormalized power N_L of FlatS
 Products are evaluated on a grid fine enough to avoid aliasing into |L| <= Lmax.  Pass a `FlatGrid` to `qe_flat`
 to reuse the geometry, spin phases and interpolated leg/output weights across an ensemble of simulations.
 """
+import itertools
+
 import numpy as np
 import ducc0
 
@@ -490,26 +492,22 @@ def normalize_flat(rec, xbar, box, norm="phi", shift=0.5):
     return np.where(ok, xbar * f / np.where(ok, r, 1.0), 0.0)
 
 
-def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True):
-    """Monte Carlo realization-dependent N0 on a periodic box, the flat-sky counterpart of maps.mc_rdn0: band powers
-    (annular_power in the annuli `edges`) of 4 <C[d, S]> - 2 <C[S, S']>, where C[X, Y] is the power (for rec =
-    a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X and Y (qe_flat with fields2,
-    normalize_flat).  rec: a Reconstruction or CrossReconstruction; data: the data (T, E, B), (n, n) Fourier arrays;
-    sims: an iterable of pairs (S, S') of independent simulations (T, E, B) with the model spectra (e.g.
-    gaussian_teb(rec.Ctot, n, box)).  Returns the mean multipoles of the annuli, the mean over pairs and its standard
-    error; the semi-analytic counterpart is FlatSkyBiases.RDN0u (rec.flat) or rec.RDN0 of the measured data spectra.
-    cache: keep the leg maps of the data and of the simulations of a pair over the three products (as maps.mc_rdn0)."""
+def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache):
+    """power(X, Y, sx, sy), the band (cross-)powers (annular_power) of the normalized symmetrized estimates of two
+    skies for a Reconstruction or CrossReconstruction, and store(), a new leg-map store for one sky (None without
+    cache)."""
     cross = hasattr(rec, "a") and hasattr(rec, "b")
     a, b = (rec.a, rec.b) if cross else (rec, rec)
-    n = np.shape(next(x for x in data if x is not None))[0]
     Lmax = max(a.Lmax, b.Lmax)
     grids = {}
 
     def estimate(r, X, Y, sx, sy):
-        if r.lmax not in grids:
-            grids[r.lmax] = FlatGrid(n, box, r.lmax, Lmax, shift=shift, nthreads=nthreads)
+        n = np.shape(next(x for x in X if x is not None))[0]
+        if (r.lmax, n) not in grids:
+            grids[r.lmax, n] = FlatGrid(n, box, r.lmax, Lmax, shift=shift, nthreads=nthreads)
         legs = None if sx is None else (sx.setdefault(r.lmax, ({}, {})), sy.setdefault(r.lmax, ({}, {})))
-        x = qe_flat(r, *X, box, Lmax=Lmax, shift=shift, nthreads=nthreads, fields2=Y, grid=grids[r.lmax], _legs=legs)
+        x = qe_flat(r, *X, box, Lmax=Lmax, shift=shift, nthreads=nthreads, fields2=Y, grid=grids[r.lmax, n],
+                    _legs=legs)
         return normalize_flat(r, x, box, norm, shift)
 
     def power(X, Y, sx, sy):
@@ -519,6 +517,20 @@ def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=
     def store():
         # leg maps of one sky, by the lmax of the grid they are on
         return {} if cache else None
+
+    return power, store
+
+
+def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True):
+    """Monte Carlo realization-dependent N0 on a periodic box, the flat-sky counterpart of maps.mc_rdn0: band powers
+    (annular_power in the annuli `edges`) of 4 <C[d, S]> - 2 <C[S, S']>, where C[X, Y] is the power (for rec =
+    a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X and Y (qe_flat with fields2,
+    normalize_flat).  rec: a Reconstruction or CrossReconstruction; data: the data (T, E, B), (n, n) Fourier arrays;
+    sims: an iterable of pairs (S, S') of independent simulations (T, E, B) with the model spectra (e.g.
+    gaussian_teb(rec.Ctot, n, box)).  Returns the mean multipoles of the annuli, the mean over pairs and its standard
+    error; the semi-analytic counterpart is FlatSkyBiases.RDN0u (rec.flat) or rec.RDN0 of the measured data spectra.
+    cache: keep the leg maps of the data and of the simulations of a pair over the three products (as maps.mc_rdn0)."""
+    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache)
 
     est, Lc = [], None
     sd = store()
@@ -534,3 +546,59 @@ def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=
     est = np.array(est)
     err = est.std(0, ddof=1) / np.sqrt(len(est)) if len(est) > 1 else np.full(est.shape[1], np.nan)
     return Lc, est.mean(0), err
+
+
+def mc_n1_flat(rec, same, diff, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True, group=1):
+    """Monte Carlo N1 on a periodic box, the flat-sky counterpart of maps.mc_n1: band powers (annular_power in the
+    annuli `edges`) of 2 <C[S_phi, S'_phi]> - 2 <C[S, S']>, with C[X, Y] as in mc_rdn0_flat.  same: an iterable of
+    pairs (S_phi, S'_phi) of simulations (T, E, B), (n, n) Fourier arrays, lensed by the same phi with independent
+    unlensed CMB and noise; diff: as many pairs with independent lenses as well; group: the number of consecutive
+    pairs of each list that give one estimate and share the leg maps of skies passed as the same objects (2 when
+    X_ak = lens(u_k, phi_a) + n_k are paired as same = (X_11, X_12), (X_21, X_22), diff = (X_11, X_22),
+    (X_21, X_12), which cancels the Gaussian part of the power).  Returns the mean multipoles of the annuli, the
+    mean over groups and its standard error; the analytic counterpart is annular_average of rec.N1()."""
+    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache)
+    group = int(group)
+    if group < 1:
+        raise ValueError("group must be at least 1")
+
+    def chunks(it):
+        it = iter(it)
+        while True:
+            c = list(itertools.islice(it, group))
+            if not c:
+                return
+            yield c
+
+    est, Lc = [], None
+    for cs, cd in itertools.zip_longest(chunks(same), chunks(diff)):
+        if cs is None or cd is None or len(cs) != len(cd):
+            raise ValueError("same and diff must have the same number of pairs")
+        stores = {}
+
+        def legs(X):
+            # the leg maps of a sky, shared within the group when it is the same object (kept, so that its id is
+            # not reused)
+            hit = stores.get(id(X))
+            if hit is None or hit[0] is not X:
+                hit = stores[id(X)] = (X, store())
+            return hit[1]
+
+        def mean_power(pairs):
+            tot, L0 = 0.0, None
+            for pair in pairs:
+                if len(pair) != 2:
+                    raise ValueError("same and diff must be pairs (S, S') of simulations, each (T, E, B)")
+                X, Y = pair
+                L0, p = power(X, Y, legs(X), legs(Y))
+                tot = tot + p
+            return L0, tot / len(pairs)
+
+        (Lc, ps), (_, pd) = mean_power(cs), mean_power(cd)
+        est.append(2 * (ps - pd))
+    if not est:
+        raise ValueError("need at least one pair of simulations")
+    est = np.array(est)
+    err = est.std(0, ddof=1) / np.sqrt(len(est)) if len(est) > 1 else np.full(est.shape[1], np.nan)
+    return Lc, est.mean(0), err
+

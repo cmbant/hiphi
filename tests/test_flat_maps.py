@@ -2,6 +2,8 @@
 xbar(L) = sum_terms h(|L|) i^S exp(-i S phi_L) box^-2 sum_l1 a(l1) b(L - l1), for several estimators, plus the shared
 list call.  The statistical normalization (<xbar conj(xbar)> = box^2 N0u, <xbar phi*> = box^2 R C^phiphi) was checked
 with Gaussian and first-order lensed simulations (1-3 per cent per band, consistent with the simulation noise)."""
+import warnings
+
 import numpy as np
 import pytest
 
@@ -237,4 +239,44 @@ def test_qe_flat_conjugate_groups(cmb):
                 assert np.max(np.abs(x0)) > 0 and np.allclose(x1, x0, rtol=1e-12, atol=1e-13 * np.max(np.abs(x0)))
         x0, x1 = both([recs[2], recs[3]], *d, box, fields2=d2)
         assert all(np.allclose(b, a, rtol=1e-12, atol=1e-13 * np.max(np.abs(a))) for a, b in zip(x0, x1))
+
+
+def test_mc_n1_flat(cmb):
+    """Monte Carlo N1 (mc_n1_flat) of deep polarization, where N1 is 10-20% of N0, agrees with the analytic N1
+    within the simulation noise and detects it; lenses to 2 lmax, the modes that source N1."""
+    import qebias as qb
+    from qebias.flatsky import annular_average, mc_n1_flat
+    from qebias.iterative import MAPLensing
+    lmax, n, box = 500, 128, np.radians(12.0)
+    exp = qb.Experiment(delta_T=0.3, fwhm=1.4, lmin=30, lmax_T=lmax, lmax_P=lmax)
+    rec = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=lmax)
+    mp = MAPLensing(exp, "EB", sky="flat", n=n, box=box, spec=cmb, Lmax=2 * lmax, lmax_unl=lmax + 300)
+    same, diff = [], []
+    for q in range(6):
+        phis = [mp.simulate(rng=100 * q + a)[1] for a in (1, 2)]
+        # X[a][k]: lens a, unlensed CMB and noise k
+        X = [[mp.simulate(rng=100 * q + 10 + k, phi=phis[a])[0] for k in (0, 1)] for a in (0, 1)]
+        same += [(X[0][0], X[0][1]), (X[1][0], X[1][1])]
+        diff += [(X[0][0], X[1][1]), (X[1][0], X[0][1])]
+    edges = np.array([30, 170, 340, 500])
+    Lc, m, e = mc_n1_flat(rec, same, diff, box, edges, group=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)      # default truncation angles at lmax 500: 6e-4 of N1
+        an = annular_average(rec.N1(), n, box, edges)
+    assert np.all(edges[:-1] < Lc) and np.all(Lc < edges[1:])
+    assert np.all(np.abs(m - an) < 4 * e) and np.all(an[1:] > 4 * e[1:])
+    assert np.all(an > 0.08 * annular_average(rec.N0(), n, box, edges))
+    # the same mean without grouping or the leg-map cache; one estimate has no error
+    _, m1, e1 = mc_n1_flat(rec, same, diff, box, edges)
+    _, m0, e0 = mc_n1_flat(rec, same, diff, box, edges, group=2, cache=False)
+    assert np.allclose(m1, m, rtol=1e-9) and np.allclose(m0, m, rtol=1e-10) and np.allclose(e0, e, rtol=1e-8)
+    assert np.all(np.isnan(mc_n1_flat(rec, same[:2], diff[:2], box, edges, group=2)[2]))
+    with pytest.raises(ValueError, match="same number"):
+        mc_n1_flat(rec, same, diff[:-1], box, edges)
+    with pytest.raises(ValueError, match="pairs"):
+        mc_n1_flat(rec, [same[0][0]], [diff[0][0]], box, edges)
+    with pytest.raises(ValueError, match="at least one"):
+        mc_n1_flat(rec, [], [], box, edges)
+    with pytest.raises(ValueError, match="group"):
+        mc_n1_flat(rec, same, diff, box, edges, group=0)
 
