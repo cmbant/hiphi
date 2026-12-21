@@ -22,7 +22,6 @@ import numpy as np
 import ducc0
 
 from .. import config
-from ..estimators import COMPS
 from .biases import _refl2d
 
 
@@ -302,7 +301,6 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
         grid = FlatGrid(n, box, lmax, Lmax=Lmax, shift=shift, nthreads=nthreads)
         nt = grid.nthreads
     m = grid.m
-    kin = grid.kin
     sky_herm = [_is_hermitian_sky(sky, n) for sky in skies_raw]
     skies = [tuple(np.zeros((n, n), complex) if a is None else a for a in sky) for sky in skies_raw]
     # Keep spin components on the compact (n, n) input grid; drop the ambiguous Nyquist row/column when n is even

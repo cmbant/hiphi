@@ -388,47 +388,60 @@ fresh L-BFGS memory), and `callback=f` calls `f(phi, info)` after each iteration
 `True` to stop).
 
 **MAP power-spectrum debiasing and curl null tests.** From a MAP run `res` (isotropic full/flat sky or masked pixel
-noise), `MAPLensing` and `MAPResult` provide the pieces needed to debias the lensing auto-spectrum (Legrand & Carron
-2022) and run curl null tests:
+noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing workflow plus curl null tests:
 
-- `mp.map_response(it=it)` / `mp.map_wiener(it=it)`: analytic isotropic response and Wiener factor of the
-  quadratic gradient with `MAPLensing`'s unlensed-covariance filter (with inverse-variance-weighted noise density and
-  effective `fsky = <w>^2 / <w^2>` on apodized masks). They miss internal delensing: at low noise (1 μK′ EB)
-  `map_wiener` overestimates the simulated transfer function by 8–90%, so calibrate the normalization with
-  `empirical_response`;
-- `res.rdn0(data=..., method="decoupled"|"mc"|"fixed_phi"|"semi_analytic", it=it, norm="kappa", edges=edges)`:
-  realization-dependent MAP $N_0$ of `g / R` (`it=` or `cl_res=` gives the residual-lensed spectra of the
-  simulations and is required; `"decoupled"`, default when `data` is passed, combines fixed-$\hat\phi_{\rm MAP}$
-  MC-$N_0$ with a $\phi=0$ data-sim swap that tracks noise mismodeling through the QE filter; `"semi_analytic"` costs
-  zero Wiener filters on isotropic skies);
-- `mp.mc_n1(n_pairs=..., it=it, norm="kappa", edges=edges)`: control-variate MC-$N_1$ from triplets sharing a residual
-  lensing potential (analytic $\phi=0$ solves on isotropic skies, batched ring-block solves on curved masks; pass
-  `phi_delens=res.phi[-1]` to evaluate at a fixed deflection);
-- `mp.empirical_response(res_list, phi_in_list, W_ref=..., norm="kappa", edges=edges)`: simulation-calibrated transfer
-  function `W_cal` (plus exact conditional-mean `R_pow_pair` when paired sims `phis_hat_b` are supplied);
-- `res.mf_noise_bias(W=..., norm="kappa", edges=edges)`: zero-extra-solve linear MC mean-field noise bias from the
-  split-half mean fields `res.mf0_split` under masks (a rough estimate: under masks the actual scatter can be several
-  times larger);
-- `res.debiased_spectrum(W, rdn0=..., n1=..., mf_bias="auto", norm="kappa", edges=edges)`: normalized, bias-subtracted
-  power spectrum;
-- **Curl reconstruction & null tests:** `res.delensed_curl()` evaluates the delensed curl gradient from a standard
-  `curl=False` run at zero extra Wiener-filter cost; `MAPLensing(..., curl=True, cloo=...)` jointly optimizes
-  $(\phi, \Omega)$ with analytic and MC curl mean fields (`res.omega`, `res.normalized(W_curl, field="curl")`).
+- **Simulation-calibrated debiasing (recommended):**
+  `cal = mp.calibrate_debias(sim_results, phi_in_list, phis_hat_b=sim_results_b, it=it, norm="kappa", edges=edges)`
+  returns a `MAPDebiasCalibration` holding a matched signal normalization and total MAP noise bias, measured from
+  fiducial MAP simulations:
+  - isotropic skies (`mode="cross"`, single or paired sims) use `W_ref` and a fitted transfer per band.
+    `cal.normalize` applies both factors. `W_cal` is the smooth diagnostic version. The calibration measures
+    residual power against the input potential, averaging the two results when paired simulations are supplied.
+  - masked or varying-depth skies (`mode="paired"`, pairs sharing `phi_in`): the band-power response `R_pow_pair`
+    instead of a scalar `fsky`, and `N_mc = 0.5 <C[(phi_a - phi_b)/W_ref]> / R_pow_pair`.
+    The centered response uses two or more independent lens realizations. The auto-spectrum also subtracts
+    the calibrated common mean power. Use matched mean fields in the calibration and data.
+  - `cal.N_mc_err` is the Monte Carlo error of `N_mc` at fixed normalization, and `cal.norm_err` the relative
+    uncertainty of the normalization; for the full coupled calibration error budget (jointly propagating
+    normalization, `N_mc`, `mean_power`, `delta_rdn0`, and cross-band correlations via a delete-one jackknife),
+    use `cal.calibration_covariance(res)` / `cal.calibration_error(res)`;
+  - `cal.rdn0(res)` (or `res.rdn0(cal=cal)`) adds a realization-dependent shift computed from the data's delensed
+    fields (`res.xwf` for $T, E$; `res.xbar` for $B$) at no extra Wiener-filter cost, using the full quadratic
+    `N0u` kernel zero-centered on the calibration ensemble with analytic fixed-$W$ delensing feedback `1 / (1 - M_b)`.
+    It has exact zero mean over the calibration simulations, cancels moderate-noise mismatches to ~1–3%, and
+    reduces deep-polarization off-fiducial bias (though at deep polarization internal delensing still damps
+    `xbar_B` and can modestly increase fiducial bandpower scatter);
+  - `cal.debiased_spectrum(res)` (or `res.debiased_spectrum(cal=cal)`) forms the debiased spectrum. Do not subtract
+    `N1` again: `N_mc` already includes it. The calibration fixes `norm`, `edges`, the MAP iteration `step` and
+    `it` / `spec_res`, and refuses conflicting arguments.
+
+  In validation ensembles (flat EB at 1 and 5 μK′ with lmax 1200, curved isotropic EB, masked flat EB) the debiased
+  spectra recovered the input within about 2σ in every band, including bands with $N_0$ up to 80 $C^{\phi\phi}$. Check new
+  configurations on simulations.
+- **Analytic iterative model (zero MAP sims):** `mp.map_response(it=it)`, `mp.map_n0(it=it)`, and
+  `mp.map_wiener(it=it)` use the residual-lensed filter $(C_{\rm res} + N_{\rm eff})^{-1}$ (matching
+  `IterativeLensing` on isotropic skies and extending to apodized masks via `<w>^2/<w^2>`), paired with
+  residual-filter semi-analytic `res.rdn0(data=..., it=it)` (isotropic skies) and `mp.mc_n1(it=it)`. Adequate at
+  moderate noise ($\ge 5\,\mu\mathrm{K}'$) or signal-dominated bands, but at deep polarization ($1\,\mu\mathrm{K}'$
+  EB) or low-$l_{\max}$ EB in $N_0 \gtrsim C^{\phi\phi}$ bands—and under varying-depth masks—use `calibrate_debias`.
+- **Mean-field noise bias under masks:** `res.mf_noise_bias(cal=cal)` gives a zero-extra-solve linear
+  estimate using the effective masked/delensed diagonal inverse Hessian $(f_{\rm sky, eff} R_{\rm eff} +
+  C_{\phi\phi}^{-1})^{-1}$ (an isotropic-Hessian approximation; within $\sim 10\%$ on tested masked flat EB);
+  `ra, rb = res.split_half_mf(data)` runs two warm-started MAP solves with `res.mf0_split`.
+  The half-difference measures the variation between the two solves. Their cross cancels independent
+  additive mean-field noise. Check nonlinear shifts and match the simulation calibration to the estimator.
+- **Curl reconstruction & null tests:** `res.delensed_curl()` evaluates the single-step delensed curl gradient from
+  a `curl=False` run at zero extra WF cost (a null test; its amplitude is suppressed by internal delensing at deep
+  polarization); `MAPLensing(..., curl=True, cloo=...)` jointly optimizes $(\phi, \Omega)$ with analytic and MC curl
+  mean fields (`res.omega`, `res.normalized(W_curl, field="curl")`).
 
 ```python
-R_map = mp.map_response(it=it)
-edges = np.array([50.0, 180.0, 360.0, 600.0, 900.0, 1300.0])
-rdn0, _ = res.rdn0(data=(t, e, b), n_pairs=8, it=it, R=R_map, norm="kappa", edges=edges)
-n1_mc, _ = mp.mc_n1(n_pairs=16, it=it, R=R_map, norm="kappa", edges=edges)
-cl_kk_hat = res.debiased_spectrum(it.W, rdn0=rdn0, n1=n1_mc, mf_bias="auto", norm="kappa", edges=edges)
+edges = np.array([60.0, 120.0, 200.0, 300.0, 450.0, 650.0, 900.0, 1200.0])
+cal = mp.calibrate_debias(sim_results, phi_in_list, phis_hat_b=sim_results_b, it=it, norm="kappa", edges=edges)
+cl_kk_hat = cal.debiased_spectrum(res)                 # calibrated total noise and delensed RD correction
+rdn0_plus_n1, err = cal.rdn0(res)                      # calibrated realization-dependent total MAP noise bias
 curl_null = res.delensed_curl(it=it, norm="kappa")     # zero-extra-WF delensed curl null test
 ```
-
-These pieces are experimental. The N0 and N1 terms are the noise of `g / R`, which is the noise of the normalized
-estimate `phi_hat / W` only when `W` and `R` describe the same estimator. In simulations of flat-sky EB with N0 above
-C^phiphi, the analytic `R` over-subtracts N0 at 5 μK′ and below, and no single analytic `W` is accurate there.
-On masks with strongly varying depth a scalar `fsky` is not enough. Use the paired-simulation `R_pow_pair` and check
-the whole chain on simulations before trusting bands where N0 ≳ C^phiphi.
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
 rather than truncating silently: N1 needs C^phiphi to 2 lmax (all lens modes coupling the CMB multipoles; pass
@@ -479,7 +492,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0, `mc_n1`: Monte Carlo N1); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
 | `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies; `normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
-| `iterative` | map-level MAP lensing reconstruction (`MAPLensing`, `curl=True` joint gradient+curl): exact lensing operators on the sphere and flat sky (`CurvedLensingOp`, `FlatLensingOp`), isotropic and masked/anisotropic pixel noise (`CurvedPixelNoise`, `FlatPixelNoise`), Wiener filters with Eisenstat–Walker adaptive CG tolerance, analytic and MC mean fields (gradient and curl), and MAP power-spectrum debiasing (`map_response`, `map_wiener`, `map_rdn0`, `map_mc_n1`, `empirical_response`, `mf_noise_bias`, `debiased_spectrum`) |
+| `iterative` | map-level MAP lensing reconstruction (`MAPLensing`, `curl=True` joint gradient+curl): exact lensing operators on the sphere and flat sky (`CurvedLensingOp`, `FlatLensingOp`), isotropic and masked/anisotropic pixel noise (`CurvedPixelNoise`, `FlatPixelNoise`), Wiener filters with Eisenstat–Walker adaptive CG tolerance, analytic and MC mean fields (gradient and curl), and MAP power-spectrum debiasing (`calibrate_debias`, `MAPDebiasCalibration`, `map_response`, `map_n0`, `map_wiener`, `map_rdn0`, `map_mc_n1`, `empirical_response`, `split_half_mf`, `mf_noise_bias`, `debiased_spectrum`) |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
 ## Tests

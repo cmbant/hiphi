@@ -327,11 +327,16 @@ def _draw_white_unl(op, nf, rng):
         z = rng.standard_normal((nf, len(m))) + 1j * rng.standard_normal((nf, len(m)))
         z = np.where(m == 0, np.sqrt(2.0) * z.real, z) / np.sqrt(2.0)
         return z
+    return _draw_white_flat(op, nf, rng) * op.band_unl
+
+
+def _draw_white_flat(op, nf, rng):
+    """White Fourier modes on the box before projecting to a specific space."""
     from ..flatsky.maps import _unfold_r2c
     n, box = op.n, op.box
     raw = rng.standard_normal((nf, n, n))
     half = ducc0.fft.r2c(raw, axes=(-2, -1), forward=True, inorm=0, nthreads=op.nthreads) * (box / n)
-    return _unfold_r2c(half, n) * op.band_unl
+    return _unfold_r2c(half, n)
 
 
 def _iso_f0_obs(wf):

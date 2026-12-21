@@ -17,8 +17,9 @@ Mean-field options for g^MF(phi) = grad (1/2) ln det Cov(phi):
   * "mc": exact phi-dependent Monte Carlo mean field at every iteration with common random numbers;
   * "none": zero mean field.
 
-Minimized by L-BFGS with the isotropic initial inverse Hessian (R^F + Cpp^-1)^-1 (at the observed-sky noise density
-for pixel noise), backtracking line search, and optional Eisenstat-Walker adaptive Wiener-filter tolerance
+Minimized by L-BFGS with a diagonal initial metric using R^F + Cpp^-1 + R^MF, floored at half
+of R^F + Cpp^-1. Pixel noise uses the observed-sky Fisher response and the full-sky mean-field
+curvature. The solver uses backtracking line search, and optional Eisenstat-Walker adaptive Wiener-filter tolerance
 (loose early, tightened to cg_tol as the gradient norm drops); each evaluation is a warm-started Wiener filter
 (wiener.py) and one quadratic gradient (operators.grad_qd).
 """
@@ -117,7 +118,8 @@ class MAPResult:
     def delensed_curl(self, step=-1, R_curl=None, norm="phi", it=None):
         """Single-step delensed curl estimate g^QD_Omega(phi[step]; xbar, xwf) / R_curl at the final step only, with no extra Wiener-filter
         cost (available for both curl=False and curl=True runs as a null test).  R_curl defaults to the analytic
-        curl map_response (with the residual lensing of `it`, an IterativeLensing, when given)."""
+        unlensed-filter curl response (note: at deep polarization, internal delensing suppresses the amplitude of
+        this single-step curl gradient relative to a joint curl=True MAP run)."""
         if self.phi[step] is not self.phi[-1]:
             raise ValueError("only the final Wiener solution is retained, so use the final step")
         mp = self.solver
@@ -126,23 +128,27 @@ class MAPResult:
         _, gc = mp.op.grad_qd(st, mp.wf.unstack(self.xbar), mp.wf.unstack(self.xwf), mp.Lmax)
         if R_curl is None:
             from .debias import map_response
-            R_curl = map_response(mp, it=it, curl=True)
+            R_curl = map_response(mp, it=it, curl=True, unl_filter=True)
         out = mp._per_L_divide(gc, np.asarray(R_curl, float))
         if norm != "phi":
             out = out * mp._norm_scale(norm)
         return out
 
     def rdn0(self, data=None, **kw):
-        """Realization-dependent (or MC) N0 bias for this MAPResult; delegates to solver.rdn0(self, data, **kw)."""
+        """Realization-dependent MAP noise bias for this MAPResult; delegates to solver.rdn0(self, data, **kw)."""
         return self.solver.rdn0(self, data=data, **kw)
+
+    def split_half_mf(self, data, **kw):
+        """Warm-started split-half MAP solves `(res_a, res_b)` from `self.mf0_split`; delegates to solver.split_half_mf."""
+        return self.solver.split_half_mf(self, data, **kw)
 
     def mf_noise_bias(self, W=None, **kw):
         """Split-half MC mean-field noise bias for this MAPResult; delegates to solver.mf_noise_bias."""
         return self.solver.mf_noise_bias(self, W=W, **kw)
 
-    def debiased_spectrum(self, W, rdn0=None, n1=None, mf_bias=None, **kw):
+    def debiased_spectrum(self, W=None, rdn0=None, n1=None, mf_bias="auto", **kw):
         """Debiased lensing power spectrum from this MAPResult; delegates to solver.debiased_spectrum."""
-        return self.solver.debiased_spectrum(self, W, rdn0=rdn0, n1=n1, mf_bias=mf_bias, **kw)
+        return self.solver.debiased_spectrum(self, W=W, rdn0=rdn0, n1=n1, mf_bias=mf_bias, **kw)
 
 
 def _warn_cg(what, n_bad, n, of="solves"):
@@ -1023,10 +1029,10 @@ class MAPLensing:
                         x_new = self._vadd(x, p, step)
                         J_new, G_new, aux_new = self.evaluate(x_new, d, u0=aux["u"], cg_tol=tol_next,
                                                               cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+                        gn_try = np.sqrt(self._vdot(G_new, self._vprecond(G_new)))
                         if has_exact_J:
-                            ok = (J_new <= J + 1e-4 * step * slope)
+                            ok = np.isfinite(J_new) and np.isfinite(gn_try) and J_new <= J + 1e-4 * step * slope
                         else:
-                            gn_try = np.sqrt(self._vdot(G_new, self._vprecond(G_new)))
                             ok = np.isfinite(J_new) and np.isfinite(gn_try) and gn_try <= 1.2 * gn
                         if ok:
                             accepted = True
@@ -1039,6 +1045,10 @@ class MAPLensing:
                         tol_next = tol_cur = float(cg_tol)
                         J, G, aux = self.evaluate(x, d, u0=aux["u"], cg_tol=cg_tol, cg_maxiter=cg_maxiter,
                                                   mf0=mf0, mc_mf=mc_mf)
+                        gn = np.sqrt(self._vdot(G, self._vprecond(G)))
+                        info[-1].update(J=J, gnorm=gn, cg_tol=tol_cur,
+                                        cg=info[-1]["cg"] + aux["cg"]["iters"],
+                                        cg_converged=aux["cg"]["converged"], seconds=time.time() - t0)
                         S, Y = [], []
                         p = self._vneg(self._vprecond(G))
                         slope = self._vdot(G, p)
@@ -1117,37 +1127,54 @@ class MAPLensing:
         from .debias import grad_qd_pair
         return grad_qd_pair(self, st, xbar1, xwf1, xbar2, xwf2, curl=curl)
 
-    def map_response(self, it=None, spec_res=None, perp=True, curl=False):
-        """Analytic isotropic response R_L of the MAP quadratic gradient (debias.map_response)."""
+    def map_response(self, it=None, spec_res=None, perp=True, curl=False, unl_filter=False):
+        """Analytic isotropic response R_L at the observed-sky noise density (debias.map_response)."""
         from .debias import map_response
-        return map_response(self, it=it, spec_res=spec_res, perp=perp, curl=curl)
+        return map_response(self, it=it, spec_res=spec_res, perp=perp, curl=curl, unl_filter=unl_filter)
 
-    def map_wiener(self, it=None, spec_res=None, perp=True, curl=False):
-        """Analytic isotropic Wiener filter W_L^MAP = C_L R_L^MAP / (1 + C_L R_L^MAP) (debias.map_wiener)."""
+    def map_n0(self, it=None, spec_res=None, perp=True, curl=False, norm="phi", unl_filter=False, edges=None):
+        """Analytic isotropic Gaussian noise bias N0_L = N0u_L / R_L^2 (debias.map_n0)."""
+        from .debias import map_n0
+        return map_n0(self, it=it, spec_res=spec_res, perp=perp, curl=curl, norm=norm, unl_filter=unl_filter,
+                      edges=edges)
+
+    def map_wiener(self, it=None, spec_res=None, perp=True, curl=False, unl_filter=False):
+        """Analytic isotropic Wiener filter W_L = C_L / (C_L + N0_L) (debias.map_wiener)."""
         from .debias import map_wiener
-        return map_wiener(self, it=it, spec_res=spec_res, perp=perp, curl=curl)
+        return map_wiener(self, it=it, spec_res=spec_res, perp=perp, curl=curl, unl_filter=unl_filter)
 
-    def rdn0(self, res, data=None, **kw):
-        """MAP realization-dependent (or MC) N0 bias (debias.map_rdn0); returns (rdn0, err)."""
+    def calibrate_debias(self, phis_hat, phis_in, phis_hat_b=None, **kw):
+        """Simulation-calibrated MAP normalization and noise/RD-N0 model (debias.calibrate_debias)."""
+        from .debias import calibrate_debias
+        return calibrate_debias(self, phis_hat, phis_in, phis_hat_b=phis_hat_b, **kw)
+
+    def rdn0(self, res=None, data=None, **kw):
+        """Realization-dependent MAP noise bias (debias.map_rdn0); returns (rdn0, err)."""
         from .debias import map_rdn0
-        return map_rdn0(self, res, data=data, **kw)
+        return map_rdn0(self, res=res, data=data, **kw)
 
     def mc_n1(self, **kw):
-        """Control-variate Monte Carlo N1 bias for MAP reconstruction (debias.map_mc_n1); returns (n1, err)."""
+        """Control-variate Monte Carlo N1 bias for the residual-lensed filter (debias.map_mc_n1); returns (n1, err)."""
         from .debias import map_mc_n1
         return map_mc_n1(self, **kw)
 
     def empirical_response(self, phis_hat, phis_in, **kw):
-        """Empirical MAP transfer function W_cross / W_obs / R_pow from simulations (debias.empirical_response)."""
+        """Empirical MAP transfer function W_cross / W_obs / R_pow_pair from simulations (debias.empirical_response)."""
         from .debias import empirical_response
         return empirical_response(self, phis_hat, phis_in, **kw)
 
+    def split_half_mf(self, res, data, **kw):
+        """Warm-started split-half MAP solves `(res_a, res_b)` from `res.mf0_split` (debias.split_half_mf)."""
+        from .debias import split_half_mf
+        return split_half_mf(self, res, data, **kw)
+
     def mf_noise_bias(self, res, W=None, **kw):
-        """Zero-extra-solve split-half MC mean-field noise bias (debias.mf_noise_bias)."""
+        """Split-half MC mean-field noise bias: linear effective-Hessian approximation or exact nonlinear with
+        `res_split=` (debias.mf_noise_bias)."""
         from .debias import mf_noise_bias
         return mf_noise_bias(self, res, W=W, **kw)
 
-    def debiased_spectrum(self, res, W, rdn0=None, n1=None, mf_bias=None, **kw):
+    def debiased_spectrum(self, res, W=None, rdn0=None, n1=None, mf_bias="auto", **kw):
         """Debiased lensing power spectrum from a MAPResult (debias.debiased_spectrum)."""
         from .debias import debiased_spectrum
-        return debiased_spectrum(self, res, W, rdn0=rdn0, n1=n1, mf_bias=mf_bias, **kw)
+        return debiased_spectrum(self, res, W=W, rdn0=rdn0, n1=n1, mf_bias=mf_bias, **kw)
