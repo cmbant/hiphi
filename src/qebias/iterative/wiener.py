@@ -1052,6 +1052,11 @@ if hasattr(os, "register_at_fork"):
 
 
 def _get_ring_pool(nt):
+    with _BLAS_GUARD_LOCK:
+        return _get_ring_pool_locked(nt)
+
+
+def _get_ring_pool_locked(nt):
     pool = _RING_POOLS.get(nt)
     if pool is None:
         import atexit
@@ -1090,8 +1095,17 @@ def _blas_single_thread():
     except ImportError:
         threadpool_limits = None
     if threadpool_limits is not None:
-        with threadpool_limits(limits=1, user_api="blas"):
+        with _BLAS_GUARD_LOCK:
+            if _BLAS_GUARD_STATE["depth"] == 0:
+                _BLAS_GUARD_STATE["ctx"] = threadpool_limits(limits=1, user_api="blas")
+            _BLAS_GUARD_STATE["depth"] += 1
+        try:
             yield
+        finally:
+            with _BLAS_GUARD_LOCK:
+                _BLAS_GUARD_STATE["depth"] -= 1
+                if _BLAS_GUARD_STATE["depth"] == 0:
+                    _BLAS_GUARD_STATE.pop("ctx").restore_original_limits()
         return
     yield
 
@@ -5662,7 +5676,7 @@ class WienerFilter:
                     raise ValueError("method='data' needs Clen")
                 M = self.P
             else:
-                J = op.jacobian(st)
+                J = None if st is None else op.jacobian(st)
                 Q = self.Q_unl
                 eps_p = self.prec_epsilon
                 sp = getattr(op, "single_prec_ok", False) and tol >= 1e-6
@@ -5700,7 +5714,9 @@ class WienerFilter:
         else:
             Mb = M(b)
             bnorm = np.sqrt(_dot(op, Mb, Mb))
-            if u0 is None:
+            if not np.isfinite(bnorm) or (bnorm == 0 and np.any(b)):
+                raise FloatingPointError("invalid preconditioned RHS norm")
+            if u0 is None or bnorm == 0:
                 u = np.zeros_like(b)
                 r = b.copy()
                 z = Mb

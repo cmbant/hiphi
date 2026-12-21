@@ -115,9 +115,11 @@ class MAPResult:
         return mp.op.forward(mp.op.deflection(self.phi[step], om), None, e, None)[2]
 
     def delensed_curl(self, step=-1, R_curl=None, norm="phi", it=None):
-        """Single-step delensed curl estimate g^QD_Omega(phi[step]; xbar, xwf) / R_curl at zero extra Wiener-filter
+        """Single-step delensed curl estimate g^QD_Omega(phi[step]; xbar, xwf) / R_curl at the final step only, with no extra Wiener-filter
         cost (available for both curl=False and curl=True runs as a null test).  R_curl defaults to the analytic
         curl map_response (with the residual lensing of `it`, an IterativeLensing, when given)."""
+        if self.phi[step] is not self.phi[-1]:
+            raise ValueError("only the final Wiener solution is retained, so use the final step")
         mp = self.solver
         om = None if self.omega is None else self.omega[step]
         st = mp.op.deflection(self.phi[step], om)
@@ -204,6 +206,15 @@ class MAPLensing:
             raise ValueError("mf must be 'auto', 'analytic', 'hybrid', 'mc0', 'mc' or 'none'")
         if noise is None and exp is None:
             raise ValueError("need either exp or a pixel noise model")
+        if isinstance(noise, IsotropicNoise):
+            expected = "flat" if isinstance(noise.op, FlatLensingOp) else "full"
+            if sky is not None and sky != expected:
+                raise ValueError("sky incompatible with IsotropicNoise")
+            sky = expected
+            if sky == "flat":
+                if ((n is not None and n != noise.op.n) or (box is not None and box != noise.op.box)):
+                    raise ValueError("flat geometry incompatible with IsotropicNoise")
+                n, box = noise.op.n, noise.op.box
         if sky is None:
             sky = getattr(noise, "sky", "full") if noise is not None else "full"
         elif noise is not None and not noise.is_isotropic and getattr(noise, "sky", sky) != sky:
@@ -213,6 +224,8 @@ class MAPLensing:
             box = noise.box if box is None else float(box)
             if n != noise.n or not np.isclose(box, noise.box, rtol=1e-12, atol=0.0):
                 raise ValueError(f"(n, box)=({n}, {box}) does not match FlatPixelNoise ({noise.n}, {noise.box})")
+        if sky == "flat" and getattr(getattr(noise, "op", noise), "shift", 0.5) != 0.5:
+            raise ValueError("MAPLensing currently requires shift=0.5 throughout")
         used_T, used_P = "T" in fields, "E" in fields
         if noise is not None:
             self.lmax = int(noise.lmax_dat)
@@ -258,10 +271,14 @@ class MAPLensing:
             l = np.arange(ld + 1)
             Ninv = np.zeros((ld + 1, 3, 3))
             if used_T:
-                ok = (l >= max(exp.lmin, 2)) & (l <= exp.lmax_T) & np.isfinite(NT) & (NT > 0)
+                ok = (l >= max(exp.lmin, 2)) & (l <= exp.lmax_T)
+                if not np.all(NT[ok] > 0):
+                    raise ValueError("MAP needs positive T noise on the data band")
                 Ninv[ok, 0, 0] = 1 / NT[ok]
             if used_P:
-                ok = (l >= max(exp.lmin_pol, 2)) & (l <= exp.lmax_P) & np.isfinite(NP) & (NP > 0)
+                ok = (l >= max(exp.lmin_pol, 2)) & (l <= exp.lmax_P)
+                if not np.all(NP[ok] > 0):
+                    raise ValueError("MAP needs positive P noise on the data band")
                 Ninv[ok, 1, 1] = Ninv[ok, 2, 2] = 1 / NP[ok]
             noise = IsotropicNoise(self.op, Ninv, fields)
         self.noise = noise
@@ -314,6 +331,9 @@ class MAPLensing:
                 cloo_arr = np.asarray(cloo, float)[:Lmax + 1].copy()
                 if len(cloo_arr) < Lmax + 1:
                     raise ValueError(f"cloo ends at L = {len(cloo_arr) - 1} < Lmax = {Lmax}")
+            if (cloo_arr.shape != (Lmax + 1,) or not np.all(np.isfinite(cloo_arr))
+                    or np.any(cloo_arr < 0)):
+                raise ValueError("need a finite, non-negative curl prior through Lmax")
             cloo_arr[0] = 0.0
             self.cloo = cloo_arr
             if sky == "full":
@@ -750,8 +770,11 @@ class MAPLensing:
             if full:
                 phi = gaussian_alm(Cp, rng=rng)[0]
             else:
-                phi = _fm.gaussian_teb(Cp, self.op.n, self.op.box, rng=rng, shift=self.op.shift,
-                                       nthreads=self.nthreads)[0]
+                white = rng.standard_normal((self.op.n, self.op.n))
+                import ducc0
+                phi = ducc0.fft.r2c(white, axes=(-2, -1), nthreads=self.nthreads)
+                phi = _fm._unfold_r2c(phi, self.op.n) * (self.op.box / self.op.n)
+                phi *= np.sqrt(_interp(Cp[:, 0, 0], self.op.t, band=True))
             phi = np.where(self.keep, phi, 0)
             lphi = self.Lmax
         else:
@@ -770,7 +793,9 @@ class MAPLensing:
         if full:
             cmb = gaussian_alm(C, rng=rng)
         else:
-            cmb = _fm.gaussian_teb(C, op.n, op.box, rng=rng, shift=op.shift, nthreads=self.nthreads)
+            from .meanfield import _draw_white_unl
+            from .wiener import PerMode
+            cmb = PerMode(op, C, "unl", "TEB").sqrt()(_draw_white_unl(op, 3, rng))
         used = FIELDS[self.fields]
         cmb = [cmb[i] if i in used else None for i in range(3)]
         lensed = op.forward(op.deflection(phi) if omega is None else op.deflection(phi, omega), *cmb)
@@ -786,11 +811,13 @@ class MAPLensing:
         u0: warm start of the Wiener filter (aux["u"] of an earlier call); cg_tol, cg_maxiter: as run() (maxiter is
         accepted as another name of cg_maxiter).  With curl=True, omega is the curl potential (default zero), phi
         may also be a tuple (phi, omega), and the gradient is the tuple (G_phi, G_omega).  Returns (J, gradient,
-        aux) with aux a dict of xwf, xbar, u and the conjugate-gradient report cg."""
+        aux) with aux a dict of xwf, xbar, u and the conjugate-gradient report cg. For mf="mc", J excludes
+        the log determinant while the gradient includes its MC estimate. For hybrid and mc0 supply mf0."""
         maxiter = cg_maxiter if maxiter is None else maxiter
+        if self.curl and isinstance(phi, tuple):
+            phi, omega = phi
+        phi = np.where(self.keep, phi, 0)
         if self.curl:
-            if isinstance(phi, tuple):
-                phi, omega = phi
             om = self._zero_phi() if omega is None else np.where(self.keep_curl, omega, 0)
             st = self.op.deflection(phi, om)
             is_zero = (not np.any(phi)) and (not np.any(om))
@@ -870,6 +897,9 @@ class MAPLensing:
         limit of each Wiener-filter solve (WienerFilter.solve; pixel-noise solves at phi = 0, which need no lensing
         transforms, may take up to min(1500, 15 cg_maxiter) iterations).  Returns a MAPResult."""
         d = self.data(t, e, b, q=q, u=u)
+        if isinstance(init, str) and init == "qe" and self.noise.is_isotropic and not self._noise_from_exp:
+            warnings.warn("explicit harmonic noise has no matching Experiment QE, using Newton start", stacklevel=2)
+            init = "newton"
         mc_mf = None
         mf0_split = None
         if self.mf in ("hybrid", "mc0"):
@@ -952,6 +982,8 @@ class MAPLensing:
             tol_cur = tol_max
 
         S, Y = [], []
+        if g0 == 0 and start:
+            g0 = gn
         if g0 > 0 and gn > grad_tol * g0:
             for it in range(n_iter):
                 if use_adapt:
@@ -990,7 +1022,7 @@ class MAPLensing:
                             ok = (J_new <= J + 1e-4 * step * slope)
                         else:
                             gn_try = np.sqrt(self._vdot(G_new, self._vprecond(G_new)))
-                            ok = (gn_try <= 1.2 * gn) or (step <= 0.25)
+                            ok = np.isfinite(J_new) and np.isfinite(gn_try) and gn_try <= 1.2 * gn
                         if ok:
                             accepted = True
                             break

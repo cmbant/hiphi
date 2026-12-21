@@ -45,7 +45,7 @@ All equations below use the exact conventions of `estimators.py`, `maps.py`, `fl
     matching `FlatSkyBiases.response(curl=False/True)` and `flatsky.maps.qe_flat`.
 - **Real-field inner products (CRITICAL for CG and L-BFGS):**
   All dot products in CG and L-BFGS must use the full-$m$ Euclidean inner product so that $m = 0$ and $m > 0$ modes
-  carry equal statistical weight (using raw `np.vdot` on packed $m \ge 0$ alms underweights $m = 0$ by 2 and
+  carry equal statistical weight (using raw `np.vdot` on packed $m \ge 0$ alms underweights $m > 0$ by 2 and
   corrupts CG orthogonality and L-BFGS curvature):
   $$\langle a, b \rangle_{\rm alm} = \sum_{\ell} a_{\ell 0} b_{\ell 0} + 2 \sum_{\ell,\, m > 0} \mathrm{Re}(a_{\ell m}^* b_{\ell m}) = \sum_{\ell, m=-\ell}^{\ell} a_{\ell m}^* b_{\ell m},$$
   $$\langle a, b \rangle_{\rm flat} = \frac{1}{\mathrm{box}^2} \sum_{\mathbf{k}} \mathrm{Re}\!\left(a(\mathbf{k})^* b(\mathbf{k})\right) \quad (\text{Nyquist row/col zeroed}).$$

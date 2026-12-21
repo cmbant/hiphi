@@ -282,7 +282,7 @@ class FlatKernels:
             if qmax is not None:
                 raise ValueError("give either the lens modes q = (modes, weights) or qmax, not both")
             qv, wq = self._vec(q[0]).reshape(-1, 2), np.atleast_1d(np.asarray(q[1], float))
-            if wq.shape != (len(qv),):
+            if not np.all(np.isfinite(wq)) or wq.shape != (len(qv),):
                 raise ValueError(f"q = (modes, weights) needs one weight per mode, not {wq.shape} for {len(qv)} modes")
         top = float(np.max(np.hypot(qv[:, 0], qv[:, 1]))) - self.shift if len(qv) else 0.0
         if top > len(clpp) - 1:
@@ -1014,7 +1014,9 @@ class FlatKernels:
     # ---- kernels ----------------------------------------------------------------------------------------------
     def _vec(self, v):
         v = np.asarray(v, float)
-        if v.shape[-1] != 2:
+        if not np.all(np.isfinite(v)):
+            raise ValueError("wavevectors must be finite")
+        if v.ndim == 0 or v.shape[-1] != 2:
             raise ValueError("wavevectors must have a last axis of length 2")
         return v
 
@@ -1375,13 +1377,13 @@ class FlatKernels:
         s = self.shift
         return triangle(L1 + s, L2 + s, L3 + s)
 
-    def _check_L(self, Ls, ests):
-        """Multipoles of the kernels: 1 <= L, and within the estimator's h_L."""
+    def _check_L(self, Ls, ests, minimum=1):
+        """Multipoles of the kernels: minimum <= L, and within the estimator's h_L."""
         for L, e in zip(Ls, ests):
             if np.ndim(L) != 0:
                 raise ValueError("the multipoles must be scalars (only R takes arrays of L2 and L3)")
-            if not np.isfinite(L) or L < 1:
-                raise ValueError(f"the multipoles must be finite and >= 1, not {L}")
+            if not np.isfinite(L) or L < minimum:
+                raise ValueError(f"the multipoles must be finite and >= {minimum}, not {L}")
             if e is not None:
                 Lh = max((len(np.atleast_1d(t_.h)) - 1 for t_ in e.terms), default=-1)
                 if L > Lh:
@@ -1514,7 +1516,7 @@ class FlatKernels:
           N^(2)u_{M,xy}(L) = (1/2) int_q R2u_x(L; q, L - q) conj(R2u_y(L; q, L - q)) C^phiphi_q C^phiphi_|L - q|.
 
         Uses the symmetry q <-> L - q with the partition of unity |L - q|^4 / (|q|^4 + |L - q|^4) on the log-polar
-        grid qgrid(nq, qmin, qmax) so that only the peak at q ~ 0 needs fine resolution.  qmax defaults to
+        grid qgrid(nq, qmin, qmax), cutting both lens radii to [qmin, qmax].  qmax defaults to
         max(2 lmax, lmax + 2000), at least the lmax + 2000 of FlatN2 (the lens modes of the second-order response are not bounded by 2 lmax:
         stopping there is 5-20% low for lmax of a few hundred); clpp must reach qmax and the response spectra
         lmax + min(qmax, 2000) (both raise otherwise; R2u treats the response spectra as zero beyond their end, where
@@ -1545,10 +1547,6 @@ class FlatKernels:
             raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qm}")
         if len(Ls) == 0:
             return np.zeros(0, float)
-        if float(np.max(Ls)) + 500 > len(clpp) - 1:
-            warnings.warn(f"clpp ends at L = {len(clpp) - 1}, within 500 of max(Ls) = {float(np.max(Ls)):g}: "
-                          "C^phiphi_|L-q| is truncated to zero past the end of clpp (pass clpp to at least "
-                          "max(Ls) + 500)", stacklevel=2)
         qv, wq = self.qgrid(nq, qmin=float(qmin), qmax=float(qm))
         qn = np.hypot(qv[:, 0], qv[:, 1])
         cl_q = _interp(clpp, qn - self.shift)
@@ -1588,7 +1586,7 @@ class FlatKernels:
             d = np.hypot(Lv[0] - qv[:, 0], -qv[:, 1])
             d4 = d ** 4
             w_pou = d4 / np.maximum(qn4 + d4, 1e-300)
-            cl_d = _interp(clpp, d - self.shift)
+            cl_d = np.where((qmin <= d) & (d <= qm), _interp(clpp, d - self.shift), 0.0)
             rx = r2(Lv, self.x)
             ry = rx if same else r2(Lv, self.y)
             out[i] = np.sum(w_pou * wq * rx * np.conj(ry) * cl_q * cl_d)
@@ -1608,7 +1606,7 @@ class FlatKernels:
         lmin_L = 1 if (self.x.field in ("lens", "curl") or self.y.field in ("lens", "curl")) else 0
         pos = Ls >= lmin_L
         if np.any(pos):
-            self._check_L((float(np.max(Ls[pos])), float(np.max(Ls[pos]))), (self.x, self.y))
+            self._check_L((float(np.max(Ls[pos])),) * 2, (self.x, self.y), minimum=lmin_L)
         out = np.zeros(len(Ls), complex)
         if not np.any(pos):
             return out.real

@@ -171,6 +171,14 @@ class Reconstruction:
             self._bb_lens = _bb_lensing_fraction(field, fields, pairs, exp, self.Ctot, self.Clen)
         else:
             self._bb_lens = 0.0
+        # Positive infinity marks missing data. Project out the missing
+        # component after constructing the filter, before any spin transform.
+        for i, noise in enumerate((NT, NP, NP)):
+            missing = np.isposinf(noise)
+            if np.any(est.F[missing, :, i]):
+                raise ValueError("a filter uses a mode with infinite noise")
+            self.Ctot[missing, i, :] = 0
+            self.Ctot[missing, :, i] = 0
         self.est = est
         self._full = self._lb = None
         self._R = None
@@ -230,7 +238,9 @@ class Reconstruction:
     def normalize(self, xbar, norm="phi"):
         """Normalized estimate from the unnormalized xbar of maps.qe_alm (xbar[L, Lmax + M], or any array whose
         first axis is L = 0..): xbar_LM / R_L, times L(L+1)/2 for norm="kappa" (sqrt(L(L+1)) for "deflection") for
-        lensing and curl; zero where R_L = 0.  Its power spectrum (maps.alm_power) has the mean N0(norm) + signal."""
+        lensing and curl; zero where R_L = 0.  This does not subtract the mean field.
+        Subtract it before taking the power, including the isotropic monopole for scalar modulations and sources.
+        The disconnected variance is N0(norm). A lensed sky also contains connected biases."""
         xbar = np.asarray(xbar)
         if xbar.ndim < 1 or xbar.shape[0] == 0:
             raise ValueError("xbar must have at least one multipole along axis 0")
@@ -245,6 +255,11 @@ class Reconstruction:
     def _response(self):
         self.response()
         return self._R
+
+    def _n2_response(self, Ls, shift):
+        fb = FlatSkyBiases(self.est, self.est, self.Ctot, self.Cresp, shift=shift,
+                           Cperp=self.Cperp, Clen=self.Clen, Lmax=self.Lmax)
+        return fb.response(Ls, field=self.field)
 
     def _n2_resp(self, qmax=None):
         """Response spectra for N2, to the end of the gradient spectra, which must reach lmax + margin."""
@@ -314,15 +329,34 @@ class Reconstruction:
                         if np.linalg.matrix_rank(Ms) == n:
                             a[:, L] = np.linalg.solve(Ms, Rx[:, L] / rn) / cn
                             continue
-                if L >= 2 and np.any(Rx[:, L] != 0):
+                # Retain consistent constraints even if another source is blind here.
+                scale = np.where(rn > 0, rn, 1.0)
+                M1 = M / scale[:, None]
+                cn = np.max(np.abs(M1), axis=0)
+                cn = np.where(cn > 0, cn, 1.0)
+                Ms, rhs = M1 / cn, Rx[:, L] / scale
+                sol = np.linalg.lstsq(Ms, rhs, rcond=1e-12)[0]
+                if np.linalg.norm(Ms @ sol - rhs) <= 1e-10 * np.linalg.norm(rhs):
+                    a[:, L] = sol / cn
+                else:
                     bad.append(L)
         if bad:
             warnings.warn(f"hardening against {tuple(against)} is degenerate (dependent source responses) at "
                           f"{len(bad)} multipoles from L = {bad[0]}: left unhardened there", stacklevel=2)
         a = np.real_if_close(a)
         est = harden(self.est, srcs, a)
-        rec = Reconstruction(self.exp, self.fields, spec=self.spec, Lmax=self.Lmax, perp=self.Cperp is not None,
-                             est=est, field=self.field, pairs=self.pairs)
+        from copy import copy
+        rec = copy(self)
+        rec.est = est
+        rec._full = rec._lb = rec._R = None
+        if n:
+            # Cancellation of the target itself leaves no stable normalization.
+            parts = a * np.array([resp(s, self.field) for s in srcs])
+            scale = np.abs(self._response()) + np.sum(np.abs(parts), axis=0)
+            lost = (scale > 0) & (np.abs(rec._response()) <= 1e-12 * scale)
+            if np.any(lost):
+                warnings.warn(f"null target response after hardening at L={np.flatnonzero(lost)}", stacklevel=2)
+                rec._R[lost] = 0
         rec._bb_lens = self._bb_lens
         return rec
 
@@ -397,7 +431,8 @@ class Reconstruction:
         resp = self._n2_resp(kw.get("qmax"))
         gg = self._n2_gradgrad(f2, len(resp) - 1)
         m = FlatN2(self.est, self.est, resp, self.clpp, dl=dl, gradgrad=gg, **kw)
-        return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.flat.response(Ls), self.flat.response(Ls), Ls, norm,
+        R = self._n2_response(Ls, m.shift)
+        return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), R, R, Ls, norm,
                                self.field, self.field, self._response()[Ls])
 
     def N2_M(self, Ls, norm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
@@ -429,7 +464,7 @@ class Reconstruction:
         (R_x, R_y, R_z) with None entries falling back to this grid's response; default: the responses on the kernel
         grid.  Note that R(L1, L2, L3) needs response spectra (and gradgrad) to lmax + max(L2, L3): pass a larger
         spec_lmax whenever max(L2, L3) exceeds spec_lmax - lmax (by default max(Lmax, 2 lmax, lmax + 2500) - lmax
-        for lensing, or max(Lmax, 2 lmax) - lmax for other fields).  kw: FlatKernels grid options (shift, grid, nr,
+        for all fields).  kw: FlatKernels grid options (shift, grid, nr,
         nphi, dl, edge, nthreads)."""
         from .flatsky.bispectrum import FlatKernels
         y = self if y is None else y
@@ -577,7 +612,8 @@ class CrossReconstruction:
         resp = self._m._n2_resp(kw.get("qmax"))
         gg = self._m._n2_gradgrad(f2, len(resp) - 1)
         m = FlatN2(self.ea, self.eb, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
-        return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.a.flat.response(Ls), self.b.flat.response(Ls), Ls, norm,
+        return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.a._n2_response(Ls, m.shift),
+                               self.b._n2_response(Ls, m.shift), Ls, norm,
                                self.a.field, self.b.field, self.a._response()[Ls] * self.b._response()[Ls])
 
     def bispectrum(self, z=None, **kw):

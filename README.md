@@ -188,7 +188,9 @@ The Monte Carlo version, `4 <|x[d, S]|^2> - 2 <|x[S, S']|^2>` over simulations `
 of the data and of each pair are kept over the three products, which is 1.3-2 times faster; `cache=False` uses
 15-35% less memory); on a periodic box
 `flatsky.mc_rdn0_flat(rec, d, sims, box, edges)` gives its band powers, and `flatsky.normalize_flat(rec, xbar, box)`
-normalizes the output of `qe_flat` like `rec.normalize`.
+uses the spherical response by default. For a unit-response box estimate supply a lattice calibration via
+`response(rec, n, box, shift)` to the flat normalization and MC helpers. Spherical noise curves can differ
+substantially at low L. Keep all annuli within the output band and below the axis Nyquist frequency.
 `maps.mc_n1(rec, same, diff)` (`flatsky.mc_n1_flat` on a box) is the Monte Carlo N1, `2 <|x[S_phi, S'_phi]|^2> -
 2 <|x[S, S']|^2>`, from pairs of simulations with independent CMB and noise that share the lenses (`same`) or do not
 (`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and
@@ -222,8 +224,8 @@ bispectrum of the reconstructions; `k.pair_kernels(L1, L2, L3, rec.clpp)` return
 pair-loop kernels (`N^(2)_P = Q C^{kappa a}_{L3}`, `N^(3/2)_P = int_q K(q) B^{phi phi a}(q, -v3 - q, L3)`);
 `k.T2(L1, L2, L3, rec.clpp)` is the normalized coupled N1 triple cumulant `N^(1)_T`; and `k.N2_M(Ls, rec.clpp)`
 (also `rec.N2_M(Ls)`) is the second-order mean-squared power-spectrum bias `(1/2) int_q R2_x conj(R2_y) C^pp C^pp`,
-over lens modes to `qmax` (default max(2 lmax, lmax + 2000), at least the lmax + 2000 of N2: stopping at 2 lmax is 5-20% low for lmax of a few
-hundred). The loop kernels (`pair_kernels`, `T2`, `N2_M`) need `clpp` to their largest lens mode and raise when it
+with both lens modes q and |L - q| cut to `qmin <= q <= qmax` (default qmax max(2 lmax, lmax + 2000), at least the
+lmax + 2000 of N2: stopping at 2 lmax is 5-20% low for lmax of a few hundred). The loop kernels (`pair_kernels`, `T2`, `N2_M`) need `clpp` to their largest lens mode and raise when it
 stops earlier (pass a smaller `qmax` to truncate deliberately).
 `k.vectors(L1, L2, L3)` constructs wavevectors `(v1, v2, v3)` of lengths `L_i + shift`
 summing to zero (`v1` along `+x`, `v2` in the upper half-plane, `v1 x v2 >= 0`): for parity-odd combinations (e.g. one
@@ -234,7 +236,7 @@ normalize with the grid response (`resp=` accepts a single 1D response array or 
 entries; vanishing responses, such as the full-sky temperature curl at `L = 1`, give `0.0`).
 The unnormalized wavevector counterparts `k.pair_loops(v1, v2, rec.clpp)` (returning `(qv, wq, Ku, S3u)`),
 `k.T2loop(v1, v2, rec.clpp)` and `k.N2_Mu(Ls, rec.clpp)` are also exposed; divide by the responses `R_x(L1) R_y(L2)`
-(and `R_z(L3)` for `T2loop`) and apply `qb.field_norm` per leg to normalize. The default polar grid
+(times `R_z(L3)` for `T2loop`, using `R_x(L) conj(R_y(L))` for `N2_Mu`) and apply `qb.field_norm` per leg to normalize. The default polar grid
 gives about 1%; `grid="cart", dl=...` converges smoothly as `dl^2`. All kernels use an OpenMP C backend.
 
 ```python
@@ -247,12 +249,12 @@ T2u = k.T2loop(v1, v2, rec.clpp)
 
 **Iterative (MAP) reconstruction from maps.** `qebias.iterative.MAPLensing` finds the maximum a posteriori lensing
 potential of T, E, B data on the full sky (packed alm) or a periodic flat box (`sky="flat"`, n x n Fourier grids in
-the `flatsky.maps` conventions). The lensing operator is exact (ducc0 spin synthesis with deflected angles on the
+the `flatsky.maps` conventions). The remapping uses ducc0 (spin synthesis with deflected angles on the
 sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradients (`cg_method="auto"`: when the
 largest C_lensed / N at the cut of the used T or E data exceeds 30, the Jacobian-weighted delensing preconditioner
 `"delens"` in data space if polarization is used, or `"data"` with isotropic `(C_lensed + N)^-1` for T alone;
 otherwise `"whitened"` in the unlensed frame), the
-posterior gradient is exact (with the geodesic correction on the sphere) and the mean field is the analytic isotropic
+gradient includes the geodesic correction on the sphere. It differentiates the discretized objective with an isotropic
 linear response (`mf="analytic"`, or `"none"`). It starts from the Wiener-filtered quadratic estimate (`init="qe"`,
 or `"newton"` / `"zero"`) and minimizes with L-BFGS:
 
@@ -267,7 +269,7 @@ mp = MAPLensing(exp, "TEB", sky="flat", n=n, box=box)                 # lmax_unl
 
 res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
 it = mp.forecast(n_iter=6)                # IterativeLensing(exp, "TEB", 6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
-kappa_hat = res.normalized(it.W, norm="kappa")   # unit-response kappa; noise it.N0() + it.N1() (or norm="phi")
+kappa_hat = res.normalized(it.W, norm="kappa")   # approximate unit response using the forecast
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 Lb, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   # rho^2 ~ C^pp / (C^pp + N0 + N1)
 ```
@@ -280,7 +282,8 @@ the same seed share the unlensed CMB and the noise, so that differences isolate 
 `mp.band_power(a, b, edges)` and `mp.correlation(a, b, edges)` give band powers and cross-correlation coefficients
 of lensing coefficients in the solver's layout on either sky.
 On the full sky (`sky="full"`, the default), the same calls take packed `alm` arrays (`maps.alm_power(kappa_hat)`
-compares against `it.N0(norm="kappa") + it.N1(norm="kappa")`). `fields` defaults to `"TEB"`, as for `Reconstruction`.
+contains signal and noise). Compare the power of the error on calibrated modes with
+`it.N0(norm="kappa") + it.N1(norm="kappa")` as a forecast. `fields` defaults to `"TEB"`, as for `Reconstruction`.
 The sphere operator works on a Gauss-Legendre grid thinned in longitude towards the poles (`CurvedLensingOp(...,
 thin=True)`, a third fewer points with the same quadrature) with `ducc0`'s general-point syntheses. The remapped
 field is not band limited (order k in the deflection reaches `lmax_unl + k Lmax`): the solver's grid has band
@@ -314,8 +317,8 @@ through low-rank Woodbury corrections (spin 0 for `T`, and pure-E spin 2 for `Q`
 resolved; large HEALPix hole masks automatically switch to an orthonormal per-hole Karhunen-Loève low-rank basis with
 colatitude-clustered capacitance preserving cross-hole ring coupling). Two intersecting circular cuts, such as a tilted
 declination band intersected with a Galactic cut, use a two-axis multiplicative Schwarz sweep (with a corner correction
-for high-S/N `T`/`TEB`), and 2-6 separate roughly circular patches use a block-Jacobi preconditioner. At lensed `phi`,
-`"dual_fcg"` solves for the perturbation about the `phi = 0` solution by restarted flexible GMRES, with the `phi = 0`
+for high-S/N `T`/`TEB`), and 2-6 separate roughly circular patches use a block-Jacobi preconditioner. For eligible curved ring solves with full-rank reference covariance
+and zero beam below multipole 2, at lensed `phi`, `"dual_fcg"` solves for the perturbation about the `phi = 0` solution by restarted flexible GMRES, with the `phi = 0`
 solution cached per data map (seeded by `qe_start`) and, for polarization, a delensing correction to the preconditioner.
 At `phi = 0`, Monte Carlo mean-field simulations (`mf="hybrid"`/`"mc0"`) are batched through the shared ring-block
 operator. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown; other footprints may

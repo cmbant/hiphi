@@ -69,10 +69,10 @@ def _parse_ninv_P(ninv_P, shape):
                 raise ValueError(f"ninv_P entries must all have shape {shape}")
             if not (np.all(np.isfinite(qq)) and np.all(np.isfinite(qu)) and np.all(np.isfinite(uu))):
                 raise ValueError("ninv_P entries must be finite")
-            scale = max(float(np.max(np.abs(qq))), float(np.max(np.abs(uu))), 1.0)
-            if np.any(qq < 0) or np.any(uu < 0) or np.any(qq * uu - qu * qu < -1e-12 * scale ** 2):
+            lim = np.sqrt(np.maximum(qq, 0)) * np.sqrt(np.maximum(uu, 0))
+            if np.any(qq < 0) or np.any(uu < 0) or np.any(np.abs(qu) > (1 + 1e-14) * lim):
                 raise ValueError("ninv_P = (nQQ, nQU, nUU) must be positive semi-definite at every pixel")
-            return qq, qu, uu
+            return qq, np.clip(qu, -lim, lim), uu
         raise ValueError("ninv_P must be an array, a 2-tuple (nQ, nU) or a 3-tuple (nQQ, nQU, nUU)")
     a = np.ascontiguousarray(ninv_P, dtype=np.float64)
     if a.shape != shape:
@@ -138,11 +138,11 @@ def _sim_noise_P(nP, rng):
     df = qq - uu
     rad = np.hypot(df, 2.0 * qu)
     lam1 = 0.5 * (tr + rad)
-    lam2 = 0.5 * (tr - rad)
+    lam2 = np.maximum(qq * uu - qu * qu, 0) / np.where(lam1 > 0, lam1, 1)
     # Eigenvector for lam1: (cos a, sin a) where tan(2a) = 2 qu / (qq - uu)
     ang = 0.5 * np.arctan2(2.0 * qu, df)
     c, s = np.cos(ang), np.sin(ang)
-    floor = 1e-12 * max(float(np.max(lam1)), 1e-300)
+    floor = 0.0
     z1 = rng.standard_normal(qq.shape)
     z2 = rng.standard_normal(qq.shape)
     a1 = np.where(lam1 > floor, z1 / np.sqrt(np.where(lam1 > floor, lam1, 1.0)), 0.0)
@@ -242,17 +242,15 @@ class IsotropicNoise:
 
     def simulate_noise(self, rng):
         rng = np.random.default_rng(rng)
-        ld = self.lmax_dat
-        N = np.zeros((ld + 1, 3, 3))
-        for i in FIELDS[self.fields]:
-            nz = self.Ninv[:, i, i] > 0
-            N[nz, i, i] = 1.0 / self.Ninv[nz, i, i]
+        idx = FIELDS[self.fields]
         if np.issubdtype(self.op.ells("dat").dtype, np.integer):
+            ld = self.lmax_dat
+            N = np.zeros((ld + 1, 3, 3))
+            N[np.ix_(np.arange(ld + 1), idx, idx)] = self.N_pm.table
             raw = gaussian_alm(N, ld, rng=rng)
-        else:
-            raw = _fm.gaussian_teb(N, self.op.n, self.op.box, rng=rng, shift=self.op.shift, nthreads=self.op.nthreads)
-            raw = tuple(np.where(self.op.band_dat, a, 0) for a in raw)
-        return np.stack([raw[i] for i in FIELDS[self.fields]])
+            return np.stack([raw[i] for i in idx])
+        from .meanfield import _draw_white_unl
+        return self.N_pm.sqrt()(_draw_white_unl(self.op, len(idx), rng))
 
 
 class CurvedPixelNoise:

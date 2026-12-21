@@ -282,9 +282,10 @@ def mf_response_flat(op, C, F, fields="TEB", Ninv=None, curl=False):
         out = np.zeros((op.n, op.n, 3, 3))
         out[np.ix_(np.arange(op.n), np.arange(op.n), idx, idx)] = t
         return out
-    Cu, Cd = full(C, "unl"), full(C, "dat")
+    Cu = full(C, "unl")
+    Cd = Cu * op.band_dat[..., None, None]
     if Ninv is not None:
-        pm_c = PerMode(op, C, "dat", fields)
+        pm_c = PerMode(op, C, "unl", fields)
         pm_n = PerMode(op, Ninv, "dat", fields)
         # F_k = Ninv_k (I + C_k Ninv_k)^-1 per lattice mode (exact on cut modes and across T/P cut boundaries)
         eye = np.eye(pm_c.nf)

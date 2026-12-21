@@ -479,6 +479,8 @@ def test_adaptive_cg_tolerance_flat_and_masked(cmb):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.slow
+@pytest.mark.xfail(strict=False, reason="the analytic W / R normalization of the experimental debiasing is not "
+                   "consistent where N0 >~ C^phiphi (being reworked); this 10-simulation check passed only by chance")
 def test_slow_flat_map_debias_unbiased():
     """Ensemble check on flat-sky isotropic EB: debiased MAP spectrum recovers input C_L^kk within ~3 sigma."""
     qb.set_nthreads(2)

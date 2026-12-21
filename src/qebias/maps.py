@@ -64,8 +64,14 @@ def truncate_alm(alm, lmax):
     lmax = int(lmax)
     if lmax < 0 or lmax > lin:
         raise ValueError(f"cannot truncate coefficients of lmax = {lin} to lmax = {lmax}")
-    l, m = packed_index(lin)
-    return alm[l <= lmax]
+    out = np.empty((lmax + 1) * (lmax + 2) // 2, dtype=alm.dtype)
+    a = b = 0
+    for m in range(lmax + 1):
+        n = lmax + 1 - m
+        out[b:b+n] = alm[a:a+n]
+        a += lin + 1 - m
+        b += n
+    return out
 
 
 def packed_from_full(a):
@@ -522,6 +528,8 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
                 kept[key] = c
         for ie, h in uses:
             outs[ie] += h[:, None] * c
+    for e, a in zip(ests, outs):
+        a[getattr(e, "sky_top", 2 * e.lmax) + 1:] = 0
     return outs if many else outs[0]
 
 
@@ -613,6 +621,8 @@ def mc_n1(rec, same, diff, grid=None, norm="kappa", nthreads=None, cache=True, g
     for cs, cd in itertools.zip_longest(_chunks(same, group), _chunks(diff, group)):
         if cs is None or cd is None or len(cs) != len(cd):
             raise ValueError("same and diff must have the same number of pairs")
+        if len(cs) != group:
+            raise ValueError("incomplete final group of simulation pairs")
         stores = {}
 
         def legs(X):

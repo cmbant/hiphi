@@ -218,6 +218,25 @@ def _check_field(field):
         raise ValueError(f"field must be one of {', '.join(FIELDS)}, not {field!r}")
 
 
+def _sky_top(F, pairs, field, Cw=None, Cp=None):
+    """Conservative upper support of a standard spherical auto or symmetrized QE."""
+    b = np.array([False, False, True])
+    odd = b[:, None] ^ b[None, :]
+    parity = ((Cw is None or not np.any(Cw[:, odd])) and
+              (Cp is None or not np.any(np.asarray(Cp)[:, ~odd])))
+    tops = [np.flatnonzero(np.any(F[:, i] != 0, axis=1)) for i in range(3)]
+    top = -1
+    for i, j in pairs:
+        if len(tops[i]) and len(tops[j]):
+            loss = 0
+            if parity and ((field in ("curl", "rot")) ^ odd[i, j]):
+                # Odd l1+l2+L forbids the triangle edge. Identical legs
+                # also exclude l1=l2 by exchange antisymmetry.
+                loss = 1 + int(i == j)
+            top = max(top, int(tops[i][-1] + tops[j][-1]) - loss)
+    return top
+
+
 def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cperp=None):
     """Quadratic estimator of `field` (see FIELDS: "lens", "curl", "amp", "tau", "rot", "src") from the pairs of
     fields selected by fields / pairs (field_pairs), with weight spectra Cw ((lmax + 1, 3, 3), TEB basis) and filter F
@@ -248,6 +267,7 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
         h = 0.5 * np.ones(Lmax + 1)
         est = Estimator([Term(Leg(0, {0: np.ones(lmax + 1)}), Leg(0, {0: np.ones(lmax + 1)}), h)], F, field)
         est.standard = True
+        est.sky_top = _sky_top(F, pr, field)
         return est
     if field == "rot" and pr == {(0, 0)}:
         raise ValueError("the polarization rotation estimator requires polarization (not fields='T' or pairs='TT')")
@@ -302,6 +322,7 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
                 if m != 0:
                     terms.append(Term(Leg(-s, A), Leg(s, B), _real(m * np.ones(Lmax + 1))))
     est = Estimator(terms, F, field)
+    est.sky_top = _sky_top(F, pr, field, Cw, Cperp if use_perp else None)
     est.standard = True             # built here: the M <-> -M symmetry check of FullSkyBiases.N1u_lowL applies
     return est
 
@@ -363,6 +384,7 @@ def pad(est, lmax):
     out = Estimator([Term(leg(t.A), leg(t.B), t.h) for t in est.terms], F, est.field)
     if getattr(est, "standard", False):
         out.standard = True
+        out.sky_top = getattr(est, "sky_top", 2 * est.lmax)
     return out
 
 
@@ -381,4 +403,6 @@ def harden(x, sources, coeffs):
         for t in s.terms:
             h = np.asarray(t.h)[:len(a)]
             terms.append(Term(t.A, t.B, -a[:len(h)] * h))
-    return Estimator(terms, x.F, x.field)
+    out = Estimator(terms, x.F, x.field)
+    out.sky_top = max(getattr(e, "sky_top", 2 * e.lmax) for e in [x] + sources)
+    return out
