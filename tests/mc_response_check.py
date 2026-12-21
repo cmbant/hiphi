@@ -1,7 +1,7 @@
 """
 Response of lensing and curl estimators from full-sky lensed simulations, against Reconstruction.response() (the true
 response, with the lensed gradient and perpendicular spectra), including the dipole L = 1 (method note, test
-"Polarization simulations").
+"Polarization and response simulations").
 
 Lensing: each simulation is an unlensed sky u lensed by a Gaussian phi, plus noise.  The response estimate is the
 cross-spectrum of xbar[lensed] - xbar[unlensed] (same u and noise, which removes most of the Gaussian scatter) with
