@@ -323,9 +323,7 @@ class Reconstruction:
         est = harden(self.est, srcs, a)
         rec = Reconstruction(self.exp, self.fields, spec=self.spec, Lmax=self.Lmax, perp=self.Cperp is not None,
                              est=est, field=self.field, pairs=self.pairs)
-        rec._bb_lens = max([self._bb_lens] + [_bb_lensing_fraction(
-            f, source_fields or self.fields, None if source_fields else self.pairs, self.exp, self.Ctot, self.Clen)
-            for f in against])
+        rec._bb_lens = self._bb_lens
         return rec
 
     def cross(self, other):
@@ -365,9 +363,10 @@ class Reconstruction:
         times faster).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax.
 
         N1 is the bias of first order in C^phiphi (with the non-perturbative response spectra).  An amplitude
-        estimator ("amp", "tau") that uses BB pairs, or an estimator hardened against one, has in addition a bias
-        of second order from the non-Gaussian covariance of the lensing B power, comparable to N1 when the B modes
-        are lensing dominated: a warning is given when more than 30% of the B power is lensing."""
+        estimator ("amp", "tau") that uses BB pairs has in addition a bias of second order from the non-Gaussian
+        covariance of the lensing B power, comparable to N1 when the B modes are lensing dominated: a warning is
+        given when more than 30% of the B power is lensing (the term is negligible for lensing estimators, also
+        when hardened against an amplitude modulation)."""
         if self._bb_lens > 0.3:
             warnings.warn(_BB_NOTE.format(self._bb_lens), stacklevel=2)
         h = self.hybrid

@@ -113,8 +113,9 @@ lensing bias has a part of second order in C^phiphi, the non-Gaussian covariance
 order) does not include. For the polarization amplitude estimator at 1 muK-arcmin the simulated bias exceeds N1 by
 0.10 N0 at L < 30 and 0.02 N0 at 30 <= L < 100 (for the BB pair alone it is 0.33 N0 at L < 30, 30-90 times its N1,
 and falls 17-19 times when the lensing potential is halved), while with `pairs="EE,EB"` the simulations agree with
-N1 within 0.6-1.7%. The default `"EB"` and `"TEB"` fields include the BB pair, as does an estimator hardened against
-`"amp"` or `"tau"` in polarization: `rec.N1()` warns when more than 30% of the B power in the band is lensing. Leave
+N1 within 0.6-1.7%. The default `"EB"` and `"TEB"` fields include the BB pair: `rec.N1()` warns when more than 30%
+of the B power in the band is lensing (a lensing estimator hardened against `"amp"` is not affected: with or without
+BB pairs its simulated N1 agrees with `rec.N1()`, and the two differ by 2e-4 N0 or less). Leave
 the BB pair out with `pairs=` (e.g. `"TT,TE,EE,EB,TB"`, with `joint=True` for the joint filter), or take the bias from
 `maps.mc_n1`. (The polarization lensing estimator has a BB pair too, but with a weight of half a per cent: it adds 1-8e-4 N0.)
 `tests/mc_n1_check.py --ests rot:EB,amp=EE+EB,amp=BB,TEBxEB ...` runs these ensembles.
