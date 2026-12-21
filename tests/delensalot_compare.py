@@ -44,6 +44,9 @@ parser.add_argument("--h0-nomf", action="store_true", help="qebias: leave R^MF o
 parser.add_argument("--dl-mf-len", action="store_true",
                     help="delensalot mean-field response from lensed-CMB filters, as its pipeline (default: unlensed, "
                          "the phi = 0 covariance of its posterior, as qebias)")
+parser.add_argument("--q-mf-len", action="store_true",
+                    help="qebias analytic mean field with the response of lensed-CMB filters (delensalot pipeline)")
+parser.add_argument("--save-last", action="store_true", help="save only the start and the last iterate")
 parser.add_argument("--save", default=None, help="npz file for the estimates")
 args = parser.parse_args()
 
@@ -60,6 +63,19 @@ cls_unl = {"tt": spec["unl_TT"][:lsim + 1], "ee": spec["unl_EE"][:lsim + 1], "bb
            "te": spec["unl_TE"][:lsim + 1], "pp": spec["pp"][:lsim + 1]}
 cls_len = {"tt": spec["len_TT"][:lsim + 1], "ee": spec["len_EE"][:lsim + 1], "bb": spec["len_BB"][:lsim + 1],
            "te": spec["len_TE"][:lsim + 1]}
+
+import lenspyx.wigners.wigners as _lw
+
+def _u64(f):   # lenspyx 2.0.52 passes int64 mval / mstart, which ducc0 >= 0.40 refuses (it needs size_t)
+    def g(*a, **kw):
+        for k in ("mval", "mstart"):
+            if k in kw and np.all(np.asarray(kw[k]) >= 0):
+                kw[k] = np.asarray(kw[k]).astype(np.uint64)
+        return f(*a, **kw)
+    return g
+
+_lw.alm2leg, _lw.leg2alm = _u64(_lw.alm2leg), _u64(_lw.leg2alm)
+
 
 # ---- simulation (healpy alm ordering) ------------------------------------------------------------------------
 from lenspyx.remapping import deflection
@@ -141,6 +157,16 @@ if "q" not in args.skip:
     t0 = time.time()
     mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, mf={"none": "none", "pert": "analytic", "mc": "mc"}[args.mf],
                     nthreads=nth)
+    if args.q_mf_len:
+        import lenspyx.wigners.wigners as _lw0
+        from plancklens import qresp as _qr
+        _cu = lambda a: np.where(a > 0, 1 / np.where(a > 0, a, 1), 0.0)    # noqa: E731
+        _N = np.where(transf > 0, (args.nlev * arcmin) ** 2 * _cu(transf ** 2), 0.0)
+        _f = {"ee": _cu(cls_len["ee"][:ld + 1] + _N) * (transf > 0), "bb": _cu(cls_len["bb"][:ld + 1] + _N) * (transf > 0)}
+        r_len = _qr.get_mf_resp("p_p", cls_unl, _f, ld, Lmax)[0]
+        mp.Rmf = np.where(mp.keep, r_len[mp._lidx], 0.0)
+        H0 = mp.RF + mp.prior
+        mp.H0inv = np.where(mp.keep, 1.0 / (np.maximum(H0 + mp.Rmf, 0.5 * H0) + ~mp.keep), 0.0)
     if args.h0_nomf:
         mp.H0inv = np.where(mp.keep, 1.0 / (mp.RF + mp.prior + ~mp.keep), 0.0)
     t_setup = time.time() - t0
@@ -180,17 +206,6 @@ if "q" not in args.skip:
 
 # ---- delensalot ----------------------------------------------------------------------------------------------
 if "d" not in args.skip:
-    import lenspyx.wigners.wigners as _lw
-
-    def _u64(f):   # lenspyx 2.0.52 passes int64 mval / mstart, which ducc0 >= 0.40 refuses (it needs size_t)
-        def g(*a, **kw):
-            for k in ("mval", "mstart"):
-                if k in kw and np.all(np.asarray(kw[k]) >= 0):
-                    kw[k] = np.asarray(kw[k]).astype(np.uint64)
-            return f(*a, **kw)
-        return g
-
-    _lw.alm2leg, _lw.leg2alm = _u64(_lw.alm2leg), _u64(_lw.leg2alm)
     from plancklens import qresp
     from lenspyx.remapping.utils_geom import pbdGeometry, pbounds
     from delensalot.core.cg import cd_solve
@@ -264,4 +279,5 @@ if len(results) == 2:
     print(f"  qebias last vs delensalot last, rho: "
           + " ".join(f"{r:6.3f}" for r in binned_rho(results["qebias"][-1], results["delensalot"][-1])))
 if args.save:
-    np.savez(args.save, plm_in=plm_in, **{k: np.array(v) for k, v in results.items()})
+    sel = (lambda v: [v[0], v[-1]]) if args.save_last else (lambda v: v)
+    np.savez(args.save, plm_in=plm_in, **{k: np.array(sel(v)) for k, v in results.items()})
