@@ -152,7 +152,7 @@ class LensingBiases:
             return (np.real_if_close(rlow[0]), np.real_if_close(rlow[1])) if matrix else np.real_if_close(rlow)
         fkw = dict(kw)
         if sw >= 30:
-            fkw["Lswitch"] = 0    # L < 30 are replaced by exact full-sky rows below; skip flat N1u_points
+            fkw["Lswitch"] = 0    # L <= 30 are replaced by exact full-sky rows below; skip flat N1u_points
         res = self.flat.N1u(clpp, matrix=matrix, Lmax=Lmax, Lpmax=Lp, **fkw)
         info = self.info = {"t_flat": time.time() - t0}
         if sw <= 2:

@@ -2404,6 +2404,7 @@ int pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, do
 
         #pragma omp for schedule(dynamic, 16)
         for (int a = 0; a < nl; a++) {
+            if (status) continue;
             double lax = lv[2 * a], lay = lv[2 * a + 1];
             double l1mx = L1x - lax, l1my = L1y - lay;
             const double *Gx = Gw + (size_t)a * nn;

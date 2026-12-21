@@ -479,8 +479,8 @@ class MAPLensing:
         """Band powers of lensing coefficients in the layout of this solver (packed alm to Lmax or n x n Fourier grid:
         estimates res.phi[i], res.normalized(...), the input of simulate): the cross-power of a and b (default the
         power of a) averaged over the modes with edges[i] <= L < edges[i + 1].  Returns (mean L of the modes of each
-        band, band power), with nan in empty bands; on the full sky, edges=None gives (L, spectrum) at every
-        multipole."""
+        band, band power), with nan in empty bands (on an even flat grid without its Nyquist row and column); on the
+        full sky, edges=None gives (L, spectrum) at every multipole."""
         a = np.asarray(a)
         b = a if b is None else np.asarray(b)
         if a.shape != self.keep.shape or b.shape != self.keep.shape:

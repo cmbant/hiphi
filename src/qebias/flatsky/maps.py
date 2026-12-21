@@ -502,13 +502,13 @@ def flat_response(dl=2.0, dense=40, ratio=1.1):
     multipoles from just below the smallest nonzero |L| of the lattice and then at multipoles spaced by about
     `ratio` up to Lmax (or the largest |L| of the lattice), joined by a cubic spline, with integration grid
     spacing dl (2 gives about 1e-4 at low L, 4 a few 1e-3).  The flat response differs from the spherical one of
-    the same multipole at low L (for temperature by a factor 3 at L = 1, 30% at L = 2, 1.5% at L = 10 and 0.2% at
-    L = 30), which matters for boxes with lattice spacing 2 pi / box of a few multipoles.  Neither accounts for the
+    the same multipole at low L (for temperature at lmax = 3000 by a factor 2.3 at L = 1, 26% at L = 2, 1.2% at L = 10
+    and 0.14% at L = 30), which matters for boxes with lattice spacing 2 pi / box of a few multipoles.  Neither accounts for the
     discreteness of the lattice sums: for temperature at lmax = 3000 the response of the actual lattice differs
     from the continuum by 0.1-0.4% (10 degree box) and up to 0.5% at its lowest mode (20 degrees), and by more
     for coarse lattices; calibrate with simulations (the cross-spectrum with the input) for that.  The table of
     each reconstruction, lattice and shift is computed once per callable (pass the same callable to calls that
-    share them); response="flat" in those functions makes one."""
+    share them); response="flat" makes one per call (in the MC helpers one for all their simulations)."""
     from scipy.interpolate import CubicSpline
     dl = float(dl)
     if not dl > 0:
