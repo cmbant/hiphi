@@ -103,7 +103,8 @@ class PerMode:
 
     def _entries(self):
         """Nonzero entries (i, j, per-coefficient values) of the map, computed once: the flat-sky table is already
-        per mode (a view, no gather); the curved-sky spectra are gathered at each call instead (keeping the memory at
+        per mode (kept as contiguous copies of its columns, made once: do not change `table` afterwards); the
+        curved-sky spectra are gathered at each call instead (keeping the memory at
         one spectrum rather than nf^2 coefficient arrays)."""
         ent = self.__dict__.get("_ent")
         if ent is None:
@@ -2677,8 +2678,9 @@ class WienerFilter:
     "twolevel" (exact coarse-grid Cholesky on l <= l_c plus isotropic diagonal above, or symmetric two-level dual
     Woodbury), "multigrid" / "ring" (on curved pixel noise: strictly linear SPD per-m ring-block Cholesky with
     automatic SO(3) axis alignment and low-rank hole Woodbury; on flat pixel noise: Smith-Zahn-Dore block-LDU V-cycle
-    harmonic multigrid), or "auto" (default: "iso" for isotropic or uniform noise, "twolevel" for masked or anisotropic
-    pixel noise).
+    harmonic multigrid), or "auto" (default: "iso" for isotropic noise or a uniform depth on an exact quadrature (Gauss-Legendre, not
+    HEALPix), "twolevel" for masked or anisotropic pixel noise; MAPLensing picks the ring-block one for curved
+    T / TEB at high S/N).
     chol_max: maximum real degrees of freedom in the coarse low-l block of prec="twolevel" (default 400)."""
 
     def __init__(self, op, C, Ninv=None, fields=None, Clen=None, N_unl=None, prec_epsilon=1e-2, noise=None,
@@ -2943,7 +2945,7 @@ class WienerFilter:
             M = dc["M_static_unl"]
             # For dual_fcg, each outer lensed step does up to 15 cheap inner PCG steps: allow as many at phi = 0; on
             # the flat sky these iterations are FFTs alone (20 times cheaper than lensed ones), for every method
-            maxit0 = 15 * maxiter if (method == "dual_fcg" or not curved) else maxiter
+            maxit0 = max(maxiter, min(1500, 15 * maxiter)) if (method == "dual_fcg" or not curved) else maxiter
             y, r, it, res = _solve_dual_pcg(A_dual, M, b, noise, y0=y0, tol=tol, maxiter=maxit0)
         elif method == "data":
             M = dc["M_static_len"]
@@ -3057,14 +3059,15 @@ class WienerFilter:
         phi = 0, skipping the lensing transforms).
 
         tol: relative preconditioned residual (|M r| / |M b| for isotropic noise, and for pixel-noise whitened
-        with polarization alone and a two-level preconditioner, where the relative error of Xbar is about 50 tol;
+        with polarization alone unless the preconditioner is a ring-block one, where the relative error of Xbar is
+        up to about 50 tol;
         M-energy residual sqrt(<r, M r> / <b, M b>) for all pixel dual solvers; for the other pixel-noise whitened
         solves the largest of the two and of 0.2 |r| / |u|, an upper estimate of the error of Xbar); u0: starting
         guess (u of a
         previous solution with a compatible method); method: "whitened", "data", "delens", or (pixel noise)
         "dual_fcg".  For pixel noise, info also carries r_ninv_r = r_pix^T N_pix^-1 r_pix; at phi = 0 "dual_fcg"
-        (and every dual method on the flat sky) runs single-level PCG (no lensing transforms) with up to 15 maxiter
-        iterations (min(1000, 6 maxiter) with the ring-block preconditioners of the sphere); "data" and "delens"
+        (and every dual method on the flat sky) runs single-level PCG (no lensing transforms) with up to min(1500,
+        15 maxiter) iterations (min(1000, 6 maxiter) with the ring-block preconditioners of the sphere); "data" and "delens"
         that do not reach tol at a lensed phi continue as "dual_fcg" for up to maxiter more iterations."""
         op, fields, noise = self.op, self.fields, self.noise
         t0 = time.time()
@@ -3108,8 +3111,9 @@ class WienerFilter:
             raise ValueError("method must be 'data', 'delens', 'whitened' or 'dual_fcg'")
         # Pixel noise: at high C/N, |M r| / |M b| alone can be small while xbar is wrong at the 10% level, so with
         # temperature (C/N of 1e6 and more) and with the ring-block preconditioners stop on the energy norm and the
-        # xbar estimate as well.  Polarization alone with the two-level preconditioner keeps the plain criterion: the
-        # error of xbar is then about 50 tol, and the stricter one triples the iterations
+        # xbar estimate as well.  Polarization alone with the other preconditioners (two-level, iso, multigrid)
+        # keeps the plain criterion: the error of xbar is then at most about 50 tol, and the stricter one triples
+        # the iterations
         use_energy = method == "whitened" and not noise.is_isotropic and (
             "T" in fields
             or isinstance(M, (_RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond)))

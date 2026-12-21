@@ -1485,8 +1485,7 @@ class FlatKernels:
         v1, v2, v3 = self.vectors(L1, L2, L3)
         denom = self._norm(0, self.x, L1) * self._norm(1, self.y, L2)
         if denom == 0:
-            qv, wq = (self.qgrid(nq, qmin, qmax) if q is None
-                      else (self._vec(q[0]).reshape(-1, 2), np.asarray(q[1], float)))
+            qv, wq = self._lens_modes(clpp, nq, qmin, qmax, q)
             return qv, wq, np.zeros(len(qv), float), 0.0
         qv, wq, Ku, S3u = self.pair_loops(v1, v2, clpp, nq=nq, qmin=qmin, kinds=kinds, q=q, qmax=qmax)
         nxy = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field)
@@ -1516,7 +1515,7 @@ class FlatKernels:
 
         Uses the symmetry q <-> L - q with the partition of unity |L - q|^4 / (|q|^4 + |L - q|^4) on the log-polar
         grid qgrid(nq, qmin, qmax) so that only the peak at q ~ 0 needs fine resolution.  qmax defaults to
-        max(2 lmax, lmax + 2000), as FlatN2 (the lens modes of the second-order response are not bounded by 2 lmax:
+        max(2 lmax, lmax + 2000), at least the lmax + 2000 of FlatN2 (the lens modes of the second-order response are not bounded by 2 lmax:
         stopping there is 5-20% low for lmax of a few hundred); clpp must reach qmax and the response spectra
         lmax + min(qmax, 2000) (both raise otherwise; R2u treats the response spectra as zero beyond their end, where
         the lens modes carry negligible weight).  mirror: compute only the lens modes on one side of L and take the
@@ -1527,9 +1526,9 @@ class FlatKernels:
             raise ValueError("Ls must be a 1D sequence of multipoles")
         if np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
             raise ValueError("multipoles Ls must be finite and non-negative")
-        clpp = np.asarray(clpp, float)
-        if clpp.ndim != 1:
+        if np.iscomplexobj(clpp) or np.ndim(clpp) != 1:
             raise ValueError("clpp must be a real one-dimensional array")
+        clpp = np.asarray(clpp, float)
         qm = max(2 * self.lmax, self.lmax + N2M_QMAX_MARGIN) if qmax is None else float(qmax)
         if qm > len(clpp) - 1:
             what = f"qmax = {qm:g}"

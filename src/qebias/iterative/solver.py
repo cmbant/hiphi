@@ -98,8 +98,9 @@ class MAPResult:
 def _warn_cg(what, n_bad, n, of="solves"):
     """Warn when n_bad of n conjugate-gradient solves stopped at cg_maxiter before reaching cg_tol."""
     if n_bad:
-        warnings.warn(f"{what} did not reach cg_tol in {n_bad} of {n} {of}; raise cg_maxiter or use "
-                      "cg_method='auto'", RuntimeWarning, stacklevel=3)
+        warnings.warn(f"{what} did not reach cg_tol in {n_bad} of {n} {of}: raise cg_maxiter, or try another "
+                      "cg_method / prec if they were set by hand (the README lists the regimes that do not "
+                      "converge)", RuntimeWarning, stacklevel=3)
 
 
 def _iso_inv_cov(C, Ninv, fields):
@@ -197,6 +198,7 @@ class MAPLensing:
             raise ValueError("sky must be 'full' or 'flat'")
 
         # Build or attach NoiseModel
+        self._noise_from_exp = noise is None
         if noise is None:
             NT, NP = exp.noise(ld, fields=fields)
             l = np.arange(ld + 1)
@@ -502,6 +504,9 @@ class MAPLensing:
         are not those of the fiducial model).  For isotropic noise from an Experiment."""
         if self.exp is None or not self.noise.is_isotropic:
             raise ValueError("forecast needs the isotropic noise of an Experiment (exp=)")
+        if not self._noise_from_exp:
+            raise ValueError("forecast uses the noise of exp, but the solver was given a separate noise= model: "
+                             "call qebias.IterativeLensing with the Experiment that describes that noise")
         from ..reconstruction import IterativeLensing
         return IterativeLensing(self.exp, self.fields, n_iter=n_iter, Lmax=self.Lmax, Lmax_delens=self.Lmax, **kw)
 
@@ -510,8 +515,8 @@ class MAPLensing:
         lmax_unl; larger values include the power lensed in from beyond the solver's unlensed band, within the
         spectra and, on the flat sky, the grid), lensed by `phi` (default: a Gaussian realization of C^phiphi to
         Lmax; or packed alm / an n x n Fourier grid) on a grid fine enough for the remapping (band at least
-        lmax + lmax_sim + the band of phi), observed with the noise model (beam, pixels and mask included) plus a
-        noise realization.  rng: a numpy Generator or seed.
+        lmax + lmax_sim + the band of phi), observed with the noise model (beam and pixels) plus a
+        noise realization (pixels of zero weight keep the noiseless signal; the solver does not use them).  rng: a numpy Generator or seed.
 
         Returns (data, phi): data = (t, e, b) harmonic coefficients for isotropic noise or (t, q, u) pixel maps for
         pixel noise, with None for the unused fields, so that run(*data) and qe_start(*data) take it directly; phi
@@ -623,6 +628,8 @@ class MAPLensing:
         `mf_method` control the simulation ensemble, and precomputed `mf0` / `mf_qe` may be passed in to reuse across
         data realizations.  callback(phi, info): called after each accepted L-BFGS iteration with the estimate and its
         info dict (e.g. to save a checkpoint to continue from with init=); returning True stops the iteration.
+        cg_tol, cg_maxiter: tolerance and iteration limit of each Wiener-filter solve (WienerFilter.solve; pixel-noise
+        solves at phi = 0, which need no lensing transforms, may take up to min(1500, 15 cg_maxiter) iterations).
         Returns a MAPResult."""
         d = self.data(t, e, b, q=q, u=u)
         mc_mf = None

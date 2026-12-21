@@ -193,7 +193,7 @@ bispectrum of the reconstructions; `k.pair_kernels(L1, L2, L3, rec.clpp)` return
 pair-loop kernels (`N^(2)_P = Q C^{kappa a}_{L3}`, `N^(3/2)_P = int_q K(q) B^{phi phi a}(q, -v3 - q, L3)`);
 `k.T2(L1, L2, L3, rec.clpp)` is the normalized coupled N1 triple cumulant `N^(1)_T`; and `k.N2_M(Ls, rec.clpp)`
 (also `rec.N2_M(Ls)`) is the second-order mean-squared power-spectrum bias `(1/2) int_q R2_x conj(R2_y) C^pp C^pp`,
-over lens modes to `qmax` (default max(2 lmax, lmax + 2000), as N2: stopping at 2 lmax is 5-20% low for lmax of a few
+over lens modes to `qmax` (default max(2 lmax, lmax + 2000), at least the lmax + 2000 of N2: stopping at 2 lmax is 5-20% low for lmax of a few
 hundred). The loop kernels (`pair_kernels`, `T2`, `N2_M`) need `clpp` to their largest lens mode and raise when it
 stops earlier (pass a smaller `qmax` to truncate deliberately).
 `k.vectors(L1, L2, L3)` constructs wavevectors `(v1, v2, v3)` of lengths `L_i + shift`

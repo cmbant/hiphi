@@ -1344,3 +1344,21 @@ def test_dual_fallback_and_cap_classification(cmb):
         nz = CurvedPixelNoise.healpix(nside, 2 * nside, ninv_T=caps * (4 * np.pi / hb.npix()) / (30 * A) ** 2, fields="T")
         found = _detect_disjoint_caps(nz)
         assert found is not None and len(found) == 2
+
+
+def test_review_edge_cases(cmb):
+    """degrade with a coarse nside that does not divide the map's; forecast refuses a separate noise model."""
+    import qebias as qb
+    from qebias.iterative import CurvedPixelNoise, IsotropicNoise, MAPLensing, gaussian_beam
+    for nside, mn, lc, nc in ((16, 6, 20, 12), (16, 4, 10, 8), (24, 4, 10, 8), (12, 4, 20, 12)):
+        npix = 12 * nside ** 2
+        ninv = np.random.default_rng(0).uniform(0.5, 1.5, npix)
+        nz = CurvedPixelNoise.healpix(nside, 24, ninv_T=ninv, beam_T=gaussian_beam(60.0, 24), fields="T")
+        c = nz.degrade(lc, min_nside=mn)
+        assert c.nside == nc and np.isclose(c.ninv_T.sum(), ninv.sum(), rtol=1e-12)
+    exp = qb.Experiment(delta_T=5.0, fwhm=5.0, lmin=2, lmax_T=60, lmax_P=60)
+    mp = MAPLensing(exp, "T", sky="full", spec=cmb, Lmax=60)
+    assert mp.forecast(n_iter=1).Lmax == 60
+    mp2 = MAPLensing(exp, "T", sky="full", spec=cmb, Lmax=60, noise=IsotropicNoise(mp.op, 2.0 * mp.noise.Ninv, "T"))
+    with pytest.raises(ValueError, match="separate noise"):
+        mp2.forecast(n_iter=1)

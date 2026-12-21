@@ -636,7 +636,8 @@ class CurvedPixelNoise:
             nside_c *= 2
         if self.nside is not None and nside_c > self.nside:
             nside_c = self.nside
-        if self.nside is not None and nside_c < self.nside and self.nside & (self.nside - 1) == 0:   # NESTED sums
+        pow2 = lambda k: k & (k - 1) == 0  # noqa: E731
+        if self.nside is not None and nside_c < self.nside and pow2(self.nside) and pow2(nside_c):  # NESTED sums
             hb_old = ducc0.healpix.Healpix_Base(self.nside, "RING")
             hb_new = ducc0.healpix.Healpix_Base(nside_c, "RING")
             ratio = (self.nside // nside_c) ** 2

@@ -377,7 +377,7 @@ class Reconstruction:
         (1/2) int_q |R2(L; q, L - q)|^2 C^phiphi_q C^phiphi_|L - q| (the counterpart of the pair bias N2 = N^(2)_P,
         lensing_bispectrum.tex Eq. (B6)).  Normalized with the kernel-grid response (cancelling quadrature error)
         and zeroed where the full-sky response vanishes.  The response spectra must extend to about lmax + 2000
-        (spec_lmax) and the lens modes run to qmax (default max(2 lmax, lmax + 2000), as N2; C^phiphi must reach
+        (spec_lmax) and the lens modes run to qmax (default max(2 lmax, lmax + 2000), at least that of N2; C^phiphi must reach
         it).  f2: "exact" (spec["gradgrad"], default when present) or "grad"; nq: (radial, angular) points of the
         log-polar grid of lens modes; kw: FlatKernels grid options (shift, grid, nr, nphi, dl, edge, nthreads, resp;
         here dl is the cell of grid="cart" for the CMB modes, not the lens-mode step of N2)."""
