@@ -59,11 +59,16 @@ and scaled to `norm="kappa"` to avoid bin-weighting bias):
 - **Zero-extra-WF delensed RD-$N_0$ (`cal.delta_rdn0(res)`):**
   Compares the data's delensed harmonic field spectra (`res.xwf` for $T, E$—avoiding $1/N_P$ residual-lensing
   amplification in `xbar_E`—and `res.xbar` for $B$) to the fiducial simulation mean `C_xbar_fid` in populated
-  multipole bins, forming $C_{{\rm eff}, ii} = r_i C_{{\rm tot}, ii}^{\rm res}$ and
-  $C_{{\rm eff}, TE} = \frac{1}{2}(r_T + r_E) C_{{\rm tot}, TE}^{\rm res}$, then mapping through the linear
-  residual-filter `_rdn0u` kernel scaled by $N_b^{\rm MC} / N_{0,b}^{\rm ref}$. It has exact zero mean on fiducial
-  data, costs zero extra Wiener filters, works on both isotropic and masked skies, and cancels noise and $A_L$
-  residual-$B$ covariance mismatches without inflating bandpower variance.
+  multipole bins, forming $C_{{\rm eff}, ii} = r_i C_{{\rm tot}, ii}^{\rm res}$ and PSD
+  $C_{{\rm eff}, TE} = \sqrt{r_T r_E}\, C_{{\rm tot}, TE}^{\rm res}$, then mapping through the full quadratic
+  residual-filter `N0u` kernel (zero-centered by subtracting the calibration-ensemble mean $\langle N_{0,b}^{\rm cal}\rangle$,
+  avoiding Jensen bias and linear-only truncation) scaled by $(N_b^{\rm MC} / N_{0,b}^{\rm ref}) / (1 - M_b)$, where
+  $1/(1 - M_b)$ is the analytic fixed-$W$ iterative delensing feedback gain. It has exact zero mean on the
+  calibration simulations and costs zero extra Wiener filters.
+- **Full-calibration delete-one jackknife covariance (`cal.calibration_covariance(res)`, `cal.calibration_error(res)`):**
+  Propagates the coupled calibration uncertainties of normalization (`W_cal^2` or `R_pow_pair`), `N_mc`, common
+  `mean_power` (masked paired mode), and `delta_rdn0` (including the cancellation or addition between `N_mc` and
+  `C_xbar_fid`), returning the `(n_bands, n_bands)` band covariance in milliseconds without refitting maps.
 - **Unified debiasing:** `cal.debiased_spectrum(res)` / `res.debiased_spectrum(cal=cal)` returns
   `cal.raw_power(res) - cal.rdn0(res)[0] - mf_bias` (and forbids double-subtracting manual `rdn0`/`n1` alongside
   `cal=`).

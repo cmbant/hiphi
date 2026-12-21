@@ -384,11 +384,16 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
     instead of a scalar `fsky`, and `N_mc = 0.5 <C[(phi_a - phi_b)/W_ref]> / R_pow_pair`.
     The centered response uses two or more independent lens realizations. The auto-spectrum also subtracts
     the calibrated common mean power. Use matched mean fields in the calibration and data.
-  - `cal.N_mc_err` is the Monte Carlo error of `N_mc`, and `cal.norm_err` the relative uncertainty of the
-    normalization, which enters the debiased spectrum as about `norm_err * C_L`;
+  - `cal.N_mc_err` is the Monte Carlo error of `N_mc` at fixed normalization, and `cal.norm_err` the relative
+    uncertainty of the normalization; for the full coupled calibration error budget (jointly propagating
+    normalization, `N_mc`, `mean_power`, `delta_rdn0`, and cross-band correlations via a delete-one jackknife),
+    use `cal.calibration_covariance(res)` / `cal.calibration_error(res)`;
   - `cal.rdn0(res)` (or `res.rdn0(cal=cal)`) adds a realization-dependent shift computed from the data's delensed
-    fields (`res.xwf` for $T, E$; `res.xbar` for $B$) at no extra Wiener-filter cost. It has zero mean over the
-    calibration simulations. Its behavior for different noise and lensing spectra is an approximation;
+    fields (`res.xwf` for $T, E$; `res.xbar` for $B$) at no extra Wiener-filter cost, using the full quadratic
+    `N0u` kernel zero-centered on the calibration ensemble with analytic fixed-$W$ delensing feedback `1 / (1 - M_b)`.
+    It has exact zero mean over the calibration simulations, cancels moderate-noise mismatches to ~1–3%, and
+    reduces deep-polarization off-fiducial bias (though at deep polarization internal delensing still damps
+    `xbar_B` and can modestly increase fiducial bandpower scatter);
   - `cal.debiased_spectrum(res)` (or `res.debiased_spectrum(cal=cal)`) forms the debiased spectrum. Do not subtract
     `N1` again: `N_mc` already includes it. The calibration fixes `norm`, `edges`, the MAP iteration `step` and
     `it` / `spec_res`, and refuses conflicting arguments.

@@ -713,3 +713,193 @@ def test_debias_input_checks_and_curl_callback(cmb):
     assert seen[0][0] is res.phi[-1] and seen[0][1] is res.omega[-1]
     res2 = mp.run(*data, n_iter=1, init=seen[0])
     assert len(res2.phi) == len(res2.omega)
+
+
+def test_delta_rdn0_feedback_and_quadratic_scaling(cmb):
+    """Updated delta_rdn0 uses zero-centered quadratic N0u and analytic fixed-W delensing feedback 1 / (1 - M_b)."""
+    from types import SimpleNamespace
+    ld, lu, n, box = 600, 750, 48, np.radians(8.0)
+    edges = np.array([60.0, 250.0, 500.0])
+
+    # Deep EB with IterativeLensing has feedback gain > 1; T has feedback gain ~ 1; without it/spec_res gain == 1
+    camb = spectra.CambLensing(1500)
+    spec = camb.spectra(gradgrad=False)
+    exp_eb = _exp(ld, delta=1.0, fwhm=3.0, lmin=30)
+    it_eb = qb.IterativeLensing(exp_eb, "EB", n_iter=4, camb=camb, Lmax=ld, Lmax_delens=ld)
+    mp_eb = MAPLensing(exp_eb, "EB", spec=spec, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box,
+                       epsilon=1e-6, nthreads=2)
+    sims, pins = [], []
+    for k in range(3):
+        d_k, p_k = mp_eb.simulate(rng=70 + k)
+        sims.append(mp_eb.run(*d_k, n_iter=3, cg_tol=1e-5))
+        pins.append(p_k)
+    cal_it = mp_eb.calibrate_debias(sims, pins, it=it_eb, norm="kappa", edges=edges)
+    cal_noit = mp_eb.calibrate_debias(sims, pins, norm="kappa", edges=edges)
+    assert np.all(cal_it._rd_cache["feedback_gain"] > 1.1)
+    assert np.allclose(cal_noit._rd_cache["feedback_gain"], 1.0)
+    # Exact zero-mean calibration identity holds to machine precision
+    assert np.allclose(np.mean([cal_it.delta_rdn0(s) for s in sims], axis=0), 0.0, atol=1e-12 * np.max(cal_it.N_mc))
+
+    # Uniformly rescaling both xwf and xbar by sqrt(s) scales N0u quadratically (as s^2, not linear 2s - 1)
+    s_fac = 1.5
+    s0 = sims[0]
+    s_scaled = SimpleNamespace(solver=mp_eb, phi=s0.phi,
+                               xbar=np.sqrt(s_fac) * s0.xbar, xwf=np.sqrt(s_fac) * s0.xwf)
+    rc = cal_noit._rd_cache
+    n0_s0 = cal_noit.delta_rdn0(s0) / rc["scale_rd"] + rc["n0_cal_mean"]
+    n0_s1 = cal_noit.delta_rdn0(s_scaled) / rc["scale_rd"] + rc["n0_cal_mean"]
+    assert np.allclose(n0_s1, (s_fac ** 2) * n0_s0, rtol=1e-12)
+
+    # Temperature has negligible delensing feedback (gain ~ 1.0)
+    exp_t = _exp(ld, delta=5.0, fwhm=3.0, lmin=30)
+    it_t = qb.IterativeLensing(exp_t, "T", n_iter=2, camb=camb, Lmax=ld, Lmax_delens=ld)
+    mp_t = MAPLensing(exp_t, "T", spec=spec, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box,
+                      epsilon=1e-6, nthreads=2)
+    dt, pt = mp_t.simulate(rng=80)
+    rt = mp_t.run(*dt, n_iter=2, cg_tol=1e-5)
+    dt2, pt2 = mp_t.simulate(rng=81)
+    rt2 = mp_t.run(*dt2, n_iter=2, cg_tol=1e-5)
+    cal_t = mp_t.calibrate_debias([rt, rt2], [pt, pt2], it=it_t, norm="kappa", edges=edges)
+    assert np.allclose(cal_t._rd_cache["feedback_gain"], 1.0, atol=1e-2)
+
+
+def test_calibration_jackknife_covariance_matches_refit(cmb):
+    """Fast algebraic delete-one jackknife covariance matches brute-force leave-one-out refits of calibrate_debias
+    to machine precision (rd=False) and a few percent (rd=True), in isotropic cross and masked paired modes."""
+    # 1. Isotropic cross mode (flat EB, single & paired)
+    ld, lu, n, box = 500, 600, 48, np.radians(8.0)
+    edges = np.array([60.0, 220.0, 440.0])
+    mp = MAPLensing(_exp(ld, delta=6.0, fwhm=4.0, lmin=30), "EB", spec=cmb, Lmax=ld, lmax_unl=lu,
+                    sky="flat", n=n, box=box, epsilon=1e-6, nthreads=2)
+    sims_a, sims_b, pins = [], [], []
+    for k in range(10):
+        da, pk = mp.simulate(rng=200 + k)
+        db, _ = mp.simulate(rng=300 + k, phi=pk)
+        sims_a.append(mp.run(*da, n_iter=2, cg_tol=1e-5))
+        sims_b.append(mp.run(*db, n_iter=2, cg_tol=1e-5))
+        pins.append(pk)
+    dt, _ = mp.simulate(rng=400)
+    res_t = mp.run(*dt, n_iter=2, cg_tol=1e-5)
+
+    for sb in (None, sims_b):
+        cal = mp.calibrate_debias(sims_a, pins, phis_hat_b=sb, spec_res=cmb, norm="kappa", edges=edges)
+        for rd in (False, True):
+            cov = cal.calibration_covariance(res_t, rd=rd)
+            err = cal.calibration_error(res_t, rd=rd)
+            assert cov.shape == (2, 2) and np.allclose(cov, cov.T)
+            assert np.all(np.linalg.eigvalsh(cov) >= -1e-20 * np.max(np.diag(cov)))
+            assert np.allclose(err, np.sqrt(np.diag(cov)))
+            # Brute-force leave-one-out refit
+            debs = []
+            for k in range(len(sims_a)):
+                ck = mp.calibrate_debias([sims_a[j] for j in range(len(sims_a)) if j != k],
+                                         [pins[j] for j in range(len(pins)) if j != k],
+                                         phis_hat_b=None if sb is None else [sb[j] for j in range(len(sb)) if j != k],
+                                         spec_res=cmb, norm="kappa", edges=edges)
+                debs.append(ck.debiased_spectrum(res_t, rd=rd))
+            arr = np.asarray(debs)
+            df = arr - arr.mean(0)
+            cov_bf = ((len(sims_a) - 1.0) / len(sims_a)) * (df.T @ df)
+            if not rd:
+                assert np.allclose(cov, cov_bf, rtol=1e-11, atol=1e-25)
+            else:
+                assert np.allclose(err, np.sqrt(np.diag(cov_bf)), rtol=0.15)
+        # res=None evaluates fiducial covariance cleanly
+        cov_fid = cal.calibration_covariance(rd=False)
+        assert cov_fid.shape == (2, 2) and np.all(np.isfinite(cov_fid))
+
+    # 2. Masked paired mode (synthetic high-S/N maps with constant mean-field offset + noise to guarantee R_lo > 0)
+    yy, xx = np.mgrid[0:n, 0:n] / n
+    mask = (np.hypot(xx - 0.5, yy - 0.5) < 0.4).astype(float)
+    depth = 0.5 + xx
+    ninv_P = mask * depth * ((box / n) ** 2) / (10.0 * spectra.ARCMIN) ** 2
+    noise = FlatPixelNoise(n, box, ld, ninv_P=ninv_P, beam_P=gaussian_beam(6.0, ld, lmin=30),
+                           fields="EB", nthreads=2)
+    mpm = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-6, nthreads=2)
+    rng = np.random.default_rng(505)
+    Cp = np.zeros((ld + 1, 3, 3)); Cp[:, 0, 0] = cmb["pp"][:ld + 1]
+    W_unit = np.ones(ld + 1)
+    mu = np.where(mpm.keep, fm.gaussian_teb(Cp, n, box, rng=rng)[0] * 0.4, 0.0)
+    mp_a, mp_b, mp_in = [], [], []
+    for _ in range(5):
+        p_in = np.where(mpm.keep, fm.gaussian_teb(Cp, n, box, rng=rng)[0], 0.0)
+        na = np.where(mpm.keep, fm.gaussian_teb(Cp, n, box, rng=rng)[0] * 0.3, 0.0)
+        nb = np.where(mpm.keep, fm.gaussian_teb(Cp, n, box, rng=rng)[0] * 0.3, 0.0)
+        mp_a.append(mu + 0.7 * p_in + na)
+        mp_b.append(mu + 0.7 * p_in + nb)
+        mp_in.append(p_in)
+    p_test = mu + 0.7 * np.where(mpm.keep, fm.gaussian_teb(Cp, n, box, rng=rng)[0], 0.0)
+    p_test_b = 0.7 * np.where(mpm.keep, fm.gaussian_teb(Cp, n, box, rng=rng)[0], 0.0)
+    calm = mpm.calibrate_debias(mp_a, mp_in, phis_hat_b=mp_b, W_ref=W_unit, norm="kappa", edges=edges, mode="paired")
+    for rs in (None, (p_test, p_test_b)):
+        cov_m = calm.calibration_covariance(p_test, rd=False, res_split=rs)
+        debs_m = []
+        for k in range(5):
+            ck = mpm.calibrate_debias([mp_a[j] for j in range(5) if j != k],
+                                      [mp_in[j] for j in range(5) if j != k],
+                                      phis_hat_b=[mp_b[j] for j in range(5) if j != k],
+                                      W_ref=W_unit, norm="kappa", edges=edges, mode="paired")
+            debs_m.append(ck.debiased_spectrum(p_test, rd=False, res_split=rs))
+        arr_m = np.asarray(debs_m)
+        df_m = arr_m - arr_m.mean(0)
+        cov_m_bf = (4.0 / 5.0) * (df_m.T @ df_m)
+        assert np.allclose(cov_m, cov_m_bf, rtol=1e-11, atol=1e-25)
+    # Only 2 masked pairs -> delete-one centered covariance is undefined (returns NaN)
+    calm2 = mpm.calibrate_debias(mp_a[:2], mp_in[:2], phis_hat_b=mp_b[:2], W_ref=W_unit,
+                                 norm="kappa", edges=edges, mode="paired")
+    assert np.all(np.isnan(calm2.calibration_covariance(p_test, rd=False)))
+
+
+@pytest.mark.slow
+def test_slow_masked_flat_paired_debias_unbiased():
+    """Masked varying-depth FlatPixelNoise EB ensemble: verifies paired-mode calibration (`R_pow_pair`,
+    `mean_power`, `calibration_covariance`) recovers C_in unbiasedly on independent paired test maps."""
+    qb.set_nthreads(2)
+    n, box, ld, lu = 64, np.radians(10.0), 600, 750
+    spec = spectra.camb_spectra(1500)
+    yy, xx = np.mgrid[0:n, 0:n] / n
+    r = np.hypot(xx - 0.5, yy - 0.5)
+    mask = np.where(r <= 0.34, 1.0,
+                    np.where(r < 0.46, 0.5 * (1.0 + np.cos(np.pi * (r - 0.34) / 0.12)), 0.0))
+    depth = 0.4 + 1.6 * (0.5 * (1.0 + np.sin(2.0 * np.pi * xx) * np.cos(np.pi * (yy - 0.5))))
+    ninv_P = mask * depth * ((box / n) ** 2) / (3.0 * np.sqrt(2.0) * spectra.ARCMIN) ** 2
+    noise = FlatPixelNoise(n, box, ld, ninv_P=ninv_P, beam_P=gaussian_beam(6.0, ld, lmin=30),
+                           fields="EB", nthreads=2)
+    mp = MAPLensing(spec=spec, Lmax=ld, lmax_unl=lu, noise=noise, mf="hybrid", epsilon=1e-6, nthreads=2)
+    edges = np.array([60.0, 200.0, 420.0])
+    kscale = mp._norm_scale("kappa")
+    Cp = np.zeros((ld + 1, 3, 3)); Cp[:, 0, 0] = spec["pp"][:ld + 1]
+
+    d0, _ = mp.simulate(rng=900)
+    r0 = mp.run(*d0, n_iter=2, cg_tol=1e-6, mf_sims=8, mf_seed=77)
+
+    def _pair(sp, sa, sb):
+        p = np.where(mp.keep, fm.gaussian_teb(Cp, n, box, rng=np.random.default_rng(sp),
+                                              shift=mp.op.shift, nthreads=2)[0], 0.0)
+        da, _ = mp.simulate(rng=sa, phi=p)
+        db, _ = mp.simulate(rng=sb, phi=p)
+        return p, mp.run(*da, n_iter=6, cg_tol=1e-6, grad_tol=1e-4, mf0=r0.mf0, mf_qe=r0.mf_qe), \
+               mp.run(*db, n_iter=6, cg_tol=1e-6, grad_tol=1e-4, mf0=r0.mf0, mf_qe=r0.mf_qe)
+
+    ca, cb, cp = [], [], []
+    for k in range(12):
+        pk, ra, rb = _pair(100 + k, 200 + k, 300 + k)
+        cp.append(pk); ca.append(ra); cb.append(rb)
+    cal = mp.calibrate_debias(ca, cp, phis_hat_b=cb, norm="kappa", edges=edges, mode="paired")
+    assert np.all(cal.R_pow_pair > 0)
+
+    cin, deb, n_meas = [], [], []
+    for k in range(8):
+        pk, ra, rb = _pair(500 + k, 600 + k, 700 + k)
+        cin.append(map_power(mp, pk * kscale, edges=edges))
+        deb.append(0.5 * (cal.debiased_spectrum(ra, rd=True) + cal.debiased_spectrum(rb, rd=True)))
+        n_meas.append(0.5 * map_power(mp, cal.normalize(ra) - cal.normalize(rb), edges=edges) / cal.R_pow_pair)
+    cin, deb, n_meas = np.asarray(cin), np.asarray(deb), np.asarray(n_meas)
+    cov_cal = cal.calibration_covariance(ra, rd=True)
+    assert np.all(np.isfinite(cov_cal)) and np.all(np.linalg.eigvalsh(cov_cal) >= -1e-20 * np.max(np.diag(cov_cal)))
+    n_ratio = cal.N_mc / n_meas.mean(0)
+    assert np.all((n_ratio > 0.85) & (n_ratio < 1.15))
+    diff = deb - cin
+    se = np.sqrt(diff.var(0, ddof=1) / len(diff) + np.diag(cov_cal))
+    z = diff.mean(0) / se
+    assert np.all(np.abs(z) < 3.5), f"Masked paired debias z={z}, n_ratio={n_ratio}"
