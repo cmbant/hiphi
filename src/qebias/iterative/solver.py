@@ -247,7 +247,11 @@ class MAPLensing:
         self.prior = np.where(keep, 1.0 / np.where(keep, cpp_mode, 1.0), 0.0)
         self.RF = per(RF)
         self.Rmf = per(Rmf) if mf in ("analytic", "hybrid") else np.zeros_like(self.prior)
-        self.H0inv = np.where(keep, 1.0 / (self.RF + self.prior + ~keep), 0.0)
+        # initial inverse Hessian: Fisher response, prior and the curvature R^MF of the analytic mean-field term (left
+        # out, full L-BFGS steps overshoot where R^MF is comparable to R^F, e.g. deep polarization at high L), floored
+        # at half the Fisher-plus-prior curvature where R^MF < 0
+        H0 = self.RF + self.prior
+        self.H0inv = np.where(keep, 1.0 / (np.maximum(H0 + self.Rmf, 0.5 * H0) + ~keep), 0.0)
 
         Clen = _spectra.matrices(spec, ld, response="len")[0]
         self._Clen_dat = Clen
