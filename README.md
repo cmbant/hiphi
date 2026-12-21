@@ -123,7 +123,8 @@ the BB pair out with `pairs=` (e.g. `"TT,TE,EE,EB,TB"`, with `joint=True` for th
 reconstruction: the estimator minus the quadratic estimators of those fields with the same filter, weighted per L
 so that the response to each of them vanishes (Namikawa, Hanson & Takahashi 2013); it is a `Reconstruction` like any
 other (response, N0, N1, N2, crosses). For temperature source hardening the response and N0 agree with plancklens
-(`ptt_bh_s`) to 3e-6. `rec.cross(other)` also accepts estimators with different lmax (the one with the smaller lmax
+(`ptt_bh_s`) to 3e-6. In flat-sky simulations (`mc_n1_flat`, lmax 2000, 1 muK-arcmin, 160 groups) the N1 of the
+GMV estimator hardened against sources (7-34% of N0) agrees with `rec.N1()` within errors of 0.7-1.6% of N1. `rec.cross(other)` also accepts estimators with different lmax (the one with the smaller lmax
 is padded with zeros, `estimators.pad`), giving the biases of their cross-spectrum to the smaller Lmax.
 
 **Iterative (partially delensed) reconstruction.** `spectra.CambLensing(lmax)` keeps a CAMB model and returns the

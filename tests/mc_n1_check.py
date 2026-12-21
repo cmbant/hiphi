@@ -16,7 +16,10 @@ response; the estimator is unchanged).  The difference of two runs with the same
   python tests/mc_n1_check.py run --sets 70                    # full sky, lmax 1000, 1 muK-arcmin: about 25 s a set
   python tests/mc_n1_check.py run --sets 70 --scale 0.25       # first-order test
   python tests/mc_n1_check.py run --sky flat --lmax 2000 --lmax-unl 2500 --n 512 --box 20 --fwhm 1 --sets 40
-  python tests/mc_n1_check.py run --lmax 500 --sets 80 --ests T,TxEB,TEBxEB,TEBxTEBc,rot:EB,amp:T,src:T,amp:EB,amp=EE+EB,amp=BB
+  python tests/mc_n1_check.py run --lmax 500 --sets 80
+      --ests T,TxEB,TEBxEB,TEBxTEBc,rot:EB,amp:T,src:T,amp:EB,amp=EE+EB,amp=BB    # other fields, pairs, crosses
+  python tests/mc_n1_check.py run --sky flat --lmax 2000 --lmax-unl 2500 --n 512 --box 20 --fwhm 1 --sets 160
+      --ests T,T/src,TEB/src                                                      # hardened estimators
   python tests/mc_n1_check.py report [the same options]        # table from all saved runs of this configuration
 
 Runs are saved under --out (one npz per run, named by the configuration and the first set); a later run with
@@ -46,8 +49,9 @@ def parse():
     p.add_argument("--sky", choices=("full", "flat"), default="full")
     p.add_argument("--ests", default="EB,EBc",
                    help="comma-separated estimators: fields (T, EB, TEB) with a final c for curl; field:fields for "
-                        "another field (amp:EB, rot:EB, src:T) or field=pairs joined by + (amp=EE+EB, lens=EB); AxB "
-                        "for the cross-spectrum of two of these (TEBxEB)")
+                        "another field (amp:EB, rot:EB, src:T) or field=pairs joined by + (amp=EE+EB, lens=EB); A/src "
+                        "for A hardened against a field (T/src, T/src+amp); AxB for the cross-spectrum of two of "
+                        "these (TEBxEB)")
     p.add_argument("--lmin", type=int, default=30)
     p.add_argument("--lmax", type=int, default=1000)
     p.add_argument("--dT", type=float, default=1.0, help="temperature noise, muK-arcmin")
@@ -68,6 +72,9 @@ def estimator(e, exp, spec, Lmax):
     if "x" in e:
         A, B = (estimator(x, exp, spec, Lmax) for x in e.split("x"))
         return A.cross(B)
+    if "/" in e:
+        base, against = e.split("/")
+        return estimator(base, exp, spec, Lmax).hardened(tuple(against.split("+")))
     if "=" in e:
         field, f = e.split("=")
         return qb.Reconstruction(exp, pairs=f.replace("+", ","), field=field, spec=spec, Lmax=Lmax)
@@ -75,6 +82,11 @@ def estimator(e, exp, spec, Lmax):
     if field:
         return qb.Reconstruction(exp, f, field=field, spec=spec, Lmax=Lmax)
     return qb.Reconstruction(exp, f.rstrip("c"), curl=f.endswith("c"), spec=spec, Lmax=Lmax)
+
+
+def label(e):
+    """File-name form of an estimator of --ests."""
+    return e.replace(":", "-").replace("=", "-").replace("/", "-h-")
 
 
 def setup(a):
@@ -139,7 +151,7 @@ def run(a):
         print(f"set {g}: {time.time() - t0:.0f} s", flush=True)
     os.makedirs(a.out, exist_ok=True)
     for e in recs:
-        np.savez(os.path.join(a.out, f"{tag}_{e.replace(':', '-').replace('=', '-')}_{a.first}.npz"), est=np.array(est[e]), edges=edges)
+        np.savez(os.path.join(a.out, f"{tag}_{label(e)}_{a.first}.npz"), est=np.array(est[e]), edges=edges)
     report(a)
 
 
@@ -148,7 +160,7 @@ def report(a):
     np.set_printoptions(linewidth=200, precision=4, suppress=True)
     print(f"{tag}: bands {edges}")
     for e, r in recs.items():
-        files = sorted(glob.glob(os.path.join(a.out, f"{tag}_{e.replace(':', '-').replace('=', '-')}_*.npz")))
+        files = sorted(glob.glob(os.path.join(a.out, f"{tag}_{label(e)}_*.npz")))
         if not files:
             print(f"{e}: no runs saved under {a.out}")
             continue
