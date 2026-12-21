@@ -127,3 +127,51 @@ def test_strip_footprint_guard():
     disc = (np.hypot(x[:, None] - 0.5, x[None, :] - 0.5) < 0.35).astype(float)
     assert strip_footprint_ok(_setup(n, "T", rect)[1]) and strip_footprint_ok(_setup(n, "TEB", holes)[1])
     assert not strip_footprint_ok(_setup(n, "T", disc)[1])
+
+
+def test_diagonal_strip_and_diamond():
+    """A weight depending on (i + j) mod n is inverted exactly; a diamond patch selects the diagonal pair."""
+    rng = np.random.default_rng(11)
+    n = 24
+    i, j = np.indices((n, n))
+    prof = np.where((np.arange(n) > 4) & (np.arange(n) < 17), rng.uniform(0.4, 1.0, n), 0.0)
+    for fields in ("T", "TEB"):
+        op, noise, S, _ = _setup(n, fields, prof[(i + j) % n], snr=300.0)
+        (ax, wT, wP), = strip_axes(noise)
+        assert ax == 2
+        M = _StripBlockPrecond(op, noise, S, fields, ax, wT, wP)
+        v = _rand(op, rng, len(FIELDS[fields]))
+        assert np.max(np.abs(M(v + S(noise.apply_Ninv(S(v)))) - v)) < 1e-9 * np.max(np.abs(v))
+    n = 48
+    i, j = np.indices((n, n))
+    w = ((np.abs((i + j) % n - 24) < 12) & (np.abs((i - j) % n - 24) < 14)).astype(float)
+    op, noise, S, _ = _setup(n, "T", w, snr=3e3, ld=400)
+    from qebias.iterative.flatstrip import strip_footprint_ok
+    assert [a[0] for a in strip_axes(noise)] == [2, 3] and strip_footprint_ok(noise)
+    M = make_flat_strip_precond(op, noise, S, "T")
+    rhs = S(noise.data_to_harm((rng.standard_normal((n, n)),)))
+    u, it, res = _solve_harm_pcg_energy(op, lambda x: x + S(noise.apply_Ninv(S(x))), M, rhs, tol=1e-7, maxiter=80)
+    assert res[-1] < 1e-7 and it < 60
+
+
+def test_flat_solve_zero_batch():
+    rng = np.random.default_rng(12)
+    n, box, ld = 32, np.radians(15.0), 250
+    x = np.arange(n) / n
+    w = np.outer(np.abs(x - 0.5) < 0.36, np.abs(x - 0.5) < 0.4).astype(float)
+    C = _spec(ld, cbb=0.0)
+    op = FlatLensingOp(n, box, ld, ld, epsilon=1e-10, nthreads=2)
+    beam = gaussian_beam(8.0, ld, lmin=2)
+    wn = w * (box / n) ** 2 * 100.0 / C[ld, 0, 0]
+    noise = FlatPixelNoise(n, box, ld, ninv_T=wn, ninv_P=wn * C[ld, 0, 0] / C[ld, 1, 1], beam_T=beam, beam_P=beam,
+                           fields="TEB", nthreads=2)
+    wf = WienerFilter(op, C, noise=noise)
+    assert wf.can_batch_zero("dual_fcg") and not wf.can_batch_zero("data")
+    ds = [tuple(rng.standard_normal((n, n)) for _ in range(3)) for _ in range(3)]
+    bat = wf.solve_zero_batch(ds, tol=1e-9, maxiter=200, method="dual_fcg")
+    for d, (xw, xb, u, info) in zip(ds, bat):
+        x1, xb1, u1, i1 = wf.solve(None, d, tol=1e-9, maxiter=200, method="dual_fcg")
+        assert info["converged"] and i1["converged"]
+        assert np.max(np.abs(xw - x1)) < 1e-7 * np.max(np.abs(x1))
+        assert np.max(np.abs(xb - xb1)) < 1e-7 * np.max(np.abs(xb1))
+        assert abs(info["r_ninv_r"] - i1["r_ninv_r"]) < 1e-8 * abs(i1["r_ninv_r"])

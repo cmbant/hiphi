@@ -5130,7 +5130,8 @@ class WienerFilter:
         if self.noise.is_isotropic or getattr(self.noise, "is_uniform", False):
             return False
         if not np.issubdtype(self.op.ells("dat").dtype, np.integer):
-            return False
+            # flat: batched strip-block (or isotropic) harmonic PCG, as solve() uses for "dual_fcg"
+            return method == "dual_fcg" and self.prec_mode != "iso" and self._flat_strip_ok()
         if method is None:
             method = "whitened"
         if method not in ("dual_fcg", "whitened"):
@@ -5155,21 +5156,32 @@ class WienerFilter:
             return []
         if method is None:
             method = "whitened"
-        M_ring = self._get_ring_unl() if method == "dual_fcg" else self.M
         nt = max(1, int(noise.nthreads))
         ld = int(op.lmax_dat)
         lu = int(op.lmax_unl)
-        same_l = (lu == ld)
-        # At phi = 0, A_0 = I and b = 0 identically on l > lmax_dat, so solve purely on l <= lmax_dat
-        # (eliminates _cut and lmax_unl padding on every PCG step!) and zero-pad u once at exit.
-        op_d = _CurvedDatOp(op)
-        S_d = self.S if same_l else PerMode(op_d, self._C_arr[:ld + 1], "dat", fields).sqrt()
-        M_iso_d = self.M_iso if same_l else S_d.one_plus_inv(PerMode(op_d, noise.mean_Ninv_spec("full"), "dat", fields))
-        M_batch_d = (lambda R_d: M_ring.apply_dat_batch(R_d, M_iso_dat=M_iso_d)) if hasattr(M_ring, "apply_dat_batch") else M_ring.apply_batch
-        maxit0 = max(maxiter, min(1000, 6 * maxiter)) if method == "dual_fcg" else maxiter
-        keep_ld = None if same_l else (_alm_l(lu) <= ld)
         nf = len(FIELDS[fields])
-        nalm_u = len(_alm_l(lu))
+        if not np.issubdtype(op.ells("dat").dtype, np.integer):
+            # flat: data and unlensed coefficients share the (n, n) grid; S_d is zero outside the data band
+            same_l, keep_ld, nalm_u = True, None, 0
+            op_d = op
+            S_d, M_flat = self._get_flat_strip("unl")
+            if hasattr(M_flat, "apply_dat_batch"):
+                M_batch_d = M_flat.apply_dat_batch
+            else:
+                def M_batch_d(R_d):
+                    return np.stack([M_flat(r) for r in R_d])
+        else:
+            M_ring = self._get_ring_unl() if method == "dual_fcg" else self.M
+            same_l = (lu == ld)
+            # At phi = 0, A_0 = I and b = 0 identically on l > lmax_dat, so solve purely on l <= lmax_dat
+            # (eliminates _cut and lmax_unl padding on every PCG step!) and zero-pad u once at exit.
+            op_d = _CurvedDatOp(op)
+            S_d = self.S if same_l else PerMode(op_d, self._C_arr[:ld + 1], "dat", fields).sqrt()
+            M_iso_d = self.M_iso if same_l else S_d.one_plus_inv(PerMode(op_d, noise.mean_Ninv_spec("full"), "dat", fields))
+            M_batch_d = (lambda R_d: M_ring.apply_dat_batch(R_d, M_iso_dat=M_iso_d)) if hasattr(M_ring, "apply_dat_batch") else M_ring.apply_batch
+            keep_ld = None if same_l else (_alm_l(lu) <= ld)
+            nalm_u = len(_alm_l(lu))
+        maxit0 = max(maxiter, min(1000, 6 * maxiter)) if method == "dual_fcg" else maxiter
 
         def par_map(fn, items):
             n_it = len(items)

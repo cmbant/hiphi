@@ -342,10 +342,12 @@ perturbation FGMRES about `phi = 0` of the sphere. On a 15-degree box (n = 256, 
 
 (the pixel dual solver used before needed about 200 iterations at `phi = 0` for holes alone and 1000 to over 2000,
 or did not converge, for the others). The strip blocks are dense, 21 MB for `T` and up to 190 MB for `TEB` at this
-size, growing as the cube of `lmax * box`. Footprints that do not fill the rectangle of their observed rows and
-columns to 95% (a disc, a rotated patch) keep the earlier flexible CG and remain slow at high S/N: the two strips
-do not help them (a disc at 3 muK-arcmin does not converge in 1000 iterations with either). Deep masked `"EB"` keeps
-`"delens"`, which is faster there at a lensed `phi`. Mean-field simulations are not batched on the flat sky.
+size, growing as the cube of `lmax * box`. A patch bounded by the two box diagonals (a diamond) uses the pair of
+diagonal strips instead. Footprints that do not fill their bounding rectangle or diamond to 95% (a disc, an octagon)
+keep the earlier flexible CG and remain slow at high S/N: sweeps over two or over all four directions do not help
+them (a disc at 3 muK-arcmin does not converge in 1000 iterations with either). Deep masked `"EB"` keeps `"delens"`,
+which is faster there at a lensed `phi`. At `phi = 0`, mean-field simulations are batched through the strip blocks
+as on the sphere (a 4-iteration `TEB` run on the apodized patch above: 105 s).
 
 The solver subtracts the masked QE mean field at the starting point. By default (`mf="hybrid"`) it combines a one-time
 signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations)

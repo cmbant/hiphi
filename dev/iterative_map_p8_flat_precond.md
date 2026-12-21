@@ -1,7 +1,7 @@
 # Plan: flat-sky masked Wiener filter (strip blocks), and schemes shared with the sphere
 
 Status: stages 1, 2 and 4 implemented (`iterative/flatstrip.py`, the flat branches of
-`WienerFilter._solve_pixel_dual`, `tests/test_iterative_flatstrip.py`); stages 0, 3 and 5 are not. The plan below
+`WienerFilter._solve_pixel_dual`, `tests/test_iterative_flatstrip.py`); stages 0, 3 and 5 are not (0 and 3 by decision, see below). The plan below
 is as first written, apart from this section. The prototypes are `dev/proto_flat_dense.py` (small dense boxes, no
 package dependence) and `dev/proto_flat_congruence.py` (the package solvers with one preconditioner replaced).
 
@@ -37,9 +37,23 @@ Changes from the review:
 - A joint E-B block costs 4 times the memory of an E block and TEB 9 times, not "twice".
 - **Stage 3 (hole Woodbury) is not needed on the flat sky at these depths:** holes add a few iterations.
 
-Open: a corner term for 1 muK-arcmin (89 iterations at `phi = 0`); footprints that are not rectangles (a disc does
-not converge; lattice-direction strips are untested); real cos/sin blocks, per-field caps and HODLR for boxes where
-the dense complex blocks are too large; batched mean-field simulations; stage 5.
+Added after the first implementation:
+- batched `phi = 0` solves on the flat sky (`solve_zero_batch`, used by the mean-field and debiasing simulations):
+  8 `TEB` solves in 16 s against 33 s, and the 4-iteration masked `TEB` MAP run in 105 s against 234 s;
+- diagonal strip directions (profiles over (i + j) or (i - j) mod n, exact as the axis ones), and the choice of
+  the axis pair or the diagonal pair by how tightly it bounds the footprint.
+
+Tried and not adopted (15 deg, n = 256, lmax 1500, `T`):
+- **Corner term at 1 muK-arcmin** (89 iterations at `phi = 0`, 3.7 s). The slowest mode of the swept operator lies
+  entirely outside the patch, half of it within 16 pixels of the corners. A Galerkin term on the signals of the
+  pixels around the corners (observed or not) reduces 89 to 52 (324 columns) or 40 (1156), but costs 11 s and 27 s:
+  not worth it. Corner pixels inside the patch only, or all modes below l = 150 or 300, do not help (72 to 80).
+- **Octagons and discs.** Sweeps over all four directions do not converge (150 to 300 iterations, residual 1e-2),
+  in any order, and neither does a two-reference sweep of nearly exact rectangle and diamond inverses. Why two
+  perpendicular strips work and these do not is not understood; such footprints keep the earlier solver.
+
+Open: footprints that are not rectangles or diamonds; real cos/sin blocks, per-field caps and HODLR for boxes where
+the dense complex blocks are too large; stage 5.
 
 ## 1. Where the two skies stand
 
