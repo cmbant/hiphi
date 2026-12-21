@@ -183,7 +183,8 @@ of N0, 70 groups agree with `rec.N1()` within their errors of 0.2-0.4% of N1 in 
 estimator likewise, and the curl estimators to about 1e-3 N0, the size of the terms of second order in C^phiphi);
 with the lenses scaled by 1/4 the simulations agree with the first-order N1 at the same precision. 40 groups on a 20
 degree box at lmax 2000 agree within 1.2-2.7%. `tests/mc_n1_check.py` runs these ensembles (about 25 s a group on the
-full sky).
+full sky), and `tests/mc_response_check.py` measures the lensing and curl responses from lensed simulations (the
+polarization response agrees to 0.05-0.13% at L >= 100, and the exact L = 1 responses within errors of 0.5-1%).
 
 **Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions, at
 multipoles L1, L2, L3 respectively; `rec.cross(other).bispectrum(z)` is `rec.bispectrum(other, z)`) gives the
