@@ -116,7 +116,8 @@ and falls 17-19 times when the lensing potential is halved), while with `pairs="
 N1 within 0.6-1.7%. The default `"EB"` and `"TEB"` fields include the BB pair, as does an estimator hardened against
 `"amp"` or `"tau"` in polarization: `rec.N1()` warns when more than 30% of the B power in the band is lensing. Leave
 the BB pair out with `pairs=` (e.g. `"TT,TE,EE,EB,TB"`, with `joint=True` for the joint filter), or take the bias from
-`maps.mc_n1`. `tests/mc_n1_check.py --ests rot:EB,amp=EE+EB,amp=BB,TEBxEB ...` runs these ensembles.
+`maps.mc_n1`. (The polarization lensing estimator has a BB pair too, but with a weight of half a per cent: it adds 1-8e-4 N0.)
+`tests/mc_n1_check.py --ests rot:EB,amp=EE+EB,amp=BB,TEBxEB ...` runs these ensembles.
 
 **Bias hardening and crosses.** `rec.hardened("src")` (or `("src", "amp")`, any fields) is the bias-hardened
 reconstruction: the estimator minus the quadratic estimators of those fields with the same filter, weighted per L
