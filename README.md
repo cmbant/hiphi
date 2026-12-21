@@ -354,8 +354,8 @@ res = mp.run(t=T_obs, n_iter=6, mf_sims=12, mf_seed=7)   # auto: dual_fcg + ring
 ```
 
 On a 15-degree box with 1 muK-arcmin, 1-arcmin noise and lmax 3000, setup takes ~1–4 s and a full 8-iteration `run()`
-takes ~18 s for EB, ~3.5 s for T and ~40 s for TEB on three threads of a four-core cloud machine (where it took 31, 5
-and 64 s before the inner products avoided the BLAS thread pool: multi-threaded BLAS calls between the ducc0
+takes ~12 s for EB, ~2 s for T and ~28 s for TEB on three threads of a four-core cloud machine (16, 2.6 and 37 s with
+`cg_tol_adapt=False`; 31, 5 and 64 s before the inner products avoided the BLAS thread pool: multi-threaded BLAS calls between the ducc0
 transforms stall both, so prefer `einsum` to `np.vdot` in code that surrounds the transforms). Averaged over five such simulations, the squared cross-correlation with the input matches the
 `IterativeLensing` prediction C^pp / (C^pp + N0 + N1) to within 0.01 in bands above L = 100 (the iterative N1 matters:
 without it the prediction is 3–4% high at L > 700 for polarization); the same holds on the full sky (5 muK-arcmin,
