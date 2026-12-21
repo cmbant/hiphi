@@ -1665,3 +1665,477 @@ def test_curved_holes_non_power_of_two_nside_and_disjoint_caps(cmb):
     assert len(Md.patches) == 2
     for _, _, M_c in Md.patches:
         assert (M_c.l_mb_E, M_c.l_mb_B) == (Md.l_mb_fields["E"], Md.l_mb_fields["B"])
+
+
+def test_packed_c_hodlr_forest_equivalence_and_batch(cmb, monkeypatch):
+    """Packed lower-triangular C/OpenMP HODLR forest matches Python HODLR to < 1e-13 for K=1 (planar)
+    and K=4 (interleaved), both N-S symmetric and asymmetric TEB, while reducing factor memory."""
+    from qebias.iterative import _clib as _hc
+    from qebias.iterative.wiener import _RingBlockPrecond, _CongruenceRingPrecond, _CurvedDatOp
+    if _hc.lib() is None:
+        pytest.skip("C HODLR compiler unavailable")
+    rng = np.random.default_rng(911)
+    nside, ld = 32, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    th, ph = hb.pix2ang(np.arange(hb.npix())).T
+    wp = 4.0 * np.pi / hb.npix()
+    beam = gaussian_beam(30.0, ld, lmin=2)
+    Cu = spectra.matrices(cmb, ld, response="unl")[1]
+    Cl = spectra.matrices(cmb, ld, response="len")[0]
+    op = CurvedLensingOp(ld, ld, band=3 * ld, epsilon=1e-7, nthreads=2)
+
+    for asym in (False, True):
+        m = ((np.cos(th) > -0.6) & (np.cos(th) < 0.8) & (np.abs(np.cos(th)) > 0.25)).astype(float) if asym else (
+            (np.abs(np.cos(th)) > 0.3).astype(float)
+        )
+        nT = m * wp / (5.0 * spectra.ARCMIN) ** 2
+        nP = nT / 2.0
+        noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, ninv_P=nP, beam_T=beam, beam_P=beam, fields="TEB", nthreads=2)
+        M_c = _RingBlockPrecond(op, noise, Cu, "TEB", hodlr_n0=12, hole_correction=False)
+        assert M_c._clib is not None and M_c._forest_T is not None and M_c._forest_E is not None
+        monkeypatch.setattr(_hc, "lib", lambda: None)
+        M_py = _RingBlockPrecond(op, noise, Cu, "TEB", hodlr_n0=12, hole_correction=False)
+        monkeypatch.undo()
+        assert M_py._clib is None
+        assert M_c.factor_nbytes() < M_py.factor_nbytes()
+
+        R_batch = np.stack([np.stack([_ralm(rng, ld, 1.0) for _ in range(3)]) for _ in range(4)])
+        # K=1 planar & K=4 interleaved
+        y_c1, y_p1 = M_c(R_batch[0]), M_py(R_batch[0])
+        assert np.max(np.abs(y_c1 - y_p1)) / np.max(np.abs(y_p1)) < 1e-13
+        y_cb, y_pb = M_c.apply_batch(R_batch), M_py.apply_batch(R_batch)
+        assert np.max(np.abs(y_cb - y_pb)) / np.max(np.abs(y_pb)) < 1e-13
+        # Congruence wrapper batched equivalence (including C_unl^BB = 0 -> C_len^BB > 0)
+        Mc_c = _CongruenceRingPrecond(M_c, _CurvedDatOp(op), noise, Cu, Cl, "TEB")
+        Mc_p = _CongruenceRingPrecond(M_py, _CurvedDatOp(op), noise, Cu, Cl, "TEB")
+        z_c, z_p = Mc_c.apply_batch(R_batch), Mc_p.apply_batch(R_batch)
+        assert np.max(np.abs(z_c - z_p)) / np.max(np.abs(z_p)) < 1e-13
+
+
+def test_curved_zero_ring_pruning_exact():
+    """Omitting all-zero masked rings in CurvedPixelNoise matches full-ring transforms to < 1e-13."""
+    rng = np.random.default_rng(912)
+    nside, ld = 32, 48
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    wp = 4.0 * np.pi / npix
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(25.0))).astype(float)
+    aniso = 0.6 + 0.8 * np.sin(ph) ** 2
+    nT = mask * aniso * wp
+    qq = mask * aniso * wp
+    uu = mask * (0.9 * aniso) * wp
+    qu = 0.25 * np.sqrt(qq * uu)
+    beam = gaussian_beam(30.0, ld, lmin=2)
+
+    for fields, nP in [("T", None), ("EB", qq), ("TEB", (qq, qu, uu))]:
+        nm_pruned = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT if "T" in fields else None,
+                                             ninv_P=nP if "E" in fields else None,
+                                             beam_T=beam if "T" in fields else None,
+                                             beam_P=beam if "E" in fields else None,
+                                             fields=fields, nthreads=2)
+        nm_pruned._ensure_obs_rings()
+        if "T" in fields:
+            assert nm_pruned._obs_pix_T is not None and len(nm_pruned._obs_geom_T["theta"]) < len(nm_pruned.geom["theta"])
+        if "E" in fields:
+            assert nm_pruned._obs_pix_P is not None and len(nm_pruned._obs_geom_P["theta"]) < len(nm_pruned.geom["theta"])
+        nm_full = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT if "T" in fields else None,
+                                           ninv_P=nP if "E" in fields else None,
+                                           beam_T=beam if "T" in fields else None,
+                                           beam_P=beam if "E" in fields else None,
+                                           fields=fields, nthreads=2)
+        nm_full._obs_rings_ready = True
+        if "T" in fields:
+            nm_full._obs_geom_T = nm_full.geom; nm_full._obs_pix_T = None; nm_full._obs_ninv_T = nm_full.ninv_T
+        if "E" in fields:
+            nm_full._obs_geom_P = nm_full.geom; nm_full._obs_pix_P = None; nm_full._obs_ninv_P = nm_full.ninv_P
+
+        nf = len(FIELDS[fields])
+        x = np.stack([_ralm(rng, ld, 1.0) for _ in range(nf)])
+        d = tuple(rng.standard_normal(npix) for _ in range(len(nm_full.signal_to_data(x))))
+        a1, a2 = nm_pruned.apply_Ninv(x), nm_full.apply_Ninv(x)
+        assert np.max(np.abs(a1 - a2)) / np.max(np.abs(a2)) < 1e-13
+        h1, h2 = nm_pruned.data_to_harm(d), nm_full.data_to_harm(d)
+        assert np.max(np.abs(h1 - h2)) / np.max(np.abs(h2)) < 1e-13
+        (xb1, rq1), (xb2, rq2) = nm_pruned.residual_xbar(d, x), nm_full.residual_xbar(d, x)
+        assert np.max(np.abs(xb1 - xb2)) / np.max(np.abs(xb2)) < 1e-13
+        assert abs(rq1 - rq2) / max(abs(rq2), 1e-30) < 1e-13
+
+
+def test_batched_zero_solve_and_hybrid_mf_equivalence(cmb, monkeypatch):
+    """WienerFilter.solve_zero_batch (both pixel and is_harm_signal=True) and batched MCMeanField at phi=0
+    match sequential solves to < 1e-8 for TEB and EB with lmax_unl > lmax_dat."""
+    from qebias.iterative.meanfield import MCMeanField
+    from qebias.iterative.wiener import _cut
+    rng = np.random.default_rng(913)
+    nside, ld, lu, Lmax = 32, 48, 60, 48
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    th, ph = hb.pix2ang(np.arange(hb.npix())).T
+    wp = 4.0 * np.pi / hb.npix()
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+    aniso = 0.6 + 0.8 * np.sin(ph) ** 2
+    beam = gaussian_beam(30.0, ld, lmin=2)
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+
+    for fields in ("TEB", "EB"):
+        nT = mask * aniso * wp / (10.0 * spectra.ARCMIN) ** 2 if "T" in fields else None
+        nP = mask * aniso * wp / (14.0 * spectra.ARCMIN) ** 2
+        noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, ninv_P=nP,
+                                         beam_T=beam if "T" in fields else None, beam_P=beam,
+                                         fields=fields, nthreads=2)
+        mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="hybrid", epsilon=1e-7, nthreads=2)
+        wf = mp.wf
+        assert wf.can_batch_zero(mp.cg_method)
+
+        # Compare batched pixel & harmonic-signal solves against sequential solve
+        idx = list(FIELDS[fields])
+        xs = [np.stack([[maps.gaussian_alm(Cu, rng=rng)][0][i] for i in idx]) for _ in range(3)]
+        Dxs = [np.stack([_cut(a, ld) for a in x]) for x in xs]
+        ds = [noise.signal_to_data(Dx) for Dx in Dxs]
+        res_seq = [wf.solve(None, d, tol=1e-9, maxiter=100, method=mp.cg_method) for d in ds]
+        res_bpix = wf.solve_zero_batch(ds, is_harm_signal=False, tol=1e-9, maxiter=100, method=mp.cg_method)
+        res_bhrm = wf.solve_zero_batch(Dxs, is_harm_signal=True, tol=1e-9, maxiter=100, method=mp.cg_method)
+        for s_r, p_r, h_r in zip(res_seq, res_bpix, res_bhrm):
+            for other in (p_r, h_r):
+                assert np.max(np.abs(other[0] - s_r[0])) / np.max(np.abs(s_r[0])) < 1e-8
+                assert np.max(np.abs(other[1] - s_r[1])) / np.max(np.abs(s_r[1])) < 1e-8
+
+        # Compare batched vs unbatched MCMeanField.evaluate at phi = 0 (sig_cv)
+        mc_b = MCMeanField(mp.op, wf, Lmax, n_sims=3, seed=5, method="sig_cv")
+        g_batch, _ = mc_b.evaluate(None, cg_tol=1e-8, cg_maxiter=100, cg_method=mp.cg_method)
+        monkeypatch.setattr(wf, "can_batch_zero", lambda *a, **k: False)
+        mc_s = MCMeanField(mp.op, wf, Lmax, n_sims=3, seed=5, method="sig_cv")
+        g_seq, _ = mc_s.evaluate(None, cg_tol=1e-8, cg_maxiter=100, cg_method=mp.cg_method)
+        monkeypatch.undo()
+        assert np.max(np.abs(g_batch - g_seq)) / np.max(np.abs(g_seq)) < 1e-7
+
+
+def test_per_hole_kl_lowrank_woodbury_T_and_P(cmb):
+    """Large HEALPix hole masks (> max_hole_modes) use the per-hole Karhunen-Loeve low-rank Woodbury basis
+    with colatitude-overlap coupled SPD capacitance K_C for T and pure-E spin-2 P (including C_BB > 0), cutting
+    iterations sharply over no-holes."""
+    from qebias.iterative.wiener import _RingBlockPrecond
+    rng = np.random.default_rng(914)
+    nside, ld = 64, 128
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    V = np.column_stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    wp = 4.0 * np.pi / npix
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+    obs = np.flatnonzero(np.abs(np.cos(th)) > np.sin(np.radians(26.0)))
+    # 18 holes of 3.2 deg -> ~550 hole pixels (> max_hole_modes=300 below), l*r = 7.15 >= 5.0
+    for c in V[rng.choice(obs, size=18, replace=False)]:
+        mask[(V @ c) > np.cos(np.radians(3.2))] = 0.0
+    n_hpix = int(np.sum((np.abs(np.cos(th)) > np.sin(np.radians(20.0))) & (mask == 0)))
+    assert n_hpix > 400
+    nT = mask * wp / (3.0 * spectra.ARCMIN) ** 2
+    nP = nT / 2.0
+    beam = gaussian_beam(10.0, ld, lmin=2)
+    op = CurvedLensingOp(ld, ld, band=3 * ld, epsilon=1e-7, nthreads=2)
+    Cu = spectra.matrices(cmb, ld, response="unl")[1]
+    Cl = spectra.matrices(cmb, ld, response="len")[0]
+    T0, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
+
+    for fields, C_use in [("TEB", Cu), ("EB", Cu), ("EB", Cl)]:
+        noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT if "T" in fields else None,
+                                         ninv_P=nP, beam_T=beam if "T" in fields else None,
+                                         beam_P=beam, fields=fields, nthreads=2)
+        M_kl = _RingBlockPrecond(op, noise, C_use, fields, hole_correction=True,
+                                 max_hole_modes=300, max_hole_modes_P=300)
+        assert M_kl._hole_P_data is not None and callable(M_kl._hole_P_data[3])
+        if "T" in fields:
+            assert M_kl._hole_mode == "matfree" and callable(M_kl._hole_data[3])
+        nf = len(FIELDS[fields])
+        v1 = np.stack([_ralm(rng, ld, 1.0) for _ in range(nf)])
+        v2 = np.stack([_ralm(rng, ld, 1.0) for _ in range(nf)])
+        s1, s2 = _dot(op, v1, M_kl(v2)), _dot(op, v2, M_kl(v1))
+        assert abs(s1 - s2) < 1e-10 * max(abs(s1), 1.0) and _dot(op, v1, M_kl(v1)) > 0.0
+
+        idx = list(FIELDS[fields])
+        d = tuple(a + b for a, b in zip(noise.signal_to_data(np.stack([[T0, E0, B0][i] for i in idx])),
+                                        noise.simulate_noise(rng)))
+        M_no = _RingBlockPrecond(op, noise, C_use, fields, hole_correction=False)
+        _, _, _, inf_no = WienerFilter(op, C_use, fields=fields, noise=noise, prec="multigrid", _shared_M=M_no).solve(
+            None, d, tol=1e-6, maxiter=120, method="whitened"
+        )
+        _, _, _, inf_kl = WienerFilter(op, C_use, fields=fields, noise=noise, prec="multigrid", _shared_M=M_kl).solve(
+            None, d, tol=1e-6, maxiter=120, method="whitened"
+        )
+        assert inf_kl["converged"] and inf_kl["iters"] <= max(15, inf_no["iters"] // 2)
+
+
+def test_curved_holes_common_colatitude_and_cbb(cmb):
+    """Regression test for review Finding 1:
+    1. Many holes at a common colatitude (strong ring coupling) stay coupled and converge fast for T, TEB and EB
+       (both exact per-pixel <= max_hole_modes and colatitude-clustered KL > max_hole_modes_P).
+    2. Pure-E spin-2 hole Woodbury stays strictly SPD with no overshoot when C_BB > 0 (beating no-holes)."""
+    from qebias.iterative.wiener import _RingBlockPrecond
+    rng = np.random.default_rng(61)
+    nside, ld = 64, 128
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    th, ph = hb.pix2ang(np.arange(hb.npix())).T
+    V = np.column_stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    wp = 4.0 * np.pi / hb.npix()
+    beam = gaussian_beam(10.0, ld, lmin=2)
+    Cl = spectra.matrices(cmb, ld, response="len")[0]
+    Cu = spectra.matrices(cmb, ld, response="unl")[1]
+    op = CurvedLensingOp(ld, ld, band=3 * ld, epsilon=1e-7, nthreads=2)
+    gal = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+    aniso = 0.6 + 0.8 * np.sin(ph) ** 2
+
+    # 1. 40 holes of 2.5 deg along a single colatitude ring (~780 hole pixels)
+    m_ring = gal.copy()
+    for k in range(40):
+        t0 = 1.2 + np.radians(rng.uniform(-1.0, 1.0))
+        p0 = 2.0 * np.pi * (k + rng.uniform(0.0, 0.5)) / 40
+        cc = np.array([np.sin(t0) * np.cos(p0), np.sin(t0) * np.sin(p0), np.cos(t0)])
+        m_ring[(V @ cc) > np.cos(np.radians(2.5))] = 0.0
+    nT_r = m_ring * aniso * wp / (3.0 * spectra.ARCMIN) ** 2
+    nP_r = nT_r / 2.0
+
+    for fields, CC, mhm_p in [("EB", Cl, 1000), ("EB", Cl, 300), ("TEB", Cu, 1000), ("T", Cu, 1000)]:
+        noise = CurvedPixelNoise.healpix(
+            nside, ld,
+            ninv_T=nT_r if "T" in fields else None,
+            ninv_P=nP_r if "E" in fields else None,
+            beam_T=beam if "T" in fields else None,
+            beam_P=beam if "E" in fields else None,
+            fields=fields, nthreads=2,
+        )
+        idx = list(FIELDS[fields])
+        X = np.stack([maps.gaussian_alm(CC, rng=rng)[i] for i in idx])
+        d = tuple(a + b for a, b in zip(noise.signal_to_data(X), noise.simulate_noise(rng)))
+        M_h = _RingBlockPrecond(op, noise, CC, fields, hole_correction=True, max_hole_modes_P=mhm_p)
+        M_n = _RingBlockPrecond(op, noise, CC, fields, hole_correction=False)
+        if fields == "EB" and mhm_p == 300:
+            assert M_h._hole_P_data is not None and callable(M_h._hole_P_data[3])
+        _, _, _, inf_h = WienerFilter(op, CC, fields=fields, noise=noise, prec="multigrid", _shared_M=M_h).solve(
+            None, d, tol=1e-6, maxiter=120, method="whitened"
+        )
+        _, _, _, inf_n = WienerFilter(op, CC, fields=fields, noise=noise, prec="multigrid", _shared_M=M_n).solve(
+            None, d, tol=1e-6, maxiter=120, method="whitened"
+        )
+        assert inf_h["converged"] and inf_h["iters"] <= 40
+        assert (not inf_n["converged"]) or inf_h["iters"] < inf_n["iters"]
+
+    # 2. 6 holes of 3 deg on EB with C_BB > 0 (must strictly beat no-holes, with no capacitance overshoot)
+    m_6 = gal.copy()
+    obs = np.flatnonzero(np.abs(np.cos(th)) > np.sin(np.radians(26.0)))
+    for c in V[rng.choice(obs, size=6, replace=False)]:
+        m_6[(V @ c) > np.cos(np.radians(3.0))] = 0.0
+    nP_6 = m_6 * aniso * wp / (4.24 * spectra.ARCMIN) ** 2
+    noise6 = CurvedPixelNoise.healpix(nside, ld, ninv_P=nP_6, beam_P=beam, fields="EB", nthreads=2)
+    X6 = np.stack([maps.gaussian_alm(Cl, rng=rng)[i] for i in (1, 2)])
+    d6 = tuple(a + b for a, b in zip(noise6.signal_to_data(X6), noise6.simulate_noise(rng)))
+    M6_h = _RingBlockPrecond(op, noise6, Cl, "EB", hole_correction=True)
+    M6_n = _RingBlockPrecond(op, noise6, Cl, "EB", hole_correction=False)
+    _, _, _, inf6_h = WienerFilter(op, Cl, fields="EB", noise=noise6, prec="multigrid", _shared_M=M6_h).solve(
+        None, d6, tol=1e-6, maxiter=120, method="whitened"
+    )
+    _, _, _, inf6_n = WienerFilter(op, Cl, fields="EB", noise=noise6, prec="multigrid", _shared_M=M6_n).solve(
+        None, d6, tol=1e-6, maxiter=120, method="whitened"
+    )
+    assert inf6_h["converged"] and inf6_h["iters"] < inf6_n["iters"]
+
+
+def test_review_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_path):
+    """Regression tests for review Findings 2, 4, and 5:
+    - _CongruenceRingPrecond C fast path matches Python path for C_unl^BB > 0 and nonzero TB/EB cross terms.
+    - PerMode.__call__ C path matches Python path without holding a per-instance _call_cache.
+    - Inactive _RingBlockPrecond.factor_nbytes() returns 0.
+    - _call_apply_2x2 validates shapes/lengths and handles float32 / non-contiguous inputs.
+    - _clib._compile() removes its temporary .so.tmp file when compilation fails."""
+    import os
+    from qebias.iterative import _clib as _hc
+    from qebias.iterative.wiener import (
+        _RingBlockPrecond, _CongruenceRingPrecond, _CurvedDatOp, PerMode, _call_apply_2x2,
+    )
+    if _hc.lib() is None:
+        pytest.skip("C HODLR compiler unavailable")
+    rng = np.random.default_rng(922)
+    nside, ld = 32, 48
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    th, _ = hb.pix2ang(np.arange(hb.npix())).T
+    wp = 4.0 * np.pi / hb.npix()
+    beam = gaussian_beam(30.0, ld, lmin=2)
+    op = CurvedLensingOp(ld, ld, band=3 * ld, epsilon=1e-7, nthreads=2)
+    Cu_base = np.array(spectra.matrices(cmb, ld, response="unl")[1], copy=True)
+    Cl_base = np.array(spectra.matrices(cmb, ld, response="len")[0], copy=True)
+
+    # 1. Inactive _RingBlockPrecond.factor_nbytes() == 0
+    n_unif = CurvedPixelNoise.healpix(nside, ld, ninv_T=np.full(hb.npix(), wp / (10.0 * spectra.ARCMIN) ** 2),
+                                      beam_T=beam, fields="T", nthreads=2)
+    M_inact = _RingBlockPrecond(op, n_unif, Cu_base, "T")
+    assert not M_inact.active and M_inact.factor_nbytes() == 0
+
+    # 2. _CongruenceRingPrecond C vs Python with C_unl^BB > 0 and with nonzero TB/EB cross terms
+    mask = (np.abs(np.cos(th)) > 0.3).astype(float)
+    nT = mask * wp / (5.0 * spectra.ARCMIN) ** 2
+    nP = nT / 2.0
+    noise_teb = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, ninv_P=nP, beam_T=beam, beam_P=beam,
+                                         fields="TEB", nthreads=2)
+    noise_eb = CurvedPixelNoise.healpix(nside, ld, ninv_P=nP, beam_P=beam, fields="EB", nthreads=2)
+    Cu_bb = Cu_base.copy()
+    Cu_bb[:, 2, 2] = 0.3 * Cl_base[:, 2, 2]
+    Cu_cross = Cu_bb.copy()
+    Cl_cross = Cl_base.copy()
+    for arr in (Cu_cross, Cl_cross):
+        tb = 0.05 * np.sqrt(np.maximum(arr[:, 0, 0] * arr[:, 2, 2], 0.0))
+        eb = 0.05 * np.sqrt(np.maximum(arr[:, 1, 1] * arr[:, 2, 2], 0.0))
+        arr[:, 0, 2] = arr[:, 2, 0] = tb
+        arr[:, 1, 2] = arr[:, 2, 1] = eb
+
+    for fields, nm, Cu_t, Cl_t in [("TEB", noise_teb, Cu_bb, Cl_base),
+                                   ("EB", noise_eb, Cu_bb, Cl_base),
+                                   ("TEB", noise_teb, Cu_cross, Cl_cross),
+                                   ("EB", noise_eb, Cu_cross, Cl_cross)]:
+        nf = len(FIELDS[fields])
+        M_c = _RingBlockPrecond(op, nm, Cu_t, fields, hodlr_n0=12, hole_correction=False)
+        Mc_c = _CongruenceRingPrecond(M_c, _CurvedDatOp(op), nm, Cu_t, Cl_t, fields)
+        monkeypatch.setattr(_hc, "lib", lambda: None)
+        M_p = _RingBlockPrecond(op, nm, Cu_t, fields, hodlr_n0=12, hole_correction=False)
+        Mc_p = _CongruenceRingPrecond(M_p, _CurvedDatOp(op), nm, Cu_t, Cl_t, fields)
+        monkeypatch.undo()
+        R3 = np.stack([np.stack([_ralm(rng, ld, 1.0) for _ in range(nf)]) for _ in range(3)])
+        y1_c, y1_p = Mc_c(R3[0]), Mc_p(R3[0])
+        assert np.max(np.abs(y1_c - y1_p)) / np.max(np.abs(y1_p)) < 1e-13
+        y3_c, y3_p = Mc_c.apply_batch(R3), Mc_p.apply_batch(R3)
+        assert np.max(np.abs(y3_c - y3_p)) / np.max(np.abs(y3_p)) < 1e-13
+
+    # 3. PerMode zero-RAM C kernel vs Python fallback (including TB/EB cross terms)
+    pm = PerMode(op, Cu_cross, "dat", "TEB")
+    assert not hasattr(pm, "_call_cache")
+    x_teb = np.stack([_ralm(rng, ld, 1.0) for _ in range(3)])
+    y_pm_c = pm(x_teb)
+    assert not hasattr(pm, "_call_cache")
+    monkeypatch.setattr(_hc, "lib", lambda: None)
+    y_pm_py = pm(x_teb)
+    monkeypatch.undo()
+    assert np.max(np.abs(y_pm_c - y_pm_py)) / np.max(np.abs(y_pm_py)) < 1e-14
+
+    # 4. _call_apply_2x2 input validation and non-contiguous / float32 handling
+    dll = _hc.lib()
+    nalm = len(x_teb[0])
+    a00 = rng.standard_normal(nalm); a01 = rng.standard_normal(nalm)
+    a10 = rng.standard_normal(nalm); a11 = rng.standard_normal(nalm)
+    with pytest.raises(ValueError):
+        _call_apply_2x2(dll, a00[:-1], a01, a10, a11, x_teb[0], x_teb[1], 2)
+    with pytest.raises(ValueError):
+        _call_apply_2x2(dll, a00, a01, a10, a11, x_teb[0], x_teb[1][:-1], 2)
+    with pytest.raises(ValueError):
+        _call_apply_2x2(dll, a00, a01, a10, a11, x_teb[0][None, None, :], x_teb[1][None, None, :], 2)
+    # Non-contiguous + float32 coefficients
+    x_nc = np.stack([x_teb[0], x_teb[1]], axis=1)  # shape (nalm, 2) -> columns are non-contiguous
+    y0, y1 = _call_apply_2x2(dll, a00.astype(np.float32), a01, a10, a11, x_nc[:, 0], x_nc[:, 1], 2)
+    exp0 = a00.astype(np.float32).astype(np.float64) * x_teb[0] + a01 * x_teb[1]
+    exp1 = a10 * x_teb[0] + a11 * x_teb[1]
+    assert np.max(np.abs(y0 - exp0)) / np.max(np.abs(exp0)) < 1e-14
+    assert np.max(np.abs(y1 - exp1)) / np.max(np.abs(exp1)) < 1e-14
+
+    # 5. _clib._compile() cleans up .tmp on compiler failure
+    import subprocess
+    fake_cc = tmp_path / "fail_cc.sh"
+    fake_cc.write_text(
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"-o\" ]; then shift; echo bad > \"$1\"; fi\n"
+        "  shift\n"
+        "done\n"
+        "exit 1\n"
+    )
+    os.chmod(fake_cc, 0o755)
+    cache_sub = tmp_path / "cache"
+    cache_sub.mkdir()
+    monkeypatch.setenv("CC", str(fake_cc))
+    monkeypatch.setattr(_hc.config, "cache_dir", lambda: str(cache_sub))
+    with pytest.raises((OSError, subprocess.CalledProcessError)):
+        _hc._compile()
+    monkeypatch.undo()
+    assert list(cache_sub.glob("*.tmp")) == []
+    assert list(cache_sub.glob("*.so")) == []
+
+
+def test_review_deep_pol_adaptive_inner_tol(cmb):
+    """Regression test for review Finding 3: ultra-deep polarization (dP=1.5 uK', snr_B_obs > 5) scales
+    perturbation-FGMRES inner tolerances inversely with (1 + snr_B_obs) and disables float32 inner SHTs when
+    snr_E_peak * 1e-7 exceeds half the inner tolerance, keeping outer iteration counts low and accurate."""
+    rng = np.random.default_rng(923)
+    nside, ld, lu, Lmax = 32, 64, 80, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    th, ph = hb.pix2ang(np.arange(hb.npix())).T
+    wp = 4.0 * np.pi / hb.npix()
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+    aniso = 0.6 + 0.8 * np.sin(ph) ** 2
+    beam = gaussian_beam(10.0, ld, lmin=2)
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+    T0, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi = 3.0 * maps.gaussian_alm(Cp, rng=rng)[0]
+
+    nP = mask * aniso * wp / (1.5 * spectra.ARCMIN) ** 2
+    nT = nP * 2.0
+    for fields in ("EB", "TEB"):
+        noise = CurvedPixelNoise.healpix(
+            nside, ld,
+            ninv_T=nT if "T" in fields else None, ninv_P=nP,
+            beam_T=beam if "T" in fields else None, beam_P=beam,
+            fields=fields, nthreads=2,
+        )
+        mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-7, nthreads=2)
+        st = mp.op.deflection(phi)
+        Tl, El, Bl = mp.op.forward(st, T0 if "T" in fields else None, E0, B0)
+        xl = np.stack([a for a in (Tl, El, Bl) if a is not None])
+        d = tuple(a + b for a, b in zip(noise.signal_to_data(xl), noise.simulate_noise(rng)))
+        xwf, xbar, u1, inf1 = mp.wf.solve(st, d, tol=1e-6, maxiter=50, method=mp.cg_method)
+        assert inf1["converged"] and inf1["iters"] <= 38
+        xwr, xbr, _, infr = mp.wf.solve(st, d, tol=1e-9, maxiter=60, method=mp.cg_method, u0=u1)
+        assert infr["converged"]
+        assert np.sqrt(_dot(mp.op, xwf - xwr, xwf - xwr) / _dot(mp.op, xwr, xwr)) < 5e-5
+        assert np.sqrt(_dot(mp.op, xbar - xbr, xbar - xbr) / _dot(mp.op, xbr, xbr)) < 2e-5
+
+
+def test_curved_deep_eb_multiaxis_auto(cmb):
+    """Deep curved pure EB on two intersecting cuts (survey mask) automatically selects dual_fcg +
+    _MultiAxisRingPrecond, is strictly SPD symmetric, and converges cleanly at phi=0 and lensed phi != 0."""
+    from qebias.iterative.wiener import _MultiAxisRingPrecond
+    rng = np.random.default_rng(915)
+    nside, ld, lu, Lmax = 32, 64, 80, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    th, ph = hb.pix2ang(np.arange(hb.npix())).T
+    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    wp = 4.0 * np.pi / hb.npix()
+    a60 = np.radians(60.0)
+    zd = z * np.cos(a60) + x * np.sin(a60)
+    m_surv = ((np.abs(z) > np.sin(np.radians(20.0)))
+              & (zd > np.sin(np.radians(-60.0)))
+              & (zd < np.sin(np.radians(20.0)))).astype(float)
+    aniso = 0.6 + 0.8 * np.sin(ph) ** 2
+    nP = m_surv * aniso * wp / (3.0 * spectra.ARCMIN) ** 2
+    beam = gaussian_beam(10.0, ld, lmin=2)
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_P=nP, beam_P=beam, fields="EB", nthreads=2)
+    mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-7, nthreads=2)
+    assert mp.cg_method == "dual_fcg" and isinstance(mp.wf.M, _MultiAxisRingPrecond)
+
+    r1 = np.stack([_ralm(rng, lu, 1.0) for _ in range(2)])
+    r2 = np.stack([_ralm(rng, lu, 1.0) for _ in range(2)])
+    s1, s2 = _dot(mp.op, r1, mp.wf.M(r2)), _dot(mp.op, r2, mp.wf.M(r1))
+    assert abs(s1 - s2) < 1e-11 * max(abs(s1), 1.0) and _dot(mp.op, r1, mp.wf.M(r1)) > 0.0
+
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+    _, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi = maps.gaussian_alm(Cp, rng=rng)[0]
+    st = mp.op.deflection(phi)
+    _, El, Bl = mp.op.forward(st, None, E0, B0)
+    d = tuple(a + b for a, b in zip(noise.signal_to_data(np.stack([El, Bl])), noise.simulate_noise(rng)))
+
+    _, _, _, inf0 = mp.wf.solve(None, d, tol=1e-6, maxiter=80, method=mp.cg_method)
+    assert inf0["converged"] and inf0["iters"] < 40
+    xwl, xbl, ul, infl = mp.wf.solve(st, d, tol=1e-6, maxiter=40, method=mp.cg_method)
+    assert infl["converged"] and infl["iters"] <= 25
+    xwr, xbr, _, infr = mp.wf.solve(st, d, tol=1e-9, maxiter=60, method=mp.cg_method, u0=ul)
+    assert infr["converged"]
+    assert np.max(np.abs(xwl - xwr)) / np.max(np.abs(xwr)) < 2e-4
+    assert np.max(np.abs(xbl - xbr)) / np.max(np.abs(xbr)) < 1e-4
+

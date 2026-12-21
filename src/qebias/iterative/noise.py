@@ -360,34 +360,36 @@ class CurvedPixelNoise:
             out.extend([qa, ua])
         return tuple(out)
 
-    def signal_to_data(self, x_dat):
+    def signal_to_data(self, x_dat, nthreads=None):
         """P B x_dat: stacked harmonic coefficients (to lmax_dat) -> tuple of real pixel maps."""
         ld = self.lmax_dat
+        nt = self.nthreads if nthreads is None else int(nthreads)
         out = []
         k = 0
         if "T" in self.fields:
             t_alm = np.ascontiguousarray(self._bT * x_dat[k], dtype=np.complex128)[None]
-            out.append(ducc0.sht.synthesis(alm=t_alm, spin=0, lmax=ld, nthreads=self.nthreads, **self.geom)[0])
+            out.append(ducc0.sht.synthesis(alm=t_alm, spin=0, lmax=ld, nthreads=nt, **self.geom)[0])
             k += 1
         if "E" in self.fields:
             eb = np.ascontiguousarray(np.stack([self._bP * x_dat[k], self._bP * x_dat[k + 1]]), dtype=np.complex128)
-            qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=self.nthreads, **self.geom)
+            qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=nt, **self.geom)
             out.extend([qu[0], qu[1]])
         return tuple(out)
 
-    def adj_beam(self, pix):
+    def adj_beam(self, pix, nthreads=None):
         """B^T P^T pix: tuple of real pixel maps -> stacked harmonic coefficients (exact adjoint of signal_to_data)."""
         ld = self.lmax_dat
+        nt = self.nthreads if nthreads is None else int(nthreads)
         parts = []
         k = 0
         if "T" in self.fields:
             t = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(pix[k], dtype=np.float64)[None], spin=0,
-                                            lmax=ld, nthreads=self.nthreads, **self.geom)[0]
+                                            lmax=ld, nthreads=nt, **self.geom)[0]
             parts.append(self._bT * t)
             k += 1
         if "E" in self.fields:
             qu = np.ascontiguousarray(np.stack([pix[k], pix[k + 1]]), dtype=np.float64)
-            eb = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=self.nthreads, **self.geom)
+            eb = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=nt, **self.geom)
             parts.extend([self._bP * eb[0], self._bP * eb[1]])
         return np.stack(parts)
 
@@ -544,21 +546,203 @@ class CurvedPixelNoise:
         """Euclidean pixel inner product sum_p a_p b_p over active pixel maps."""
         return float(sum(np.dot(x, y) for x, y in zip(a, b)))
 
-    def apply_Ninv(self, x):
-        """B^T P^T N_pix^-1 P B x on stacked harmonic coefficients (to lmax_dat)."""
-        return self.adj_beam(self.apply_ninv_pix(self.signal_to_data(x)))
+    def _ensure_obs_rings(self):
+        """Lazily build compact sub-geometries omitting completely masked (all-zero) rings for exact
+        zero-overhead skipping inside apply_Ninv, data_to_harm and residual_xbar."""
+        if hasattr(self, "_obs_rings_ready"):
+            return
+        geom = self.geom
+        nphi = geom["nphi"].astype(int)
+        rs = geom["ringstart"].astype(int)
+        nring = len(nphi)
 
-    def data_to_harm(self, d):
-        """B^T P^T N_pix^-1 d."""
-        return self.adj_beam(self.apply_ninv_pix(d))
+        def build_sub(nz_mask):
+            keep = np.array([bool(np.any(nz_mask[rs[r]:rs[r] + nphi[r]])) for r in range(nring)], dtype=bool)
+            n_keep = int(np.sum(keep))
+            if n_keep == nring:
+                return geom, None
+            if n_keep == 0:
+                return None, np.zeros(0, dtype=np.intp)
+            obs_nphi = np.ascontiguousarray(geom["nphi"][keep], dtype=np.uint64)
+            obs_rs = np.zeros(n_keep, dtype=np.uint64)
+            obs_rs[1:] = np.cumsum(obs_nphi[:-1])
+            sub_geom = dict(
+                theta=np.ascontiguousarray(geom["theta"][keep], dtype=np.float64),
+                phi0=np.ascontiguousarray(geom["phi0"][keep], dtype=np.float64),
+                nphi=obs_nphi,
+                ringstart=obs_rs,
+            )
+            pix_idx = np.concatenate([np.arange(rs[r], rs[r] + nphi[r], dtype=np.intp) for r in np.flatnonzero(keep)])
+            return sub_geom, pix_idx
 
-    def residual_xbar(self, d, Dx):
+        if "T" in self.fields:
+            gT, idxT = build_sub(self.ninv_T > 0)
+            self._obs_geom_T = gT
+            self._obs_pix_T = idxT
+            self._obs_ninv_T = (None if gT is None else
+                                (self.ninv_T if idxT is None else np.ascontiguousarray(self.ninv_T[idxT], np.float64)))
+        if "E" in self.fields:
+            qq, qu, uu = self.ninv_P
+            gP, idxP = build_sub((qq > 0) | (uu > 0))
+            self._obs_geom_P = gP
+            self._obs_pix_P = idxP
+            if gP is None:
+                self._obs_ninv_P = None
+            elif idxP is None:
+                self._obs_ninv_P = self.ninv_P
+            elif qu is None and qq is uu:
+                a = np.ascontiguousarray(qq[idxP], np.float64)
+                self._obs_ninv_P = (a, None, a)
+            elif qu is None:
+                self._obs_ninv_P = (np.ascontiguousarray(qq[idxP], np.float64), None,
+                                    np.ascontiguousarray(uu[idxP], np.float64))
+            else:
+                self._obs_ninv_P = (np.ascontiguousarray(qq[idxP], np.float64),
+                                    np.ascontiguousarray(qu[idxP], np.float64),
+                                    np.ascontiguousarray(uu[idxP], np.float64))
+        self._obs_rings_ready = True
+
+    def _ensure_obs_P32(self):
+        if hasattr(self, "_obs_ninv_P32"):
+            return
+        self._ensure_obs_rings()
+        self._bP32 = np.ascontiguousarray(self._bP, dtype=np.float32)
+        if self._obs_ninv_P is None:
+            self._obs_ninv_P32 = None
+        else:
+            qq, qu, uu = self._obs_ninv_P
+            if qu is None and qq is uu:
+                a = np.ascontiguousarray(qq, dtype=np.float32)
+                self._obs_ninv_P32 = (a, None, a)
+            elif qu is None:
+                self._obs_ninv_P32 = (np.ascontiguousarray(qq, dtype=np.float32), None,
+                                      np.ascontiguousarray(uu, dtype=np.float32))
+            else:
+                self._obs_ninv_P32 = (np.ascontiguousarray(qq, dtype=np.float32),
+                                      np.ascontiguousarray(qu, dtype=np.float32),
+                                      np.ascontiguousarray(uu, dtype=np.float32))
+
+    def apply_Ninv(self, x, single_prec_P=False, nthreads=None):
+        """B^T P^T N_pix^-1 P B x on stacked harmonic coefficients (to lmax_dat), skipping completely masked rings."""
+        self._ensure_obs_rings()
+        ld = self.lmax_dat
+        nt = self.nthreads if nthreads is None else int(nthreads)
+        parts = []
+        k = 0
+        if "T" in self.fields:
+            if self._obs_geom_T is None:
+                parts.append(np.zeros_like(x[k], dtype=np.complex128))
+            else:
+                t_alm = np.ascontiguousarray(self._bT * x[k], dtype=np.complex128)[None]
+                m = ducc0.sht.synthesis(alm=t_alm, spin=0, lmax=ld, nthreads=nt, **self._obs_geom_T)
+                m[0] *= self._obs_ninv_T
+                t_out = ducc0.sht.adjoint_synthesis(map=m, spin=0, lmax=ld, nthreads=nt, **self._obs_geom_T)[0]
+                parts.append(self._bT * t_out)
+            k += 1
+        if "E" in self.fields:
+            if self._obs_geom_P is None:
+                z = np.zeros_like(x[k], dtype=np.complex128)
+                parts.extend([z, z.copy()])
+            elif single_prec_P:
+                self._ensure_obs_P32()
+                eb = np.empty((2, len(self._bP32)), dtype=np.complex64)
+                eb[0] = self._bP32 * x[k]
+                eb[1] = self._bP32 * x[k + 1]
+                qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                qq, qu_m, uu = self._obs_ninv_P32
+                if qu_m is None:
+                    qu[0] *= qq
+                    qu[1] *= uu
+                else:
+                    q0, u0 = qu[0].copy(), qu[1].copy()
+                    qu[0] = qq * q0 + qu_m * u0
+                    qu[1] = qu_m * q0 + uu * u0
+                eb_o = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                parts.extend([(self._bP32 * eb_o[0]).astype(np.complex128),
+                              (self._bP32 * eb_o[1]).astype(np.complex128)])
+            else:
+                eb = np.ascontiguousarray(np.stack([self._bP * x[k], self._bP * x[k + 1]]), dtype=np.complex128)
+                qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                qq, qu_m, uu = self._obs_ninv_P
+                if qu_m is None:
+                    qu[0] *= qq
+                    qu[1] *= uu
+                else:
+                    q0, u0 = qu[0].copy(), qu[1].copy()
+                    qu[0] = qq * q0 + qu_m * u0
+                    qu[1] = qu_m * q0 + uu * u0
+                eb_o = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                parts.extend([self._bP * eb_o[0], self._bP * eb_o[1]])
+        return np.stack(parts)
+
+    def data_to_harm(self, d, nthreads=None):
+        """B^T P^T N_pix^-1 d, skipping completely masked rings."""
+        self._ensure_obs_rings()
+        ld = self.lmax_dat
+        nt = self.nthreads if nthreads is None else int(nthreads)
+        parts = []
+        k = 0
+        if "T" in self.fields:
+            if self._obs_geom_T is None:
+                parts.append(np.zeros(len(self._bT), dtype=np.complex128))
+            else:
+                dk = d[k] if self._obs_pix_T is None else d[k][self._obs_pix_T]
+                m = np.ascontiguousarray(self._obs_ninv_T * dk, dtype=np.float64)[None]
+                t_out = ducc0.sht.adjoint_synthesis(map=m, spin=0, lmax=ld, nthreads=nt, **self._obs_geom_T)[0]
+                parts.append(self._bT * t_out)
+            k += 1
+        if "E" in self.fields:
+            if self._obs_geom_P is None:
+                z = np.zeros(len(self._bP), dtype=np.complex128)
+                parts.extend([z, z.copy()])
+            else:
+                q_k = d[k] if self._obs_pix_P is None else d[k][self._obs_pix_P]
+                u_k = d[k + 1] if self._obs_pix_P is None else d[k + 1][self._obs_pix_P]
+                nq, nu = _apply_ninv_P(self._obs_ninv_P, q_k, u_k)
+                qu = np.ascontiguousarray(np.stack([nq, nu]), dtype=np.float64)
+                eb_o = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                parts.extend([self._bP * eb_o[0], self._bP * eb_o[1]])
+        return np.stack(parts)
+
+    def residual_xbar(self, d, Dx, nthreads=None):
         """(Xbar, r^T N_pix^-1 r) from pixel data d and lensed signal Dx = D(phi) X_WF (harmonic dat space)."""
-        sig = self.signal_to_data(Dx)
-        res = tuple(a - b for a, b in zip(d, sig))
-        nres = self.apply_ninv_pix(res)
-        r_ninv_r = float(sum(np.dot(a, b) for a, b in zip(res, nres)))
-        return self.adj_beam(nres), r_ninv_r
+        self._ensure_obs_rings()
+        ld = self.lmax_dat
+        nt = self.nthreads if nthreads is None else int(nthreads)
+        parts = []
+        r_ninv_r = 0.0
+        k = 0
+        if "T" in self.fields:
+            if self._obs_geom_T is None:
+                parts.append(np.zeros(len(self._bT), dtype=np.complex128))
+            else:
+                t_alm = np.ascontiguousarray(self._bT * Dx[k], dtype=np.complex128)[None]
+                sig_t = ducc0.sht.synthesis(alm=t_alm, spin=0, lmax=ld, nthreads=nt, **self._obs_geom_T)[0]
+                dk = d[k] if self._obs_pix_T is None else d[k][self._obs_pix_T]
+                res_t = dk - sig_t
+                nres_t = self._obs_ninv_T * res_t
+                r_ninv_r += float(np.dot(res_t, nres_t))
+                t_out = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(nres_t, np.float64)[None], spin=0,
+                                                    lmax=ld, nthreads=nt, **self._obs_geom_T)[0]
+                parts.append(self._bT * t_out)
+            k += 1
+        if "E" in self.fields:
+            if self._obs_geom_P is None:
+                z = np.zeros(len(self._bP), dtype=np.complex128)
+                parts.extend([z, z.copy()])
+            else:
+                eb = np.ascontiguousarray(np.stack([self._bP * Dx[k], self._bP * Dx[k + 1]]), dtype=np.complex128)
+                sig_qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                q_k = d[k] if self._obs_pix_P is None else d[k][self._obs_pix_P]
+                u_k = d[k + 1] if self._obs_pix_P is None else d[k + 1][self._obs_pix_P]
+                res_q = q_k - sig_qu[0]
+                res_u = u_k - sig_qu[1]
+                nq, nu = _apply_ninv_P(self._obs_ninv_P, res_q, res_u)
+                r_ninv_r += float(np.dot(res_q, nq) + np.dot(res_u, nu))
+                eb_o = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(np.stack([nq, nu]), np.float64), spin=2,
+                                                   lmax=ld, nthreads=nt, **self._obs_geom_P)
+                parts.extend([self._bP * eb_o[0], self._bP * eb_o[1]])
+        return np.stack(parts), r_ninv_r
 
     def data_quad(self, d, xbar, r_ninv_r=None, u=None, op=None):
         """(1/2) d^T Cov^-1 d = (1/2) (r^T N_pix^-1 r + ||u||^2) when r_ninv_r and whitened u are given

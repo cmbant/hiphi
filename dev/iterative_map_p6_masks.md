@@ -211,9 +211,17 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
          iterations. Adding a single mask-localized, Jacobian-weighted delensing correction to the right preconditioner,
          $$w_0 = G^{-1} v, \qquad q = \mathcal{N}_{\rm eff}^{-1} S_{\rm len} w_0 \text{ (zero inside the mask)}, \qquad f_s = (C_{\rm len} + N_{\rm obs}) q,$$
          $$m_d = M_{|J|}\mathcal{D}_{\rm prec}(C_{\rm unl} + N_{\rm unl})^{-1}\mathcal{D}_{\rm prec}^\dagger M_{|J|} f_s, \qquad w = w_0 + G^{-1}\!\left[S_{\rm len}^{-1}\!\left((C_{\rm len} + N_{\rm obs}) m_d - f_s\right)\right],$$
-         evaluated with cheap `float32` (`epsilon = 1e-2`) lensing transforms inside `CurvedLensingOp` and a relaxed
-         inner tolerance on the second $G^{-1}$ solve, cuts deep `TEB` outer iterations from **38 to 15** (2.75× faster)
-         and deep `EB` from **106 (`delens`) to 17** (2× faster lensed, 31× faster at $\phi = 0$).
+         evaluated with cheap `float32` (`epsilon = 1e-2`) lensing transforms inside `CurvedLensingOp`, reusing
+         $q_d = S_{\rm len}^{-1}(v_j - w_0 - r_{w_0})$ (saving one `apply_Ninv` per outer step), absorbing the first-solve
+         residual $r_{w_0}$ into the second inner solve, using adaptive inner tolerances
+         $\mathrm{tol}_{{\rm in}, w_0} = \mathrm{clip}(3\times 10^{-2}/(1+\mathrm{SNR}_B), 10^{-3}, 10^{-2})$ and
+         $\mathrm{tol}_{{\rm in}, w_1} = \mathrm{clip}(6\times 10^{-2}/(1+\mathrm{SNR}_B), 2\times 10^{-3}, 2\times 10^{-2})$
+         (with `float32` spin-2 SHTs inside inner PCG only when $\mathrm{tol} \ge 10^{-7}$ and
+         $\mathrm{SNR}_{E,{\rm peak}}\cdot 10^{-7} \le 0.5\,\mathrm{tol}_{{\rm in}, w_0}$, keeping outer `apply_B` exact
+         `float64`), cuts deep `TEB` outer iterations from **38 to 15** (and at `nside=512, ld=1000`, total lensed wall time
+         from **452 s to 223 s** cold / **289 s to 141 s** warm) and deep `EB` from **230 s to 119 s** cold / **179 s to
+         92 s** warm at equal accuracy (`err_wf ~ 2-4e-6`), while preserving low outer iteration counts on ultra-deep
+         ($dP = 1.5\,\mu\mathrm{K}'$) masks.
        - **CG-Woodbury fallback (disjoint caps, or when $C_{\rm len}$ is singular, e.g. omitted `Clen` with
          $C_{\rm unl}^{BB}=0$):** `m_trunc=8`, inner preconditioner
          $$M_{\rm cgw}(r) = r - K\,\mathrm{PCG}\!\left(A_{0,\rm wh}(C_{\rm len}),\, M_{\rm ring},\, K^\dagger r;\, \mathrm{tol}_{\rm in}\right), \qquad K = W P B S_{\rm len},$$
@@ -232,11 +240,11 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
 
   **`cg_method="auto"` selection for pixel noise (`MAPLensing`):**
   - Pure `EB`: `"data"` when peak $C/N_{\rm cut} \le 15$ and $C/N_{\max} \le 10^4$; on the **curved sky** (non-uniform,
-    not over-bandlimited $\ell_{\max}^{\rm dat} \le 2 N_{\rm side}$) with single-axis or disjoint-cap masks when
-    $C/N_{\rm cut} > 15$ or $C/N_{\max} > 10^4$, selects `"dual_fcg"` with `prec="multigrid"` (ring-block +
-    delensing-enhanced perturbation FGMRES); on flat skies and multi-axis curved masks, keeps `"delens"` when
-    $C/N_{\rm cut} > 15$ (falling back to `"whitened"` on HEALPix over-bandlimited $\ell_{\max}^{\rm dat} > 2 N_{\rm side}$
-    with $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$).
+    not over-bandlimited $\ell_{\max}^{\rm dat} \le 2 N_{\rm side}$) when $C/N_{\rm cut} > 15$ or $C/N_{\max} > 10^4$,
+    selects `"dual_fcg"` with `prec="multigrid"` (single-axis `_RingBlockPrecond`, two-axis `_MultiAxisRingPrecond` on
+    intersecting cuts, or `_DisjointCapPrecond` on separate patches, paired with delensing-enhanced perturbation FGMRES);
+    on flat skies, keeps `"delens"` when $C/N_{\rm cut} > 15$ (falling back to `"whitened"` on HEALPix over-bandlimited
+    $\ell_{\max}^{\rm dat} > 2 N_{\rm side}$ with $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$).
   - `T` or `TEB`: `"data"` when $C/N_{\rm cut} \le 15$ and $C/N_{\max} \le 10^4$; on the **flat sky**, `"dual_fcg"` otherwise;
     on the **curved sky**, `"dual_fcg"` with `prec="multigrid"` (`_RingBlockPrecond` + CG-Woodbury) when $C/N_{\rm cut} > 15$
     (also for $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$: at lensed $\phi$ it needs ~9 iterations against 70–150 for
@@ -290,10 +298,19 @@ and exact per-$m$ ring-block Cholesky:
      found $\lambda_{\max}(M^{-1}A) - 1 \lesssim 10^{-5}$ for realistic masks and depths but up to 0.06 at
      $0.25\,\mu$K-arcmin and much larger for rough or sparse per-ring weights. The hole Woodbury capacitance
      $K = I - U^\dagger M_{\rm ring} U$ therefore keeps its eigenvalue floor. `ring_lmax` (on `WienerFilter` and
-     `MAPLensing`) caps $\ell_{\rm mb}$ to bound set-up time and memory. Build and apply parallelize across $m$ with
-     `ThreadPoolExecutor(nthreads)` and single-threaded OpenBLAS (`_blas_single_thread`) to prevent spin-wait contention,
-     reducing memory from $O(\ell_{\rm mb}^3)$ to $O(\ell_{\rm mb}^2 \log \ell_{\rm mb})$ (539 MB at $\ell_{\rm mb}=1000$,
-     2.04 GB at $\ell_{\rm mb}=2000$, ~4.97 GB at $\ell_{\rm mb}=3000$ vs 36 GB dense for `T`).
+     `MAPLensing`) caps $\ell_{\rm mb}$ to bound set-up time and memory. Build parallelizes across $m$ with
+     `ThreadPoolExecutor(nthreads)` and single-threaded OpenBLAS (`_blas_single_thread`). Once factored (and after hole
+     Woodbury assembly), the per-$m$ HODLR trees are packed into contiguous flat arrays (lower-triangular packed $L^{-1}$
+     and transposed $U^T, V^T$) executed by a runtime-compiled C/OpenMP kernel (`_hodlr.c`, `_clib.py`, with automatic
+     Python fallback): auto-vectorized planar loops for $K=1$, interleaved loops for batched $K>1$, plus an OpenMP
+     $2\times 2$ complex helper for `TEB` congruences and a zero-RAM L1-resident C kernel (`apply_permode_curved`) for
+     `PerMode`. Packing cuts HODLR leaf memory by ~41% (319 MB vs 539 MB/field at $\ell_{\rm mb}=1000$; 644 MB total for
+     `TEB`) and eliminates Python GIL contention (`6×` faster single-vector apply, `11×` faster batched $K=8$).
+   - **Exact zero-ring pruning in `CurvedPixelNoise`:** completely masked rings ($N_{\rm inv} \equiv 0$ on all pixels of
+     the ring) are omitted from the ring geometry passed to `ducc0.sht` in `apply_Ninv`, `data_to_harm`, and
+     `residual_xbar` (exact to $\sim 10^{-14}$; `1.71×` faster on $|b| > 20^\circ$ where 34.2% of pixels sit on equatorial
+     masked rings). Wrapping harmonic PCG and perturbation FGMRES in `_blas_single_thread()` also eliminates OpenBLAS
+     thread spin-wait against `ducc0` (`+24%` faster SHTs).
    - **Half-hemisphere parity:** when ring weights are North–South symmetric to within 3%, even and odd $\ell - m$ decouple
      exactly (doubling `r_max` when N–S asymmetric so even+odd coupled off-diagonals stay accurate).
    - **Decoupled `TEB` congruence:** exact per-$\ell$ $2\times 2$ congruence $T_\ell = S_\ell^{-1} S_{{\rm diag},\ell}$ reduces
@@ -302,23 +319,30 @@ and exact per-$m$ ring-block Cholesky:
    - **Automatic SO(3) alignment:** detects tilted axisymmetric masks (via the second-moment axis of masked pixels) and conjugates
      the ring-block solve by unitary `ducc0.sht.rotate_alm`, binning rotated weights onto 1D Gauss–Legendre quadrature rings
      (`leggauss(2*l_mb + 4)`, ~50 KB instead of allocating a 2D `GLGrid`).
-   - **Exact low-rank hole Woodbury (spin-0 `T` and spin-2 `P`):** detects compact point-source holes inside observed
-     rings ($f_{\rm hole} \le 10\%$, up to `max_hole_modes=1500` for `T` and `max_hole_modes_P=1000` for `P`, skipped
-     above $8\times 10^4$ hole pixels), smoothly interpolates $W_T$ (and $W_P$ when spin-2 holes are active) across
-     hole-affected rings ($0 < f_{\rm zero} < 0.35$) so the ring operator stays low-rank for HODLR while subtracting the
-     exact $\Delta w = W_{\rm sm}/n_\phi - N_{\rm inv} \ge 0$ on the hole pixels, uses tight HODLR tolerance `1e-7` when
-     compact holes are present so $K = I - U^\dagger M_{\rm ring} U \succ 0$ stays accurate, and switches automatically to
-     a parallelized, vectorized matrix-free mode (deduplicated ring colatitudes, chunked Legendre recurrence,
-     `_hodlr_apply_Linv`, in-place BLAS `dsyrk`, and `ducc0.sht.synthesis_general`/`adjoint_synthesis_general` at
-     `epsilon=1e-11`). Under the `TEB` decoupling congruence $T_\ell$, $U_T^\dagger M_{\rm ring} U_P \equiv 0$ identically,
-     so the spin-2 $(Q, U)$ hole capacitance $K_P$ ($2 m_h \times 2 m_h$, supporting both $C^{BB}=0$ and $C^{BB}>0$)
-     decouples from $K_T$ and both corrections share a single `_apply_mblock_batch` pass. Spin-2 hole Woodbury activates
-     automatically when peak $E$-mode $\mathrm{SNR} > 200$, holes are resolved at $\ell_{{\rm mb},E}$
-     ($\ell_{{\rm mb},E} r_{\rm eff} \ge 5.0$), and any required super-pixel grouping stays sub-resolution
-     ($r_{\rm sp} \le 0.7 r_{\rm eff}$ and $\ell_{{\rm mb},E} r_{\rm sp} \le 2.0$), or when `hole_correction="force"`.
-     On resolved `20 x 0.8 deg` holes at `nside=256, ld=500, dP=4.24 uK'`, it cuts `TEB` $\phi = 0$ from `77 it (21.5s)`
-     to `15 it (5.35s)` (4.0× faster) and `EB` $\phi = 0$ from `45 it (4.92s)` to `4 it (1.15s)` (4.3× faster), and
-     cuts `TEB` lensed solve time from `146.8s` to `102.0s`.
+   - **Exact & per-hole Karhunen–Loève low-rank hole Woodbury (spin-0 `T` and spin-2 `P`):** detects compact point-source
+     holes inside observed rings ($f_{\rm hole} \le 10\%$, skipped above $8\times 10^4$ hole pixels), smoothly interpolates
+     $W_T$ (and $W_P$ when spin-2 holes are active) across hole-affected rings ($0 < f_{\rm zero} < 0.35$) so the ring
+     operator stays low-rank for HODLR while subtracting the exact $\Delta w = W_{\rm sm}/n_\phi - N_{\rm inv} \ge 0$ on
+     the hole pixels, and uses tight HODLR tolerance `1e-7` when compact holes are present.
+     - For compact hole masks ($\le \texttt{max\_hole\_modes}$, default `1500` for `T` / `1000` for `P`, or non-HEALPix
+       grids), uses exact per-pixel Woodbury with full coupled capacitance $K = I - U^\dagger M_{\rm ring} U$ (dense cached
+       when $\le \texttt{hole\_cache\_mb}$, otherwise matrix-free per-$m$ BLAS `dsyrk`).
+     - For large HEALPix hole masks ($> \texttt{max\_hole\_modes}$, e.g. `50 x 0.5 deg` at `nside=512` = 3,064 hole pixels
+       where super-pixels would become coarser than the resolution), finds 8-connected hole components and builds an
+       orthonormal per-hole **Karhunen–Loève (preconditioned Slepian) basis** from the top eigenvectors ($\lambda > 0.5$,
+       capped at 64 modes/hole and bounded by the total mode budget) of the local preconditioned Gram matrix
+       $\tilde G_h(p, q) = \sqrt{\Delta w_p \Delta w_q} \sum_{\ell=2}^{\ell_{\rm mb}} \frac{2\ell+1}{4\pi}
+       \frac{C_\ell b_\ell^2}{1 + C_\ell b_\ell^2 w_r} P_\ell(\hat v_p \cdot \hat v_q)$. Holes whose folded colatitude
+       spans overlap (including N–S mirror latitudes when `ns_sym` is active, or all holes when total modes $\le 600$) are
+       merged into contiguous clusters with **fully coupled SPD capacitance** $K_C = I - U_C^\dagger M_{\rm ring} U_C$
+       assembled via BLAS `dsyrk`, preserving cross-hole coupling for holes sharing rings; any spurious negative HODLR-error
+       mode is zeroed rather than floored so $K^+$ never overshoots.
+     - Spin-2 hole Woodbury is restricted to pure-$E$ (`mode="GRAD_ONLY"`, `chols_E` only) so $U_E U_E^\dagger \preceq
+       A_{EE} - I \implies K_P \succ 0$ unconditionally even when $C_\ell^{BB} > 0$ (avoiding the indefiniteness caused by
+       omitting $A_{EB}$ in `_RingBlockPrecond`). It activates automatically whenever peak $E$-mode $\mathrm{SNR} > 200$,
+       holes are resolved ($\ell_{{\rm mb},E} r_{\rm eff} \ge 5.0$), and $N_{\rm comp} \le 500$. At `nside=512, ld=1000` on
+       `50 x 0.5 deg` holes (3,064 pix), `EB` converges in `15 it (8.7 s)` at $\phi=0$ and `22 it (190 s)` cold lensed, and
+       `TEB` in `31 it (28.8 s)` at $\phi=0$ and `24 it (400 s)` cold lensed.
    - **Runtime dispatch optimizations:** ring-block build and apply share a persistent per-`nthreads` `ThreadPoolExecutor`
      (eliminating per-PCG-step thread-pool creation), cache direct OpenBLAS `ctypes` thread-control handles before falling
      back to `threadpoolctl`, and use zero-copy `float64` views on single-vector solves (`K=1`). In `CurvedLensingOp.grad_qd`,
@@ -416,8 +440,11 @@ We support five explicit `mf` settings (`mf="auto"` default):
      $$\mathcal{J}(\phi) = \frac{1}{2} d^\dagger \mathrm{Cov}(\phi)^{-1} d - \langle \hat g^{\rm MF}_{\rm MC}(0), \phi\rangle + \frac{1}{2}\langle \phi, (R^{\rm MF}_{\rm full} + C_{\phi\phi}^{-1})\phi\rangle,$$
      whose gradient is identically $-g^{\rm tot}(\phi)$, preserving Armijo backtracking line search and clean L-BFGS.
    - **Cost:** $N_{\rm mf}$ Wiener filters at $\phi = 0$ (where $\mathcal{D}(0) = I$, so NO lensing transforms $\mathcal{D}$
-     are called — only cheap $P, P^\dagger$ SHTs/FFTs, **4–10× faster** than lensed Wiener filters!), plus **zero** extra
-     CG solves during L-BFGS!
+     are called), solved in batches via `WienerFilter.solve_zero_batch` purely on $\ell \le \ell_{\max}^{\rm dat}$
+     through the interleaved C/OpenMP HODLR kernel with parallel `apply_Ninv` across threads and harmonic-only
+     `is_harm_signal=True` RHS (skipping pixel-map synthesis/allocation for `sig`/`sig_cv`; ~11.5 s/sim for `TEB` and
+     ~3.4 s/sim for `EB` at `nside=512, ld=1000`, ~2.4× faster than unbatched baseline), plus **zero** extra CG solves
+     during L-BFGS!
    - **MC noise:** With `sig_cv` and $N_{\rm mf} = 16\text{–}40$ sims, the residual MC noise in $\hat g^{\rm MF}_{\rm MC}(0)$
      is $\lesssim N_0 / (12 N_{\rm mf}) \ll N_0$ in the observed region.
 3. **`mf="mc"`** (exact $\phi$-dependent Monte Carlo at every iteration with common random numbers):

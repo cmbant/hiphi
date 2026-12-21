@@ -245,23 +245,27 @@ inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_
 pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver chooses the Wiener-filter method:
 
 - shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
-- deep flat-sky `"EB"` and curved `"EB"` with intersecting cuts: Jacobian-weighted delensing dual `"delens"`;
+- deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
 - high-S/N flat-sky `"T"`/`"TEB"`: truncated flexible CG `"dual_fcg"`;
-- high-S/N curved `"T"`, `"TEB"` and (single-cut or separate-patch) `"EB"`: a per-m ring-block preconditioner
+- high-S/N curved `"T"`, `"TEB"` and `"EB"`: a per-m ring-block preconditioner
   (`prec="multigrid"`/`"ring"`), used directly in `"whitened"` CG for beam-limited `T`/`TEB` cuts and otherwise inside
   `"dual_fcg"`.
 
 The ring-block preconditioner factors the azimuthally averaged noise coupling per m, with dense blocks at low l and a
-hierarchical low-rank (HODLR) factorization above. Each field gets its own multipole cap, covering all multipoles with
-C_l/N_l > 2 up to `lmax_dat`; `ring_lmax` (an `int`, a `(l_T, l_P)` tuple or a dict) caps them to save memory. Masks
-that are axisymmetric about some axis, including tilted cuts, use one ring-block axis, with compact point-source holes
-added through low-rank Woodbury corrections (spin 0 for `T`, and spin 2 for `Q`/`U` when the holes are deep and resolved).
-Two intersecting circular cuts, such as a tilted declination band intersected with a Galactic cut, use a two-axis
-multiplicative Schwarz sweep with a corner correction, and 2-6 separate roughly circular patches use a block-Jacobi
-preconditioner. At lensed `phi`, `"dual_fcg"` solves for the perturbation about the `phi = 0` solution by restarted
-flexible GMRES, with the `phi = 0` solution cached per data map (seeded by `qe_start`) and, for polarization, a
-delensing correction to the preconditioner. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase
-slowdown; other footprints may converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`.
+hierarchical low-rank (HODLR) factorization above (packed into a lower-triangular C/OpenMP forest for fast batched and
+single-vector solves). Each field gets its own multipole cap, covering all multipoles with C_l/N_l > 2 up to
+`lmax_dat`; `ring_lmax` (an `int`, a `(l_T, l_P)` tuple or a dict) caps them to save memory. Masks that are
+axisymmetric about some axis, including tilted cuts, use one ring-block axis, with compact point-source holes added
+through low-rank Woodbury corrections (spin 0 for `T`, and pure-E spin 2 for `Q`/`U` when the holes are deep and
+resolved; large HEALPix hole masks automatically switch to an orthonormal per-hole Karhunen-Loève low-rank basis with
+colatitude-clustered capacitance preserving cross-hole ring coupling). Two intersecting circular cuts, such as a tilted
+declination band intersected with a Galactic cut, use a two-axis multiplicative Schwarz sweep (with a corner correction
+for high-S/N `T`/`TEB`), and 2-6 separate roughly circular patches use a block-Jacobi preconditioner. At lensed `phi`,
+`"dual_fcg"` solves for the perturbation about the `phi = 0` solution by restarted flexible GMRES, with the `phi = 0`
+solution cached per data map (seeded by `qe_start`) and, for polarization, a delensing correction to the preconditioner.
+At `phi = 0`, Monte Carlo mean-field simulations (`mf="hybrid"`/`"mc0"`) are batched through the shared ring-block
+operator. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown; other footprints may
+converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`.
 
 The solver subtracts the masked QE mean field at the starting point. By default (`mf="hybrid"`) it combines a one-time
 signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations)

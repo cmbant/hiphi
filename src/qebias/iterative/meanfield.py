@@ -403,52 +403,100 @@ class MCMeanField:
         gs = []
         cg_iters = []
         cg_bad = 0
-        if self.method == "sig_cv" and not is_zero:
-            g_cvs = self._ensure_g_cvs()
-        for k in range(self.n_sims):
-            u0 = self.u_list[k] if warm_start else None
+        # Fast batched phi = 0 path for curved pixel noise with ring-block preconditioners:
+        # solves all n_sims right-hand sides through batched HODLR applies + parallel SHTs,
+        # and for signal-only estimators ("sig", "sig_cv") avoids allocating pixel maps d_sim.
+        if is_zero and self.n_sims > 1 and wf.can_batch_zero(cg_method):
             if self.method in ("sig", "sig_cv"):
-                X = self.Xs[k]
-                Dx = _apply_D(op, st_wf, X, wf.fields, grad_only_P=wf._zero_B)
-                d_sim = noise.signal_to_data(Dx)
-                if is_zero and noise.is_isotropic:
-                    _, xbar = wf.solve_zero(d_sim)
-                    u, info = None, dict(iters=0, converged=True)
-                else:
-                    _, xbar, u, info = wf.solve(st_wf, d_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
-                if self.method == "sig_cv" and is_zero:
-                    # Combine legs into a single grad_qd call at phi = 0
-                    g = op.grad_qd(st_grad, wf.unstack(xbar - self._cv_xbar(X)), wf.unstack(X), self.Lmax)[0]
-                else:
-                    g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(X), self.Lmax)[0]
+                dx_list = [_apply_D(op, None, X, wf.fields, grad_only_P=wf._zero_B) for X in self.Xs]
+                sols = wf.solve_zero_batch(dx_list, is_harm_signal=True, tol=cg_tol, maxiter=cg_maxiter,
+                                           method=cg_method)
+                for k, (X, (_, xbar, u, info)) in enumerate(zip(self.Xs, sols)):
                     if self.method == "sig_cv":
-                        g = g - g_cvs[k]
+                        g = op.grad_qd(st_grad, wf.unstack(xbar - self._cv_xbar(X)), wf.unstack(X), self.Lmax)[0]
+                    else:
+                        g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(X), self.Lmax)[0]
+                    if warm_start and u is not None:
+                        self.u_list[k] = compact_warm_start(u)
+                    cg_iters.append(info["iters"])
+                    if not info["converged"]:
+                        cg_bad += 1
+                    gs.append(g)
             elif self.method == "std":
-                X, n_sim = self.Xs[k], self.ns[k]
-                Dx = _apply_D(op, st_wf, X, wf.fields, grad_only_P=wf._zero_B)
-                sig = noise.signal_to_data(Dx)
-                d_sim = (sig + n_sim) if noise.is_isotropic else tuple(a + b for a, b in zip(sig, n_sim))
-                if is_zero and noise.is_isotropic:
-                    xwf, xbar = wf.solve_zero(d_sim)
-                    u, info = None, dict(iters=0, converged=True)
-                else:
-                    xwf, xbar, u, info = wf.solve(st_wf, d_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
-                g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(xwf), self.Lmax)[0]
+                d_list = []
+                for X, n_sim in zip(self.Xs, self.ns):
+                    Dx = _apply_D(op, None, X, wf.fields, grad_only_P=wf._zero_B)
+                    sig = noise.signal_to_data(Dx)
+                    d_list.append(tuple(a + b for a, b in zip(sig, n_sim)))
+                sols = wf.solve_zero_batch(d_list, is_harm_signal=False, tol=cg_tol, maxiter=cg_maxiter,
+                                           method=cg_method)
+                for k, (xwf, xbar, u, info) in enumerate(sols):
+                    g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(xwf), self.Lmax)[0]
+                    if warm_start and u is not None:
+                        self.u_list[k] = compact_warm_start(u)
+                    cg_iters.append(info["iters"])
+                    if not info["converged"]:
+                        cg_bad += 1
+                    gs.append(g)
             else:  # "noi"
-                n_sim = self.ns[k]
-                if is_zero and noise.is_isotropic:
-                    xwf, _ = wf.solve_zero(n_sim)
-                    u, info = None, dict(iters=0, converged=True)
-                else:
-                    xwf, _, u, info = wf.solve(st_wf, n_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
-                ntilde = noise.data_to_harm(n_sim)
-                g = op.grad_qd(st_grad, wf.unstack(ntilde), wf.unstack(xwf), self.Lmax)[0]
-            if warm_start and u is not None:
-                self.u_list[k] = compact_warm_start(u)
-            cg_iters.append(info["iters"])
-            if not info["converged"]:
-                cg_bad += 1
-            gs.append(g)
+                sols = wf.solve_zero_batch(self.ns, is_harm_signal=False, tol=cg_tol, maxiter=cg_maxiter,
+                                           method=cg_method)
+                for k, (n_sim, (xwf, _, u, info)) in enumerate(zip(self.ns, sols)):
+                    ntilde = noise.data_to_harm(n_sim)
+                    g = op.grad_qd(st_grad, wf.unstack(ntilde), wf.unstack(xwf), self.Lmax)[0]
+                    if warm_start and u is not None:
+                        self.u_list[k] = compact_warm_start(u)
+                    cg_iters.append(info["iters"])
+                    if not info["converged"]:
+                        cg_bad += 1
+                    gs.append(g)
+        else:
+            if self.method == "sig_cv" and not is_zero:
+                g_cvs = self._ensure_g_cvs()
+            for k in range(self.n_sims):
+                u0 = self.u_list[k] if warm_start else None
+                if self.method in ("sig", "sig_cv"):
+                    X = self.Xs[k]
+                    Dx = _apply_D(op, st_wf, X, wf.fields, grad_only_P=wf._zero_B)
+                    d_sim = noise.signal_to_data(Dx)
+                    if is_zero and noise.is_isotropic:
+                        _, xbar = wf.solve_zero(d_sim)
+                        u, info = None, dict(iters=0, converged=True)
+                    else:
+                        _, xbar, u, info = wf.solve(st_wf, d_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
+                    if self.method == "sig_cv" and is_zero:
+                        # Combine legs into a single grad_qd call at phi = 0
+                        g = op.grad_qd(st_grad, wf.unstack(xbar - self._cv_xbar(X)), wf.unstack(X), self.Lmax)[0]
+                    else:
+                        g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(X), self.Lmax)[0]
+                        if self.method == "sig_cv":
+                            g = g - g_cvs[k]
+                elif self.method == "std":
+                    X, n_sim = self.Xs[k], self.ns[k]
+                    Dx = _apply_D(op, st_wf, X, wf.fields, grad_only_P=wf._zero_B)
+                    sig = noise.signal_to_data(Dx)
+                    d_sim = (sig + n_sim) if noise.is_isotropic else tuple(a + b for a, b in zip(sig, n_sim))
+                    if is_zero and noise.is_isotropic:
+                        xwf, xbar = wf.solve_zero(d_sim)
+                        u, info = None, dict(iters=0, converged=True)
+                    else:
+                        xwf, xbar, u, info = wf.solve(st_wf, d_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
+                    g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(xwf), self.Lmax)[0]
+                else:  # "noi"
+                    n_sim = self.ns[k]
+                    if is_zero and noise.is_isotropic:
+                        xwf, _ = wf.solve_zero(n_sim)
+                        u, info = None, dict(iters=0, converged=True)
+                    else:
+                        xwf, _, u, info = wf.solve(st_wf, n_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
+                    ntilde = noise.data_to_harm(n_sim)
+                    g = op.grad_qd(st_grad, wf.unstack(ntilde), wf.unstack(xwf), self.Lmax)[0]
+                if warm_start and u is not None:
+                    self.u_list[k] = compact_warm_start(u)
+                cg_iters.append(info["iters"])
+                if not info["converged"]:
+                    cg_bad += 1
+                gs.append(g)
         arr = np.stack(gs, axis=0)
         mean = arr.mean(axis=0)
         if self.n_sims > 1:

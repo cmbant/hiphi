@@ -31,7 +31,7 @@ from ..flatsky.maps import _interp
 from ..maps import packed_index
 from ..reconstruction import norm_factor
 from .operators import CurvedLensingOp, FlatLensingOp
-from .wiener import WienerFilter, FIELDS, _detect_disjoint_caps, _detect_mask_axes
+from .wiener import WienerFilter, FIELDS, _detect_disjoint_caps
 from .meanfield import MCMeanField, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise
 
@@ -271,8 +271,7 @@ class MAPLensing:
                     if healpix_over and lu == ld:
                         cg_method = "whitened"
                     elif (sky == "full" and not healpix_over and not getattr(noise, "is_uniform", False)
-                          and (snr_cut > 15.0 or snr_max > 1e4)
-                          and (len(_detect_mask_axes(noise)) <= 1 or _detect_disjoint_caps(noise) is not None)):
+                          and (snr_cut > 15.0 or snr_max > 1e4)):
                         cg_method = "dual_fcg"
                         if wf_prec == "auto":
                             wf_prec = "multigrid"
