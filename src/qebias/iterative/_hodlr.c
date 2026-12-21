@@ -579,4 +579,3 @@ void apply_permode_curved(
         }
     }
 }
-
