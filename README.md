@@ -46,7 +46,8 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 `Lmax` (the largest reconstruction multipole) defaults to 2 lmax. With lmax = 3000 the full-sky N1 at all L <= 3000
 takes about 0.5, 2 and 4 minutes for T, polarization and GMV on three threads (Table II of the note), and N2 at two
 multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
-and N2_M and plots them, and runs map-level quadratic and MAP reconstructions on simulations.
+and N2_M and plots them, and runs map-level quadratic and MAP reconstructions and the Monte Carlo RDN0 and N1 on
+simulations.
 
 N2 uses the exact second-order lensing response when the spectra include CAMB's lensed gradient-gradient spectra
 (`spec["gradgrad"]`, which `camb_spectra` adds with a CAMB that has `get_lensed_gradient_gradient_cls`, from
