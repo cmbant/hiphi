@@ -37,7 +37,30 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
 
   (errors below 0.5% of each value). So the unlensed-filter response is the right derivative at phi = 0, and the
   code is confirmed there, but at the true phi it is 4-5 times too large. The lensed-filter response is 1.8-2.9
-  times too small at the true phi, so it is the closer of the two. qebias `mf="analytic"` over-shrinks for deep EB.
+  times too small at the true phi, so it is the closer of the two. qebias `mf="analytic"` over-shrinks for deep EB
+  *at this data cut*; see the next point.
+- **Both the size and the phi dependence come from the unobserved modes lmax < l <= lmax_unl** (flat-sky simulations,
+  same method, EB, 1.5 muK-arcmin, 1 arcmin; binned ratios from low to high L >= 200). CMB lensed into the data band
+  from above the cut is extra variance that phi does not let the filter remove. It enters as phi^2, so the response
+  falls about as 1 / (1 + 5 t^2) in the table above, t = phi / phi_true. With no such modes (lmax_unl = lmax) the
+  linear response holds at phi_true and is negligible:
+
+  | lmax, lmax_unl | R^MF / R^F | simulated / linear response at phi_true |
+  |---|---|---|
+  | 500, 800 | 0.6 to 4.6 | 0.19 to 0.25 |
+  | 500, 500 | -0.002 | 1.00 to 1.04 |
+  | 1000, 1500 | 0.18 to 1.8 | 0.23 to 0.39 |
+  | 1000, 1000 | -0.003 to -0.001 | 0.99 to 1.01 |
+  | 1500, 2000 | 0.05 to 0.74 | 0.40 to 0.58 |
+  | 2000, 2500 | 0.006 to 0.21 | 0.71 to 0.82 (0.46 in the L = 200-400 bin, where R^MF is near zero) |
+  | 3000, 3500 | -0.024 to -0.011 | 0.92 to 1.01 |
+
+  So the 4-5 times excess is specific to data cut where the signal is still strong. For lmax = 3000 the analytic mean
+  field is accurate enough, and at most about 2.5% of R^F. Studies at lmax 500 should not be extrapolated to such cases.
+- **Possible improvement** for low cuts: evaluate R^MF with the filter noise increased by the lensed power from
+  lmax < l <= lmax_unl (`camb.correlations.lensed_cls` on the truncated unlensed spectra). At phi_true this gives
+  0.23-0.32 of the phi = 0 response at lmax 500 (full-sky simulation 0.18-0.26) and 0.40-0.50 at lmax 1000 (simulation
+  0.23-0.38): most of the effect, not all of it. Not in the package.
 - **Correlation with the input** (16 simulations, 8 iterations): unlensed- minus lensed-filter +0.0015 to +0.0051
   above L = 10 (2.5 sigma at L = 10-29, 6-17 sigma above); lensed-filter minus none +0.0007 to +0.0022. An earlier
   version of this note took this to mean that the unlensed filters are the better mean field. It does not follow:
@@ -56,7 +79,9 @@ Measured W_L = <phi_MAP phi_in> / <phi_in phi_in> (16 seeds, lmax 500, 8 iterati
 | no mean field | 0.505 | 0.706 | 0.731 | 0.718 | 0.676 | 0.594 | 0.428 | 0.190 |
 
 The forecast is off by up to 30% at low L and about 2x where N0 > C^phiphi, and the MAP response changes with the
-mean-field model. Any analytic or calibrated W must use the solver's own mean-field treatment (consistent with the
+mean-field model. These numbers are also for lmax 500, where R^MF is up to 5 R^F, and the forecast additionally
+assumes that the unobserved E modes above lmax are delensed too; the size of the mismatch at lmax 3000 has not been
+measured. Any analytic or calibrated W must use the solver's own mean-field treatment (consistent with the
 xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibration, `iterative_map_p7_debias.md`).
 
 ## 5. Solver: fix made, and why delensalot looks faster
