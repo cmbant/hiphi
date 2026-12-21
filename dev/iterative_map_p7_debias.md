@@ -133,3 +133,11 @@ and scaled to `norm="kappa"` to avoid bin-weighting bias):
 - Removed from the earlier experimental API: `rdn0(method=, n_pairs=, seed=, R=)`, `mc_n1(phi_delens=)`;
   `cl_res=` is now `spec_res=`. `map_response()` / `map_wiener()` without `it` use the lensed filter
   (`unl_filter=True` for the unlensed one).
+- From a second independent review: in cross mode the maps are normalized by `W_ref` times a piecewise-constant
+  fitted transfer per band (`W_cal` is kept as a smooth diagnostic), so a transfer that varies between bands is
+  recovered exactly; isotropic paired cross mode measures residual power against the input; masked paired mode
+  subtracts the common mean power of the calibration ensemble, and masked calibrations no longer subtract the
+  linear mean-field noise bias by default (matched simulations already contain it); jackknife errors re-centre
+  each deletion; the calibrated step and solver are enforced; the semi-analytic RD-N0 anchors the data correction
+  to an equally smoothed fiducial model; MC-N1 uses the gradient weights of its normalizing response; the analytic
+  N0 inverts the full noise precision.

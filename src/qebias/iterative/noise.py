@@ -249,8 +249,8 @@ class IsotropicNoise:
             N[np.ix_(np.arange(ld + 1), idx, idx)] = self.N_pm.table
             raw = gaussian_alm(N, ld, rng=rng)
             return np.stack([raw[i] for i in idx])
-        from .meanfield import _draw_white_unl
-        return self.N_pm.sqrt()(_draw_white_unl(self.op, len(idx), rng))
+        from .meanfield import _draw_white_flat
+        return self.N_pm.sqrt()(_draw_white_flat(self.op, len(idx), rng))
 
 
 class CurvedPixelNoise:

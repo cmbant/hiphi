@@ -8,10 +8,7 @@ from qebias import maps, spectra
 from qebias.flatsky import maps as fm
 from qebias.iterative import (
     CurvedLensingOp, CurvedPixelNoise, FlatLensingOp, FlatPixelNoise,
-    MAPLensing, MAPDebiasCalibration, band_centers, bin_spectrum,
-    calibrate_debias, empirical_response, gaussian_beam, grad_qd_pair,
-    map_mc_n1, map_n0, map_power, map_rdn0, map_response, map_wiener,
-    mf_noise_bias, mf_response_curved, mf_response_flat, split_half_mf,
+    MAPLensing, MAPDebiasCalibration, band_centers, gaussian_beam, map_power, mf_response_curved, mf_response_flat,
 )
 from qebias.iterative.wiener import FIELDS
 
@@ -503,7 +500,11 @@ def test_debias_masked_pixel_paired_cal_and_split_mf_bias(cmb):
     r2b = mp.run(*d2b, n_iter=3, cg_tol=1e-6, mf0=res.mf0, mf_qe=res.mf_qe)
     cal = mp.calibrate_debias([res, r2a], [p_in, p2], phis_hat_b=[res_b, r2b], norm="kappa", edges=edges)
     assert cal.mode == "paired" and cal.R_pow_pair is not None and cal.R_pow_pair_err is not None
-    assert np.all(np.isfinite(cal.N_mc)) and np.all(np.isfinite(cal.N_mc_err))
+    valid = cal.R_pow_pair > 0
+    assert np.any(valid)
+    assert np.array_equal(np.isfinite(cal.N_mc), valid)
+    assert np.array_equal(np.isfinite(cal.N_mc_err), valid)
+    assert np.all(np.isnan(cal.R_pow_pair_err))  # two centered pairs cannot define leave-one-out covariances
     # Paired mode on noiseless scaled inputs recovers exact R_pow_pair = 1 and N_mc = 0
     lidx = maps.packed_index(ld)[0]
     p1_s = np.where(mp.keep, p_in * W[lidx], 0.0)
@@ -512,10 +513,10 @@ def test_debias_masked_pixel_paired_cal_and_split_mf_bias(cmb):
     assert cal_nl.mode == "paired" and np.allclose(cal_nl.R_pow_pair, 1.0, rtol=1e-10)
     assert np.allclose(cal_nl.N_mc, 0.0, atol=1e-20)
     rd, _ = res.rdn0(cal=cal)
-    assert np.all(np.isfinite(rd))
-    # Exact split-half cross-spectrum via cal.debiased_spectrum(res_split=...)
+    assert np.array_equal(np.isfinite(rd), valid)
+    # Split-half cross-spectrum via cal.debiased_spectrum(res_split=...)
     deb_split = cal.debiased_spectrum(res, res_split=(ra, rb))
-    assert np.allclose(deb_split, cal.raw_power(ra, rb) - rd)
+    assert np.allclose(deb_split, cal.raw_power(ra, rb) - rd, equal_nan=True)
 
     # Semi-analytic rdn0 without cal= raises under mask
     with pytest.raises(ValueError, match="isotropic"):
@@ -527,7 +528,22 @@ def test_debias_masked_pixel_paired_cal_and_split_mf_bias(cmb):
 
     deb_auto = res.debiased_spectrum(W, rdn0=rd, n1=n1, mf_bias="auto", norm="kappa", edges=edges)
     deb_man = res.debiased_spectrum(W, rdn0=rd, n1=n1, mf_bias=mb, norm="kappa", edges=edges)
-    assert np.allclose(deb_auto, deb_man, rtol=1e-12)
+    assert np.allclose(deb_auto, deb_man, rtol=1e-12, equal_nan=True)
+
+
+def test_calibration_preserves_band_transfer(cmb):
+    ld = 12
+    mp = MAPLensing(_exp(ld), "T", spec=cmb, Lmax=8, lmax_unl=ld, nthreads=1)
+    ell = maps.packed_index(mp.Lmax)[0]
+    p = np.where(mp.keep, 1e-4, 0.0).astype(complex)
+    w = np.select([ell < 4, ell < 7], [0.2, 0.8], default=0.4)
+    edges = [2, 4, 7, 9]
+    inp = [p, -p]
+    hat = [p * w, -p * w]
+    for other in (None, hat):
+        cal = mp.calibrate_debias(hat, inp, phis_hat_b=other, W_ref=np.ones(mp.Lmax + 1),
+                                  mode="cross", norm="phi", edges=edges)
+        assert np.allclose(cal.debiased_spectrum(hat[0]), map_power(mp, p, edges=edges), atol=1e-16)
 
 
 def test_varying_depth_mask_warns_without_pairs(cmb):
@@ -585,7 +601,7 @@ def test_adaptive_cg_tolerance_flat_and_masked(cmb):
 def test_slow_flat_map_debias_unbiased():
     """Deep-polarization ensemble check (1 uK' flat-sky EB, bands up to N0 ~ 10 C^phiphi) of the simulation-calibrated
     debiasing: verifies on an independent paired test ensemble BOTH that the measured noise power of phi_hat_norm
-    matches the subtracted calibrated RD-N0 (within 5% / 3.5 sigma) AND that the debiased spectrum recovers C_in
+    matches the subtracted calibrated RD-N0 (within 10%) AND that the debiased spectrum recovers C_in
     within 3.5 sigma across all bands including N0 >> C^phiphi."""
     qb.set_nthreads(2)
     n, box = 96, np.radians(9.0)

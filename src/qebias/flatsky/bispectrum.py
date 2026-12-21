@@ -60,7 +60,6 @@ are accurate to about 1% (0.3% at 768 x 512); grid="cart" (cells of side dl, edg
 smoothly as dl^2: about 1% at dl = 2 and 0.3% at dl = 1 for lmax = 500.
 """
 import ctypes
-import warnings
 
 import numpy as np
 

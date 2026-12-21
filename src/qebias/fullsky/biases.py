@@ -279,7 +279,7 @@ class FullSkyBiases:
             h1 = _h(t, 2)[1]
             if h1 == 0:
                 continue
-            sA, sB, S = t.A.s, t.B.s, t.S
+            sA, S = t.A.s, t.S
             if abs(S) > 1:         # the 3j symbol (1 l1 l2; S, -sA, -sB) needs |S| <= 1
                 continue
             cWA, cWB = est.cW(t.A), est.cW(t.B)
@@ -769,7 +769,7 @@ class FullSkyBiases:
         x, y = self.x, self.y
         cl = np.asarray(clpp, dtype=float)[:Lp + 1]
         ps = _pairs(x, y, self.Cg)
-        legs, K, canon, plist, tpairs = ps.legs, ps.K, ps.canon, ps.plist, ps.tpairs
+        K, canon, plist, tpairs = ps.K, ps.canon, ps.plist, ps.tpairs
         dx = np.pi / (os_ * max(lmax, 1))
         pad = 4
         ngrid = int(np.pi / dx) + 2 * pad + 2

@@ -377,24 +377,24 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
   `cal = mp.calibrate_debias(sim_results, phi_in_list, phis_hat_b=sim_results_b, it=it, norm="kappa", edges=edges)`
   returns a `MAPDebiasCalibration` holding a matched signal normalization and total MAP noise bias, measured from
   fiducial MAP simulations:
-  - isotropic skies (`mode="cross"`, single or paired sims): a per-$L$ transfer function `W_cal` from the cross
-    with the input `phi_in` (measured relative to `W_ref = mp.map_wiener(it=it)`, so it is nearly flat across bands)
-    and the noise bias `N_mc` ($= N_0^{\rm MAP} + N_1^{\rm MAP}$) as
-    $\langle C[\hat\phi/W_{\rm cal} - \phi_{\rm in}]\rangle$ (single) or
-    $\frac{1}{2}\langle C[(\hat\phi_a - \hat\phi_b)/W_{\rm cal}]\rangle$ (paired), free of input cosmic variance;
+  - isotropic skies (`mode="cross"`, single or paired sims) use `W_ref` and a fitted transfer per band.
+    `cal.normalize` applies both factors. `W_cal` is the smooth diagnostic version. The calibration measures
+    residual power against the input potential, averaging the two results when paired simulations are supplied.
   - masked or varying-depth skies (`mode="paired"`, pairs sharing `phi_in`): the band-power response `R_pow_pair`
-    instead of a scalar `fsky`, and `N_mc = 0.5 <C[(phi_a - phi_b)/W_ref]> / R_pow_pair`;
+    instead of a scalar `fsky`, and `N_mc = 0.5 <C[(phi_a - phi_b)/W_ref]> / R_pow_pair`.
+    The centered response uses two or more independent lens realizations. The auto-spectrum also subtracts
+    the calibrated common mean power. Use matched mean fields in the calibration and data.
   - `cal.N_mc_err` is the Monte Carlo error of `N_mc`, and `cal.norm_err` the relative uncertainty of the
     normalization, which enters the debiased spectrum as about `norm_err * C_L`;
   - `cal.rdn0(res)` (or `res.rdn0(cal=cal)`) adds a realization-dependent shift computed from the data's delensed
     fields (`res.xwf` for $T, E$; `res.xbar` for $B$) at no extra Wiener-filter cost. It has zero mean over the
-    calibration simulations and follows departures of the data's noise and lensing power from the fiducial model;
+    calibration simulations. Its behavior for different noise and lensing spectra is an approximation;
   - `cal.debiased_spectrum(res)` (or `res.debiased_spectrum(cal=cal)`) forms the debiased spectrum. Do not subtract
     `N1` again: `N_mc` already includes it. The calibration fixes `norm`, `edges`, the MAP iteration `step` and
     `it` / `spec_res`, and refuses conflicting arguments.
 
-  On flat EB at 1 and 5 μK′ (lmax 1200), curved isotropic EB and a masked flat EB test, the debiased spectra recover
-  the input within about 2σ in every band, including bands with $N_0$ up to 80 $C^{\phi\phi}$. Check new
+  In validation ensembles (flat EB at 1 and 5 μK′ with lmax 1200, curved isotropic EB, masked flat EB) the debiased
+  spectra recovered the input within about 2σ in every band, including bands with $N_0$ up to 80 $C^{\phi\phi}$. Check new
   configurations on simulations.
 - **Analytic iterative model (zero MAP sims):** `mp.map_response(it=it)`, `mp.map_n0(it=it)`, and
   `mp.map_wiener(it=it)` use the residual-lensed filter $(C_{\rm res} + N_{\rm eff})^{-1}$ (matching
@@ -405,9 +405,9 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
 - **Mean-field noise bias under masks:** `res.mf_noise_bias(cal=cal)` gives a zero-extra-solve linear
   estimate using the effective masked/delensed diagonal inverse Hessian $(f_{\rm sky, eff} R_{\rm eff} +
   C_{\phi\phi}^{-1})^{-1}$ (an isotropic-Hessian approximation; within $\sim 10\%$ on tested masked flat EB);
-  `ra, rb = res.split_half_mf(data)` runs two warm-started MAP solves with `res.mf0_split` for either the exact
-  nonlinear bias `res.mf_noise_bias(..., res_split=(ra, rb))` or the exact zero-MF-bias cross-spectrum
-  `cal.debiased_spectrum(res, res_split=(ra, rb))`.
+  `ra, rb = res.split_half_mf(data)` runs two warm-started MAP solves with `res.mf0_split`.
+  The half-difference measures the variation between the two solves. Their cross cancels independent
+  additive mean-field noise. Check nonlinear shifts and match the simulation calibration to the estimator.
 - **Curl reconstruction & null tests:** `res.delensed_curl()` evaluates the single-step delensed curl gradient from
   a `curl=False` run at zero extra WF cost (a null test; its amplitude is suppressed by internal delensing at deep
   polarization); `MAPLensing(..., curl=True, cloo=...)` jointly optimizes $(\phi, \Omega)$ with analytic and MC curl
@@ -416,7 +416,7 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
 ```python
 edges = np.array([60.0, 120.0, 200.0, 300.0, 450.0, 650.0, 900.0, 1200.0])
 cal = mp.calibrate_debias(sim_results, phi_in_list, phis_hat_b=sim_results_b, it=it, norm="kappa", edges=edges)
-cl_kk_hat = cal.debiased_spectrum(res)                 # consistent normalization + exact MAP (N0+N1) + delensed RD-N0
+cl_kk_hat = cal.debiased_spectrum(res)                 # calibrated total noise and delensed RD correction
 rdn0_plus_n1, err = cal.rdn0(res)                      # calibrated realization-dependent total MAP noise bias
 curl_null = res.delensed_curl(it=it, norm="kappa")     # zero-extra-WF delensed curl null test
 ```

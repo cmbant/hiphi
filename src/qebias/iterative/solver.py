@@ -17,8 +17,9 @@ Mean-field options for g^MF(phi) = grad (1/2) ln det Cov(phi):
   * "mc": exact phi-dependent Monte Carlo mean field at every iteration with common random numbers;
   * "none": zero mean field.
 
-Minimized by L-BFGS with the isotropic initial inverse Hessian (R^F + Cpp^-1)^-1 (at the observed-sky noise density
-for pixel noise), backtracking line search, and optional Eisenstat-Walker adaptive Wiener-filter tolerance
+Minimized by L-BFGS with a diagonal initial metric using R^F + Cpp^-1 + R^MF, floored at half
+of R^F + Cpp^-1. Pixel noise uses the observed-sky Fisher response and the full-sky mean-field
+curvature. The solver uses backtracking line search, and optional Eisenstat-Walker adaptive Wiener-filter tolerance
 (loose early, tightened to cg_tol as the gradient norm drops); each evaluation is a warm-started Wiener filter
 (wiener.py) and one quadratic gradient (operators.grad_qd).
 """
@@ -1028,10 +1029,10 @@ class MAPLensing:
                         x_new = self._vadd(x, p, step)
                         J_new, G_new, aux_new = self.evaluate(x_new, d, u0=aux["u"], cg_tol=tol_next,
                                                               cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+                        gn_try = np.sqrt(self._vdot(G_new, self._vprecond(G_new)))
                         if has_exact_J:
-                            ok = (J_new <= J + 1e-4 * step * slope)
+                            ok = np.isfinite(J_new) and np.isfinite(gn_try) and J_new <= J + 1e-4 * step * slope
                         else:
-                            gn_try = np.sqrt(self._vdot(G_new, self._vprecond(G_new)))
                             ok = np.isfinite(J_new) and np.isfinite(gn_try) and gn_try <= 1.2 * gn
                         if ok:
                             accepted = True
@@ -1044,6 +1045,10 @@ class MAPLensing:
                         tol_next = tol_cur = float(cg_tol)
                         J, G, aux = self.evaluate(x, d, u0=aux["u"], cg_tol=cg_tol, cg_maxiter=cg_maxiter,
                                                   mf0=mf0, mc_mf=mc_mf)
+                        gn = np.sqrt(self._vdot(G, self._vprecond(G)))
+                        info[-1].update(J=J, gnorm=gn, cg_tol=tol_cur,
+                                        cg=info[-1]["cg"] + aux["cg"]["iters"],
+                                        cg_converged=aux["cg"]["converged"], seconds=time.time() - t0)
                         S, Y = [], []
                         p = self._vneg(self._vprecond(G))
                         slope = self._vdot(G, p)
