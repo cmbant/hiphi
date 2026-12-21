@@ -10,7 +10,7 @@ import sysconfig
 import threading
 
 from .. import config
-from ..fullsky._clib import _cpu_id, library
+from ..fullsky._clib import _cpu_id, check_alloc, library  # noqa: F401  (check_alloc: re-exported)
 
 _LIB = None
 _LOCK = threading.Lock()
@@ -145,5 +145,10 @@ def _load():
         "eval_G_grid_real_c", "r2u_single_real_c", "r2u_real_c", "su_real_c", "t0u_real_c",
         "pair_loops_real_c", "ring110_real_c", "response_real_c",
     ):
-        getattr(dll, name).restype = None
+        getattr(dll, name).restype = ctypes.c_int   # 0, or nonzero when a heap allocation failed (see check_alloc)
     return dll
+
+
+def call(name, *args):
+    """Run the C kernel `name` of the library and raise MemoryError if it reports a failed allocation."""
+    check_alloc(getattr(lib(), name)(*args), name)

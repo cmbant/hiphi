@@ -249,8 +249,8 @@ class IsotropicNoise:
             N[np.ix_(np.arange(ld + 1), idx, idx)] = self.N_pm.table
             raw = gaussian_alm(N, ld, rng=rng)
             return np.stack([raw[i] for i in idx])
-        from .meanfield import _draw_white_unl
-        return self.N_pm.sqrt()(_draw_white_unl(self.op, len(idx), rng))
+        from .meanfield import _draw_white_flat
+        return self.N_pm.sqrt()(_draw_white_flat(self.op, len(idx), rng))
 
 
 class CurvedPixelNoise:
@@ -960,32 +960,34 @@ class FlatPixelNoise:
             out.extend([qa, ua])
         return tuple(out)
 
-    def signal_to_data(self, x_dat):
+    def signal_to_data(self, x_dat, nthreads=None):
         """P B x_dat: stacked (n, n) Fourier coefficients -> tuple of real (n, n) pixel maps."""
+        nt = self.nthreads if nthreads is None else int(nthreads)
         out = []
         k = 0
         if "T" in self.fields:
             a = np.ascontiguousarray(self._bT * x_dat[k], dtype=np.complex128)
-            out.append(ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads).real / self.box ** 2)
+            out.append(ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=nt).real / self.box ** 2)
             k += 1
         if "E" in self.fields:
             P = np.ascontiguousarray((self._bP * x_dat[k] + 1j * self._bP * x_dat[k + 1]) * self.e2, dtype=np.complex128)
-            m = ducc0.fft.c2c(P, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads) / self.box ** 2
+            m = ducc0.fft.c2c(P, axes=(0, 1), forward=False, inorm=0, nthreads=nt) / self.box ** 2
             out.extend([m.real, m.imag])
         return tuple(out)
 
-    def adj_beam(self, pix):
+    def adj_beam(self, pix, nthreads=None):
         """B^T P^T pix: tuple of real (n, n) pixel maps -> stacked (n, n) Fourier coefficients."""
+        nt = self.nthreads if nthreads is None else int(nthreads)
         parts = []
         k = 0
         if "T" in self.fields:
             a = ducc0.fft.c2c(np.ascontiguousarray(pix[k], dtype=np.complex128), axes=(0, 1), forward=True,
-                              inorm=0, nthreads=self.nthreads)
+                              inorm=0, nthreads=nt)
             parts.append(self._bT * a)
             k += 1
         if "E" in self.fields:
             P = ducc0.fft.c2c(np.ascontiguousarray(pix[k] + 1j * pix[k + 1], dtype=np.complex128), axes=(0, 1),
-                              forward=True, inorm=0, nthreads=self.nthreads)
+                              forward=True, inorm=0, nthreads=nt)
             eo, bo = self._eb_from_p(P)
             parts.extend([self._bP * eo, self._bP * bo])
         return np.stack(parts)
@@ -1112,18 +1114,18 @@ class FlatPixelNoise:
         """Euclidean pixel inner product sum_p a_p b_p over active pixel maps."""
         return float(sum(rdot(x, y) for x, y in zip(a, b)))
 
-    def apply_Ninv(self, x):
-        return self.adj_beam(self.apply_ninv_pix(self.signal_to_data(x)))
+    def apply_Ninv(self, x, nthreads=None):
+        return self.adj_beam(self.apply_ninv_pix(self.signal_to_data(x, nthreads)), nthreads)
 
-    def data_to_harm(self, d):
-        return self.adj_beam(self.apply_ninv_pix(d))
+    def data_to_harm(self, d, nthreads=None):
+        return self.adj_beam(self.apply_ninv_pix(d), nthreads)
 
-    def residual_xbar(self, d, Dx):
-        sig = self.signal_to_data(Dx)
+    def residual_xbar(self, d, Dx, nthreads=None):
+        sig = self.signal_to_data(Dx, nthreads)
         res = tuple(a - b for a, b in zip(d, sig))
         nres = self.apply_ninv_pix(res)
         r_ninv_r = float(sum(rdot(a, b) for a, b in zip(res, nres)))
-        return self.adj_beam(nres), r_ninv_r
+        return self.adj_beam(nres, nthreads), r_ninv_r
 
     def data_quad(self, d, xbar, r_ninv_r=None, u=None, op=None):
         if r_ninv_r is not None and u is not None and op is not None:

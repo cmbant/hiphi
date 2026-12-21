@@ -154,6 +154,18 @@ def frac_diff(a, b):
 
 bins = " ".join(f"{lo:>5d}-" for lo in edges[:-1])
 print(f"lmax={ld} lmax_unl={lu} Lmax={Lmax} nlev_P={args.nlev} beam={args.beam} mf={args.mf} threads={nth}")
+# the two codes do not run identical algorithms: label what each uses (this is a workflow comparison at the same
+# number of iterations, not one at matched convergence)
+q_mf = {"none": "zero", "pert": "analytic linear response (unlensed-CMB filters)",
+        "mc": f"phi-dependent Monte Carlo ({args.mf_sims} sims)"}[args.mf]
+d_mf = ("zero (iterator_cstmf)" if args.mf == "none" else
+        f"linear response, {'lensed' if args.dl_mf_len else 'unlensed'}-CMB filters (iterator_pertmf)")
+q_cg = (f"CG tolerance {args.cg_tol:g}" if args.mf == "mc" else
+        f"CG tolerance adaptive (Eisenstat-Walker), tightened to {args.cg_tol:g}")
+print(f"  qebias:     mean field {q_mf}; {q_cg}; "
+      f"L-BFGS with line search; remapping grid band lmax + lmax_unl + Lmax")
+print(f"  delensalot: mean field {d_mf}; CG tolerance {args.cg_tol:g} at iteration 1, then {0.1 * args.cg_tol:g}; "
+      f"harmonic-bump step; remapping grid lmax_unl + 300")
 results = {}
 
 # ---- qebias --------------------------------------------------------------------------------------------------
@@ -308,7 +320,8 @@ if "d" not in args.skip:
         print(f"  {i:2d} {cg:>4} {sec:6.1f}  " + " ".join(f"{r:6.3f}" for r in binned_rho(p, plm_in)))
 
 if len(results) == 2:
-    print(f"\nqebias vs delensalot, binned |dphi| / |phi_delensalot| in L bins {bins}")
+    print(f"\nqebias vs delensalot at the same iteration index (neither run is converged to a common tolerance),"
+          f" binned |dphi| / |phi_delensalot| in L bins {bins}")
     n = min(len(results["qebias"]), len(results["delensalot"]))
     for i in range(n):
         print(f"  {i:2d}  " + " ".join(f"{r:6.3f}" for r in frac_diff(results["qebias"][i], results["delensalot"][i])))

@@ -1,0 +1,46 @@
+"""Heap-allocation failures in the C kernels are reported to Python as MemoryError (the kernels return nonzero)
+instead of dereferencing NULL. The failure is forced by asking a kernel for per-thread scratch of about a terabyte
+under a 16 GB address-space limit in a subprocess; the degenerate sizes (N = 0, no pairs) keep every loop empty, so
+nothing else is touched."""
+import ctypes
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+from qebias.fullsky._clib import check_alloc
+
+_SCRIPT = textwrap.dedent("""
+    import ctypes, resource, sys
+    from qebias.fullsky._clib import lib, check_alloc
+    dll = lib()                                       # compile and load before limiting the address space
+    resource.setrlimit(resource.RLIMIT_AS, (16 << 30, 16 << 30))
+    null = ctypes.c_void_p(0)
+    rc = dll.s_maps_cart(ctypes.c_int(0), ctypes.c_double(1.0), ctypes.c_double(0.0), ctypes.c_double(1.0),
+                         ctypes.c_double(0.0), ctypes.c_int(2**31 - 1), ctypes.c_long(0), ctypes.c_double(1.0),
+                         ctypes.c_int(0), null, null, null, null, null, ctypes.c_int(0), null, null, null,
+                         ctypes.c_int(1))
+    print("rc", rc)
+    try:
+        check_alloc(rc, "s_maps_cart")
+    except MemoryError as e:
+        print("MemoryError", e)
+""")
+
+
+def test_check_alloc():
+    check_alloc(0, "s_maps_cart")
+    with pytest.raises(MemoryError, match="allocation failed in s_maps_cart"):
+        check_alloc(1, "s_maps_cart")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="relies on RLIMIT_AS limiting malloc (Linux)")
+def test_kernel_reports_failed_allocation():
+    from qebias.fullsky._clib import lib
+    assert lib().s_maps_cart.restype is ctypes.c_int
+    out = subprocess.run([sys.executable, "-c", _SCRIPT], capture_output=True, text=True, timeout=300,
+                         env={**__import__("os").environ, "OMP_NUM_THREADS": "1"})
+    assert out.returncode == 0, out.stderr
+    assert "rc 1" in out.stdout, out.stdout + out.stderr
+    assert "MemoryError C kernel allocation failed in s_maps_cart" in out.stdout

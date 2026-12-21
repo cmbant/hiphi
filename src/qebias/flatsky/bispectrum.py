@@ -60,13 +60,12 @@ are accurate to about 1% (0.3% at 768 x 512); grid="cart" (cells of side dl, edg
 smoothly as dl^2: about 1% at dl = 2 and 0.3% at dl = 1 for lmax = 500.
 """
 import ctypes
-import warnings
 
 import numpy as np
 
 from .. import config
 from ..estimators import COMPS, MODULATIONS, _U, _UI, cov_to_spin
-from ._clib import EstDataC, EstDataRealC, SpecDataC, SpecDataRealC, lib as _bispec_lib
+from ._clib import EstDataC, EstDataRealC, SpecDataC, SpecDataRealC, call as _bispec_call
 from .n2 import gradgrad_frame
 
 NEG = [0, 2, 1]          # index of the component -b
@@ -453,7 +452,6 @@ class FlatKernels:
 
     def _eval_Gw_nz(self, est, L, act):
         """Evaluate nonzero (lv, G(est, l, L - l) * w) on self.lv in active components `act`."""
-        dll = _bispec_lib()
         lv = np.ascontiguousarray(self.lv, dtype=np.float64)
         w = np.ascontiguousarray(self.w, dtype=np.float64)
         nl = len(lv)
@@ -463,11 +461,12 @@ class FlatKernels:
             return np.zeros((0, 2), float), np.zeros((0, na, na), np.complex128)
         G = np.empty((nl, na, na), dtype=np.complex128)
         nz = np.empty(nl, dtype=np.int32)
-        dll.eval_G_grid_c(ctypes.c_int(nl), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
-                          ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
-                          ctypes.c_double(self.shift), ctypes.c_double(self.edge),
-                          ctypes.byref(ed), ctypes.c_void_p(G.ctypes.data), ctypes.c_void_p(nz.ctypes.data),
-                          ctypes.c_int(self.nt))
+        _bispec_call("eval_G_grid_c",
+            ctypes.c_int(nl), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+            ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
+            ctypes.c_double(self.shift), ctypes.c_double(self.edge),
+            ctypes.byref(ed), ctypes.c_void_p(G.ctypes.data), ctypes.c_void_p(nz.ctypes.data),
+            ctypes.c_int(self.nt))
         idx = np.flatnonzero(nz)
         return np.ascontiguousarray(lv[idx], dtype=np.float64), np.ascontiguousarray(G[idx], dtype=np.complex128)
 
@@ -877,7 +876,6 @@ class FlatKernels:
 
     def _eval_Gw_nz_real(self, ed_r, L, act):
         """Evaluate nonzero (lv, G_TEB * w) on self.lv in real TEB basis."""
-        dll = _bispec_lib()
         lv = np.ascontiguousarray(self.lv, dtype=np.float64)
         w = np.ascontiguousarray(self.w, dtype=np.float64)
         nl = len(lv)
@@ -886,11 +884,12 @@ class FlatKernels:
             return np.zeros((0, 2), float), np.zeros((0, na, na), np.float64)
         G = np.empty((nl, na, na), dtype=np.float64)
         nz = np.empty(nl, dtype=np.int32)
-        dll.eval_G_grid_real_c(ctypes.c_int(nl), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
-                               ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
-                               ctypes.c_double(self.shift), ctypes.c_double(self.edge),
-                               ctypes.byref(ed_r), ctypes.c_void_p(G.ctypes.data), ctypes.c_void_p(nz.ctypes.data),
-                               ctypes.c_int(self.nt))
+        _bispec_call("eval_G_grid_real_c",
+            ctypes.c_int(nl), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+            ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
+            ctypes.c_double(self.shift), ctypes.c_double(self.edge),
+            ctypes.byref(ed_r), ctypes.c_void_p(G.ctypes.data), ctypes.c_void_p(nz.ctypes.data),
+            ctypes.c_int(self.nt))
         idx = np.flatnonzero(nz)
         return np.ascontiguousarray(lv[idx], dtype=np.float64), np.ascontiguousarray(G[idx], dtype=np.float64)
 
@@ -1050,7 +1049,7 @@ class FlatKernels:
                 lv = np.ascontiguousarray(self.lv, dtype=np.float64)
                 w = np.ascontiguousarray(self.w, dtype=np.float64)
                 re = ctypes.c_double(0.0)
-                _bispec_lib().r2u_single_real_c(
+                _bispec_call("r2u_single_real_c",
                     ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
                     ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
                     ctypes.c_double(float(q1s[0, 0])), ctypes.c_double(float(q1s[0, 1])),
@@ -1064,7 +1063,7 @@ class FlatKernels:
                 out = np.zeros(nq_, complex)
                 return out if np.ndim(q1) > 1 else out[0]
             out_r = np.empty(nq_, dtype=np.float64)
-            _bispec_lib().r2u_real_c(
+            _bispec_call("r2u_real_c",
                 ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(Gw.ctypes.data),
                 ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
                 ctypes.c_int(nq_), ctypes.c_void_p(q1s.ctypes.data), ctypes.c_void_p(q3s.ctypes.data),
@@ -1080,7 +1079,7 @@ class FlatKernels:
             lv = np.ascontiguousarray(self.lv, dtype=np.float64)
             w = np.ascontiguousarray(self.w, dtype=np.float64)
             re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
-            _bispec_lib().r2u_single_c(
+            _bispec_call("r2u_single_c",
                 ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
                 ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
                 ctypes.c_double(float(q1s[0, 0])), ctypes.c_double(float(q1s[0, 1])),
@@ -1094,12 +1093,13 @@ class FlatKernels:
             out = np.zeros(nq_, complex)
             return out if np.ndim(q1) > 1 else out[0]
         out = np.empty(nq_, dtype=np.complex128)
-        _bispec_lib().r2u_c(ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data),
-                            ctypes.c_void_p(Gw.ctypes.data),
-                            ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
-                            ctypes.c_int(nq_), ctypes.c_void_p(q1s.ctypes.data), ctypes.c_void_p(q3s.ctypes.data),
-                            ctypes.c_int(_FIELD_CODE[kinds[0]]), ctypes.c_int(_FIELD_CODE[kinds[1]]),
-                            ctypes.byref(sd), ctypes.c_void_p(out.ctypes.data), ctypes.c_int(self.nt))
+        _bispec_call("r2u_c",
+            ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data),
+            ctypes.c_void_p(Gw.ctypes.data),
+            ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+            ctypes.c_int(nq_), ctypes.c_void_p(q1s.ctypes.data), ctypes.c_void_p(q3s.ctypes.data),
+            ctypes.c_int(_FIELD_CODE[kinds[0]]), ctypes.c_int(_FIELD_CODE[kinds[1]]),
+            ctypes.byref(sd), ctypes.c_void_p(out.ctypes.data), ctypes.c_int(self.nt))
         return out if np.ndim(q1) > 1 else out[0]
 
     def Su(self, L1, L2, field="lens"):
@@ -1119,7 +1119,7 @@ class FlatKernels:
                 lv = np.ascontiguousarray(self.lv, dtype=np.float64)
                 w = np.ascontiguousarray(self.w, dtype=np.float64)
                 re = ctypes.c_double(0.0)
-                _bispec_lib().su_real_c(
+                _bispec_call("su_real_c",
                     ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
                     ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
                     ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
@@ -1134,11 +1134,12 @@ class FlatKernels:
         lv = np.ascontiguousarray(self.lv, dtype=np.float64)
         w = np.ascontiguousarray(self.w, dtype=np.float64)
         re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
-        _bispec_lib().su_c(ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
-                           ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
-                           ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
-                           ctypes.c_int(fcode), ctypes.byref(ex), ctypes.byref(ey), ctypes.byref(sd),
-                           ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
+        _bispec_call("su_c",
+            ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+            ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+            ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+            ctypes.c_int(fcode), ctypes.byref(ex), ctypes.byref(ey), ctypes.byref(sd),
+            ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
         return complex(re.value, im.value)
 
     def T0u(self, L1, L2):
@@ -1159,7 +1160,7 @@ class FlatKernels:
                 lv = np.ascontiguousarray(self.lv, dtype=np.float64)
                 w = np.ascontiguousarray(self.w, dtype=np.float64)
                 re = ctypes.c_double(0.0)
-                _bispec_lib().t0u_real_c(
+                _bispec_call("t0u_real_c",
                     ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
                     ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
                     ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
@@ -1175,11 +1176,12 @@ class FlatKernels:
         lv = np.ascontiguousarray(self.lv, dtype=np.float64)
         w = np.ascontiguousarray(self.w, dtype=np.float64)
         re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
-        _bispec_lib().t0u_c(ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
-                            ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
-                            ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
-                            ctypes.byref(ex), ctypes.byref(ey), ctypes.byref(ez), ctypes.byref(sd),
-                            ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
+        _bispec_call("t0u_c",
+            ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+            ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
+            ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
+            ctypes.byref(ex), ctypes.byref(ey), ctypes.byref(ez), ctypes.byref(sd),
+            ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
         return complex(re.value, im.value)
 
     def response(self, L, est=None, field=None):
@@ -1201,7 +1203,7 @@ class FlatKernels:
                 lv = np.ascontiguousarray(self.lv, dtype=np.float64)
                 w = np.ascontiguousarray(self.w, dtype=np.float64)
                 re = ctypes.c_double(0.0)
-                _bispec_lib().response_real_c(
+                _bispec_call("response_real_c",
                     ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
                     ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
                     ctypes.c_int(fcode), ctypes.byref(ed_r), ctypes.byref(sd_r),
@@ -1214,10 +1216,11 @@ class FlatKernels:
         lv = np.ascontiguousarray(self.lv, dtype=np.float64)
         w = np.ascontiguousarray(self.w, dtype=np.float64)
         re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
-        _bispec_lib().response_c(ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
-                                 ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
-                                 ctypes.c_int(fcode), ctypes.byref(ed), ctypes.byref(sd),
-                                 ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
+        _bispec_call("response_c",
+            ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
+            ctypes.c_double(float(L[0])), ctypes.c_double(float(L[1])),
+            ctypes.c_int(fcode), ctypes.byref(ed), ctypes.byref(sd),
+            ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
         return complex(re.value, im.value)
 
     def N0u(self, L):
@@ -1284,7 +1287,7 @@ class FlatKernels:
                     if len(lv_nz) > 0:
                         Kr = np.zeros(nq_, dtype=np.float64)
                         Sr = np.zeros(nq_, dtype=np.float64)
-                        _bispec_lib().pair_loops_real_c(
+                        _bispec_call("pair_loops_real_c",
                             ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data),
                             ctypes.c_void_p(Gw.ctypes.data),
                             ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
@@ -1299,7 +1302,7 @@ class FlatKernels:
                 ey, eky = self._pack_est(self.y, L2, act)
                 if len(lv_nz) > 0 and ey.nterms > 0:
                     sd, skeep = self._spec_c(act)
-                    _bispec_lib().pair_loops_c(
+                    _bispec_call("pair_loops_c",
                         ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(Gw.ctypes.data),
                         ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
                         ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
@@ -1330,7 +1333,7 @@ class FlatKernels:
                 if len(lv_nz) == 0:
                     return 0.0j
                 re = ctypes.c_double(0.0)
-                _bispec_lib().ring110_real_c(
+                _bispec_call("ring110_real_c",
                     ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(G1w.ctypes.data),
                     ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
                     ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
@@ -1347,7 +1350,7 @@ class FlatKernels:
             return 0.0j
         sd, skeep = self._spec_c(act)
         re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
-        _bispec_lib().ring110_c(
+        _bispec_call("ring110_c",
             ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data), ctypes.c_void_p(G1w.ctypes.data),
             ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
             ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),

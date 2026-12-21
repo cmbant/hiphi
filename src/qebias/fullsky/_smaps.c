@@ -61,14 +61,19 @@ static inline double complex sfun(const double complex *a, const double complex 
            + conj(c[2]) * a[4] + conj(c[3]) * a[5];
 }
 
+/* The exported kernels below return 0 on success and nonzero when a heap allocation failed (the output is then
+   incomplete; the Python wrappers raise MemoryError). Inside parallel regions a thread whose allocation fails sets
+   its flag (OR-reduced into `status`), skips its work and still takes part in every worksharing construct. */
+
 /* legs: ofs[leg] = first profile of the leg, comp[leg*3 + j] = index of the block (6 profiles) of sky component j
    (j = 0, +2, -2) within the leg, or -1 if absent. */
-void s_maps_r(int nring, const double *theta, const double *wr, int nphi, double tc, int nprof, long ngrid,
+int s_maps_r(int nring, const double *theta, const double *wr, int nphi, double tc, int nprof, long ngrid,
               double dx, int pad, const double *tab, const int *psc, const int *psy, const int *ofs,
               const int *comp, int npair, const int *pa, const int *pc_, double *F, int nthreads) {
     double sc = sin(tc), cc = cos(tc);
     int nh = nphi / 2, nq = nh / 2 + 1;
     double *sp_tab = (double *)malloc((size_t)nq * 2 * sizeof(double));
+    if (!sp_tab) return 1;
     double *cp_tab = sp_tab + nq;
     double dphi = 2 * M_PI / nphi;
     for (int ip = 0; ip < nq; ip++) {
@@ -110,6 +115,7 @@ void s_maps_r(int nring, const double *theta, const double *wr, int nphi, double
         }
     }
     free(sp_tab);
+    return 0;
 }
 
 /* ---------------- flat sky ---------------- */
@@ -146,11 +152,12 @@ static inline void profiles_flat(double tc, double X, double Y, int neg_odd, int
 
 #define JB_BLK 32
 
-void s_maps_r_flat(int nring, const double *theta, const double *wr, int nphi, double tc, int nprof, long ngrid,
+int s_maps_r_flat(int nring, const double *theta, const double *wr, int nphi, double tc, int nprof, long ngrid,
               double dx, int pad, const double *tab, const int *psc, const int *psy, const int *ofs,
               const int *comp, int npair, const int *pa, const int *pc_, double *F, int nthreads) {
     int nh = nphi / 2, nq = nh / 2 + 1;
     double *sp_tab = (double *)malloc((size_t)nq * 2 * sizeof(double));
+    if (!sp_tab) return 1;
     double *cp_tab = sp_tab + nq;
     double dphi = 2 * M_PI / nphi;
     for (int ip = 0; ip < nq; ip++) {
@@ -158,12 +165,15 @@ void s_maps_r_flat(int nring, const double *theta, const double *wr, int nphi, d
         sp_tab[ip] = sin(phi);
         cp_tab[ip] = cos(phi);
     }
-    #pragma omp parallel num_threads(nthreads)
+    int status = 0;
+    #pragma omp parallel num_threads(nthreads) reduction(|:status)
     {
         double complex *k1b = (double complex *)malloc((size_t)JB_BLK * nprof * sizeof(double complex));
         double complex *k2b = (double complex *)malloc((size_t)JB_BLK * nprof * sizeof(double complex));
+        if (!k1b || !k2b) status = 1;
         #pragma omp for schedule(dynamic, 4)
         for (int ir = 0; ir < nring; ir++) {
+            if (status) continue;
             double rho = theta[ir], w = -0.5 * wr[ir];
             for (int ip0 = 0; ip0 < nq; ip0 += JB_BLK) {
                 int bn = nq - ip0 < JB_BLK ? nq - ip0 : JB_BLK;
@@ -202,26 +212,30 @@ void s_maps_r_flat(int nring, const double *theta, const double *wr, int nphi, d
         free(k2b);
     }
     free(sp_tab);
+    return status;
 }
 
 /* Cartesian grid N x N in FFT order (x_i = i D for i < N/2, (i - N) D otherwise), cap of radius tcap about the
    midpoint with a sin^2 taper of width ctw at its edge, pixel weight D^2.  Writes R = Re S + Im S (npair, N, N) using
    S(x, -y) = conj S(x, y) (one evaluation per quadrant point gives four pixels). */
-void s_maps_cart(int N, double D, double tc, double tcap, double ctw, int nprof, long ngrid, double dx, int pad,
+int s_maps_cart(int N, double D, double tc, double tcap, double ctw, int nprof, long ngrid, double dx, int pad,
                  const double *tab, const int *psc, const int *psy, const int *ofs, const int *comp, int npair,
                  const int *pa, const int *pc_, double *R, int nthreads) {
     long NN = (long)N * N;
     int nh = N / 2;
-    #pragma omp parallel num_threads(nthreads)
+    int status = 0;
+    #pragma omp parallel num_threads(nthreads) reduction(|:status)
     {
         #pragma omp for schedule(static)
         for (long idx = 0; idx < (long)npair * NN; idx++) R[idx] = 0.0;
 
         double complex *k1b = (double complex *)malloc((size_t)JB_BLK * nprof * sizeof(double complex));
         double complex *k2b = (double complex *)malloc((size_t)JB_BLK * nprof * sizeof(double complex));
+        if (!k1b || !k2b) status = 1;
         double wb[JB_BLK];
         #pragma omp for schedule(dynamic, 2)
         for (int i = 0; i < nh; i++) {
+            if (status) continue;
             double X = i * D;
             if (X >= tcap) continue;
             int jmax = (int)ceil(sqrt(tcap * tcap - X * X) / D);
@@ -268,6 +282,7 @@ void s_maps_cart(int N, double D, double tc, double tcap, double ctw, int nprof,
         free(k1b);
         free(k2b);
     }
+    return status;
 }
 
 /* Unpack S~(k) and S~(-k) under the four symmetry flags (0: stored, 1: swap, 2: conj, 3: both) into real/imag arrays.
@@ -293,20 +308,24 @@ static inline void unpack_pm(int npair, long off_p, long off_n, long stride, con
    With cl == NULL (histogram mode): accumulates real out[iq, m] += sum_k cic_m(t) w Re[S_AC(k) S_BD(-k) + S_AD(k) S_BC(-k) + (k -> -k)]
    for m = 0..Lh, t = |k| - shift <= Lh.
    With cl != NULL (scalar mode): accumulates the exact transpose sum_{m=0..Lh} cl[m] out_hist[iq, m] into real out[iq]. */
-void contract_cart(int N, double D, int npair, const double complex *H, int nquad, const int *qi, const int *sw,
+int contract_cart(int N, double D, int npair, const double complex *H, int nquad, const int *qi, const int *sw,
                    double shift, int Lh, const double *cl, double *out, int nthreads) {
     int nk = N / 2 + 1;
     int nb = cl ? 1 : Lh + 1;
     long stride = (long)N * nk;
     double dk = 2 * M_PI / (N * D), dk2 = 1.0 / ((double)N * D * N * D);
     double kmax = Lh + shift;
-    #pragma omp parallel num_threads(nthreads)
+    int status = 0;
+    #pragma omp parallel num_threads(nthreads) reduction(|:status)
     {
-        double *acc = (double *)calloc((size_t)nquad * nb, sizeof(double));
-        double *buf = (double *)malloc((size_t)16 * npair * sizeof(double));
-        double *Pr = buf, *Pi = buf + 4 * npair, *Mr = buf + 8 * npair, *Mi = buf + 12 * npair;
+        double *acc = (double *)calloc((size_t)nquad * nb + 1, sizeof(double));
+        double *buf = (double *)malloc(((size_t)16 * npair + 1) * sizeof(double));
+        if (!acc || !buf) status = 1;
+        double *Pr = buf, *Pi = buf ? buf + 4 * npair : NULL, *Mr = buf ? buf + 8 * npair : NULL,
+               *Mi = buf ? buf + 12 * npair : NULL;
         #pragma omp for schedule(dynamic, 4)
         for (int ix = 0; ix < nk; ix++) {
+            if (status) continue;
             double kx = ix * dk;
             if (kx > kmax) continue;
             int nx = (N - ix) % N;
@@ -341,11 +360,14 @@ void contract_cart(int N, double D, int npair, const double complex *H, int nqua
                 }
             }
         }
-        #pragma omp critical
-        for (long k = 0; k < (long)nquad * nb; k++) out[k] += acc[k];
+        if (!status) {
+            #pragma omp critical
+            for (long k = 0; k < (long)nquad * nb; k++) out[k] += acc[k];
+        }
         free(buf);
         free(acc);
     }
+    return status;
 }
 
 /* Fused real-space accumulation for FlatSkyBiases.N1u_points (_accum_auto):

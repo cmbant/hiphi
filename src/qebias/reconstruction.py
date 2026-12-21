@@ -393,7 +393,7 @@ class Reconstruction:
         """N1 bias (full sky, LensingBiases.N1u), L = 0..Lmax; matrix=True also returns dN1_L / dC^phiphi_L'
         (in the same normalization for N1, per unit C^phiphi_L').  clpp: the lensing spectrum in the trispectrum
         (default the model's, self.clpp; e.g. a residual spectrum after delensing); flat=True: the flat-sky
-        two-centre N1 with exact full-sky rows below Lswitch = 30 (LensingBiases.N1u_flat, same output, about three
+        two-centre N1 with exact full-sky rows for L <= Lswitch = 30 (LensingBiases.N1u_flat, same output, about three
         times faster).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax.
 
         N1 is the bias of first order in C^phiphi (with the non-perturbative response spectra); the terms of second

@@ -9,7 +9,7 @@ qescov needs a recent lenspyx (lenspyx.wigners.get_thgwg); LENSPYX puts a checko
   litebird13  2-2000, 1.77, 13'   (noise-damped at lmax: one run is enough)
   cut100      100-1000, 5, 1'     (sharp cuts at both ends)
   cut2        2-1000, 5, 1'       (sharp cut at lmax with high signal to noise: needs exact rows at low L)
-For each, this code's N1 (truncated run, exact rows for L < Lswitch), and a single truncated run with beta_max = 8
+For each, this code's N1 (truncated run, exact rows for L <= Lswitch), and a single truncated run with beta_max = 8
 deg, rk = 12 deg, are compared with qescov at a few L; the test fails if the former is off by more than the
 configuration's tolerance at any of them.
 """

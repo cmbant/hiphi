@@ -73,16 +73,22 @@ def flat_dot(a, b, box):
     return float(np.sum(np.real(np.conj(a) * b))) / box ** 2
 
 
-@lru_cache(maxsize=64)
+def _frozen(a):
+    a.setflags(write=False)                 # cached arrays are shared: read-only
+    return a
+
+
+# (these index arrays have about lmax^2 / 2 entries each, so only a few are kept)
+@lru_cache(maxsize=8)
 def _alm_l(lmax):
-    return packed_index(lmax)[0]
+    return _frozen(packed_index(lmax)[0])
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=8)
 def _cut_indices(lin, lmax):
     l_in = _alm_l(lin)
     l_out = _alm_l(lmax)
-    return np.flatnonzero(l_in <= lmax), np.flatnonzero(l_out <= lin), len(l_out)
+    return _frozen(np.flatnonzero(l_in <= lmax)), _frozen(np.flatnonzero(l_out <= lin)), len(l_out)
 
 
 def _cut(a, lmax):

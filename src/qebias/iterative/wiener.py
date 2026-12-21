@@ -4881,7 +4881,8 @@ class WienerFilter:
     automatic SO(3) axis alignment and low-rank hole Woodbury; on flat pixel noise: Smith-Zahn-Dore block-LDU V-cycle
     harmonic multigrid), or "auto" (default: "iso" for isotropic noise or a uniform depth on an exact quadrature (Gauss-Legendre, not
     HEALPix), "twolevel" for masked or anisotropic pixel noise; MAPLensing picks the ring-block one for curved
-    T / TEB at high S/N).
+    T / TEB at high S/N).  On flat pixel noise method="dual_fcg" uses the strip-block preconditioners of
+    flatstrip.py unless prec="iso".
     chol_max: maximum real degrees of freedom in the coarse low-l block of prec="twolevel" (default 400).
     ring_lmax: highest multipole of the curved-sky ring-block factorizations (default None: all multipoles up to
     lmax_dat where the peak C_l/N_l exceeds 2; set it to bound set-up time and memory at high lmax)."""
@@ -5016,14 +5017,51 @@ class WienerFilter:
                                                              l_mb_max=self._ring_lmax)
         return self._ring_unl_cache
 
+    def _flat_strip_ok(self):
+        ok = self.__dict__.get("_flat_strip_ok_cache")
+        if ok is None:
+            from .flatstrip import strip_footprint_ok
+            ok = self._flat_strip_ok_cache = bool(strip_footprint_ok(self.noise))
+        return ok
+
+    def _get_flat_strip(self, which):
+        """(S, M) on the flat data band for the whitened phi = 0 operator I + S B^T P^T N^-1 P B S: S the square
+        root of the unlensed (which="unl": self.C restricted to the data band, the covariance of D(0) C D(0)^T) or
+        lensed ("len") covariance, M the strip-block preconditioner (one strip, or the two-strip sweep), or the
+        isotropic one when neither weight profile has an edge."""
+        cache = self.__dict__.setdefault("_flat_strip_cache", {})
+        if which not in cache:
+            from .flatstrip import make_flat_strip_precond
+            op, noise, fields = self.op, self.noise, self.fields
+            if which == "unl" or self._Clen_arr is None:
+                S = self.S._new(self.S.table * op.band_dat.ravel()[:, None, None])
+            else:
+                S = PerMode(op, self._Clen_arr, "dat", fields).sqrt()
+            M = make_flat_strip_precond(op, noise, S, fields)
+            if M is None:
+                M = S.one_plus_inv(PerMode(op, noise.mean_Ninv_spec("full"), "dat", fields))
+            cache[which] = (S, M)
+        return cache[which]
+
     def _get_ring_len(self):
-        """Lazily build (op_dat, M_ring_len, S_len, tol_in, snr_max) for CG-Woodbury curved dual_fcg,
-        sharing the unlensed ring-block factorization through a per-ell congruence where possible."""
+        """Lazily build (op_dat, M_ring_len, S_len, tol_in, snr_max) for CG-Woodbury dual_fcg (curved: sharing the
+        unlensed ring-block factorization through a per-ell congruence where possible; flat: strip blocks)."""
         if self._ring_len_cache is not None:
             return self._ring_len_cache
         op, noise, fields = self.op, self.noise, self.fields
         ld = int(op.lmax_dat)
         C_len_dat = self._Clen_arr if self._Clen_arr is not None else self._C_arr[:ld + 1]
+        if not np.issubdtype(op.ells("dat").dtype, np.integer):
+            S_len, M_len = self._get_flat_strip("len")
+            Ninv_peak = noise.max_Ninv_spec(ld)
+            snr_max = 1.0
+            for i in FIELDS[fields]:
+                nz = Ninv_peak[:, i, i] > 0
+                if np.any(nz):
+                    snr_max = max(snr_max, float(np.max(C_len_dat[:ld + 1][nz, i, i] * Ninv_peak[nz, i, i])))
+            tol_in = float(np.clip(1e-3 / np.sqrt(snr_max), 1e-11, 1e-3))
+            self._ring_len_cache = (op, M_len, S_len, tol_in, snr_max)
+            return self._ring_len_cache
         op_d = _CurvedDatOp(op)
 
         Ninv_peak = noise.max_Ninv_spec(ld)
@@ -5092,7 +5130,8 @@ class WienerFilter:
         if self.noise.is_isotropic or getattr(self.noise, "is_uniform", False):
             return False
         if not np.issubdtype(self.op.ells("dat").dtype, np.integer):
-            return False
+            # flat: batched strip-block (or isotropic) harmonic PCG, as solve() uses for "dual_fcg"
+            return method == "dual_fcg" and self.prec_mode != "iso" and self._flat_strip_ok()
         if method is None:
             method = "whitened"
         if method not in ("dual_fcg", "whitened"):
@@ -5117,21 +5156,32 @@ class WienerFilter:
             return []
         if method is None:
             method = "whitened"
-        M_ring = self._get_ring_unl() if method == "dual_fcg" else self.M
         nt = max(1, int(noise.nthreads))
         ld = int(op.lmax_dat)
         lu = int(op.lmax_unl)
-        same_l = (lu == ld)
-        # At phi = 0, A_0 = I and b = 0 identically on l > lmax_dat, so solve purely on l <= lmax_dat
-        # (eliminates _cut and lmax_unl padding on every PCG step!) and zero-pad u once at exit.
-        op_d = _CurvedDatOp(op)
-        S_d = self.S if same_l else PerMode(op_d, self._C_arr[:ld + 1], "dat", fields).sqrt()
-        M_iso_d = self.M_iso if same_l else S_d.one_plus_inv(PerMode(op_d, noise.mean_Ninv_spec("full"), "dat", fields))
-        M_batch_d = (lambda R_d: M_ring.apply_dat_batch(R_d, M_iso_dat=M_iso_d)) if hasattr(M_ring, "apply_dat_batch") else M_ring.apply_batch
-        maxit0 = max(maxiter, min(1000, 6 * maxiter)) if method == "dual_fcg" else maxiter
-        keep_ld = None if same_l else (_alm_l(lu) <= ld)
         nf = len(FIELDS[fields])
-        nalm_u = len(_alm_l(lu))
+        if not np.issubdtype(op.ells("dat").dtype, np.integer):
+            # flat: data and unlensed coefficients share the (n, n) grid; S_d is zero outside the data band
+            same_l, keep_ld, nalm_u = True, None, 0
+            op_d = op
+            S_d, M_flat = self._get_flat_strip("unl")
+            if hasattr(M_flat, "apply_dat_batch"):
+                M_batch_d = M_flat.apply_dat_batch
+            else:
+                def M_batch_d(R_d):
+                    return np.stack([M_flat(r) for r in R_d])
+        else:
+            M_ring = self._get_ring_unl() if method == "dual_fcg" else self.M
+            same_l = (lu == ld)
+            # At phi = 0, A_0 = I and b = 0 identically on l > lmax_dat, so solve purely on l <= lmax_dat
+            # (eliminates _cut and lmax_unl padding on every PCG step!) and zero-pad u once at exit.
+            op_d = _CurvedDatOp(op)
+            S_d = self.S if same_l else PerMode(op_d, self._C_arr[:ld + 1], "dat", fields).sqrt()
+            M_iso_d = self.M_iso if same_l else S_d.one_plus_inv(PerMode(op_d, noise.mean_Ninv_spec("full"), "dat", fields))
+            M_batch_d = (lambda R_d: M_ring.apply_dat_batch(R_d, M_iso_dat=M_iso_d)) if hasattr(M_ring, "apply_dat_batch") else M_ring.apply_batch
+            keep_ld = None if same_l else (_alm_l(lu) <= ld)
+            nalm_u = len(_alm_l(lu))
+        maxit0 = max(maxiter, min(1000, 6 * maxiter)) if method == "dual_fcg" else maxiter
 
         def par_map(fn, items):
             n_it = len(items)
@@ -5265,6 +5315,36 @@ class WienerFilter:
                 info = dict(iters=it, residuals=res, converged=res[-1] <= tol, seconds=time.time() - t0, r_ninv_r=r_ninv_r)
                 return xwf, xbar, u, info
 
+        # Flat dual_fcg: strip-block (or, without a patch edge, isotropic) harmonic preconditioner
+        use_flat_strip = (
+            method == "dual_fcg"
+            and not curved
+            and not getattr(noise, "is_uniform", False)
+            and self.prec_mode != "iso"
+            and self._flat_strip_ok()
+        )
+        if is_zero and use_flat_strip:
+            S_d, M_d = self._get_flat_strip("unl")
+
+            def A0_wh_d(u_v):
+                return u_v + S_d(noise.apply_Ninv(S_d(u_v)))
+
+            b_wh_d = S_d(noise.data_to_harm(d))
+            u0_wh_d = None
+            if u0 is not None and np.shape(u0) == b_wh_d.shape:
+                u0_wh_d = np.asarray(u0, complex) * op.band_dat
+            maxit0 = max(maxiter, min(1000, 6 * maxiter))
+            u_wh, it, res = _solve_harm_pcg_energy(op, A0_wh_d, M_d, b_wh_d, u0=u0_wh_d, tol=tol, maxiter=maxit0)
+            xwf = S_d(u_wh)
+            sig = noise.signal_to_data(xwf)
+            y = noise.apply_ninv_sqrt_pix(tuple(di - si for di, si in zip(d, sig)))
+            xbar = noise.adj_beam(noise.apply_ninv_sqrt_pix(y))
+            r_ninv_r = noise.pix_dot(y, y)
+            u = _DualTagged(u_wh, dual_y=y, dual_b_sig=b_sig)
+            info = dict(iters=it, residuals=res, converged=res[-1] <= tol, seconds=time.time() - t0, r_ninv_r=r_ninv_r)
+            return xwf, xbar, u, info
+        use_curved_cgw = use_curved_cgw or use_flat_strip
+
         dc = None if use_curved_cgw else self._ensure_dual_cache()
 
         def A_dual(y):
@@ -5349,7 +5429,16 @@ class WienerFilter:
                     # subtraction (no sqrt(C/N) cancellation), allowing loose inner PCG tolerances (~5e-3)
                     # and caching (u_0, Xbar_0) across all phi for the same data map d.
                     ld_i = int(op.lmax_dat)
-                    ev_s = np.linalg.eigvalsh(S_len.table[2:]) if ld_i >= 2 else np.zeros(0)
+                    if curved:
+                        ev_s = np.linalg.eigvalsh(S_len.table[2:]) if ld_i >= 2 else np.zeros(0)
+                    else:
+                        # flat: the modes the data see (in the band, with a beam response)
+                        seen = np.zeros(op.band_dat.shape, bool)
+                        if "T" in fields:
+                            seen |= noise._bT != 0
+                        if "E" in fields:
+                            seen |= noise._bP != 0
+                        ev_s = np.linalg.eigvalsh(S_len.table[seen.ravel()])
                     s_max_v = float(np.max(ev_s)) if ev_s.size else 0.0
                     can_pert = (s_max_v > 0.0) and bool(np.all(ev_s > 1e-12 * s_max_v))
                     # the identity needs S_len^-1 S_len = 1 on everything the data see: no beam response at l < 2
@@ -5386,8 +5475,10 @@ class WienerFilter:
 
                     if can_pert:
                         if b_sig[0] == 0.0:
-                            z_u = np.zeros((len(FIELDS[fields]), len(_alm_l(int(op.lmax_unl)))), dtype=np.complex128)
-                            z_x = np.zeros((len(FIELDS[fields]), len(_alm_l(ld_i))), dtype=np.complex128)
+                            shp_u = (len(_alm_l(int(op.lmax_unl))),) if curved else op.band_dat.shape
+                            shp_x = (len(_alm_l(ld_i)),) if curved else op.band_dat.shape
+                            z_u = np.zeros((len(FIELDS[fields]),) + shp_u, dtype=np.complex128)
+                            z_x = np.zeros((len(FIELDS[fields]),) + shp_x, dtype=np.complex128)
                             z_y = tuple(np.zeros_like(xi) for xi in b)
                             u = _DualTagged(z_u, dual_y=z_y, dual_b_sig=b_sig, pert_eta=z_x)
                             info = dict(iters=0, residuals=[0.0], converged=True,
@@ -5476,7 +5567,7 @@ class WienerFilter:
                             nzE_p = Npk_d[:, 1, 1] > 0
                             if np.any(nzE_p):
                                 snr_E_peak = float(np.max(self._Clen_arr[:ld_i + 1][nzE_p, 1, 1] * Npk_d[nzE_p, 1, 1]))
-                        use_f32_P = (use_pol_delens and (tol >= 1e-7) and ("E" in fields)
+                        use_f32_P = (curved and use_pol_delens and (tol >= 1e-7) and ("E" in fields)
                                      and (snr_E_peak * 1e-7 <= 0.5 * tol_in_w0))
                         if use_f32_P:
                             def A0_wh_len_in(u_v):

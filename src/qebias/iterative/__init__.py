@@ -1,17 +1,20 @@
 """Map-level iterative (maximum a posteriori) lensing reconstruction on the full sky and the flat sky (method note,
 "Iterative reconstruction from maps"): lensing operators, noise models (isotropic harmonic and masked/anisotropic
-pixel noise), Wiener filters, analytic and Monte Carlo mean fields, the MAP solver (gradient and optional joint curl),
-and power-spectrum debiasing (RD-N0, MC-N1, empirical response, split-MF bias)."""
+pixel noise), Wiener filters, analytic and MC mean fields, the MAP solver (gradient and optional joint curl),
+and power-spectrum debiasing (`calibrate_debias`, `MAPDebiasCalibration`, `map_response`, `map_n0`, `map_wiener`,
+`map_rdn0`, `map_mc_n1`, `empirical_response`, `split_half_mf`, `mf_noise_bias`, `debiased_spectrum`)."""
 from .operators import CurvedLensingOp, FlatLensingOp, alm_dot, flat_dot
 from .noise import IsotropicNoise, CurvedPixelNoise, FlatPixelNoise, gaussian_beam
 from .wiener import WienerFilter
 from .meanfield import mf_response_curved, mf_response_flat, MCMeanField, mc_mean_field
 from .solver import MAPLensing, MAPResult
-from .debias import (band_centers, bin_spectrum, debiased_spectrum, empirical_response, grad_qd_pair, map_mc_n1,
-                     map_power, map_rdn0, map_response, map_wiener, mf_noise_bias)
+from .debias import (MAPDebiasCalibration, band_centers, bin_spectrum, calibrate_debias, debiased_spectrum,
+                     empirical_response, grad_qd_pair, map_mc_n1, map_n0, map_power, map_rdn0, map_response,
+                     map_wiener, mf_noise_bias, split_half_mf)
 
 __all__ = ["CurvedLensingOp", "FlatLensingOp", "alm_dot", "flat_dot", "IsotropicNoise", "CurvedPixelNoise",
            "FlatPixelNoise", "gaussian_beam", "WienerFilter", "mf_response_curved", "mf_response_flat",
-           "MCMeanField", "mc_mean_field", "MAPLensing", "MAPResult", "band_centers", "bin_spectrum",
-           "debiased_spectrum", "empirical_response", "grad_qd_pair", "map_mc_n1", "map_power", "map_rdn0",
-           "map_response", "map_wiener", "mf_noise_bias"]
+           "MCMeanField", "mc_mean_field", "MAPLensing", "MAPResult", "MAPDebiasCalibration", "band_centers",
+           "bin_spectrum", "calibrate_debias", "debiased_spectrum", "empirical_response", "grad_qd_pair",
+           "map_mc_n1", "map_n0", "map_power", "map_rdn0", "map_response", "map_wiener", "mf_noise_bias",
+           "split_half_mf"]

@@ -384,7 +384,7 @@ def pad(est, lmax):
     out = Estimator([Term(leg(t.A), leg(t.B), t.h) for t in est.terms], F, est.field)
     if getattr(est, "standard", False):
         out.standard = True
-        out.sky_top = getattr(est, "sky_top", 2 * est.lmax)
+    out.sky_top = getattr(est, "sky_top", 2 * est.lmax)
     return out
 
 

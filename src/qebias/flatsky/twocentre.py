@@ -25,7 +25,7 @@ from scipy.special import erf
 from .. import config, wigner
 from ..bessel import j_small_orders, jn_upto
 from ..estimators import COMPS
-from ..fullsky._clib import lib as _clib
+from ..fullsky._clib import check_alloc, lib as _clib
 from ..fullsky.biases import _pairs, _h
 
 _dp, _ip = ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int)
@@ -152,16 +152,17 @@ class Kernels:
         midpoint, tapered over ctw at its edge, times -1/2 and the pixel area: array (npair, N, N)."""
         R = np.empty((len(self.plist), N, N)) if out is None else out
         nt = config.NTHREADS if nthreads is None else nthreads
-        _clib().s_maps_cart(ctypes.c_int(N), ctypes.c_double(D), ctypes.c_double(tc), ctypes.c_double(tcap),
-                            ctypes.c_double(ctw), *self._common(), _P(R), ctypes.c_int(nt))
+        check_alloc(_clib().s_maps_cart(ctypes.c_int(N), ctypes.c_double(D), ctypes.c_double(tc), ctypes.c_double(tcap),
+                                        ctypes.c_double(ctw), *self._common(), _P(R), ctypes.c_int(nt)), "s_maps_cart")
         return R
 
     def rings(self, rr, wr, nphi, tc, nthreads=None, out=None):
         """Re S + Im S of the leg pairs on rings of radii rr about the midpoint (nphi azimuths), times -wr/2."""
         F = np.empty((len(self.plist), len(rr), nphi)) if out is None else out
         nt = config.NTHREADS if nthreads is None else nthreads
-        _clib().s_maps_r_flat(ctypes.c_int(len(rr)), _P(rr), _P(wr), ctypes.c_int(nphi), ctypes.c_double(tc),
-                              *self._common(), _P(F), ctypes.c_int(nt))
+        check_alloc(_clib().s_maps_r_flat(ctypes.c_int(len(rr)), _P(rr), _P(wr), ctypes.c_int(nphi),
+                                          ctypes.c_double(tc), *self._common(), _P(F), ctypes.c_int(nt)),
+                    "s_maps_r_flat")
         return F
 
 
@@ -382,9 +383,10 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=np.radians(8.0), Lsplit=100, rk=np.radians(
         t2 = time.time()
         acc.fill(0.0)
         # Apply the partition after smoothing, or its transpose to the supplied spectrum.
-        clib.contract_cart(ctypes.c_int(N), ctypes.c_double(Dh), ctypes.c_int(npair), _P(H),
-                           ctypes.c_int(nquad), _P(qi, _ip), _P(qsw, _ip), ctypes.c_double(fb.shift),
-                           ctypes.c_int(Lh), None if matrix else _P(clc), _P(acc), ctypes.c_int(nt))
+        check_alloc(clib.contract_cart(ctypes.c_int(N), ctypes.c_double(Dh), ctypes.c_int(npair), _P(H),
+                                       ctypes.c_int(nquad), _P(qi, _ip), _P(qsw, _ip), ctypes.c_double(fb.shift),
+                                       ctypes.c_int(Lh), None if matrix else _P(clc), _P(acc), ctypes.c_int(nt)),
+                    "contract_cart")
         if matrix:
             Xh[:, ib] += bwt[ib] * acc
         else:
