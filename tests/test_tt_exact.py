@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from qebias import FullSkyBiases as Biases
-from qebias.estimators import lensing_TT, teb_matrix
+from qebias.estimators import lensing, teb_matrix
 
 sys.path.insert(0, os.environ.get("CURVED_N1_REF", "/home/user/scratch/pr1"))
 curved_n1 = pytest.importorskip("curved_n1")
@@ -17,7 +17,7 @@ def run(lmax=12, lpmax=14, Ls=(1, 2, 3, 7, 12, 20)):
     rng = np.random.default_rng(5)
     f, cw, c, cpp = toy_spectra(lmax, lpmax)
     cw = cw * rng.uniform(0.8, 1.2, len(cw))          # weights differ from the response spectrum
-    est = lensing_TT(lmax, cw, teb_matrix(lmax, TT=f))
+    est = lensing(lmax, teb_matrix(lmax, TT=cw), teb_matrix(lmax, TT=f), "T")
     ctot = np.where(f > 0, 1 / np.where(f > 0, f, 1), 0)
     b = Biases(est, est, teb_matrix(lmax, TT=ctot), teb_matrix(lmax, TT=c))
     R = b.response()

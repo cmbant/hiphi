@@ -149,6 +149,10 @@ class Reconstruction:
         if spec is None:
             ls = spec_lmax or max(self.Lmax, 2 * lmax, lmax + 2500)   # lmax + 2500: N2 and N2_M for every field
             spec = _spectra.camb_spectra(ls, pars=_camb_pars_for(camb_pars, ls), **camb_kw)
+        elif lmax >= 1000 and len(spec["len_TT"]) > 1000 and 0 < spec["len_TT"][100] < 20 * spec["len_TT"][1000]:
+            # C_100 / C_1000 is a few hundred for the CMB, D_100 / D_1000 a few
+            warnings.warn("spec['len_TT'] falls too slowly with l for a CMB C_l: the spectra must be C_l, not "
+                          "l(l+1)C_l/2pi", stacklevel=2)
         self.spec = spec
         if lmax > len(spec["len_TT"]) - 1:
             raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < lmax = {lmax}")
@@ -167,6 +171,9 @@ class Reconstruction:
             F = inverse_filter(self.Ctot, exp.lmin, exp.lmax_T if "T" in used else -1,
                                exp.lmax_P if ("E" in used or "B" in used) else -1, joint=joint,
                                lmin_P=getattr(exp, "lmin_pol", None))
+            if not np.any(F):
+                raise ValueError(f"no multipoles are used: check lmin = {exp.lmin}, lmax_T = {exp.lmax_T}, "
+                                 f"lmax_P = {exp.lmax_P} of the experiment")
             est = quadratic(lmax, Cw, F, field, fields, pairs, Lmax=self.Lmax, Cperp=Cperp if perp_weights else None)
             self._bb_lens = _bb_lensing_fraction(field, fields, pairs, exp, self.Ctot, self.Clen)
         else:
@@ -296,10 +303,13 @@ class Reconstruction:
         """Bias-hardened reconstruction (Namikawa, Hanson & Takahashi 2013, generalized to any number of sources):
         the estimator xbar - sum_j a^j_L sbar^j, with the quadratic estimators s^j of the fields `against` (e.g.
         "src" for point sources, "amp" or "tau" for a modulation) built with the same filter, and a_L chosen so that
-        the response to every field in `against` vanishes.  source_fields: the fields of the source estimators
+        the response to every field in `against` vanishes (pass all the fields in one call: a hardened reconstruction
+        cannot be hardened again).  source_fields: the fields of the source estimators
         (default: temperature for "src", else those of this reconstruction).  Returns a Reconstruction of the
         hardened estimator (normalized by its own true response; N0, N1 and the cross-responses then follow)."""
         against = (against,) if isinstance(against, str) else tuple(against)
+        if getattr(self, "hardened_against", ()):       # the new sources would respond to the earlier fields again
+            raise ValueError(f"already hardened against {self.hardened_against}: pass all the fields in one call")
         if self.field in against:
             raise ValueError(f"cannot harden a {self.field!r} estimator against its own field")
         srcs = []
@@ -348,6 +358,7 @@ class Reconstruction:
         from copy import copy
         rec = copy(self)
         rec.est = est
+        rec.hardened_against = against
         rec._full = rec._lb = rec._R = None
         if n:
             # Cancellation of the target itself leaves no stable normalization.
