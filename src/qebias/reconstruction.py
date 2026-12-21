@@ -147,7 +147,7 @@ class Reconstruction:
         self.lmax = lmax
         self.Lmax = 2 * lmax if Lmax is None else Lmax
         if spec is None:
-            ls = spec_lmax or (max(self.Lmax, 2 * lmax, lmax + 2500) if lensing_field else max(self.Lmax, 2 * lmax))
+            ls = spec_lmax or max(self.Lmax, 2 * lmax, lmax + 2500)   # lmax + 2500: N2 and N2_M for every field
             spec = _spectra.camb_spectra(ls, pars=_camb_pars_for(camb_pars, ls), **camb_kw)
         self.spec = spec
         if lmax > len(spec["len_TT"]) - 1:

@@ -1596,14 +1596,17 @@ class FlatKernels:
 
     def N2_M(self, Ls, clpp, norm="kappa", nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """Normalized second-order mean-squared power-spectrum bias N^(2)_M of estimators x and y at the multipoles
-        Ls (flat sky; returns 0 where L < 1 or a normalizing response vanishes: the grid response does not vanish
-        where the full-sky one does, e.g. temperature curl at L = 1, so pass resp= or use Reconstruction.N2_M)."""
+        Ls (flat sky; returns 0 for lens/curl at L < 1 and where a normalizing response vanishes: the grid response
+        does not vanish where the full-sky one does, e.g. temperature curl at L = 1, so pass resp= or use
+        Reconstruction.N2_M)."""
         Ls = np.atleast_1d(np.asarray(Ls, float))
         if Ls.ndim != 1:
             raise ValueError("Ls must be a 1D sequence of multipoles")
         if np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
             raise ValueError("multipoles Ls must be finite and non-negative")
-        pos = Ls >= 1
+        # L = 0 is a physical mode of fields other than lens/curl (amp, tau, rot, src), as in N2
+        lmin_L = 1 if (self.x.field in ("lens", "curl") or self.y.field in ("lens", "curl")) else 0
+        pos = Ls >= lmin_L
         if np.any(pos):
             self._check_L((float(np.max(Ls[pos])), float(np.max(Ls[pos]))), (self.x, self.y))
         out = np.zeros(len(Ls), complex)

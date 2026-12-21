@@ -745,7 +745,7 @@ class CurvedPixelNoise:
                 dk = d[k] if self._obs_pix_T is None else d[k][self._obs_pix_T]
                 res_t = dk - sig_t
                 nres_t = self._obs_ninv_T * res_t
-                r_ninv_r += float(np.dot(res_t, nres_t))
+                r_ninv_r += rdot(res_t, nres_t)
                 t_out = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(nres_t, np.float64)[None], spin=0,
                                                     lmax=ld, nthreads=nt, **self._obs_geom_T)[0]
                 parts.append(self._bT * t_out)
@@ -762,7 +762,7 @@ class CurvedPixelNoise:
                 res_q = q_k - sig_qu[0]
                 res_u = u_k - sig_qu[1]
                 nq, nu = _apply_ninv_P(self._obs_ninv_P, res_q, res_u)
-                r_ninv_r += float(np.dot(res_q, nq) + np.dot(res_u, nu))
+                r_ninv_r += rdot(res_q, nq) + rdot(res_u, nu)
                 eb_o = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(np.stack([nq, nu]), np.float64), spin=2,
                                                    lmax=ld, nthreads=nt, **self._obs_geom_P)
                 parts.extend([self._bP * eb_o[0], self._bP * eb_o[1]])

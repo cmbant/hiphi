@@ -5559,7 +5559,9 @@ class WienerFilter:
                         def M_fcg2(r_pix):
                             return _solve_dual_pcg(A0_len, M_in_prec, r_pix, noise, tol=0.1, maxiter=15)[0]
 
-                        y, r, it2, res2, fcg_bnorm = _solve_dual_fcg(
+                        # |b| in the norm of this static fallback preconditioner is not cached: a later warm start
+                        # with the CG-Woodbury preconditioner must not reuse it for its stopping test
+                        y, r, it2, res2, _ = _solve_dual_fcg(
                             A_dual, M_fcg2, b, noise, y0=y0, tol=tol, maxiter=maxiter - it, m_trunc=6
                         )
                         it, res = it + it2, res + res2

@@ -298,8 +298,8 @@ pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver choose
 - shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
 - deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
 - high-S/N flat-sky `"T"`/`"TEB"`: truncated flexible CG `"dual_fcg"`;
-- high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside` and
-  `lmax_unl = lmax_dat`, `"whitened"`) with a per-m ring-block preconditioner
+- high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside`,
+  `"whitened"` if `lmax_unl = lmax_dat` and otherwise `"delens"`) with a per-m ring-block preconditioner
   (`prec="multigrid"`/`"ring"`), also for beam-limited `T`/`TEB` cuts (ring-block `"whitened"` CG is equivalent at
   `phi = 0` but needs 100+ iterations, or fails, at a lensed `phi`). HEALPix maps need `nside` of at least `lmax / 2`
   there (above 2.5 `nside` the solver warns), and an unmasked constant depth on HEALPix is treated as pixel noise, since its

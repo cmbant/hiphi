@@ -141,3 +141,16 @@ def test_bb_pair_warning(cmb):
         quiet[1].N1()
         quiet[-1].N1()
         amp.cross(quiet[3]).N1()
+
+
+def test_n2_default_spectra_and_L0_for_non_lensing_fields():
+    """N2 and N2_M work with the default spectra for every field (as the BB-pair warning asks), and N2_M is non-zero
+    at L = 0 for an amplitude estimator, continuous with L = 1, like N2."""
+    import warnings
+    exp = Experiment(1.0, 3.0, lmin=30, lmax_T=300, lmax_P=300)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = Reconstruction(exp, "EB", field="amp")
+        n2, n2m = r.N2([0, 1]), r.N2_M([0, 1])
+    assert np.all(n2 > 0) and np.all(n2m > 0)
+    assert abs(n2m[0] / n2m[1] - 1) < 0.05 and abs(n2[0] / n2[1] - 1) < 0.05
