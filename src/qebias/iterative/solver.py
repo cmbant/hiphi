@@ -679,7 +679,7 @@ class MAPLensing:
         wf_qe = self.wf_qe
         st0 = self.op.deflection(self._zero_phi())
         qe_method = "whitened" if self.cg_method == "whitened" else (
-            "dual_fcg" if (self.sky == "full" and self.cg_method == "dual_fcg") else "data"
+"dual_fcg" if self.cg_method == "dual_fcg" else "data"
         )
         xwf, xbar, u_qe, qinfo = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
         _warn_cg("qe_start: the Wiener filter of the data", 0 if qinfo["converged"] else 1, 1)

@@ -301,7 +301,7 @@ pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver choose
 
 - shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
 - deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
-- high-S/N flat-sky `"T"`/`"TEB"`: truncated flexible CG `"dual_fcg"`;
+- high-S/N flat-sky `"T"`/`"TEB"`: `"dual_fcg"` with strip-block preconditioners (below);
 - high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside`,
   `"whitened"` if `lmax_unl = lmax_dat` and otherwise `"delens"`) with a per-m ring-block preconditioner
   (`prec="multigrid"`/`"ring"`), also for beam-limited `T`/`TEB` cuts (ring-block `"whitened"` CG is equivalent at
@@ -323,13 +323,32 @@ and zero beam below multipole 2, at lensed `phi`, `"dual_fcg"` solves for the pe
 solution cached per data map (seeded by `qe_start`) and, for polarization, a delensing correction to the preconditioner.
 At `phi = 0`, Monte Carlo mean-field simulations (`mf="hybrid"`/`"mc0"`) are batched through the shared ring-block
 operator. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown; other footprints may
-converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`. The flat sky has no counterpart
-of the ring-block preconditioner: masked `"T"`/`"TEB"` boxes need hundreds of CG iterations at 15 muK-arcmin and do not
-reach `cg_tol` below about 5 muK-arcmin (4' beam, lmax 1500), while masked `"EB"` converges down to 1 muK-arcmin. The
-cause is the edge of the observed patch: at 3 muK-arcmin on a 15-degree box the pixel dual solve at phi = 0 takes over
-2000 iterations for a uniform-depth square patch, but 200 for point-source holes alone (and about 1900 for an unmasked
-box whose depth varies by a factor 2.3, which a prototype preconditioner, not in the package, built from bins of pixel
-depth reduces to about 350).
+converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`. On the flat sky `"dual_fcg"` uses the counterpart of the ring blocks, strip blocks
+(`iterative/flatstrip.py`): for a weight that depends on one pixel axis the Fourier modes of each l_y decouple, and
+each block (over l_x and over T, E and B together) is inverted exactly. A patch bounded along both axes uses the two
+strips of its column-wise and row-wise peak weights in a symmetric sweep; depth variation and point-source holes
+inside the patch are left to the conjugate gradients, which they slow little, and without a patch edge the isotropic
+preconditioner is used (its condition number is bounded by the depth ratio). At a lensed `phi` the solver is the
+perturbation FGMRES about `phi = 0` of the sphere. On a 15-degree box (n = 256, 4' beam, lmax 1500, tolerance
+1e-6, four cores):
+
+| footprint | fields, depth | `phi = 0` | lensed `phi` |
+|---|---|---|---|
+| sharp rectangular patch | `T`, 3 muK-arcmin | 39 iterations, 1.7 s | 8 outer, 4 s |
+| the same | `T`, 1 muK-arcmin | 89, 3.7 s | 8, 8 s |
+| the same | `TEB`, 3 muK-arcmin | 39, 5 s | 15, 26 s |
+| apodized patch, depth varying by 2.3, 30 holes | `TEB`, 3 muK-arcmin | 45, 6 s | 14, 27 s |
+| unmasked, depth varying by 2.3 | `T`, 3 muK-arcmin | 16, 0.1 s | 8, 0.4 s |
+| unmasked, 30 holes | `T`, 3 muK-arcmin | 20, 0.1 s | 8, 0.4 s |
+
+(the pixel dual solver used before needed about 200 iterations at `phi = 0` for holes alone and 1000 to over 2000,
+or did not converge, for the others). The strip blocks are dense, 21 MB for `T` and up to 190 MB for `TEB` at this
+size, growing as the cube of `lmax * box`. A patch bounded by the two box diagonals (a diamond) uses the pair of
+diagonal strips instead. Footprints that do not fill their bounding rectangle or diamond to 95% (a disc, an octagon)
+keep the earlier flexible CG and remain slow at high S/N: sweeps over two or over all four directions do not help
+them (a disc at 3 muK-arcmin does not converge in 1000 iterations with either). Deep masked `"EB"` keeps `"delens"`,
+which is faster there at a lensed `phi`. At `phi = 0`, mean-field simulations are batched through the strip blocks
+as on the sphere (a 4-iteration `TEB` run on the apodized patch above: 105 s).
 
 The solver subtracts the masked QE mean field at the starting point. By default (`mf="hybrid"`) it combines a one-time
 signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations)
