@@ -46,6 +46,7 @@ class _Tagged(np.ndarray):
         out._dual_y = getattr(a, "_dual_y", None)
         out._dual_fcg_bnorm = getattr(a, "_dual_fcg_bnorm", None)
         out._dual_b_sig = getattr(a, "_dual_b_sig", None)
+        out._pert_eta = getattr(a, "_pert_eta", None)
         return out
 
     def __array_finalize__(self, obj):
@@ -53,6 +54,7 @@ class _Tagged(np.ndarray):
         self._dual_y = getattr(obj, "_dual_y", None)
         self._dual_fcg_bnorm = getattr(obj, "_dual_fcg_bnorm", None)
         self._dual_b_sig = getattr(obj, "_dual_b_sig", None)
+        self._pert_eta = getattr(obj, "_pert_eta", None)
 
 
 @dataclass
@@ -134,11 +136,12 @@ class MAPLensing:
       free of aliasing to first order in the deflection: see CurvedLensingOp);
     cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
     prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid" or "ring"; pixel noise only) and
-    coarse low-l block cap (WienerFilter)."""
+    coarse low-l block cap (WienerFilter); ring_lmax: highest multipole of the curved-sky ring-block factorizations
+    (WienerFilter; default all multipoles with peak C_l/N_l > 2)."""
 
     def __init__(self, exp=None, fields=None, spec=None, Lmax=None, lmax_unl=None, sky=None, n=None, box=None,
                  mf="auto", epsilon=1e-7, band=None, nthreads=None, cg_method="auto", noise=None, prec="auto",
-                 chol_max=400):
+                 chol_max=400, ring_lmax=None):
         if noise is not None:
             if fields is None:
                 fields = noise.fields
@@ -179,6 +182,7 @@ class MAPLensing:
             raise ValueError(f"need lmax <= lmax_unl <= {nspec} and Lmax <= {nspec}")
         self.exp, self.fields, self.sky = exp, fields, sky
         self.prec, self.chol_max = prec, int(chol_max)
+        self.ring_lmax = ring_lmax
         self.nthreads = nthreads or config.NTHREADS
         self.C = _spectra.teb_matrix(lu, np.asarray(spec["unl_TT"], float)[:lu + 1],
                                      np.asarray(spec["unl_EE"], float)[:lu + 1],
@@ -265,6 +269,11 @@ class MAPLensing:
                 if fields == "EB":
                     if healpix_over and lu == ld:
                         cg_method = "whitened"
+                    elif (sky == "full" and not healpix_over and not getattr(noise, "is_uniform", False)
+                          and (snr_cut > 15.0 or snr_max > 1e4)):
+                        cg_method = "dual_fcg"
+                        if wf_prec == "auto":
+                            wf_prec = "multigrid"
                     else:
                         cg_method = "data" if snr_cut <= 15.0 else "delens"
                 elif shallow:
@@ -287,7 +296,7 @@ class MAPLensing:
             self.cg_method = cg_method
             self.prec = wf_prec
             self.wf = WienerFilter(self.op, self.C, fields=fields, Clen=Clen, noise=noise,
-                                   prec=wf_prec, chol_max=chol_max)
+                                   prec=wf_prec, chol_max=chol_max, ring_lmax=ring_lmax)
         else:
             if cg_method == "auto":
                 snrs = []
@@ -322,7 +331,7 @@ class MAPLensing:
                     if used_P:
                         N_unl[2:, 1, 1] = N_unl[2:, 2, 2] = NP_u[2:]
             self.wf = WienerFilter(self.op, self.C, Ninv_full, fields, Clen=Clen, N_unl=N_unl, noise=noise,
-                                   prec=prec, chol_max=chol_max)
+                                   prec=prec, chol_max=chol_max, ring_lmax=ring_lmax)
 
     # ---- helpers ------------------------------------------------------------------------------------------------
     def _zero_phi(self):
@@ -414,7 +423,8 @@ class MAPLensing:
                 if type(M_len).__name__ == "_CongruenceRingPrecond":
                     shared_M = M_len
             self._wf_qe = WienerFilter(self.op, C_len_u, fields=self.fields, noise=self.noise,
-                                       prec=self.prec, chol_max=self.chol_max, _shared_M=shared_M)
+                                       prec=self.prec, chol_max=self.chol_max,
+                                       ring_lmax=self.ring_lmax, _shared_M=shared_M)
         return self._wf_qe
 
     def _qe_norm_inv(self):
@@ -467,8 +477,15 @@ class MAPLensing:
         qe_method = "whitened" if self.cg_method == "whitened" else (
             "dual_fcg" if (self.sky == "full" and self.cg_method == "dual_fcg") else "data"
         )
-        xwf, xbar, _, qinfo = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
+        xwf, xbar, u_qe, qinfo = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
         _warn_cg("qe_start: the Wiener filter of the data", 0 if qinfo["converged"] else 1, 1)
+        if (self.sky == "full" and self.cg_method == "dual_fcg" and qe_method == "dual_fcg"
+                and qinfo["converged"] and cg_tol <= 1e-4 and self.wf._Clen_arr is not None
+                and wf_qe.noise is self.wf.noise):
+            # wf_qe solves the same phi = 0 lensed-covariance system the perturbation FGMRES caches per data map
+            ld_c = len(self.wf._Clen_arr)
+            if np.array_equal(wf_qe._C_arr[:ld_c], self.wf._Clen_arr):
+                self.wf._cache_phi0_pert(d, u_qe, xbar)
         gqd, _ = self.op.grad_qd(st0, wf_qe.unstack(xbar), wf_qe.unstack(xwf), self.Lmax)
         if mf_qe is None and self.mf != "none":
             mf_qe, minfo = mc_mean_field(self.op, wf_qe, None, self.Lmax, n_sims=mf_sims, seed=mf_seed + 1000003,

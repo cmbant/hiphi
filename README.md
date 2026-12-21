@@ -119,7 +119,7 @@ single sky N2_M adds 0.15 N0 at L = 15. With `pairs="EE,EB"` both are below 4e-4
 (e.g. `"TT,TE,EE,EB,TB"`, with `joint=True` for the joint filter). A lensing estimator hardened against `"amp"` is
 not affected (with or without BB pairs its simulated N1 agrees with `rec.N1()`), and the BB pair of the polarization
 lensing estimator, with a weight of half a per cent, gives most of its N2 (1e-3 N0 at L < 30).
-`tests/mc_n1_check.py --ests rot:EB,amp=EE+EB,amp=BB,TEBxEB ...` runs these ensembles.
+`tests/mc_n1_check.py run --ests rot:EB,amp=EE+EB,amp=BB,TEBxEB ...` runs these ensembles.
 
 **Bias hardening and crosses.** `rec.hardened("src")` (or `("src", "amp")`, any fields) is the bias-hardened
 reconstruction: the estimator minus the quadratic estimators of those fields with the same filter, weighted per L
@@ -293,27 +293,44 @@ B map used to reconstruct `phi`, so subtracting it from that map carries the usu
 For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` (`CurvedPixelNoise.healpix`,
 `CurvedPixelNoise.gl`, custom `ducc0` ring geometries, or `FlatPixelNoise`, with diagonal or 2x2 Stokes pixel
 inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_beam`) to `MAPLensing` and pass real
-pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"`, the solver chooses pixel-space dual `"data"` (peak-depth
-Woodbury with exact low-l block) for shallow regimes, Jacobian-weighted delensing dual `"delens"` for deep `"EB"`,
-truncated Flexible CG `"dual_fcg"` for high-SNR `"T"`/`"TEB"`, on the curved sky with a per-m ring-block Cholesky
-preconditioner (`prec="multigrid"`/`"ring"`) wrapped in a CG-Woodbury inner solve (HEALPix maps need `nside` of at
-least `lmax / 2` there; an unmasked constant depth on HEALPix is treated as pixel noise, since its quadrature is not
-exact). Masks that are axisymmetric about some axis
-(including tilted cuts, plus compact point-source holes through a low-rank Woodbury correction) use one ring-block axis;
-two intersecting circular cuts (such as a tilted declination band intersected with a Galactic cut) use a two-axis
-multiplicative Schwarz sweep with a Galerkin correction at the corners, and 2-6 separate roughly circular patches use a
-dual block-Jacobi preconditioner. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown, and
-other footprints may still converge slowly (the solver warns when the Wiener filter does not reach `cg_tol`). The flat sky
-has no counterpart of the ring-block preconditioner: masked `"T"`/`"TEB"` boxes need hundreds of CG iterations at 15
-muK-arcmin and do not reach `cg_tol` below about 5 muK-arcmin (4' beam, lmax 1500), while masked `"EB"` converges
-down to 1 muK-arcmin. The cause is the edge of the observed patch: at 3 muK-arcmin on a 15-degree box the pixel dual
-solve at phi = 0 takes over 2000 iterations for a uniform-depth square patch, but 200 for point-source holes alone
-(and about 1900 for an unmasked box whose depth varies by a factor 2.3, which a prototype preconditioner, not in the package, built from bins of
-pixel depth reduces to about 350). It subtracts the masked
-QE mean field at the starting point, and by default (`mf="hybrid"`) combines a one-time signal-only control-variate Monte
-Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations) with the sky-averaged analytic
-linear response (`mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common random numbers at every
-iteration):
+pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver chooses the Wiener-filter method:
+
+- shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
+- deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
+- high-S/N flat-sky `"T"`/`"TEB"`: truncated flexible CG `"dual_fcg"`;
+- high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside` and
+  `lmax_unl = lmax_dat`, `"whitened"`) with a per-m ring-block preconditioner
+  (`prec="multigrid"`/`"ring"`), also for beam-limited `T`/`TEB` cuts (ring-block `"whitened"` CG is equivalent at
+  `phi = 0` but needs 100+ iterations, or fails, at a lensed `phi`). HEALPix maps need `nside` of at least `lmax / 2`
+  there (above 2.5 `nside` the solver warns), and an unmasked constant depth on HEALPix is treated as pixel noise, since its
+  quadrature is not exact.
+
+The ring-block preconditioner factors the azimuthally averaged noise coupling per m, with dense blocks at low l and a
+hierarchical low-rank (HODLR) factorization above (packed into a lower-triangular C/OpenMP forest for fast batched and
+single-vector solves). Each field gets its own multipole cap, covering all multipoles with C_l/N_l > 2 up to
+`lmax_dat`; `ring_lmax` (an `int`, a `(l_T, l_P)` tuple or a dict) caps them to save memory. Masks that are
+axisymmetric about some axis, including tilted cuts, use one ring-block axis, with compact point-source holes added
+through low-rank Woodbury corrections (spin 0 for `T`, and pure-E spin 2 for `Q`/`U` when the holes are deep and
+resolved; large HEALPix hole masks automatically switch to an orthonormal per-hole Karhunen-Loève low-rank basis with
+colatitude-clustered capacitance preserving cross-hole ring coupling). Two intersecting circular cuts, such as a tilted
+declination band intersected with a Galactic cut, use a two-axis multiplicative Schwarz sweep (with a corner correction
+for high-S/N `T`/`TEB`), and 2-6 separate roughly circular patches use a block-Jacobi preconditioner. At lensed `phi`,
+`"dual_fcg"` solves for the perturbation about the `phi = 0` solution by restarted flexible GMRES, with the `phi = 0`
+solution cached per data map (seeded by `qe_start`) and, for polarization, a delensing correction to the preconditioner.
+At `phi = 0`, Monte Carlo mean-field simulations (`mf="hybrid"`/`"mc0"`) are batched through the shared ring-block
+operator. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown; other footprints may
+converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`. The flat sky has no counterpart
+of the ring-block preconditioner: masked `"T"`/`"TEB"` boxes need hundreds of CG iterations at 15 muK-arcmin and do not
+reach `cg_tol` below about 5 muK-arcmin (4' beam, lmax 1500), while masked `"EB"` converges down to 1 muK-arcmin. The
+cause is the edge of the observed patch: at 3 muK-arcmin on a 15-degree box the pixel dual solve at phi = 0 takes over
+2000 iterations for a uniform-depth square patch, but 200 for point-source holes alone (and about 1900 for an unmasked
+box whose depth varies by a factor 2.3, which a prototype preconditioner, not in the package, built from bins of pixel
+depth reduces to about 350).
+
+The solver subtracts the masked QE mean field at the starting point. By default (`mf="hybrid"`) it combines a one-time
+signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations)
+with the sky-averaged analytic linear response; `mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common
+random numbers at every iteration:
 
 ```python
 import ducc0, numpy as np, qebias as qb

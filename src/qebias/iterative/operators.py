@@ -340,11 +340,16 @@ class CurvedLensingOp:
         tw, ew, bw = xwf
         npix = len(self.grid.wpix)
         V = None
+        is_zero = bool(st.get("is_zero", False))
         if tb is not None and tw is not None:
             V, v = self._cbuf(npix)
-            synthesis_general(alm=np.atleast_2d(np.ascontiguousarray(_cut(tw, lu), complex)), spin=1, lmax=lu,
-                              loc=st["loc"], epsilon=self.epsilon, nthreads=self.nthreads, mode="DERIV1", map=v)
-            ducc0.misc.lensing_rotate(V, st["gamma"], 1, self.nthreads)
+            tw_a = np.atleast_2d(np.ascontiguousarray(_cut(tw, lu), complex))
+            if is_zero:                                                 # undeflected: exact grid derivative
+                v[...] = ducc0.sht.synthesis_deriv1(alm=tw_a, lmax=lu, nthreads=self.nthreads, **self._geom)
+            else:
+                synthesis_general(alm=tw_a, spin=1, lmax=lu, loc=st["loc"], epsilon=self.epsilon,
+                                  nthreads=self.nthreads, mode="DERIV1", map=v)
+                ducc0.misc.lensing_rotate(V, st["gamma"], 1, self.nthreads)
             V *= self._synth(_cut(tb, ld), 0, ld)
             np.negative(V, out=V)                                       # DERIV1 gives -eth T
         pol = (eb_ is not None or bb is not None) and (ew is not None or bw is not None)
@@ -356,8 +361,12 @@ class CurvedLensingOp:
             lw = _alm_l(lu).astype(float)
             s_up = np.sqrt(np.maximum((lw - 2) * (lw + 3), 0.0))
             s_dn = -np.sqrt(np.maximum((lw + 2) * (lw - 1), 0.0))
-            p3 = self._synth_gen(EBw * s_up, 3, lu, st)                  # eth _2X (spin 3)
-            p1 = self._synth_gen(EBw * s_dn, 1, lu, st)                  # ethbar _2X (spin 1)
+            if is_zero:
+                p3 = self._synth(EBw * s_up, 3, lu)                      # eth _2X (spin 3)
+                p1 = self._synth(EBw * s_dn, 1, lu)                      # ethbar _2X (spin 1)
+            else:
+                p3 = self._synth_gen(EBw * s_up, 3, lu, st)              # eth _2X (spin 3)
+                p1 = self._synth_gen(EBw * s_dn, 1, lu, st)              # ethbar _2X (spin 1)
             # 0.5 (conj(Pbar) p3 + Pbar conj(p1)), in place
             np.conj(p1, out=p1)
             p1 *= Pbar
@@ -369,7 +378,7 @@ class CurvedLensingOp:
             V = p3 if V is None else np.add(V, p3, out=V)
         if V is None:
             V = np.zeros(npix, complex)
-        if exact_geodesic and not st.get("is_zero", False):
+        if exact_geodesic and not is_zero:
             # with u the unit vector along the deflection, of length alpha: the component of V along u is unchanged,
             # that across it is scaled by sin(alpha) / alpha, plus the change of the spin-2 parallel transport
             alpha = np.hypot(st["d1"][0], st["d1"][1])

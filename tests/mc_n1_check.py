@@ -91,7 +91,7 @@ def estimator(e, exp, spec, Lmax):
 
 def label(e):
     """File-name form of an estimator of --ests."""
-    return e.replace(":", "-").replace("=", "-").replace("/", "-h-")
+    return e.replace(":", "-").replace("=", "-p-").replace("/", "-h-")
 
 
 def setup(a):

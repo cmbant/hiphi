@@ -21,6 +21,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "qebias.fullsky" = ["_smaps.c"]
 "qebias.flatsky" = ["_bispec.c"]
+"qebias.iterative" = ["_hodlr.c"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

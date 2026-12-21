@@ -365,7 +365,8 @@ class Reconstruction:
         N1 is the bias of first order in C^phiphi (with the non-perturbative response spectra); the terms of second
         order are N2 (pair) and N2_M (mean).  For an amplitude estimator ("amp", "tau") with BB pairs N2 is
         comparable to N1 when the B modes are lensing dominated (the B modes are themselves of first order in the
-        lenses): a warning is given when more than 30% of the B power in the band is lensing."""
+        lenses): a warning is given when more than 30% of the B power in the band is lensing (not for a custom
+        est=, whose pairs are not known)."""
         if self._bb_lens > 0.3:
             warnings.warn(_BB_NOTE.format(self._bb_lens), stacklevel=2)
         h = self.hybrid
