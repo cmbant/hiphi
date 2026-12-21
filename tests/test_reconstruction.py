@@ -280,6 +280,24 @@ def test_rdn0(cmb):
         rT.RDN0({"TT": rT.Ctot[:100, 0, 0]})
     with pytest.raises(ValueError):
         rT.RDN0(rT.Ctot[:100])
+    # dict spectra need only reach the cut of their fields (polarization below temperature here)
+    exp2 = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=150)
+    for r2 in (qb.Reconstruction(exp2, "TEB", spec=cmb, Lmax=150),
+               qb.Reconstruction(exp2, "TEB", spec=cmb, Lmax=150, joint=False)):
+        C2 = 1.2 * r2.Ctot
+        short = {"TT": C2[:, 0, 0], "EE": C2[:151, 1, 1], "BB": C2[:151, 2, 2], "TE": C2[:151, 0, 1]}
+        assert np.allclose(r2.RDN0(short)[L], r2.RDN0(C2)[L], rtol=1e-12)
+        assert np.allclose(r2.RDN0(short, cl_model=short)[L], 1.44 * r2.N0()[L], rtol=1e-12)   # N0u[1.2 C]
+        with pytest.raises(ValueError, match="l = 153"):       # the flat-sky kernels smooth the cut over a cell
+            r2.flat.RDN0u(Ls_f, short)
+        for dl in (2.0, 4.0, 7.0):
+            n = 151 + int(np.ceil(0.5 * dl)) + 1
+            short1 = {"TT": C2[:, 0, 0], "EE": C2[:n, 1, 1], "BB": C2[:n, 2, 2], "TE": C2[:n, 0, 1]}
+            assert np.allclose(r2.flat.RDN0u(Ls_f, short1, dl=dl), r2.flat.RDN0u(Ls_f, C2, dl=dl), rtol=1e-12)
+        with pytest.raises(ValueError, match="l = 150"):
+            r2.RDN0({**short, "EE": C2[:150, 1, 1]})
+        with pytest.raises(ValueError, match="lmax = 200"):
+            r2.RDN0({**short, "TT": C2[:200, 0, 0]})
     # a dict cl_model needs the same spectra as cl_data (a missing one is not silently zero)
     with pytest.raises(ValueError, match="cl_model is missing"):
         rP.RDN0(rP.Ctot, cl_model={"EE": rP.Ctot[:, 1, 1]})
@@ -315,6 +333,15 @@ def test_mc_rdn0(cmb):
             assert abs(np.sum(w * (m[a:b] - an[a:b]))) < 4 * err
             if r is not x:
                 assert err < 0.03 * np.sum(w * an[a:b])
+    # keeping the leg maps over the three products of a pair (the default) changes nothing: same filter (lensing x
+    # curl, one qe_alm call), different filters (T x EB), a joint filter
+    rC = qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=100)
+    rG = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=100)
+    for r in (rT, x, rP.cross(rC), rG):
+        m1, e1 = maps.mc_rdn0(r, d, sims[:2])
+        m0, e0 = maps.mc_rdn0(r, d, sims[:2], cache=False)
+        assert np.allclose(m1, m0, rtol=1e-10, atol=1e-13 * np.abs(m0).max())
+        assert np.allclose(e1, e0, rtol=1e-8, atol=1e-13 * np.abs(e0).max())
     with pytest.raises(ValueError, match="pairs"):
         maps.mc_rdn0(rT, d, [sims[0][0]])
     with pytest.raises(ValueError, match="at least one"):

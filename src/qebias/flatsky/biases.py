@@ -397,12 +397,15 @@ class FlatSkyBiases:
     def RDN0u(self, Ls, cl_data, dl=4.0, cl_model=None):
         """Unnormalized flat-sky semi-analytic realization-dependent N0 at the multipoles Ls:
         N0u[Chat] - N0u[Chat - C] = N0u[Chat, C] + N0u[C, Chat] - N0u[C, C].  cl_data: measured data spectra
-        (an (lmax + 1, 3, 3) TEB matrix or a dict of TT, EE, BB, TE and optionally TB, EB); cl_model: model
-        covariance (same formats; default this instance's Ctot), as Reconstruction.RDN0."""
+        (an (lmax + 1, 3, 3) TEB matrix or a dict of TT, EE, BB, TE and optionally TB, EB, each to dl / 2 + 1
+        beyond the cut of its fields or to lmax); cl_model: model covariance (same formats; default this instance's
+        Ctot), as Reconstruction.RDN0."""
         C0 = self._Ctot_teb
-        C = C0 if cl_model is None else _data_cov(cl_model, self.lmax, name="cl_model",
-                                                  required=_required_spectra((self.x, self.y), C0))
-        Ch = _data_cov(cl_data, self.lmax, required=_required_spectra((self.x, self.y), C))
+        ests = (self.x, self.y)
+        margin = int(np.ceil(0.5 * dl)) + 1           # the band edges are smoothed over one grid cell
+        C = C0 if cl_model is None else _data_cov(cl_model, self.lmax, name="cl_model", ests=ests, margin=margin,
+                                                  required=_required_spectra(ests, C0))
+        Ch = _data_cov(cl_data, self.lmax, required=_required_spectra(ests, C), ests=ests, margin=margin)
         z = np.zeros((self.lmax + 1, 3, 3))
         n_d = FlatSkyBiases(self.x, self.y, Ch, z, shift=self.shift, nthreads=self._nt, Lmax=self.Lmax).N0u(Ls, dl=dl)
         n_dd = FlatSkyBiases(self.x, self.y, Ch - C, z, shift=self.shift, nthreads=self._nt,

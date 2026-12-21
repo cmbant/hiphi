@@ -302,7 +302,7 @@ def _conj_match(a, b, tol=1e-13):
     return 0
 
 
-def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None):
+def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None, _legs=None):
     """Unnormalized estimator xbar_LM of `est` (estimators.Estimator, or a Reconstruction) for real sky fields with
     ducc0/healpy-layout coefficients tlm, elm, blm (to lmax >= est.lmax, truncated to est.lmax; unused fields may be
     None).  fields2 = (tlm2, elm2, blm2): the symmetrized estimator of two different skies X, Y (each term
@@ -336,19 +336,31 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads, thin=True)
     l_idx, _ = packed_index(lmax)
     F_real = not (np.iscomplexobj(ests[0].F[:lmax + 1]) and np.any(ests[0].F[:lmax + 1].imag))
-    Xs = [_spin_components_packed(ests[0], tlm, elm, blm, l_idx)]
+    skies = [(tlm, elm, blm)]
     if fields2 is not None:
         if len(fields2) != 3:
             raise ValueError("fields2 must be (tlm2, elm2, blm2)")
-        Xs.append(_spin_components_packed(ests[0], *fields2, l_idx))
-    maps_ = {}
-    legs_by_spin = {}   # (sky_i, s) -> list of (w_dict, map_array) for exact conjugate-leg reuse
+        skies.append(tuple(fields2))
+    Xs = [None] * len(skies)          # filtered spin components of each sky, made when a leg map needs them
+
+    def spin_comps(i):
+        if Xs[i] is None:
+            Xs[i] = _spin_components_packed(ests[0], *skies[i], l_idx)
+        return Xs[i]
+
+    # leg maps of each sky: (maps by leg, legs by spin as (w_dict, map) for exact conjugate-leg reuse).  _legs gives
+    # one such store per sky to keep the maps over several calls with the same filter, lmax and grid (mc_rdn0).
+    stores = [({}, {}) for _ in skies] if _legs is None else list(_legs)
+    if _legs is None:
+        for i in range(len(skies)):
+            spin_comps(i)
 
     def leg_key(leg):
         return (leg.s,) + tuple((c, np.asarray(w)[:lmax + 1].tobytes()) for c, w in sorted(leg.w.items()))
 
     def leg_map(leg, i=0):
-        k = (i,) + leg_key(leg)
+        k = leg_key(leg)
+        maps_, by_spin = stores[i]
         if k in maps_:
             return maps_[k]
         if not leg.w:
@@ -358,7 +370,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         w_clean = {c: np.asarray(w)[:lmax + 1] for c, w in leg.w.items()}
         if F_real and leg.s != 0:
             sg = (-1.0) ** leg.s
-            for prev_w, prev_m in legs_by_spin.get((i, -leg.s), ()):
+            for prev_w, prev_m in by_spin.get(-leg.s, ()):
                 if len(prev_w) == len(w_clean) and all(-c in prev_w for c in w_clean):
                     if all(np.array_equal(w_clean[c], sg * np.conj(prev_w[-c])) for c in w_clean):
                         maps_[k] = np.conj(prev_m)
@@ -368,7 +380,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
                         return maps_[k]
         g_acc, c_acc = None, None
         for c, w in w_clean.items():
-            xg, xc = Xs[i][c]
+            xg, xc = spin_comps(i)[c]
             if xg is None and xc is None:
                 continue
             wr = w.real
@@ -392,12 +404,12 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         m = grid.synth_packed(g_acc, c_acc, leg.s, lmax)
         maps_[k] = m
         if F_real:
-            legs_by_spin.setdefault((i, leg.s), []).append((w_clean, m))
+            by_spin.setdefault(leg.s, []).append((w_clean, m))
         return m
 
     def add_product(acc, t):
         """acc + the product of the leg maps of term t (symmetrized over the two skies), in place when acc exists."""
-        if len(Xs) == 1:
+        if len(skies) == 1:
             p = leg_map(t.A) * leg_map(t.B)
         else:
             p = leg_map(t.A, 0) * leg_map(t.B, 1)
@@ -450,14 +462,17 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     return outs if many else outs[0]
 
 
-def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None):
+def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True):
     """Monte Carlo realization-dependent N0 of a reconstruction power spectrum, 4 <C[d, S]> - 2 <C[S, S']>, where
     C[X, Y] is the power (for rec = a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X
     and Y (qe_alm with fields2).  rec: a Reconstruction or CrossReconstruction; data: the data (tlm, elm, blm);
     sims: an iterable of pairs (S, S') of independent simulations (tlm, elm, blm) with the model spectra (e.g.
     gaussian_alm(rec.Ctot), or lensed simulations with independent lenses).  Each pair gives
     2 (C[d, S] + C[d, S']) - 2 C[S, S'].  Returns the mean over pairs and its standard error, L = 0..Lmax, in the
-    normalization norm; the semi-analytic counterpart is rec.RDN0 of the measured data spectra."""
+    normalization norm; the semi-analytic counterpart is rec.RDN0 of the measured data spectra.  cache: keep the
+    filtered leg maps of the data (for all pairs) and of the two simulations (for their pair) instead of
+    recomputing them for each of the three products, which saves two thirds of the syntheses at the cost of
+    holding the maps of three skies rather than two (cache=False for the lower memory use)."""
     cross = hasattr(rec, "ea") and hasattr(rec, "a")
     a, b = (rec.a, rec.b) if cross else (rec, rec)
     Lmax = rec.Lmax
@@ -466,22 +481,29 @@ def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None):
         grid = GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads, thin=True)
     shared = (a.lmax == b.lmax and np.array_equal(a.est.F[:a.lmax + 1], b.est.F[:b.lmax + 1]))
 
-    def power(X, Y):
+    def store():
+        # leg maps of one sky, for the filter of a and (when it differs) of b
+        return [({}, {}), ({}, {})] if cache else None
+
+    def power(X, Y, sx, sy):
+        legs = [None, None] if sx is None else [(sx[0], sy[0]), (sx[1], sy[1])]
         if a is b:
-            xa = xb = qe_alm(a, *X, Lmax=Lmax, grid=grid, fields2=Y)
+            xa = xb = qe_alm(a, *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[0])
         elif shared:
-            xa, xb = qe_alm([a, b], *X, Lmax=Lmax, grid=grid, fields2=Y)
+            xa, xb = qe_alm([a, b], *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[0])
         else:
-            xa = qe_alm(a, *X, Lmax=Lmax, grid=grid, fields2=Y)
-            xb = qe_alm(b, *X, Lmax=Lmax, grid=grid, fields2=Y)
+            xa = qe_alm(a, *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[0])
+            xb = qe_alm(b, *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[1])
         return alm_power(a.normalize(xa, norm), b.normalize(xb, norm))
 
     est = []
+    sd = store()
     for pair in sims:
         if len(pair) != 2:
             raise ValueError("sims must be pairs (S, S') of simulations, each (tlm, elm, blm)")
         S1, S2 = pair
-        est.append(2 * (power(data, S1) + power(data, S2)) - 2 * power(S1, S2))
+        s1, s2 = store(), store()
+        est.append(2 * (power(data, S1, sd, s1) + power(data, S2, sd, s2)) - 2 * power(S1, S2, s1, s2))
     if not est:
         raise ValueError("need at least one pair of simulations")
     est = np.array(est)

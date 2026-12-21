@@ -40,10 +40,9 @@ def teb_matrix(lmax, TT=None, EE=None, BB=None, TE=None, TB=None, EB=None):
     return M
 
 
-def _required_spectra(ests, C):
-    """Spectra keys from {TT, EE, BB, TE, TB, EB} actively used by `ests` where the model covariance C is nonzero."""
+def _used_fields(ests):
+    """Boolean arrays (T, E, B) over l = 0..lmax: where any leg of the estimators `ests` uses the field."""
     lmax = ests[0].lmax
-    C = np.asarray(C)[:lmax + 1]
     used = [np.zeros(lmax + 1, dtype=bool) for _ in range(3)]
     for est in ests:
         for t in est.terms:
@@ -55,6 +54,14 @@ def _required_spectra(ests, C):
                 tol = 1e-12 * V.max(axis=1)              # round-off of a joint filter is not a used field
                 for i in range(3):
                     used[i] |= V[:, i] > tol
+    return used
+
+
+def _required_spectra(ests, C):
+    """Spectra keys from {TT, EE, BB, TE, TB, EB} actively used by `ests` where the model covariance C is nonzero."""
+    lmax = ests[0].lmax
+    C = np.asarray(C)[:lmax + 1]
+    used = _used_fields(ests)
     req = set()
     for i, k in ((0, "TT"), (1, "EE"), (2, "BB")):
         if np.any(used[i] & (C[:, i, i] != 0)):
@@ -65,9 +72,12 @@ def _required_spectra(ests, C):
     return req
 
 
-def _data_cov(cl, lmax, required=None, name="cl_data"):
+def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0):
     """(lmax + 1, 3, 3) TEB matrix of measured spectra: an array of that shape (or longer), or a dict with any of
-    TT, EE, BB, TE, TB, EB (missing ones zero; if `required` is given, missing keys in `required` raise ValueError)."""
+    TT, EE, BB, TE, TB, EB (missing ones zero; if `required` is given, missing keys in `required` raise ValueError).
+    A dict spectrum must reach lmax, or, when the estimators `ests` are given, the largest multipole at which they
+    use its fields plus `margin` (e.g. the polarization cut when it is below the temperature one; the flat-sky
+    kernels smooth band edges over a grid cell and need a margin); it is zero beyond its end."""
     if isinstance(cl, dict):
         bad = set(cl) - {"TT", "EE", "BB", "TE", "TB", "EB"}
         if bad:
@@ -76,14 +86,21 @@ def _data_cov(cl, lmax, required=None, name="cl_data"):
             missing = sorted(set(required) - set(cl))
             if missing:
                 raise ValueError(f"{name} is missing required spectra {missing} used by the estimator")
+        used = _used_fields(ests) if ests is not None else None
         M = np.zeros((lmax + 1, 3, 3))
         for (i, j), k in (((0, 0), "TT"), ((1, 1), "EE"), ((2, 2), "BB"), ((0, 1), "TE"), ((0, 2), "TB"),
                           ((1, 2), "EB")):
             if k in cl:
                 c = np.asarray(cl[k], float)
-                if c.ndim != 1 or len(c) < lmax + 1:
-                    raise ValueError(f"{name}[{k!r}] must be one-dimensional to at least lmax = {lmax}")
-                M[:, i, j] = M[:, j, i] = c[:lmax + 1]
+                need = lmax
+                if used is not None:
+                    top = int(np.max(np.nonzero(used[i] & used[j])[0], initial=-1))
+                    need = min(lmax, top + margin) if top >= 0 else -1
+                if c.ndim != 1 or len(c) < need + 1:
+                    raise ValueError(f"{name}[{k!r}] must be one-dimensional to at least " + (
+                        f"lmax = {lmax}" if need == lmax else f"l = {need}, the estimator's cut for these fields"))
+                n = min(len(c), lmax + 1)
+                M[:n, i, j] = M[:n, j, i] = c[:n]
         return M
     M = np.asarray(cl)
     if M.ndim != 3 or M.shape[1:] != (3, 3) or len(M) < lmax + 1:

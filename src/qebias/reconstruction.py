@@ -325,8 +325,8 @@ class Reconstruction:
         """Semi-analytic realization-dependent N0, L = 0..Lmax: N0[Chat, C] + N0[C, Chat] - N0[C, C] = N0[Chat] -
         N0[Chat - C] (2 N0[Chat, C] - N0[C, C] when N0 is symmetric in its two covariance slots).  cl_data: the
         measured total spectra Chat of the data maps that enter the estimator (beam-deconvolved signal plus noise, as
-        maps.alm_power of tlm, elm, blm), a dict with the active spectra from TT, EE, BB, TE and optionally TB, EB, or
-        an (lmax + 1, 3, 3) TEB matrix; cl_model: the total spectra C of the simulations (same formats; default
+        maps.alm_power of tlm, elm, blm), a dict with the active spectra from TT, EE, BB, TE and optionally TB, EB
+        (each at least to the cut of its fields), or an (lmax + 1, 3, 3) TEB matrix; cl_model: the total spectra C of the simulations (same formats; default
         self.Ctot), when they differ from the filter model.  Subtracting it from the data
         power spectrum removes N0 to first order in Chat - C (the isotropic part of the Monte Carlo RDN0 with
         simulations of spectrum C); equal to N0 for Chat = C."""
@@ -453,8 +453,9 @@ def _rdn0u(x, y, Ctot, cl_data, Cresp, Lmax, cl_model=None):
     """Unnormalized semi-analytic RDN0 = N0u[Chat] - N0u[Chat - C] (N0u is bilinear in the observed spectra)."""
     lmax = x.lmax
     C0 = np.asarray(Ctot)[:lmax + 1]
-    C = C0 if cl_model is None else _data_cov(cl_model, lmax, required=_required_spectra((x, y), C0), name="cl_model")
-    Ch = _data_cov(cl_data, lmax, required=_required_spectra((x, y), C))
+    C = C0 if cl_model is None else _data_cov(cl_model, lmax, required=_required_spectra((x, y), C0), name="cl_model",
+                                              ests=(x, y))
+    Ch = _data_cov(cl_data, lmax, required=_required_spectra((x, y), C), ests=(x, y))
     n_d = FullSkyBiases(x, y, Ch, Cresp, Lmax).N0u()
     n_dd = FullSkyBiases(x, y, Ch - C, Cresp, Lmax).N0u()
     return n_d - n_dd

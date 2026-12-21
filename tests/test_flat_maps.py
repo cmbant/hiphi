@@ -186,6 +186,13 @@ def test_mc_rdn0_flat(cmb):
         assert np.all(np.abs(m - an) < 4 * e)
         if r is not x:
             assert np.all(e < 0.03 * an) and np.all(an > 1.4 * annular_average(r.N0(), n, box, edges))
+    # keeping the leg maps over the three products of a pair (the default) changes nothing
+    rG = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=100)
+    for r in (rT, x, rP.cross(qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=100)), rG):
+        _, m1, e1 = mc_rdn0_flat(r, d, sims[:2], box, edges)
+        _, m0, e0 = mc_rdn0_flat(r, d, sims[:2], box, edges, cache=False)
+        assert np.allclose(m1, m0, rtol=1e-10, atol=1e-13 * np.abs(m0).max())
+        assert np.allclose(e1, e0, rtol=1e-8, atol=1e-13 * np.abs(e0).max())
     # kappa-normalized estimate of model simulations: band powers N0 (phi signal is absent)
     p = np.mean([annular_power(normalize_flat(rT, qe_flat(rT, *s, box), box, "kappa"), box, edges)[1]
                  for pair in sims for s in pair], 0)
