@@ -372,7 +372,7 @@ N_L / (R^x_L conj(R^y_L)).
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0, `mc_n1`: Monte Carlo N1); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
 | `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies; `normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
-| `iterative` | map-level MAP lensing reconstruction (`MAPLensing`): exact lensing operators on the sphere and the flat sky (`CurvedLensingOp`, `FlatLensingOp`), Wiener filters, quadratic gradient, analytic mean-field response |
+| `iterative` | map-level MAP lensing reconstruction (`MAPLensing`): exact lensing operators on the sphere and the flat sky (`CurvedLensingOp`, `FlatLensingOp`), Wiener filters (`WienerFilter`, with `IsotropicNoise` or the pixel noise models), quadratic gradient, analytic mean-field response (`mf_response_curved`, `mf_response_flat`) and Monte Carlo mean field (`MCMeanField`, `mc_mean_field`); `MAPLensing.run` returns a `MAPResult` |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
 ## Tests
