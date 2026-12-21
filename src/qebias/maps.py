@@ -282,6 +282,9 @@ def _spin_components_packed(est, tlm, elm, blm, l_idx):
     }
 
 
+_STRUCTURAL_CONJ = True    # recognize conjugate groups of terms from their legs (False: only by comparing the maps)
+
+
 def _conj_match(a, b, tol=1e-13):
     """Return sigma in (+1, -1) if b == sigma * conj(a) to tolerance, else 0."""
     # Quick reject on a small slice before scanning the full map
@@ -432,31 +435,89 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         for (S, _), (h, terms) in groups.items():
             key = (S, tuple(sorted((leg_key(t.A), leg_key(t.B)) for t in terms)))
             work.setdefault(key, [terms, []])[1].append((ie, h))
-    # Count pending opposite-spin work groups so we only retain product maps that can still be reused
+    # A group whose terms are, leg by leg, sigma times the complex conjugates of the terms of an earlier group (the
+    # +-S halves of the lensing estimators) has the conjugate product map: its coefficients follow from the earlier
+    # ones, and neither its leg maps nor its products are made.
+    conj_cache = {}
+
+    def leg_conj(l2, l1):
+        """sigma = +-1 if the map of leg l2 is sigma conj(map of l1) for real sky fields, else 0 (as in leg_map)."""
+        k = (id(l2), id(l1))
+        if k not in conj_cache:
+            sig = 0
+            if F_real and l2.s == -l1.s and len(l2.w) == len(l1.w) and all(-c in l1.w for c in l2.w):
+                w1 = {c: np.asarray(w)[:lmax + 1] for c, w in l1.w.items()}
+                w2 = {c: np.asarray(w)[:lmax + 1] for c, w in l2.w.items()}
+                sg = (-1.0) ** l2.s
+                if all(np.array_equal(w2[c], sg * np.conj(w1[-c])) for c in w2):
+                    sig = 1
+                elif all(np.array_equal(w2[c], -sg * np.conj(w1[-c])) for c in w2):
+                    sig = -1
+            conj_cache[k] = sig
+        return conj_cache[k]
+
+    def group_conj(terms2, terms1):
+        """sigma = +-1 if the product map of terms2 is sigma conj(that of terms1), term by term; else 0."""
+        if len(terms2) != len(terms1):
+            return 0
+        sig, used = 0, set()
+        for t2 in terms2:
+            for j, t1 in enumerate(terms1):
+                sg = 0 if j in used else leg_conj(t2.A, t1.A) * leg_conj(t2.B, t1.B)
+                if sg and sig in (0, sg):
+                    sig = sg
+                    used.add(j)
+                    break
+            else:
+                return 0
+        return sig
+
+    partner, keep = {}, set()
+    if _STRUCTURAL_CONJ:
+        keys = list(work)
+        for i2, k2 in enumerate(keys):
+            for k1 in keys[:i2]:
+                if k1[0] == -k2[0] and k1 not in partner:
+                    sig = group_conj(work[k2][0], work[k1][0])
+                    if sig:
+                        partner[k2] = (k1, sig)
+                        keep.add(k1)
+                        break
+    # Count pending opposite-spin work groups so we only retain product maps that can still be reused (by the
+    # numerical comparison of the product maps, for conjugate groups the test above does not recognize)
     rem_spin = {}
-    for (S, _) in work:
-        rem_spin[S] = rem_spin.get(S, 0) + 1
+    for key in work:
+        if key not in partner:
+            rem_spin[key[0]] = rem_spin.get(key[0], 0) + 1
     saved_by_spin = {}    # S -> list of (prod_map, coeffs_array)
+    kept = {}             # coefficients of the groups that have a conjugate partner
     M_arr = np.arange(-Lmax, Lmax + 1)
     outs = [np.zeros((Lmax + 1, 2 * Lmax + 1), complex) for _ in ests]
-    for (S, _), (terms, uses) in work.items():
-        rem_spin[S] -= 1
-        pmap = None
-        for t in terms:
-            pmap = add_product(pmap, t)
-        c = None
-        if S != 0 and -S in saved_by_spin:
-            for prev_m, prev_c in saved_by_spin[-S]:
-                sig = _conj_match(prev_m, pmap)
-                if sig:
-                    c = sig * ((-1.0) ** (S + M_arr))[None, :] * np.conj(prev_c[:, ::-1])
-                    break
-        if c is None:
-            c = grid.coeffs(pmap, S, Lmax)
-            if S != 0 and rem_spin.get(-S, 0) > 0:
-                saved_by_spin.setdefault(S, []).append((pmap, c))
-        if S != 0 and rem_spin.get(S, 0) == 0:
-            saved_by_spin.pop(-S, None)
+    for key, (terms, uses) in work.items():
+        S = key[0]
+        if key in partner:
+            k1, sig = partner[key]
+            c = sig * ((-1.0) ** (S + M_arr))[None, :] * np.conj(kept[k1][:, ::-1])
+        else:
+            rem_spin[S] -= 1
+            pmap = None
+            for t in terms:
+                pmap = add_product(pmap, t)
+            c = None
+            if S != 0 and -S in saved_by_spin:
+                for prev_m, prev_c in saved_by_spin[-S]:
+                    sig = _conj_match(prev_m, pmap)
+                    if sig:
+                        c = sig * ((-1.0) ** (S + M_arr))[None, :] * np.conj(prev_c[:, ::-1])
+                        break
+            if c is None:
+                c = grid.coeffs(pmap, S, Lmax)
+                if S != 0 and rem_spin.get(-S, 0) > 0:
+                    saved_by_spin.setdefault(S, []).append((pmap, c))
+            if S != 0 and rem_spin.get(S, 0) == 0:
+                saved_by_spin.pop(-S, None)
+            if key in keep:
+                kept[key] = c
         for ie, h in uses:
             outs[ie] += h[:, None] * c
     return outs if many else outs[0]

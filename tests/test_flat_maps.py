@@ -201,3 +201,40 @@ def test_mc_rdn0_flat(cmb):
         mc_rdn0_flat(rT, d, [sims[0][0]], box, edges)
     with pytest.raises(ValueError, match="at least one"):
         mc_rdn0_flat(rT, d, [], box, edges)
+
+
+def test_qe_flat_conjugate_groups(cmb):
+    """qe_flat takes the conjugate halves of an estimator from their partners (Hermitian skies) with the result of
+    the full evaluation, for one and two skies, even and odd grids, and leaves non-Hermitian skies to the full one."""
+    import qebias as qb
+    import qebias.flatsky.maps as fm
+    from qebias.flatsky import gaussian_teb
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=100)
+    R = qb.Reconstruction
+    recs = [R(exp, "T", spec=cmb, Lmax=140), R(exp, "EB", spec=cmb, Lmax=140), R(exp, "TEB", spec=cmb, Lmax=140),
+            R(exp, "TEB", curl=True, spec=cmb, Lmax=140), R(exp, "TEB", field="tau", spec=cmb, Lmax=140),
+            R(exp, field="rot", pairs="EB", spec=cmb, Lmax=140), R(exp, "T", spec=cmb, Lmax=140).hardened("src")]
+
+    def both(*a, **k):
+        out = []
+        for flag in (False, True):
+            fm._STRUCTURAL_CONJ = flag
+            try:
+                out.append(qe_flat(*a, **k))
+            finally:
+                fm._STRUCTURAL_CONJ = True
+        return out
+
+    for n in (96, 97):
+        box = 2 * np.pi * n / 300.0
+        d, d2 = gaussian_teb(recs[2].Ctot, n, box, rng=5), gaussian_teb(recs[2].Ctot, n, box, rng=6)
+        rng = np.random.default_rng(1)
+        dn = tuple(a + 0.3 * np.abs(a).mean() * (rng.standard_normal(a.shape) + 1j * rng.standard_normal(a.shape))
+                   for a in d)                                              # not the transform of real maps
+        for r in recs:
+            for X, Y in ((d, None), (d, d2), (dn, None), (d, dn)):
+                x0, x1 = both(r, *X, box, fields2=Y)
+                assert np.max(np.abs(x0)) > 0 and np.allclose(x1, x0, rtol=1e-12, atol=1e-13 * np.max(np.abs(x0)))
+        x0, x1 = both([recs[2], recs[3]], *d, box, fields2=d2)
+        assert all(np.allclose(b, a, rtol=1e-12, atol=1e-13 * np.max(np.abs(a))) for a, b in zip(x0, x1))
+

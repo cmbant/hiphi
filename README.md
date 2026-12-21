@@ -264,7 +264,10 @@ exact). Masks that are axisymmetric about some axis
 two intersecting circular cuts (such as a tilted declination band intersected with a Galactic cut) use a two-axis
 multiplicative Schwarz sweep with a Galerkin correction at the corners, and 2-6 separate roughly circular patches use a
 dual block-Jacobi preconditioner. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown, and
-other footprints may still converge slowly (the solver warns when the Wiener filter does not reach `cg_tol`). It subtracts the masked
+other footprints may still converge slowly (the solver warns when the Wiener filter does not reach `cg_tol`). The flat sky
+has no counterpart of the ring-block preconditioner: masked `"T"`/`"TEB"` boxes need hundreds of CG iterations at 15
+muK-arcmin and do not reach `cg_tol` below about 5 muK-arcmin (4' beam, lmax 1500), while masked `"EB"` converges
+down to 1 muK-arcmin. It subtracts the masked
 QE mean field at the starting point, and by default (`mf="hybrid"`) combines a one-time signal-only control-variate Monte
 Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations) with the sky-averaged analytic
 linear response (`mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common random numbers at every

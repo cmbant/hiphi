@@ -235,6 +235,9 @@ def _is_hermitian_sky(sky, n, tol=1e-12):
     return True
 
 
+_STRUCTURAL_CONJ = True    # recognize conjugate groups of terms from their legs (False: only by comparing the maps)
+
+
 def _conj_match_2d(a, b, tol=1e-13):
     """Return sigma in (+1, -1) if b == sigma * conj(a) to tolerance, else 0."""
     # Quick reject on the first row before scanning the full 2D map
@@ -377,33 +380,94 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
             k = (S, tuple(sorted((leg_key(e_, tm.A), leg_key(e_, tm.B)) for tm in terms)))
             work.setdefault(k, [e_, terms, []])[2].append((ie, h_arr))
 
-    rem_spin = {}
-    for (S, _) in work:
-        rem_spin[S] = rem_spin.get(S, 0) + 1
-    saved_by_spin = {}    # S -> list of (pmap, Q_conj_in) where Q_conj_in is the exact -S transform of conj(pmap)
-    outs = [np.zeros((n, n), complex) for _ in ests]
-    for (S, _), (e_, terms, uses) in work.items():
-        rem_spin[S] -= 1
-        pmap = sum(product(e_, tm) for tm in terms)
-        Q_in = None
-        if S != 0 and -S in saved_by_spin:
-            for prev_m, prev_Q_conj in saved_by_spin[-S]:
-                sig = _conj_match_2d(prev_m, pmap)
-                if sig:
-                    Q_in = prev_Q_conj if sig == 1 else -prev_Q_conj
+    # A group whose terms are, leg by leg, sigma times the complex conjugates of the terms of an earlier group (the
+    # +-S halves of the lensing estimators, on Hermitian skies) has the conjugate product map: its transform follows
+    # from the earlier one, and neither its leg maps nor its products are made.
+    herm_all = all(sky_herm)
+    conj_cache = {}
+
+    def leg_conj(e2, l2, e1, l1):
+        """sigma = +-1 if the map of leg l2 is sigma conj(map of l1) on Hermitian skies, else 0 (as in leg_map)."""
+        k = (id(e2), id(l2), id(e1), id(l1))
+        if k not in conj_cache:
+            sig = 0
+            if herm_all and l2.s == -l1.s:
+                cw1, cw2 = e1.cW(l1), e2.cW(l2)
+                if len(cw1) == len(cw2) and all(-b in cw1 for b in cw2):
+                    sg = (-1.0) ** l2.s
+                    if all(np.array_equal(cw2[b], sg * np.conj(cw1[-b])) for b in cw2):
+                        sig = 1
+                    elif all(np.array_equal(cw2[b], -sg * np.conj(cw1[-b])) for b in cw2):
+                        sig = -1
+            conj_cache[k] = sig
+        return conj_cache[k]
+
+    def group_conj(e2, terms2, e1, terms1):
+        """sigma = +-1 if the product map of terms2 is sigma conj(that of terms1), term by term; else 0."""
+        if len(terms2) != len(terms1):
+            return 0
+        sig, used = 0, set()
+        for t2 in terms2:
+            for j, t1 in enumerate(terms1):
+                sg = 0 if j in used else leg_conj(e2, t2.A, e1, t1.A) * leg_conj(e2, t2.B, e1, t1.B)
+                if sg and sig in (0, sg):
+                    sig = sg
+                    used.add(j)
                     break
-        if Q_in is None:
-            if not np.iscomplexobj(pmap):
-                P_half = ducc0.fft.r2c(pmap, axes=(0, 1), forward=True, inorm=0, nthreads=nt)
-                P = _unfold_r2c(P_half, m)
             else:
-                P = ducc0.fft.c2c(pmap, axes=(0, 1), forward=True, inorm=0, nthreads=nt)
-            Q_in = _gather(P, n, n_pos, n_neg) * grid.ecpow_in(S)
-            if S != 0 and rem_spin.get(-S, 0) > 0:
-                Q_conj_in = np.conj(_gather_neg(P, n, n_pos, n_neg)) * grid.ecpow_in(-S)
-                saved_by_spin.setdefault(S, []).append((pmap, Q_conj_in))
-        if S != 0 and rem_spin.get(S, 0) == 0:
-            saved_by_spin.pop(-S, None)
+                return 0
+        return sig
+
+    partner, keep = {}, set()
+    if _STRUCTURAL_CONJ:
+        keys = list(work)
+        for i2, k2 in enumerate(keys):
+            for k1 in keys[:i2]:
+                if k1[0] == -k2[0] and k1 not in partner:
+                    sig = group_conj(work[k2][0], work[k2][1], work[k1][0], work[k1][1])
+                    if sig:
+                        partner[k2] = (k1, sig)
+                        keep.add(k1)
+                        break
+    # pending opposite-spin groups for which a product map may still be reused by comparing the maps
+    rem_spin = {}
+    for key in work:
+        if key not in partner:
+            rem_spin[key[0]] = rem_spin.get(key[0], 0) + 1
+    saved_by_spin = {}    # S -> list of (pmap, Q_conj_in) where Q_conj_in is the exact -S transform of conj(pmap)
+    kept = {}             # Q_conj_in of the groups that have a conjugate partner
+    outs = [np.zeros((n, n), complex) for _ in ests]
+    for key, (e_, terms, uses) in work.items():
+        S = key[0]
+        if key in partner:
+            k1, sig = partner[key]
+            Q_in = kept[k1] if sig == 1 else -kept[k1]
+        else:
+            rem_spin[S] -= 1
+            pmap = sum(product(e_, tm) for tm in terms)
+            Q_in = None
+            if S != 0 and -S in saved_by_spin and key not in keep:
+                for prev_m, prev_Q_conj in saved_by_spin[-S]:
+                    sig = _conj_match_2d(prev_m, pmap)
+                    if sig:
+                        Q_in = prev_Q_conj if sig == 1 else -prev_Q_conj
+                        break
+            if Q_in is None:
+                if not np.iscomplexobj(pmap):
+                    P_half = ducc0.fft.r2c(pmap, axes=(0, 1), forward=True, inorm=0, nthreads=nt)
+                    P = _unfold_r2c(P_half, m)
+                else:
+                    P = ducc0.fft.c2c(pmap, axes=(0, 1), forward=True, inorm=0, nthreads=nt)
+                Q_in = _gather(P, n, n_pos, n_neg) * grid.ecpow_in(S)
+                save = S != 0 and rem_spin.get(-S, 0) > 0
+                if save or key in keep:
+                    Q_conj_in = np.conj(_gather_neg(P, n, n_pos, n_neg)) * grid.ecpow_in(-S)
+                    if save:
+                        saved_by_spin.setdefault(S, []).append((pmap, Q_conj_in))
+                    if key in keep:
+                        kept[key] = Q_conj_in
+            if S != 0 and rem_spin.get(S, 0) == 0:
+                saved_by_spin.pop(-S, None)
         for ie, h_arr in uses:
             outs[ie] += grid.hl_in(h_arr) * Q_in
     return outs if many else outs[0]

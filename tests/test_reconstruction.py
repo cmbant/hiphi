@@ -346,3 +346,40 @@ def test_mc_rdn0(cmb):
         maps.mc_rdn0(rT, d, [sims[0][0]])
     with pytest.raises(ValueError, match="at least one"):
         maps.mc_rdn0(rT, d, [])
+
+
+def test_qe_alm_conjugate_groups(cmb):
+    """qe_alm takes the conjugate halves of an estimator from their partners without building them: same result as
+    the full evaluation (which finds them by comparing the product maps), for one and two skies, lists of
+    estimators and estimators with spin-0 products."""
+    from qebias import maps
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=100)
+    R = qb.Reconstruction
+    recs = [R(exp, "T", spec=cmb, Lmax=140), R(exp, "EB", spec=cmb, Lmax=140), R(exp, "TEB", spec=cmb, Lmax=140),
+            R(exp, "TEB", curl=True, spec=cmb, Lmax=140), R(exp, "TEB", field="tau", spec=cmb, Lmax=140),
+            R(exp, field="rot", pairs="EB", spec=cmb, Lmax=140), R(exp, "T", spec=cmb, Lmax=140).hardened("src"),
+            R(exp, pairs=("TT", "TE", "EB"), spec=cmb, Lmax=140)]
+    d, d2 = maps.gaussian_alm(recs[2].Ctot, rng=5), maps.gaussian_alm(recs[2].Ctot, rng=6)
+
+    def both(*a, **k):
+        out = []
+        for flag in (False, True):
+            maps._STRUCTURAL_CONJ = flag
+            try:
+                out.append(maps.qe_alm(*a, **k))
+            finally:
+                maps._STRUCTURAL_CONJ = True
+        return out
+
+    for r in recs:
+        for kw in ({}, {"fields2": d2}):
+            x0, x1 = both(r, *d, **kw)
+            assert np.max(np.abs(x0)) > 0 and np.allclose(x1, x0, rtol=1e-12, atol=1e-13 * np.max(np.abs(x0)))
+    x0, x1 = both([recs[2], recs[3]], *d, fields2=d2)
+    assert all(np.allclose(b, a, rtol=1e-12, atol=1e-13 * np.max(np.abs(a))) for a, b in zip(x0, x1))
+    # the conjugate half needs no leg maps of its own: 4 of the 6 of polarization, 6 of the 9 of the joint estimator
+    for r, n in ((recs[1], 4), (recs[2], 6)):
+        st = ({}, {})
+        maps.qe_alm(r, *d, _legs=[st])
+        assert len(st[0]) == n
+
