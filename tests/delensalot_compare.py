@@ -47,6 +47,9 @@ parser.add_argument("--dl-mf-len", action="store_true",
 parser.add_argument("--q-mf-len", action="store_true",
                     help="qebias analytic mean field with the response of lensed-CMB filters (delensalot pipeline)")
 parser.add_argument("--save-last", action="store_true", help="save only the start and the last iterate")
+parser.add_argument("--ckpt", default=None,
+                    help="checkpoint directory: each iteration is saved there and a rerun resumes from it (qebias "
+                         "restarts L-BFGS from the last iterate; delensalot resumes from its own on-disk cache)")
 parser.add_argument("--save", default=None, help="npz file for the estimates")
 args = parser.parse_args()
 
@@ -178,31 +181,55 @@ if "q" not in args.skip:
     def evaluate(*a, **kw):
         t1 = time.time()
         out = _evaluate(*a, **kw)
-        evals.append((out[2]["cg"]["iters"], time.time() - t1))
+        evals.append((out[2]["cg"]["iters"], time.time() - t1, out[0]))
         return out
 
     mp.evaluate = evaluate
-    marks = []
+    ck = os.path.join(args.ckpt, "qebias.npz") if args.ckpt else None
+    if ck and os.path.exists(ck):
+        z = np.load(ck)
+        phis, rows, J_qe = list(z["phis"]), [list(r) for r in z["rows"]], float(z["J_qe"])
+        print(f"qebias: resuming from {ck} after {len(phis) - 1} iterations")
+    else:
+        phis, rows, J_qe = [], [], None
+    mark = [2]
+
+    def cb(phi, info):
+        global J_qe
+        if J_qe is None:
+            J_qe = evals[1][2]
+        ev = evals[mark[0]:]
+        mark[0] = len(evals)
+        rows.append([len(ev), sum(e[0] for e in ev), info["step"], sum(e[1] for e in ev), info["J"], info["gnorm"]])
+        phis.append(np.array(phi))
+        if ck:
+            os.makedirs(args.ckpt, exist_ok=True)
+            np.savez(ck + ".tmp.npz", phis=np.array(phis), rows=np.array(rows), J_qe=J_qe)
+            os.replace(ck + ".tmp.npz", ck)
+
     t0 = time.time()
-    res = mp.run(e=e_d, b=b_d, n_iter=args.n_iter, cg_tol=args.cg_tol, mf_sims=args.mf_sims,
-                 callback=lambda phi, info: marks.append(len(evals)) and None)
+    n_rem = args.n_iter - max(len(phis) - 1, 0)
+    if n_rem > 0:
+        if not phis:
+            phis = [np.array(mp.qe_start(e=e_d, b=b_d))]
+        init = "qe" if len(phis) == 1 else phis[-1]
+        res = mp.run(e=e_d, b=b_d, n_iter=n_rem, cg_tol=args.cg_tol, mf_sims=args.mf_sims, init=init, callback=cb)
+        print(f"qebias: evaluations at phi = 0 and at the starting point: {evals[0][0]} + {evals[1][0]} cg, "
+              f"{evals[0][1] + evals[1][1]:.1f}s")
     t_run = time.time() - t0
-    q_phis = [from_packed_phi(p) for p in res.phi[1:]]
+    q_phis = [from_packed_phi(p) for p in phis]
     results["qebias"] = q_phis
-    print(f"\nqebias: setup {t_setup:.1f}s, run {t_run:.1f}s (evaluations at phi = 0 and at the QE start: "
-          f"{evals[0][0]} + {evals[1][0]} cg, {res.info[1]['seconds']:.1f}s)")
-    print(f"  it evals   cg  step   sec      J - J_qe    |g|/|g_qe|  rho(phi, input) in L bins {bins}")
-    prev = 2
+    print(f"\nqebias: setup {t_setup:.1f}s, run {t_run:.1f}s this session (iteration seconds below include resumed "
+          f"runs; a resumed run restarts L-BFGS)")
+    print(f"  it evals   cg  step   sec      J - J_qe    |g|/|g_1|  rho(phi, input) in L bins {bins}")
     for i, p in enumerate(q_phis):
         if i == 0:
-            row = f"  {i:2d} {'':>5} {'':>4} {'':>5} {0:6.1f} {0:12.5e} {1:10.3e}"
+            row = f"  {i:2d} {'':>5} {'':>4} {'':>5} {0:6.1f} {0:12.5e} {'':>10}"
         else:
-            ev = evals[prev:marks[i - 1]]
-            prev = marks[i - 1]
-            row = (f"  {i:2d} {len(ev):>5} {sum(e[0] for e in ev):>4} {res.info[i + 1]['step']:5.2f} "
-                   f"{sum(e[1] for e in ev):6.1f} {res.info[i + 1]['J'] - res.info[1]['J']:12.5e} "
-                   f"{res.info[i + 1]['gnorm'] / res.info[1]['gnorm']:10.3e}")
-        print(row + "  " + " ".join(f"{r:6.3f}" for r in binned_rho(p, plm_in)))
+            r = rows[i - 1]
+            row = (f"  {i:2d} {int(r[0]):>5} {int(r[1]):>4} {r[2]:5.2f} {r[3]:6.1f} {r[4] - J_qe:12.5e} "
+                   f"{r[5] / rows[0][5]:10.3e}")
+        print(row + "  " + " ".join(f"{x:6.3f}" for x in binned_rho(p, plm_in)))
 
 # ---- delensalot ----------------------------------------------------------------------------------------------
 if "d" not in args.skip:
@@ -242,10 +269,10 @@ if "d" not in args.skip:
     filt.apply_alm = counted
     chain = [[0, ["diag_cl"], lu, 2048, np.inf, args.cg_tol, cd_solve.tr_cg, cd_solve.cache_mem()]]
     stepper = steps.harmonicbump(Lmax, Lmax, a=0.5, b=0.499, xa=400, xb=1500)
-    libdir = tempfile.mkdtemp(prefix="dlensalot_cmp_")
+    libdir = os.path.join(args.ckpt, "delensalot") if args.ckpt else tempfile.mkdtemp(prefix="dlensalot_cmp_")
     kw = dict(lib_dir=libdir, h="p", lm_max_dlm=(Lmax, Lmax), dat_maps=eblm_dat, plm0=plm0, pp_h0=R_unl,
               cpp_prior=cpp, cls_filt=cls_unl, ninv_filt=filt, k_geom=filt.ffi.geom, chain_descr=chain,
-              stepper=stepper, mf0=np.zeros(Alm.getsize(Lmax, Lmax), complex), cache_wf=False)
+              stepper=stepper, mf0=np.zeros(Alm.getsize(Lmax, Lmax), complex), cache_wf=bool(args.ckpt))
     if args.mf == "none":
         itlib = cs_iterator.iterator_cstmf(**kw)
     else:
@@ -253,22 +280,29 @@ if "d" not in args.skip:
         mf_resp = qresp.get_mf_resp("p_p", cls_unl, filt_mf, ld, Lmax)[0]
         itlib = cs_iterator.iterator_pertmf(mf_resp=mf_resp, **kw)
     t_setup = time.time() - t0
-    d_phis, d_rows = [plm0], []
+    d_phis = [plm0]
+    rows_fn = os.path.join(libdir, "cmp_rows.npy")
+    d_rows = [tuple(r) for r in np.load(rows_fn)] if os.path.exists(rows_fn) else []
     t_run = time.time()
     for it in range(1, args.n_iter + 1):
+        if it <= len(d_rows) and itlib.is_iter_done(it, "p"):
+            d_phis.append(itlib.get_hlm(it, "p"))
+            continue
         itlib.chain_descr = [[0, ["diag_cl"], lu, 2048, np.inf, args.cg_tol if it <= 1 else 0.1 * args.cg_tol,
                               cd_solve.tr_cg, cd_solve.cache_mem()]]
         n_apply[0] = 0
         t1 = time.time()
         itlib.iterate(it, "p")
-        d_rows.append((n_apply[0], time.time() - t1))
+        d_rows = d_rows[:it - 1] + [(n_apply[0], time.time() - t1)]
         d_phis.append(itlib.get_hlm(it, "p"))
+        if args.ckpt:
+            np.save(rows_fn, np.array(d_rows))
     t_run = time.time() - t_run
     results["delensalot"] = d_phis
     print(f"\ndelensalot: setup {t_setup:.1f}s, run {t_run:.1f}s (cg tol {args.cg_tol:g}, then x0.1 after it 1)")
     print(f"  it   cg   sec   rho(phi, input) in L bins {bins}")
     for i, p in enumerate(d_phis):
-        cg, sec = d_rows[i - 1] if i > 0 else ("", 0.0)
+        cg, sec = (int(d_rows[i - 1][0]), d_rows[i - 1][1]) if i > 0 else ("", 0.0)
         print(f"  {i:2d} {cg:>4} {sec:6.1f}  " + " ".join(f"{r:6.3f}" for r in binned_rho(p, plm_in)))
 
 if len(results) == 2:
