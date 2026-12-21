@@ -603,7 +603,8 @@ def mc_n1(rec, same, diff, grid=None, norm="kappa", nthreads=None, cache=True, g
     part of the power cancels.  group: the number of consecutive pairs of each list that belong together (2 for
     that construction): each group gives one estimate, and skies that are the same objects within a group share
     their leg maps (cache).  Returns the mean over groups and its standard error, L = 0..Lmax, in the normalization
-    norm; the analytic counterpart is rec.N1()."""
+    norm; the analytic counterpart is rec.N1(), plus at second order in C^phiphi the pair bias rec.N2 (not N2_M:
+    the two skies of a pair do not share the CMB, so the mean response of the estimate vanishes)."""
     power, store = _pair_power(rec, grid, norm, nthreads, cache)
     group = int(group)
     if group < 1:

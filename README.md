@@ -84,8 +84,8 @@ mnu = 0.06 eV, tau = 0.055, As = 2.1e-9, ns = 0.965 with non-linear lensing (`le
 (rotation, Q + iU -> exp(2 i alpha)(Q + iU), alpha in radians) or `"src"` (unresolved point sources, delta
 <T(n) T(n')> = S(n) delta(n, n'), temperature only, S in muK^2 sr); tau has the opposite response to amp. Their weights use the lensed spectra and they are normalized by their linear
 response to the field (with the lensed spectra), which is all that is needed for a field that vanishes under the null
-hypothesis; N0 and the lensing N1 (non-perturbative in the lenses, as for lensing) are as above, `rec.N2` is for
-lensing and curl only (while `rec.N2_M` works for any field). `rec.response(field)` gives cross-responses (e.g. the source response of a lensing estimator, for bias
+hypothesis; N0, the lensing N1 (non-perturbative in the lenses, as for lensing) and the second-order `rec.N2` and
+`rec.N2_M` are as above. `rec.response(field)` gives cross-responses (e.g. the source response of a lensing estimator, for bias
 hardening) and `rec.primary_lensing()` the lensing bias |R^phi/R|^2 C^phiphi of a non-lensing estimator that adds to
 its N1 (`rec.cross(other).primary_lensing()` the corresponding cross-spectrum, e.g. tau x phi). The unnormalized
 estimators are maximum-likelihood scores (half of Tbar^2 for src), so with optimal weights (the joint inverse-covariance
@@ -108,16 +108,17 @@ polarization rotation estimator (N1 from 13% to -17% of N0) agrees with `rec.N1(
 for L >= 30, the cross-spectrum of the GMV and polarization lensing estimators within 0.4-0.6% (1e-3 N0 higher at
 L >= 400, the size of the second-order terms), and the temperature amplitude and point-source estimators and the
 temperature x polarization lensing cross-spectrum, whose N1 is below 0.6% of N0 there, within errors of 1-3e-4 N0.
-**An amplitude (or tau) estimator with BB pairs is different**: when the observed B modes are mostly lensing its
-lensing bias has a part of second order in C^phiphi, the non-Gaussian covariance of the lensing B power, that N1 (first
-order) does not include. For the polarization amplitude estimator at 1 muK-arcmin the simulated bias exceeds N1 by
-0.10 N0 at L < 30 and 0.02 N0 at 30 <= L < 100 (for the BB pair alone it is 0.33 N0 at L < 30, 30-90 times its N1,
-and falls 17-19 times when the lensing potential is halved), while with `pairs="EE,EB"` the simulations agree with
-N1 within 0.6-1.7%. The default `"EB"` and `"TEB"` fields include the BB pair: `rec.N1()` warns when more than 30%
-of the B power in the band is lensing (a lensing estimator hardened against `"amp"` is not affected: with or without
-BB pairs its simulated N1 agrees with `rec.N1()`, and the two differ by 2e-4 N0 or less). Leave
-the BB pair out with `pairs=` (e.g. `"TT,TE,EE,EB,TB"`, with `joint=True` for the joint filter), or take the bias from
-`maps.mc_n1`. (The polarization lensing estimator has a BB pair too, but with a weight of half a per cent: it adds 1-8e-4 N0.)
+**An amplitude (or tau) estimator with BB pairs is different**: the lensing B modes are of first order in the
+lenses, so when the observed B modes are mostly lensing the second-order lensing biases `rec.N2` (pair) and
+`rec.N2_M` (mean squared) are comparable to N1. For the polarization amplitude estimator at 1 muK-arcmin and lmax 500
+the simulated bias (`maps.mc_n1`, which contains N1 and N2 but not N2_M, as its two skies share lenses but not the
+CMB) exceeds N1 by 0.10 N0 at L < 30 and 0.02 N0 at 30 <= L < 100, and `rec.N1() + rec.N2(Ls)` reproduces it
+(chi^2 = 7.6 for six bands, 1370 for N1 alone; for the BB pair alone, 30-90 times its N1, to 2% or better); for a
+single sky N2_M adds 0.15 N0 at L = 15. With `pairs="EE,EB"` both are below 4e-4 N0. `rec.N1()` warns when more than
+30% of the B power in the band is lensing: add `rec.N2` and `rec.N2_M`, or leave the BB pair out with `pairs=`
+(e.g. `"TT,TE,EE,EB,TB"`, with `joint=True` for the joint filter). A lensing estimator hardened against `"amp"` is
+not affected (with or without BB pairs its simulated N1 agrees with `rec.N1()`), and the BB pair of the polarization
+lensing estimator, with a weight of half a per cent, gives most of its N2 (1e-3 N0 at L < 30).
 `tests/mc_n1_check.py --ests rot:EB,amp=EE+EB,amp=BB,TEBxEB ...` runs these ensembles.
 
 **Bias hardening and crosses.** `rec.hardened("src")` (or `("src", "amp")`, any fields) is the bias-hardened
@@ -192,13 +193,15 @@ normalizes the output of `qe_flat` like `rec.normalize`.
 2 <|x[S, S']|^2>`, from pairs of simulations with independent CMB and noise that share the lenses (`same`) or do not
 (`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and
 `group=2` the Gaussian part of the power cancels within each group (`MAPLensing.simulate(rng, phi=phi)` makes such
-skies); the lenses must reach `2 lmax`, the modes that source N1, or the comparison is with `rec.N1(clpp=...)` of the
+skies). It contains all orders in the lenses: at second order the pair bias `rec.N2` (but not `rec.N2_M`, since the
+skies of a pair do not share the CMB), which `tests/mc_n1_check.py report --n2` adds to the prediction. The lenses must reach `2 lmax`, the modes that source N1, or the comparison is with `rec.N1(clpp=...)` of the
 simulated lensing power, and for polarization the unlensed CMB should reach well beyond `lmax` (`lmax_unl`): the
 lensed gradient spectra in the response of `rec.N1()` include the B modes lensed from E modes at higher multipoles
 (at lmax 150 with the unlensed CMB and lenses cut at 300 the simulations follow the N1 with unlensed response
 spectra, up to 7% lower). For polarization on the full sky at 1 muK-arcmin and `30 <= l <= 1000`, where N1 is 9-29%
 of N0, 70 groups agree with `rec.N1()` within their errors of 0.2-0.4% of N1 in ten bands from L = 30 to 1000 (the GMV
-estimator likewise, and the curl estimators to about 1e-3 N0, the size of the terms of second order in C^phiphi);
+estimator likewise; the curl estimators, whose second-order pair bias `rec.N2` is -(4-8)e-4 N0, to that precision
+once it is added: chi^2 = 8.9 for eleven bands instead of 33);
 with the lenses scaled by 1/4 the simulations agree with the first-order N1 at the same precision. 40 groups on a 20
 degree box at lmax 2000 agree within 1.2-2.7%. `tests/mc_n1_check.py` runs these ensembles (about 25 s a group on the
 full sky), and `tests/mc_response_check.py` measures the lensing and curl responses from lensed simulations (the

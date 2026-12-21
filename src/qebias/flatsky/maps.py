@@ -556,7 +556,8 @@ def mc_n1_flat(rec, same, diff, box, edges, norm="kappa", shift=0.5, nthreads=No
     pairs of each list that give one estimate and share the leg maps of skies passed as the same objects (2 when
     X_ak = lens(u_k, phi_a) + n_k are paired as same = (X_11, X_12), (X_21, X_22), diff = (X_11, X_22),
     (X_21, X_12), which cancels the Gaussian part of the power).  Returns the mean multipoles of the annuli, the
-    mean over groups and its standard error; the analytic counterpart is annular_average of rec.N1()."""
+    mean over groups and its standard error; the analytic counterpart is annular_average of rec.N1() (plus the pair
+    bias rec.N2 at second order, as for maps.mc_n1)."""
     power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache)
     group = int(group)
     if group < 1:

@@ -9,6 +9,9 @@ one estimate of N1 per set, in which the Gaussian power cancels.  The lenses rea
 and the unlensed CMB lmax + 1000 by default: for polarization it must supply the E modes that are lensed to B in the
 data band, which the lensed gradient spectra of the prediction include.
 
+With --n2 the report adds the second-order pair bias rec.N2 to the prediction: the Monte Carlo N1 contains all
+orders, and its second-order part is that ring (not N2_M, which needs the two legs of an estimator to share the CMB).
+
 With --scale s != 1 the potentials are multiplied by s (same random numbers), which lowers the terms of second order
 in C^phiphi by s^2 relative to N1, and the prediction is s^2 times the first-order N1 (unlensed spectra in the
 response; the estimator is unchanged).  The difference of two runs with the same seeds isolates the second-order part.
@@ -20,7 +23,7 @@ response; the estimator is unchanged).  The difference of two runs with the same
       --ests T,TxEB,TEBxEB,TEBxTEBc,rot:EB,amp:T,src:T,amp:EB,amp=EE+EB,amp=BB    # other fields, pairs, crosses
   python tests/mc_n1_check.py run --sky flat --lmax 2000 --lmax-unl 2500 --n 512 --box 20 --fwhm 1 --sets 160
       --ests T,T/src,TEB/src                                                      # hardened estimators
-  python tests/mc_n1_check.py report [the same options]        # table from all saved runs of this configuration
+  python tests/mc_n1_check.py report [the same options] [--n2] # table from all saved runs of this configuration
 
 Runs are saved under --out (one npz per run, named by the configuration and the first set); a later run with
 --first continues the ensemble with new seeds.
@@ -60,6 +63,8 @@ def parse():
     p.add_argument("--n", type=int, default=512, help="flat sky: modes per side")
     p.add_argument("--box", type=float, default=20.0, help="flat sky: side in degrees")
     p.add_argument("--scale", type=float, default=1.0, help="factor multiplying the lensing potentials")
+    p.add_argument("--n2", action="store_true",
+                   help="report: add the second-order pair bias rec.N2 (interpolated from a grid of L) to the prediction")
     p.add_argument("--sets", type=int, default=10)
     p.add_argument("--first", type=int, default=0, help="index of the first set (seeds follow from the set index)")
     p.add_argument("--nthreads", type=int, default=None)
@@ -103,10 +108,28 @@ def setup(a):
     return spec, exp, recs, lu, tag, edges
 
 
-def prediction(r, scale):
+def n2_interp(r):
+    """Pair bias N2 (rec.N2, flat sky) at all L = 0..Lmax, interpolated linearly from a grid of multipoles."""
+    Lg = np.unique(np.concatenate([[2, 4, 7, 10, 14, 19, 24, 29], np.arange(30, r.Lmax + 1, max(10, r.Lmax // 50)),
+                                   [r.Lmax]]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        n2 = np.interp(np.arange(r.Lmax + 1), Lg, np.real(r.N2(Lg)))
+    n2[:2] = 0
+    return n2
+
+
+def prediction(r, scale, n2=False):
     """N1 and N0 (kappa normalization, L = 0..Lmax): the standard N1, or for scale != 1 scale^2 times the first-order
-    N1, with unlensed spectra in the response and the same estimator and normalization.  For a cross-spectrum N0
-    is the geometric mean of the two N0, the scale of its errors."""
+    N1, with unlensed spectra in the response and the same estimator and normalization; n2: plus scale^4 times the
+    pair bias N2, the second-order part of the Monte Carlo N1 (the skies of a pair share lenses but not the CMB, so
+    the mean-squared N2_M does not enter).  For a cross-spectrum N0 is the geometric mean of the two N0, the scale of
+    its errors."""
+    n1, n0 = _prediction(r, scale)
+    return (n1 + scale ** 4 * n2_interp(r) if n2 else n1), n0
+
+
+def _prediction(r, scale):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")           # truncation-angle advice for lmax < 1000
         if hasattr(r, "a"):
@@ -165,12 +188,12 @@ def report(a):
             print(f"{e}: no runs saved under {a.out}")
             continue
         b = np.concatenate([np.load(f)["est"] for f in files])
-        n1, n0 = (bands(a, x, edges) for x in prediction(r, a.scale))
+        n1, n0 = (bands(a, x, edges) for x in prediction(r, a.scale, a.n2))
         m, err = b.mean(0), b.std(0, ddof=1) / np.sqrt(len(b)) if len(b) > 1 else np.full(b.shape[1], np.nan)
         pull = (m - n1) / err
-        print(f"{e}: {len(b)} sets")
+        print(f"{e}: {len(b)} sets" + (" (prediction N1 + N2)" if a.n2 else ""))
         if min(x._bb_lens for x in ((r.a, r.b) if hasattr(r, "a") else (r,))) > 0.3:
-            print("  (BB pairs of a modulation field: the second-order bias from the lensing B power is not in N1)")
+            print("  (BB pairs of a modulation field: the second-order pair bias is comparable to N1, use --n2)")
         print("  N1 / N0 (prediction)", n1 / n0)
         with np.errstate(divide="ignore", invalid="ignore"):          # a cross-spectrum N1 can vanish by parity
             print("  MC / prediction     ", m / n1)

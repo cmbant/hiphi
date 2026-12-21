@@ -38,9 +38,9 @@ N2_RESP_MARGIN = 2000   # N2 needs the response spectra to lmax + N2_RESP_MARGIN
 
 
 _BB_NOTE = ("the estimator has BB pairs of a modulation field and the B modes in its band are up to {:.0%} lensing: "
-            "its lensing bias then has a part of second order in C^phiphi, the non-Gaussian covariance of the lensing "
-            "B power, that N1 does not include (0.1 N0 at L < 30 for polarization at 1 muK-arcmin); measure it with "
-            "maps.mc_n1, or leave the BB pair out (e.g. pairs='EE,EB')")
+            "its lensing bias then has a part of second order in C^phiphi from the BB pairs, comparable to N1 (0.1 N0 "
+            "at L < 30 for polarization at 1 muK-arcmin), which N1 does not include: add the pair bias rec.N2(Ls) (and "
+            "rec.N2_M(Ls) for the power of a single sky), or leave the BB pair out (e.g. pairs='EE,EB')")
 
 
 def _bb_lensing_fraction(field, fields, pairs, exp, Ctot, Clen):
@@ -362,11 +362,10 @@ class Reconstruction:
         two-centre N1 with exact full-sky rows below Lswitch = 30 (LensingBiases.N1u_flat, same output, about three
         times faster).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax.
 
-        N1 is the bias of first order in C^phiphi (with the non-perturbative response spectra).  An amplitude
-        estimator ("amp", "tau") that uses BB pairs has in addition a bias of second order from the non-Gaussian
-        covariance of the lensing B power, comparable to N1 when the B modes are lensing dominated: a warning is
-        given when more than 30% of the B power is lensing (the term is negligible for lensing estimators, also
-        when hardened against an amplitude modulation)."""
+        N1 is the bias of first order in C^phiphi (with the non-perturbative response spectra); the terms of second
+        order are N2 (pair) and N2_M (mean).  For an amplitude estimator ("amp", "tau") with BB pairs N2 is
+        comparable to N1 when the B modes are lensing dominated (the B modes are themselves of first order in the
+        lenses): a warning is given when more than 30% of the B power in the band is lensing."""
         if self._bb_lens > 0.3:
             warnings.warn(_BB_NOTE.format(self._bb_lens), stacklevel=2)
         h = self.hybrid
@@ -383,7 +382,8 @@ class Reconstruction:
     def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), f2=None, **kw):
         """Second-order pair bias N^(2)_P (flat sky, FlatN2) at the multipoles Ls, normalized with the flat-sky
         response at the same multipoles (equal to the full-sky one to about 1e-4 above L ~ 100); see N2_M for the
-        second-order mean-squared bias N^(2)_M.  The response spectra must extend to about lmax + 2000 (spec_lmax).  f2: the second-order
+        second-order mean-squared bias N^(2)_M.  For any field (the lensing bias of the other estimators); it is
+        the second-order part of the Monte Carlo N1 of maps.mc_n1, whose skies share lenses but not the CMB.  The response spectra must extend to about lmax + 2000 (spec_lmax).  f2: the second-order
         response, "exact" (CAMB's lensed gradient-gradient spectra, spec["gradgrad"]; the default when present) or
         "grad" (the lensed gradient spectra in its place).  kw: FlatN2 (shift, qmax, nthreads, partition) or
         FlatN2.N2u (qmin, quadrant, verbose) arguments.  The flat sky misses the curvature of the sky at low L (at
@@ -392,8 +392,6 @@ class Reconstruction:
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
-        if not _lensing_field(self.field):
-            raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
         ukw = {k: kw.pop(k) for k in ("quadrant", "verbose") if k in kw}
         resp = self._n2_resp(kw.get("qmax"))
         gg = self._n2_gradgrad(f2, len(resp) - 1)
@@ -574,8 +572,6 @@ class CrossReconstruction:
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
-        if not (_lensing_field(self.a.field) and _lensing_field(self.b.field)):
-            raise NotImplementedError("N2 is implemented for lensing and curl estimators only")
         ukw = {k: kw.pop(k) for k in ("quadrant", "verbose") if k in kw}
         resp = self._m._n2_resp(kw.get("qmax"))
         gg = self._m._n2_gradgrad(f2, len(resp) - 1)

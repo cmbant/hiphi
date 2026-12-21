@@ -90,8 +90,8 @@ def test_pairs_and_api(cmb):
     assert np.allclose(amp.response("tau")[2:], -amp.response()[2:], rtol=1e-12)   # tau = -amplitude
     assert np.allclose(N0[2:], 1 / np.abs(R[2:]), rtol=1e-10)   # lensed-spectra weights are optimal
     assert np.all(rec.primary_lensing()[2:] >= 0)
-    with pytest.raises(NotImplementedError):
-        rec.N2([100])
+    n2 = rec.N2([100, 400])                                # N2 (pair) for any field: finite, small for T at 6 muK
+    assert np.all(np.isfinite(n2)) and np.all(np.abs(n2) < 0.01 * N0[[100, 400]])
     lens = Reconstruction(exp, field="lens", pairs="EB", spec=cmb, Lmax=800)
     assert lens.lmax == 1000 and not np.any(lens.est.F[:, 0, 1])          # separately filtered
     x = Reconstruction(exp, "T", field="src", spec=cmb, Lmax=800).cross(Reconstruction(exp, "T", spec=cmb, Lmax=800))
@@ -114,8 +114,8 @@ def test_pairs_and_api(cmb):
 
 
 def test_bb_pair_warning(cmb):
-    """N1 of an amplitude estimator with BB pairs warns when the B modes are mostly lensing: the second-order bias
-    from the covariance of the lensing B power is not part of N1 (negligible for lensing estimators, also hardened)."""
+    """N1 of an amplitude estimator with BB pairs warns when the B modes are mostly lensing: the second-order pair
+    bias (rec.N2) is then comparable to N1 (negligible for lensing estimators, also hardened against amp)."""
     low = Experiment(delta_T=1.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=120)
     high = Experiment(delta_T=20.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=120)
     kw = dict(spec=cmb, Lmax=20)
@@ -129,6 +129,11 @@ def test_bb_pair_warning(cmb):
              Reconstruction(low, "T", field="amp", **kw), Reconstruction(low, "TEB", **kw).hardened("src"),
              Reconstruction(low, "EB", **kw).hardened("amp")]
     assert quiet[0]._bb_lens < 0.1 and all(r._bb_lens == 0 for r in quiet[1:])
+    # the term is the second-order pair bias N2, which works for any field: much larger than N1 for the BB pair
+    bb, eeeb = (Reconstruction(low, pairs=p, field="amp", **kw) for p in ("BB", "EE,EB"))
+    for r, big in ((bb, True), (eeeb, False)):
+        n2, n1, n0 = r.N2([10, 20]), r.N1()[[10, 20]], r.N0()[[10, 20]]
+        assert np.all(n2 > 0.01 * n0) and np.all(n2 > 10 * np.abs(n1)) if big else np.all(np.abs(n2) < 1e-3 * n0)
     import warnings
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message=".*BB pairs.*")
