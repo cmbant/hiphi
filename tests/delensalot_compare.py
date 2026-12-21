@@ -164,7 +164,8 @@ q_cg = (f"CG tolerance {args.cg_tol:g}" if args.mf == "mc" else
         f"CG tolerance adaptive (Eisenstat-Walker), tightened to {args.cg_tol:g}")
 print(f"  qebias:     mean field {q_mf}; {q_cg}; "
       f"L-BFGS with line search; remapping grid band lmax + lmax_unl + Lmax")
-print(f"  delensalot: mean field {d_mf}; CG tolerance {args.cg_tol:g} at iteration 1, then {0.1 * args.cg_tol:g}; "
+print(f"  delensalot: mean field {d_mf}; CG tolerance {args.dl_cg_tol:g} at iteration 1, then {0.1 * args.dl_cg_tol:g} "
+      f"(of the unpreconditioned residual relative to the initial one, a weaker test than qebias's |M r| / |M b|); "
       f"harmonic-bump step; remapping grid lmax_unl + 300")
 results = {}
 
