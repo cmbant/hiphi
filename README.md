@@ -255,8 +255,11 @@ sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradien
 largest C_lensed / N at the cut of the used T or E data exceeds 30, the Jacobian-weighted delensing preconditioner
 `"delens"` in data space if polarization is used, or `"data"` with isotropic `(C_lensed + N)^-1` for T alone;
 otherwise `"whitened"` in the unlensed frame), the
-gradient includes the geodesic correction on the sphere. It differentiates the discretized objective with an isotropic
-linear response (`mf="analytic"`, or `"none"`). It starts from the Wiener-filtered quadratic estimate (`init="qe"`,
+gradient includes the geodesic correction on the sphere. For isotropic noise the mean field (`mf="analytic"`, the
+default) is the gradient of the average of `(1/2) ln det Cov(phi)` over lenses with the power spectrum of `phi`; it is
+exact near `phi = 0` and within about 5% of simulations at `L >= 100` for the `phi` of a MAP estimate. `mf="linear"` is the `phi = 0`
+response alone, 4-5 times too large at the true `phi` for deep `E`, `B` data cut at `lmax = 500` but
+indistinguishable at `lmax = 3000`; `mf="none"` leaves the mean field out. It starts from the Wiener-filtered quadratic estimate (`init="qe"`,
 or `"newton"` / `"zero"`) and minimizes with L-BFGS:
 
 ```python

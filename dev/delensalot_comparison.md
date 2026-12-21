@@ -37,7 +37,16 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
 
   (errors below 0.5% of each value). So the unlensed-filter response is the right derivative at phi = 0, and the
   code is confirmed there, but at the true phi it is 4-5 times too large. The lensed-filter response is 1.8-2.9
-  times too small at the true phi, so it is the closer of the two. qebias `mf="analytic"` over-shrinks for deep EB.
+  times too small at the true phi, so it is the closer of the two. It is the qebias mean field
+  up to this change, now `mf="linear"`.
+- **Replaced by a finite-phi result** (`MeanFieldFunctional`, default `mf="analytic"`): Cov(phi) is the covariance at
+  known phi, so only B modes that cannot be predicted from the measured E count as noise (lensed filters count all of
+  them, unlensed filters none). The average of (1/2) ln det Cov over lenses is a functional of the phi power spectrum,
+  from two coupled equations with no fitted parameter; its gradient at the power of phi itself is the mean field.
+  Simulated / predicted response at L >= 100: 1.00 (0.1 and 0.5 phi_true), 0.98-1.005 (phi_true), 0.96-1.04 (two MAP
+  estimates). Derivation in `meanfield.py` and `lensing_bispectrum/fullsky_biases.tex`.
+- **When it matters:** deep B data with a low lmax, where unobserved E above lmax makes B above the noise. At lmax 3000
+  (EB 1 muK-arcmin, or TEB) the change is below 0.1% of the posterior curvature. T-only agrees with the linear term.
 - **Correlation with the input** (16 simulations, 8 iterations): unlensed- minus lensed-filter +0.0015 to +0.0051
   above L = 10 (2.5 sigma at L = 10-29, 6-17 sigma above); lensed-filter minus none +0.0007 to +0.0022. An earlier
   version of this note took this to mean that the unlensed filters are the better mean field. It does not follow:

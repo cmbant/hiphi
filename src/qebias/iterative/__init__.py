@@ -6,15 +6,16 @@ and power-spectrum debiasing (`calibrate_debias`, `MAPDebiasCalibration`, `map_r
 from .operators import CurvedLensingOp, FlatLensingOp, alm_dot, flat_dot
 from .noise import IsotropicNoise, CurvedPixelNoise, FlatPixelNoise, gaussian_beam
 from .wiener import WienerFilter
-from .meanfield import mf_response_curved, mf_response_flat, MCMeanField, mc_mean_field
+from .meanfield import (MCMeanField, MeanFieldFunctional, mc_mean_field, mf_response_curved,
+                        mf_response_flat)
 from .solver import MAPLensing, MAPResult
 from .debias import (MAPDebiasCalibration, band_centers, bin_spectrum, calibrate_debias, debiased_spectrum,
                      empirical_response, grad_qd_pair, map_mc_n1, map_n0, map_power, map_rdn0, map_response,
                      map_wiener, mf_noise_bias, split_half_mf)
 
 __all__ = ["CurvedLensingOp", "FlatLensingOp", "alm_dot", "flat_dot", "IsotropicNoise", "CurvedPixelNoise",
-           "FlatPixelNoise", "gaussian_beam", "WienerFilter", "mf_response_curved", "mf_response_flat",
-           "MCMeanField", "mc_mean_field", "MAPLensing", "MAPResult", "MAPDebiasCalibration", "band_centers",
+           "FlatPixelNoise", "gaussian_beam", "WienerFilter", "MeanFieldFunctional", "mf_response_curved",
+           "mf_response_flat", "MCMeanField", "mc_mean_field", "MAPLensing", "MAPResult", "MAPDebiasCalibration", "band_centers",
            "bin_spectrum", "calibrate_debias", "debiased_spectrum", "empirical_response", "grad_qd_pair",
            "map_mc_n1", "map_n0", "map_power", "map_rdn0", "map_response", "map_wiener", "mf_noise_bias",
            "split_half_mf"]
