@@ -1369,7 +1369,8 @@ def mf_noise_bias(mp, res, W=None, *, cal=None, it=None, spec_res=None, res_spli
     Two modes:
       * **Nonlinear split estimate (`res_split=(res_a, res_b)` from `split_half_mf`):**
         Computes `0.25 * C[(phi_a - phi_b) / W_norm] / R_pow`. This estimates the noise of the
-        averaged half solves when half errors are independent and additive.
+        averaged half solves when half errors are independent and additive (for an odd number of simulations
+        rescaled to the n-simulation solve, below).
       * **Zero-extra-solve linear approximation (`res_split=None`, from `res.mf0_split = (mf0_a, mf0_b)`):**
         Computes `0.25 * C[H_eff^-1 (mf0_a - mf0_b) / W_norm] / R_pow` using the effective masked/delensed diagonal
         inverse Hessian `H_eff^-1 = (fsky_eff * R_eff + C_pp^-1)^-1` (where `R_eff = map_response(it=it)`).  This

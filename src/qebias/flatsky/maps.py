@@ -496,29 +496,32 @@ def _flat_response_nodes(Lo, Hi, dense=40, ratio=1.1, step=40):
     return np.array(Ls)
 
 
-def _common_h(est):
-    """|h_L| shared by all terms of est up to constant factors (the multipole weight of qe_flat, interpolated
-    linearly in |L| - shift there), or None when the terms have different shapes."""
-    hs = [np.abs(np.asarray(tm.h, complex)) for tm in est.terms]
-    if not hs:
-        return None
-    n = min(len(h) for h in hs)
-    ref = hs[int(np.argmax([h[:n].max() for h in hs]))][:n]
-    if not ref.any():
-        return None
-    for h in hs:
-        h = h[:n]
-        c = np.dot(h, ref) / np.dot(ref, ref)
-        if np.max(np.abs(h - c * ref)) > 1e-10 * ref.max():
-            return None
-    return ref
+def _h_groups(est):
+    """The terms of est grouped by the shape of |h_L| (proportional within a group): list of (terms, |h|) with
+    the |h| of the largest term of each group, e.g. one group for a lensing estimator and two for a bias-hardened
+    one (lensing and the subtracted field).  qe_flat interpolates each h linearly in |L| - shift."""
+    groups = []
+    for tm in est.terms:
+        h = np.abs(np.atleast_1d(np.asarray(tm.h, complex)))
+        for g in groups:
+            ref = g[1]
+            if len(ref) == len(h) and ref.any():
+                c = np.dot(h, ref) / np.dot(ref, ref)
+                if np.max(np.abs(h - c * ref)) <= 1e-10 * ref.max():
+                    g[0].append(tm)
+                    if h.max() > ref.max():
+                        g[1] = h
+                    break
+        else:
+            groups.append([[tm], h])
+    return [(g[0], g[1]) for g in groups]
 
 
 def _response_interpolant(Ln, Rn, shift, h=None):
     """Shape-preserving interpolant of the response Rn at the multipoles Ln (|L| = Ln + shift), as a function of
     t = |L| - shift: monotone cubic (PCHIP) in log |R / h(t)| against log |L| where R has one sign (the steep
     low-L power law of a lensing response, R / h ~ |L|^3, is then interpolated almost exactly), otherwise in R
-    itself.  h: the multipole weight common to the estimator's terms (_common_h), which qe_flat interpolates
+    itself.  h: the multipole weight common to a group of terms (_h_groups), which qe_flat interpolates
     linearly in t (so that it vanishes linearly towards t = 0 for lensing), or None."""
     from scipy.interpolate import PchipInterpolator
     Ln, Rn = np.asarray(Ln, float), np.asarray(Rn)
@@ -526,10 +529,16 @@ def _response_interpolant(Ln, Rn, shift, h=None):
         re, im = _response_interpolant(Ln, Rn.real, shift, h), _response_interpolant(Ln, Rn.imag, shift, h)
         return lambda t: re(t) + 1j * im(t)
     if h is not None:
-        hn = _interp(h, Ln, band=False)
+        hn = _interp(h, Ln, band=False) if len(h) > 1 else np.full(len(Ln), float(h[0]))
         ok = hn > 0
+        if not np.any(ok):
+            return lambda t: np.zeros(np.shape(t), Rn.dtype)
         inner = _response_interpolant(Ln[ok], Rn[ok] / hn[ok], shift)
+        if len(h) == 1:
+            return lambda t: float(h[0]) * inner(t)
         return lambda t: _interp(h, np.asarray(t, float), band=False) * inner(t)
+    if len(Ln) == 0:
+        return lambda t: np.zeros(np.shape(t), Rn.dtype)
     use = (Ln + shift > 0) & (Rn != 0)
     sgn = np.sign(Rn[use])
     if len(sgn) >= 2 and np.all(sgn == sgn[0]):
@@ -551,7 +560,7 @@ def flat_response(dl=2.0, dense=40, ratio=1.1, step=40):
     `ratio` (at most `step`, and closer towards 2 lmax) up to Lmax (or the largest |L| of the lattice), with
     integration grid spacing dl (2
     gives about 1e-4 at low L, 4 a few 1e-3).  Over the dense nodes it is interpolated to each |L| of the lattice
-    with a monotone cubic in log(R / h) against log |L| (_response_interpolant; the spherical default interpolates R
+    with a monotone cubic in log(R / h) against log |L| (for each group of terms with the same h) (_response_interpolant; the spherical default interpolates R
     linearly between integer multipoles, which overestimates the steep low-L lensing response between them, by
     10% at |L| = 2 for shift = 1/2), and above them it is the spherical response times the interpolated
     flat/spherical ratio, which is within a few 1e-4 of one except near 2 lmax (where the flat response itself
@@ -602,7 +611,18 @@ def flat_response(dl=2.0, dense=40, ratio=1.1, step=40):
             # spherical response (linear between integer L) times the smooth flat/spherical ratio (1 to a few 1e-4
             # except near 2 lmax), which follows the structure that the sparse nodes would miss
             Ls_ = min(Hi, Lo + dense)
-            lowf = _response_interpolant(Ln[Ln <= Ls_], Rn[Ln <= Ls_], shift, _common_h(rec.est))
+            low = Ln <= Ls_
+            groups = _h_groups(rec.est)
+            if len(groups) == 1:
+                lowf = _response_interpolant(Ln[low], Rn[low], shift, groups[0][1])
+            else:
+                # terms with different h (e.g. bias hardening): each group's response interpolated with its own h
+                from ..estimators import Estimator
+                parts = [_response_interpolant(
+                    Ln[low], np.real_if_close(fb.response(Ln[low], est=Estimator(terms, rec.est.F, field=rec.field),
+                                                          field=rec.field, dl=dl)), shift, h)
+                         for terms, h in groups]
+                lowf = (lambda ps: (lambda tt: sum(p(tt) for p in ps)))(parts)
             Rs = np.asarray(rec.response())
             hi_n = (Ln >= Ls_) & (np.abs(Rs[Ln]) > 0)
             if np.count_nonzero(hi_n) >= 2:
@@ -615,7 +635,7 @@ def flat_response(dl=2.0, dense=40, ratio=1.1, step=40):
 
                 def f(tt, lowf=lowf, qf=qf, Rs=Rs, L1=L1, L2=L2):
                     tc = np.clip(tt, L1, L2)
-                    return np.where(tt <= L1, lowf(np.minimum(tt, L1)), _interp(Rs, tc, band=False) * qf(tc))
+                    return np.where(tt <= L1, lowf(np.minimum(tt, L1)), _interp(Rs, tt, band=False) * qf(tc))
             else:
                 f = lowf
             hit = cache[key] = (rec, f, R0, float(Ln[-1]))

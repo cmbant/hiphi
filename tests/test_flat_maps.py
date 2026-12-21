@@ -293,7 +293,7 @@ def test_flat_response_lattice(cmb):
     exp = qb.Experiment(delta_T=10.0, fwhm=3.0, lmin=2, lmax_T=120, lmax_P=120)
     a = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
 
-    def lattice(dk, kx, ky):
+    def lattice(dk, kx, ky, a=a):
         box = 2 * np.pi / dk
         n = 2 * int(130 / dk) + 3
         x, y = lgrid(n, box)
@@ -319,6 +319,11 @@ def test_flat_response_lattice(cmb):
         R_lat, R_fl, R_sph = lattice(dk, kx, ky)
         assert abs(R_fl / R_lat - 1) < tol                    # (a few 1e-3 from the discreteness of the lattice)
         assert abs(R_sph / R_lat - 1) > 3 * tol               # the spherical default is far off at these modes
+    # a bias-hardened estimator (terms with different h, interpolated separately)
+    ah = a.hardened("src")
+    for dk, kx, ky in ((2.0, 1, 0), (2.0, 2, 0)):
+        R_lat, R_fl, R_sph = lattice(dk, kx, ky, a=ah)
+        assert abs(R_fl / R_lat - 1) < 5e-3
     # lensing and curl towards 2 lmax on a lattice of spacing 1 (the interpolant against the direct response)
     exp1 = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=150, lmax_P=150)
     for fields, curl in (("T", False), ("EB", True)):
