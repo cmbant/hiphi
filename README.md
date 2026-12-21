@@ -306,7 +306,10 @@ dual block-Jacobi preconditioner. Apodizing rotated cuts by 1-2 degrees avoids a
 other footprints may still converge slowly (the solver warns when the Wiener filter does not reach `cg_tol`). The flat sky
 has no counterpart of the ring-block preconditioner: masked `"T"`/`"TEB"` boxes need hundreds of CG iterations at 15
 muK-arcmin and do not reach `cg_tol` below about 5 muK-arcmin (4' beam, lmax 1500), while masked `"EB"` converges
-down to 1 muK-arcmin. It subtracts the masked
+down to 1 muK-arcmin. The cause is the edge of the observed patch: at 3 muK-arcmin on a 15-degree box the pixel dual
+solve at phi = 0 takes over 2000 iterations for a uniform-depth square patch, but 200 for point-source holes alone
+(and about 1900 for an unmasked box whose depth varies by a factor 2.3, which a preconditioner built from bins of
+pixel depth reduces to about 350). It subtracts the masked
 QE mean field at the starting point, and by default (`mf="hybrid"`) combines a one-time signal-only control-variate Monte
 Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations) with the sky-averaged analytic
 linear response (`mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common random numbers at every
