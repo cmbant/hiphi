@@ -160,6 +160,13 @@ static inline void calc_band(int bi0, int bi1, double t, double width, BandCoef 
     }
 }
 
+/* Allocation failures: the exported kernels return 0 on success and nonzero when a heap allocation failed (the
+   Python wrappers raise MemoryError). The G evaluators allocate scratch only for more than MAX_STACK_BANDS bands or
+   MAX_STACK_LEGS legs; they return 1 (G nonzero), 0 (G zero, skip) or -1 (allocation failed). In the parallel loops
+   the failure is recorded in the thread's `status` (OR-reduced over the threads) and the point is skipped, so no
+   thread returns from inside a parallel region. */
+#define EVAL_OR_SKIP(call) { int ok_ = (call); if (ok_ <= 0) { if (ok_ < 0) status = 1; continue; } }
+
 /* Evaluate symmetrized G^{bb'}(l1, l2) of estimator E (na x na); also outputs r1, r2, e1, e2 when non-NULL */
 static inline int eval_G_geom(const EstData *E, double shift, double edge,
                               double l1x, double l1y, double l2x, double l2y,
@@ -184,6 +191,10 @@ static inline int eval_G_geom(const EstData *E, double shift, double edge,
     BandCoef bc1_stk[MAX_STACK_BANDS], bc2_stk[MAX_STACK_BANDS];
     BandCoef *bc1 = (n_bands <= MAX_STACK_BANDS) ? bc1_stk : (BandCoef *)malloc((size_t)n_bands * sizeof(BandCoef));
     BandCoef *bc2 = (n_bands <= MAX_STACK_BANDS) ? bc2_stk : (BandCoef *)malloc((size_t)n_bands * sizeof(BandCoef));
+    if (!bc1 || !bc2) {
+        if (n_bands > MAX_STACK_BANDS) { free(bc1); free(bc2); }
+        return -1;
+    }
     int any_b1 = 0, any_b2 = 0;
     for (int b = 0; b < n_bands; b++) {
         calc_band(E->band_i0[b], E->band_i1[b], t1, edge, &bc1[b]);
@@ -208,6 +219,11 @@ static inline int eval_G_geom(const EstData *E, double shift, double edge,
         P2 = (double complex *)malloc((size_t)nlegs * sizeof(double complex));
         nz1 = (unsigned char *)malloc((size_t)nlegs);
         nz2 = (unsigned char *)malloc((size_t)nlegs);
+        if (!W1 || !W2 || !P1 || !P2 || !nz1 || !nz2) {
+            free(W1); free(W2); free(P1); free(P2); free(nz1); free(nz2);
+            if (n_bands > MAX_STACK_BANDS) { free(bc1); free(bc2); }
+            return -1;
+        }
     }
 
     for (int u = 0; u < nlegs; u++) {
@@ -477,16 +493,18 @@ static inline void accum_f2_fixed(const SpecData *S, const FixedP *P,
 
 /* ---- Exported entry points ----------------------------------------------------------------------- */
 
-void eval_G_grid_c(int nl, const double *lv, const double *w, double Lx, double Ly,
+int eval_G_grid_c(int nl, const double *lv, const double *w, double Lx, double Ly,
                    double shift, double edge, const EstData *E,
                    double complex *G_out, int *nz_mask, int nthreads) {
+    int status = 0;
     int nn = E->na * E->na;
-    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nl > 256)
+    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nl > 256) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double complex *Ga = G_out + (size_t)a * nn;
         int ok = eval_G_one(E, shift, edge, lx, ly, Lx - lx, Ly - ly, Ga);
-        if (ok) {
+        if (ok < 0) status = 1;
+        if (ok > 0) {
             double wa = w[a];
             for (int k = 0; k < nn; k++) Ga[k] *= wa;
             nz_mask[a] = 1;
@@ -495,25 +513,27 @@ void eval_G_grid_c(int nl, const double *lv, const double *w, double Lx, double 
             nz_mask[a] = 0;
         }
     }
+    return status;
 }
 
-void r2u_single_c(int nl, const double *lv, const double *w, double L1x, double L1y,
+int r2u_single_c(int nl, const double *lv, const double *w, double L1x, double L1y,
                   double q1x, double q1y, double q3x, double q3y, int k1, int k2,
                   const EstData *Ex, const SpecData *S,
                   double *out_re, double *out_im, int nthreads) {
+    int status = 0;
     int na = S->na, nn = na * na;
     double v1x = (k1 == FIELD_LENS) ? q1x : -q1y;
     double v1y = (k1 == FIELD_LENS) ? q1y : q1x;
     double v2x = (k2 == FIELD_LENS) ? q3x : -q3y;
     double v2y = (k2 == FIELD_LENS) ? q3y : q3x;
     double sr = 0.0, si = 0.0;
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr,si)
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr,si) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double lpx = L1x - lx, lpy = L1y - ly;
         double rl, rlp;
         double complex el, elp, G[9];
-        if (!eval_G_geom(Ex, S->shift, S->edge, lx, ly, lpx, lpy, G, &rl, &rlp, &el, &elp)) continue;
+        EVAL_OR_SKIP(eval_G_geom(Ex, S->shift, S->edge, lx, ly, lpx, lpy, G, &rl, &rlp, &el, &elp));
         double l3x = -lpx, l3y = -lpy;
         double complex e3 = (rlp > 0.0) ? -elp : 1.0;
         double complex u1[3], u3[3], acc[9];
@@ -537,14 +557,16 @@ void r2u_single_c(int nl, const double *lv, const double *w, double L1x, double 
     }
     *out_re = sr;
     *out_im = si;
+    return status;
 }
 
-void r2u_c(int nl, const double *lv, const double complex *Gw, double L1x, double L1y,
+int r2u_c(int nl, const double *lv, const double complex *Gw, double L1x, double L1y,
            int nq, const double *q1v, const double *q3v, int k1, int k2,
            const SpecData *S, double complex *out, int nthreads) {
     int na = S->na, nn = na * na;
     double M00r = 0.0, M00i = 0.0, M01r = 0.0, M01i = 0.0, M11r = 0.0, M11i = 0.0;
-    double complex *Geff_all = (double complex *)malloc((size_t)nl * (size_t)nn * sizeof(double complex));
+    double complex *Geff_all = (double complex *)malloc(((size_t)nl * (size_t)nn + 1) * sizeof(double complex));
+    if (!Geff_all) return 1;
 
     #pragma omp parallel for schedule(static) num_threads(nthreads) if(nl > 256) \
         reduction(+:M00r,M00i,M01r,M01i,M11r,M11i)
@@ -659,16 +681,18 @@ void r2u_c(int nl, const double *lv, const double complex *Gw, double L1x, doubl
         }
     }
     free(Geff_all);
+    return 0;
 }
 
-void su_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
+int su_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
           int field, const EstData *Ex, const EstData *Ey, const SpecData *S,
           double *out_re, double *out_im, int nthreads) {
+    int status = 0;
     int na = S->na, nn = na * na;
     int need_cg = (field == FIELD_LENS || field == FIELD_CURL);
     int need_cl = (field == FIELD_AMP || field == FIELD_TAU || field == FIELD_ROT);
     double sr = 0.0, si = 0.0;
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr,si)
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr,si) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double l1mx = L1x - lx, l1my = L1y - ly;
@@ -677,8 +701,8 @@ void su_c(int nl, const double *lv, const double *w, double L1x, double L1y, dou
         if (l2p2 < Ey->rmin2 || l2p2 > Ey->rmax2) continue;
         double rl, r1m, rml, r2p;
         double complex el, e1m, eml, e2p, Gx[9], Gy[9], C[9], F[9];
-        if (!eval_G_geom(Ex, S->shift, S->edge, lx, ly, l1mx, l1my, Gx, &rl, &r1m, &el, &e1m)) continue;
-        if (!eval_G_geom(Ey, S->shift, S->edge, -lx, -ly, l2px, l2py, Gy, &rml, &r2p, &eml, &e2p)) continue;
+        EVAL_OR_SKIP(eval_G_geom(Ex, S->shift, S->edge, lx, ly, l1mx, l1my, Gx, &rl, &r1m, &el, &e1m));
+        EVAL_OR_SKIP(eval_G_geom(Ey, S->shift, S->edge, -lx, -ly, l2px, l2py, Gy, &rml, &r2p, &eml, &e2p));
         interp_mat(S->Ct_pair, S->n_ct, nn, rl - S->shift, C);
         double complex Cg1[9], Cg2[9], Cp1[9], Cp2[9], Cl1[9], Cl2[9];
         if (need_cg) {
@@ -711,14 +735,16 @@ void su_c(int nl, const double *lv, const double *w, double L1x, double L1y, dou
     }
     *out_re = sr;
     *out_im = si;
+    return status;
 }
 
-void t0u_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
+int t0u_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
            const EstData *Ex, const EstData *Ey, const EstData *Ez, const SpecData *S,
            double *out_re, double *out_im, int nthreads) {
+    int status = 0;
     int na = S->na, nn = na * na;
     double sr = 0.0, si = 0.0;
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr,si)
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr,si) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double l1mx = L1x - lx, l1my = L1y - ly;
@@ -727,9 +753,9 @@ void t0u_c(int nl, const double *lv, const double *w, double L1x, double L1y, do
         if (l2p2 < Ey->rmin2 || l2p2 > Ey->rmax2 || l2p2 < Ez->rmin2 || l2p2 > Ez->rmax2) continue;
         double rl, r1m, rml, r2p;
         double complex Gx[9], Gy[9], Gz[9], C1[9], C2[9], C3[9];
-        if (!eval_G_geom(Ex, S->shift, S->edge, lx, ly, l1mx, l1my, Gx, &rl, &r1m, NULL, NULL)) continue;
-        if (!eval_G_geom(Ey, S->shift, S->edge, -lx, -ly, l2px, l2py, Gy, &rml, &r2p, NULL, NULL)) continue;
-        if (!eval_G_one(Ez, S->shift, S->edge, -l2px, -l2py, -l1mx, -l1my, Gz)) continue;
+        EVAL_OR_SKIP(eval_G_geom(Ex, S->shift, S->edge, lx, ly, l1mx, l1my, Gx, &rl, &r1m, NULL, NULL));
+        EVAL_OR_SKIP(eval_G_geom(Ey, S->shift, S->edge, -lx, -ly, l2px, l2py, Gy, &rml, &r2p, NULL, NULL));
+        EVAL_OR_SKIP(eval_G_one(Ez, S->shift, S->edge, -l2px, -l2py, -l1mx, -l1my, Gz));
         interp_mat(S->Ct_pair, S->n_ct, nn, rl - S->shift, C1);
         interp_mat(S->Ct_pair, S->n_ct, nn, r2p - S->shift, C2);
         interp_mat(S->Ct_pair, S->n_ct, nn, r1m - S->shift, C3);
@@ -767,12 +793,14 @@ void t0u_c(int nl, const double *lv, const double *w, double L1x, double L1y, do
     }
     *out_re = sr;
     *out_im = si;
+    return status;
 }
 
-void pair_loops_c(int nl, const double *lv, const double complex *Gw, double L1x, double L1y,
+int pair_loops_c(int nl, const double *lv, const double complex *Gw, double L1x, double L1y,
                   double L2x, double L2y, int nq, const double *qv,
                   int kind0, int kind1, const EstData *Ey, const SpecData *S,
                   double complex *K_out, double complex *S_out, int nthreads) {
+    int status = 0;
     int na = S->na, nn = na * na;
     double L3x = -L1x - L2x, L3y = -L1y - L2y;
     int need_cl_0 = (kind0 == FIELD_AMP || kind0 == FIELD_TAU || kind0 == FIELD_ROT);
@@ -780,13 +808,15 @@ void pair_loops_c(int nl, const double *lv, const double complex *Gw, double L1x
     int need_cl_1 = (kind1 == FIELD_AMP || kind1 == FIELD_TAU || kind1 == FIELD_ROT);
     for (int k = 0; k < nq; k++) { K_out[k] = 0.0; S_out[k] = 0.0; }
 
-    #pragma omp parallel num_threads(nthreads)
+    #pragma omp parallel num_threads(nthreads) reduction(|:status)
     {
-        double complex *Kt = (double complex *)calloc((size_t)nq, sizeof(double complex));
-        double complex *St = (double complex *)calloc((size_t)nq, sizeof(double complex));
+        double complex *Kt = (double complex *)calloc((size_t)nq + 1, sizeof(double complex));
+        double complex *St = (double complex *)calloc((size_t)nq + 1, sizeof(double complex));
+        if (!Kt || !St) status = 1;
 
         #pragma omp for schedule(dynamic, 16)
         for (int a = 0; a < nl; a++) {
+            if (status) continue;
             double lax = lv[2 * a], lay = lv[2 * a + 1];
             double l1mx = L1x - lax, l1my = L1y - lay;
             const double complex *Gx = Gw + (size_t)a * nn;
@@ -818,8 +848,8 @@ void pair_loops_c(int nl, const double *lv, const double complex *Gw, double L1x
                 double l2mx = L2x - lbx, l2my = L2y - lby;
                 double r_lb, r_l2m;
                 double complex e_lb, e_l2m, Gy[9];
-                if (!eval_G_geom(Ey, S->shift, S->edge, lbx, lby, l2mx, l2my, Gy,
-                                 &r_lb, &r_l2m, &e_lb, &e_l2m)) continue;
+                EVAL_OR_SKIP(eval_G_geom(Ey, S->shift, S->edge, lbx, lby, l2mx, l2my, Gy,
+                                 &r_lb, &r_l2m, &e_lb, &e_l2m));
 
                 double complex Cg_lb[9], Cp_lb[9], Cl_lb[9], Cg_l2m[9], Cp_l2m[9], Cl_l2m[9];
                 interp_mat(S->Cg_pair, S->n_cg, nn, r_lb - S->shift, Cg_lb);
@@ -902,23 +932,27 @@ void pair_loops_c(int nl, const double *lv, const double complex *Gw, double L1x
             }
         }
 
-        #pragma omp critical
-        for (int k = 0; k < nq; k++) { K_out[k] += Kt[k]; S_out[k] += St[k]; }
+        if (!status) {
+            #pragma omp critical
+            for (int k = 0; k < nq; k++) { K_out[k] += Kt[k]; S_out[k] += St[k]; }
+        }
 
         free(Kt);
         free(St);
     }
+    return status;
 }
 
-void ring110_c(int nl, const double *lv, const double complex *G1w,
+int ring110_c(int nl, const double *lv, const double complex *G1w,
                double L1x, double L1y, double L2x, double L2y,
                int nq, const double *qv, const double *wq_cl,
                const EstData *E2, const EstData *E3, const SpecData *S,
                double *out_re, double *out_im, int nthreads) {
+    int status = 0;
     int na = S->na, nn = na * na;
     double sr = 0.0, si = 0.0;
 
-    #pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads) reduction(+:sr,si)
+    #pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads) reduction(+:sr,si) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lax = lv[2 * a], lay = lv[2 * a + 1];
         double l1mx = L1x - lax, l1my = L1y - lay;
@@ -949,8 +983,8 @@ void ring110_c(int nl, const double *lv, const double complex *G1w,
 
             double r_lb, r_l2m, r_ml2m, r_m1b;
             double complex e_lb, e_m1b, G2[9], G3[9];
-            if (!eval_G_geom(E2, S->shift, S->edge, lbx, lby, l2mx, l2my, G2, &r_lb, &r_l2m, &e_lb, NULL)) continue;
-            if (!eval_G_geom(E3, S->shift, S->edge, -l2mx, -l2my, m1bx, m1by, G3, &r_ml2m, &r_m1b, NULL, &e_m1b)) continue;
+            EVAL_OR_SKIP(eval_G_geom(E2, S->shift, S->edge, lbx, lby, l2mx, l2my, G2, &r_lb, &r_l2m, &e_lb, NULL));
+            EVAL_OR_SKIP(eval_G_geom(E3, S->shift, S->edge, -l2mx, -l2my, m1bx, m1by, G3, &r_ml2m, &r_m1b, NULL, &e_m1b));
 
             double complex Ct[9], T[9], H[9];
             interp_mat(S->Ct_pair, S->n_ct, nn, r_l2m - S->shift, Ct);
@@ -1033,21 +1067,23 @@ void ring110_c(int nl, const double *lv, const double complex *G1w,
     }
     *out_re = 8.0 * sr;
     *out_im = 8.0 * si;
+    return status;
 }
 
-void response_c(int nl, const double *lv, const double *w, double Lx, double Ly, int field,
+int response_c(int nl, const double *lv, const double *w, double Lx, double Ly, int field,
                 const EstData *E, const SpecData *S, double *out_re, double *out_im, int nthreads) {
+    int status = 0;
     int nn = S->na * S->na;
     int need_cg = (field == FIELD_LENS || field == FIELD_CURL);
     int need_cl = (field == FIELD_AMP || field == FIELD_TAU || field == FIELD_ROT);
     double sr = 0.0, si = 0.0;
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr,si)
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr,si) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double lmx = Lx - lx, lmy = Ly - ly;
         double r1, r2;
         double complex e1, e2, G[9], F[9];
-        if (!eval_G_geom(E, S->shift, S->edge, lx, ly, lmx, lmy, G, &r1, &r2, &e1, &e2)) continue;
+        EVAL_OR_SKIP(eval_G_geom(E, S->shift, S->edge, lx, ly, lmx, lmy, G, &r1, &r2, &e1, &e2));
         double complex Cg1[9], Cg2[9], Cp1[9], Cp2[9], Cl1[9], Cl2[9];
         if (need_cg) {
             interp_mat(S->Cg_pair, S->n_cg, nn, r1 - S->shift, Cg1);
@@ -1068,6 +1104,7 @@ void response_c(int nl, const double *lv, const double *w, double Lx, double Ly,
     }
     *out_re = sr;
     *out_im = si;
+    return status;
 }
 
 /* ========================================================================================================
@@ -1224,6 +1261,10 @@ static inline int eval_G_teb_core(const EstDataReal *E, double shift, double edg
     BandCoef bc1_stk[MAX_STACK_BANDS], bc2_stk[MAX_STACK_BANDS];
     BandCoef *bc1 = (n_bands <= MAX_STACK_BANDS) ? bc1_stk : (BandCoef *)malloc((size_t)n_bands * sizeof(BandCoef));
     BandCoef *bc2 = (n_bands <= MAX_STACK_BANDS) ? bc2_stk : (BandCoef *)malloc((size_t)n_bands * sizeof(BandCoef));
+    if (!bc1 || !bc2) {
+        if (n_bands > MAX_STACK_BANDS) { free(bc1); free(bc2); }
+        return -1;
+    }
     unsigned int bm1 = 0u, bm2 = 0u;
     for (int b = 0; b < n_bands; b++) {
         int bi0 = E->band_i0[b], bi1 = E->band_i1[b];
@@ -1243,6 +1284,11 @@ static inline int eval_G_teb_core(const EstDataReal *E, double shift, double edg
     double W1_stk[MAX_STACK_LEGS * 6], W2_stk[MAX_STACK_LEGS * 6];
     double *W1 = (nlegs <= MAX_STACK_LEGS) ? W1_stk : (double *)malloc((size_t)wlen * sizeof(double));
     double *W2 = (nlegs <= MAX_STACK_LEGS) ? W2_stk : (double *)malloc((size_t)wlen * sizeof(double));
+    if (!W1 || !W2) {
+        if (nlegs > MAX_STACK_LEGS) { free(W1); free(W2); }
+        if (n_bands > MAX_STACK_BANDS) { free(bc1); free(bc2); }
+        return -1;
+    }
     for (int k = 0; k < wlen; k++) { W1[k] = 0.0; W2[k] = 0.0; }
 
     for (int b = 0; b < n_bands; b++) {
@@ -1985,18 +2031,20 @@ static double r2u_sum_p_exact_simd(int nl, int na,
 
 /* ---- Exported Real-TEB entry points --------------------------------------------------------------- */
 
-void eval_G_grid_real_c(int nl, const double *lv, const double *w, double Lx, double Ly,
+int eval_G_grid_real_c(int nl, const double *lv, const double *w, double Lx, double Ly,
                         double shift, double edge, const EstDataReal *E,
                         double *G_out, int *nz_mask, int nthreads) {
+    int status = 0;
     int nn = E->na * E->na;
     double inv_edge = 1.0 / edge;
-    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nl > 256)
+    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nl > 256) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double *Ga = G_out + (size_t)a * nn;
         int ok = eval_G_teb_geom(E, shift, edge, inv_edge, lx, ly, Lx - lx, Ly - ly, Ga,
                                  NULL, NULL, NULL, NULL, NULL, NULL);
-        if (ok) {
+        if (ok < 0) status = 1;
+        if (ok > 0) {
             double wa = w[a];
             for (int k = 0; k < nn; k++) Ga[k] *= wa;
             nz_mask[a] = 1;
@@ -2005,12 +2053,14 @@ void eval_G_grid_real_c(int nl, const double *lv, const double *w, double Lx, do
             nz_mask[a] = 0;
         }
     }
+    return status;
 }
 
-void r2u_single_real_c(int nl, const double *lv, const double *w, double L1x, double L1y,
+int r2u_single_real_c(int nl, const double *lv, const double *w, double L1x, double L1y,
                        double q1x, double q1y, double q3x, double q3y, int k1, int k2,
                        const EstDataReal *Ex, const SpecDataReal *S,
                        double *out_re, int nthreads) {
+    int status = 0;
     int na = S->na;
     double v1x = (k1 == FIELD_LENS) ? q1x : -q1y;
     double v1y = (k1 == FIELD_LENS) ? q1y : q1x;
@@ -2021,12 +2071,12 @@ void r2u_single_real_c(int nl, const double *lv, const double *w, double L1x, do
     double max_p2 = max_p * max_p;
     double sr = 0.0;
 
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr)
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double lpx = L1x - lx, lpy = L1y - ly;
         double rl, rlp, cl, sl, clp, slp, G[9];
-        if (!eval_G_teb_geom(Ex, S->shift, S->edge, S->inv_edge, lx, ly, lpx, lpy, G, &rl, &rlp, &cl, &sl, &clp, &slp)) continue;
+        EVAL_OR_SKIP(eval_G_teb_geom(Ex, S->shift, S->edge, S->inv_edge, lx, ly, lpx, lpy, G, &rl, &rlp, &cl, &sl, &clp, &slp));
         double c2_1 = cl * cl - sl * sl, s2_1 = 2.0 * cl * sl;
         double c2_3 = clp * clp - slp * slp, s2_3 = 2.0 * clp * slp;
         double h[6];
@@ -2046,16 +2096,18 @@ void r2u_single_real_c(int nl, const double *lv, const double *w, double L1x, do
         sr += s_ * w[a];
     }
     *out_re = sr;
+    return status;
 }
 
-void r2u_real_c(int nl, const double *lv, const double *Gw, double L1x, double L1y,
+int r2u_real_c(int nl, const double *lv, const double *Gw, double L1x, double L1y,
                 int nq, const double *q1v, const double *q3v, int k1, int k2,
                 const SpecDataReal *S, double *out, int nthreads) {
-    if (nl <= 0 || nq <= 0) return;
+    if (nl <= 0 || nq <= 0) return 0;
     int na = S->na, nn = na * na;
     double M00 = 0.0, M01 = 0.0, M11 = 0.0;
     /* Pack rotated Geff in 6 SoA arrays + lx, ly for cache-friendly inner loop over a */
     double *buf = (double *)malloc((size_t)nl * 8 * sizeof(double));
+    if (!buf) return 1;
     double *lx_a = buf;
     double *ly_a = buf + nl;
     double *g0_a = buf + (size_t)2 * nl;
@@ -2178,17 +2230,19 @@ void r2u_real_c(int nl, const double *lv, const double *Gw, double L1x, double L
         }
     }
     free(buf);
+    return 0;
 }
 
-void su_real_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
+int su_real_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
                int field, const EstDataReal *Ex, const EstDataReal *Ey, const SpecDataReal *S,
                double *out_re, int nthreads) {
+    int status = 0;
     int na = S->na;
     int need_cg = (field == FIELD_LENS || field == FIELD_CURL);
     int need_cl = (field == FIELD_AMP || field == FIELD_TAU || field == FIELD_ROT);
     double sr = 0.0;
 
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr)
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double l1mx = L1x - lx, l1my = L1y - ly;
@@ -2197,14 +2251,14 @@ void su_real_c(int nl, const double *lv, const double *w, double L1x, double L1y
         if (l2p2 < Ey->rmin2 || l2p2 > Ey->rmax2) continue;
         double rl, r1m, c_l, s_l, c_1m, s_1m;
         double Gx[9], Gy[9];
-        if (!eval_G_teb_geom(Ex, S->shift, S->edge, S->inv_edge, lx, ly, l1mx, l1my, Gx,
-                             &rl, &r1m, &c_l, &s_l, &c_1m, &s_1m)) continue;
+        EVAL_OR_SKIP(eval_G_teb_geom(Ex, S->shift, S->edge, S->inv_edge, lx, ly, l1mx, l1my, Gx,
+                             &rl, &r1m, &c_l, &s_l, &c_1m, &s_1m));
         double r2p = sqrt(l2p2);
         double c_2p = 1.0, s_2p = 0.0;
         if (r2p > 0.0) { double inv = 1.0 / r2p; c_2p = l2px * inv; s_2p = l2py * inv; }
         double c_ml = (rl > 0.0) ? -c_l : 1.0, s_ml = (rl > 0.0) ? -s_l : 0.0;
         if (rl * rl < Ey->rmin2 || rl * rl > Ey->rmax2) continue;
-        if (!eval_G_teb_core(Ey, S->shift, S->edge, S->inv_edge, rl, c_ml, s_ml, r2p, c_2p, s_2p, Gy)) continue;
+        EVAL_OR_SKIP(eval_G_teb_core(Ey, S->shift, S->edge, S->inv_edge, rl, c_ml, s_ml, r2p, c_2p, s_2p, Gy));
 
         double Ct[4], Cg1[4], Cg2[4], Cp1[2], Cp2[2], Cl1[4], Cl2[4], F[9];
         interp_r4(S->Ct_teb, S->n_ct, rl - S->shift, Ct);
@@ -2247,15 +2301,17 @@ void su_real_c(int nl, const double *lv, const double *w, double L1x, double L1y
         sr += 4.0 * w[a] * s_;
     }
     *out_re = sr;
+    return status;
 }
 
-void t0u_real_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
+int t0u_real_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
                 const EstDataReal *Ex, const EstDataReal *Ey, const EstDataReal *Ez, const SpecDataReal *S,
                 double *out_re, int nthreads) {
+    int status = 0;
     int na = S->na;
     double sr = 0.0;
 
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr)
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double l1mx = L1x - lx, l1my = L1y - ly;
@@ -2264,18 +2320,18 @@ void t0u_real_c(int nl, const double *lv, const double *w, double L1x, double L1
         if (l2p2 < Ey->rmin2 || l2p2 > Ey->rmax2 || l2p2 < Ez->rmin2 || l2p2 > Ez->rmax2) continue;
         double rl, r1m, c_l, s_l, c_1m, s_1m;
         double Gx[9], Gy[9], Gz[9];
-        if (!eval_G_teb_geom(Ex, S->shift, S->edge, S->inv_edge, lx, ly, l1mx, l1my, Gx,
-                             &rl, &r1m, &c_l, &s_l, &c_1m, &s_1m)) continue;
+        EVAL_OR_SKIP(eval_G_teb_geom(Ex, S->shift, S->edge, S->inv_edge, lx, ly, l1mx, l1my, Gx,
+                             &rl, &r1m, &c_l, &s_l, &c_1m, &s_1m));
         double rl2 = rl * rl, r1m2 = r1m * r1m;
         if (rl2 < Ey->rmin2 || rl2 > Ey->rmax2 || r1m2 < Ez->rmin2 || r1m2 > Ez->rmax2) continue;
         double r2p = sqrt(l2p2);
         double c_2p = 1.0, s_2p = 0.0;
         if (r2p > 0.0) { double inv = 1.0 / r2p; c_2p = l2px * inv; s_2p = l2py * inv; }
         double c_ml = (rl > 0.0) ? -c_l : 1.0, s_ml = (rl > 0.0) ? -s_l : 0.0;
-        if (!eval_G_teb_core(Ey, S->shift, S->edge, S->inv_edge, rl, c_ml, s_ml, r2p, c_2p, s_2p, Gy)) continue;
+        EVAL_OR_SKIP(eval_G_teb_core(Ey, S->shift, S->edge, S->inv_edge, rl, c_ml, s_ml, r2p, c_2p, s_2p, Gy));
         double c_m2p = (r2p > 0.0) ? -c_2p : 1.0, s_m2p = (r2p > 0.0) ? -s_2p : 0.0;
         double c_m1m = (r1m > 0.0) ? -c_1m : 1.0, s_m1m = (r1m > 0.0) ? -s_1m : 0.0;
-        if (!eval_G_teb_core(Ez, S->shift, S->edge, S->inv_edge, r2p, c_m2p, s_m2p, r1m, c_m1m, s_m1m, Gz)) continue;
+        EVAL_OR_SKIP(eval_G_teb_core(Ez, S->shift, S->edge, S->inv_edge, r2p, c_m2p, s_m2p, r1m, c_m1m, s_m1m, Gz));
 
         double C1[4], C2[4], C3[4];
         interp_r4(S->Ct_teb, S->n_ct, rl - S->shift, C1);
@@ -2320,12 +2376,14 @@ void t0u_real_c(int nl, const double *lv, const double *w, double L1x, double L1
         sr += 8.0 * w[a] * s_;
     }
     *out_re = sr;
+    return status;
 }
 
-void pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, double L1y,
+int pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, double L1y,
                        double L2x, double L2y, int nq, const double *qv,
                        int kind0, int kind1, const EstDataReal *Ey, const SpecDataReal *S,
                        double *K_out, double *S_out, int nthreads) {
+    int status = 0;
     int na = S->na, nn = na * na;
     double L3x = -L1x - L2x, L3y = -L1y - L2y;
     int need_cl_0 = (kind0 == FIELD_AMP || kind0 == FIELD_TAU || kind0 == FIELD_ROT);
@@ -2338,10 +2396,11 @@ void pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, d
 
     for (int k = 0; k < nq; k++) { K_out[k] = 0.0; S_out[k] = 0.0; }
 
-    #pragma omp parallel num_threads(nthreads)
+    #pragma omp parallel num_threads(nthreads) reduction(|:status)
     {
-        double *Kt = (double *)calloc((size_t)nq, sizeof(double));
-        double *St = (double *)calloc((size_t)nq, sizeof(double));
+        double *Kt = (double *)calloc((size_t)nq + 1, sizeof(double));
+        double *St = (double *)calloc((size_t)nq + 1, sizeof(double));
+        if (!Kt || !St) status = 1;
 
         #pragma omp for schedule(dynamic, 16)
         for (int a = 0; a < nl; a++) {
@@ -2376,8 +2435,8 @@ void pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, d
                 double lbx = qx - l1mx, lby = qy - l1my;
                 double l2mx = L2x - lbx, l2my = L2y - lby;
                 double r_lb, r_l2m, c_lb, s_lb, c_l2m, s_l2m, Gy[9];
-                if (!eval_G_teb_geom(Ey, S->shift, S->edge, S->inv_edge, lbx, lby, l2mx, l2my, Gy,
-                                     &r_lb, &r_l2m, &c_lb, &s_lb, &c_l2m, &s_l2m)) continue;
+                EVAL_OR_SKIP(eval_G_teb_geom(Ey, S->shift, S->edge, S->inv_edge, lbx, lby, l2mx, l2my, Gy,
+                                     &r_lb, &r_l2m, &c_lb, &s_lb, &c_l2m, &s_l2m));
 
                 double Cg_lb[4], Cp_lb[2], Cl_lb[4], Cg_l2m[4], Cp_l2m[2], Cl_l2m[4];
                 interp_r4(S->Cg_teb, S->n_cg, r_lb - S->shift, Cg_lb);
@@ -2520,23 +2579,27 @@ void pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, d
             }
         }
 
-        #pragma omp critical
-        for (int k = 0; k < nq; k++) { K_out[k] += Kt[k]; S_out[k] += St[k]; }
+        if (!status) {
+            #pragma omp critical
+            for (int k = 0; k < nq; k++) { K_out[k] += Kt[k]; S_out[k] += St[k]; }
+        }
 
         free(Kt);
         free(St);
     }
+    return status;
 }
 
-void ring110_real_c(int nl, const double *lv, const double *G1w,
+int ring110_real_c(int nl, const double *lv, const double *G1w,
                     double L1x, double L1y, double L2x, double L2y,
                     int nq, const double *qv, const double *wq_cl,
                     const EstDataReal *E2, const EstDataReal *E3, const SpecDataReal *S,
                     double *out_re, int nthreads) {
+    int status = 0;
     int na = S->na, nn = na * na;
     double sr = 0.0;
 
-    #pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads) reduction(+:sr)
+    #pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads) reduction(+:sr) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lax = lv[2 * a], lay = lv[2 * a + 1];
         double l1mx = L1x - lax, l1my = L1y - lay;
@@ -2575,9 +2638,9 @@ void ring110_real_c(int nl, const double *lv, const double *G1w,
             if (r_m1b > 0.0) { double inv = 1.0 / r_m1b; c_m1b = m1bx * inv; s_m1b = m1by * inv; }
 
             double G2[9], G3[9];
-            if (!eval_G_teb_core(E2, S->shift, S->edge, S->inv_edge, r_lb, c_lb, s_lb, r_l2m, c_l2m, s_l2m, G2)) continue;
+            EVAL_OR_SKIP(eval_G_teb_core(E2, S->shift, S->edge, S->inv_edge, r_lb, c_lb, s_lb, r_l2m, c_l2m, s_l2m, G2));
             double c_ml2m = (r_l2m > 0.0) ? -c_l2m : 1.0, s_ml2m = (r_l2m > 0.0) ? -s_l2m : 0.0;
-            if (!eval_G_teb_core(E3, S->shift, S->edge, S->inv_edge, r_l2m, c_ml2m, s_ml2m, r_m1b, c_m1b, s_m1b, G3)) continue;
+            EVAL_OR_SKIP(eval_G_teb_core(E3, S->shift, S->edge, S->inv_edge, r_l2m, c_ml2m, s_ml2m, r_m1b, c_m1b, s_m1b, G3));
 
             double Ct[4], Cg_lb[4], Cg_m1b[4], Cp_lb[2], Cp_m1b[2];
             interp_r4(S->Ct_teb, S->n_ct, r_l2m - S->shift, Ct);
@@ -2634,21 +2697,23 @@ void ring110_real_c(int nl, const double *lv, const double *G1w,
         sr += loc;
     }
     *out_re = 8.0 * sr;
+    return status;
 }
 
-void response_real_c(int nl, const double *lv, const double *w, double Lx, double Ly, int field,
+int response_real_c(int nl, const double *lv, const double *w, double Lx, double Ly, int field,
                      const EstDataReal *E, const SpecDataReal *S, double *out_re, int nthreads) {
+    int status = 0;
     int na = S->na, nn = na * na;
     int need_cg = (field == FIELD_LENS || field == FIELD_CURL);
     int need_cl = (field == FIELD_AMP || field == FIELD_TAU || field == FIELD_ROT);
     double sr = 0.0;
 
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr)
+    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr) reduction(|:status)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
         double lmx = Lx - lx, lmy = Ly - ly;
         double r1, r2, c1, s1, c2, s2, G[9], F[9];
-        if (!eval_G_teb_geom(E, S->shift, S->edge, S->inv_edge, lx, ly, lmx, lmy, G, &r1, &r2, &c1, &s1, &c2, &s2)) continue;
+        EVAL_OR_SKIP(eval_G_teb_geom(E, S->shift, S->edge, S->inv_edge, lx, ly, lmx, lmy, G, &r1, &r2, &c1, &s1, &c2, &s2));
         double Cg1[4], Cg2[4], Cp1[2], Cp2[2], Cl1[4], Cl2[4];
         if (need_cg) {
             interp_r4(S->Cg_teb, S->n_cg, r1 - S->shift, Cg1);
@@ -2667,4 +2732,5 @@ void response_real_c(int nl, const double *lv, const double *w, double Lx, doubl
         sr += s_ * w[a];
     }
     *out_re = sr;
+    return status;
 }

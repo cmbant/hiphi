@@ -280,3 +280,49 @@ def test_mc_n1_flat(cmb):
     with pytest.raises(ValueError, match="group"):
         mc_n1_flat(rec, same, diff, box, edges, group=0)
 
+
+
+def test_flat_response_lattice(cmb):
+    """flatsky.flat_response: the flat-sky response at the lattice modes, against a direct sum over the modes of a
+    coarse lattice (temperature, |L| = 1.5 on a box of side 2 pi / 1.5, where the spherical response of L = 1 is about
+    half as large), the node spline against the response at every multipole, and response="flat" in
+    normalize_flat."""
+    import qebias as qb
+    from qebias.flatsky import flat_response, normalize_flat
+    from qebias.flatsky.biases import FlatSkyBiases
+    exp = qb.Experiment(delta_T=10.0, fwhm=3.0, lmin=2, lmax_T=120, lmax_P=120)
+    a = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
+    L, dk = 1, 1.5
+    box = 2 * np.pi / dk
+    n = 2 * int(125 / dk) + 3
+    x, y = lgrid(n, box)
+    X, Y = L + 0.5 - x, -y
+    t1, t2 = np.hypot(x, y) - 0.5, np.hypot(X, Y) - 0.5
+    G = 0
+    for tm in a.est.terms:
+        G = G + (tm.h[L] * _interp(a.est.cW(tm.A)[0], t1) * _interp(a.est.cW(tm.B)[0], t2)
+                 * np.exp(1j * tm.B.s * np.arctan2(Y, X)))
+    f = (L + 0.5) * (x * _interp(a.Cresp[:, 0, 0], t1, False) + X * _interp(a.Cresp[:, 0, 0], t2, False))
+    R_lat = np.sum(np.real(G) * f) / box ** 2
+    fr = flat_response()
+    R = fr(a, n, box, 0.5)
+    assert R.shape == (n, n)
+    assert abs(R[1, 0] / R_lat - 1) < 5e-3            # lattice mode (1, 0), |L| = 1.5 (3e-3 from the lattice)
+    assert abs(np.real(a.response()[1]) / R_lat - 1) > 0.3         # the spherical L = 1 response is about half
+    # the spline through the nodes against every multipole
+    fb = FlatSkyBiases(a.est, a.est, a.Ctot, a.Cresp, shift=0.5, Lmax=a.Lmax)
+    Ls = np.arange(1, 101)
+    Rd = np.real(fb.response(Ls, dl=2.0))
+    box2 = 2 * np.pi
+    n2 = 2 * 101 + 3
+    tab = flat_response(dense=10, ratio=1.25)(a, n2, box2, 0.5)
+    lx, ly = lgrid(n2, box2)
+    on = (np.abs(ly) < 1e-9) & (lx > 1.5) & (lx < 100.5)          # |L| = 2..100 on the axis, t = |L| - 1/2
+    Lax = np.rint(lx[on])
+    assert np.allclose(tab[on], np.interp(Lax - 0.5, Ls, Rd), rtol=1e-3)
+    xbar = np.zeros((n2, n2), complex)
+    xbar[on] = 1.0
+    out = normalize_flat(a, xbar, box2, response="flat")
+    assert np.allclose(out[on] * np.interp(Lax - 0.5, Ls, Rd), 1.0, rtol=1e-3)
+    with pytest.raises(ValueError, match="response must be"):
+        normalize_flat(a, xbar, box2, response="lattice")

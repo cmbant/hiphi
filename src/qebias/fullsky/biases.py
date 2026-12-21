@@ -23,7 +23,7 @@ import ducc0
 from .. import config
 from .. import wigner
 from ..estimators import COMPS, MODULATIONS, FIELDS, conj_leg, cov_to_spin, lens_lmax
-from ._clib import lib as _clib
+from ._clib import check_alloc, lib as _clib
 
 _U = lambda a: np.asarray(a, dtype=np.uint64)  # noqa: E731
 
@@ -902,10 +902,10 @@ class FullSkyBiases:
                         wr *= np.sin(0.5 * np.pi * np.clip((beta / 2 + rcap - th[:nr]) / (cap_taper * rcap), 0, 1)) ** 2
                     else:
                         wr *= th[:nr] <= tcap
-                lib.s_maps_r(ctypes.c_int(nr), P(th), P(wr), ctypes.c_int(nphi), ctypes.c_double(beta / 2),
+                check_alloc(lib.s_maps_r(ctypes.c_int(nr), P(th), P(wr), ctypes.c_int(nphi), ctypes.c_double(beta / 2),
                              ctypes.c_int(len(tab)), ctypes.c_long(ngrid), ctypes.c_double(dx), ctypes.c_int(pad),
                              P(tab), P(psc, ip_), P(psy, ip_), P(ofs, ip_), P(comp, ip_), ctypes.c_int(npair),
-                             P(pa, ip_), P(pcc, ip_), P(F), ctypes.c_int(config.NTHREADS))
+                             P(pa, ip_), P(pcc, ip_), P(F), ctypes.c_int(config.NTHREADS)), "s_maps_r")
                 t1 = time.time()
                 geom = dict(theta=th[:nr], nphi=_U(np.full(nr, nphi)), phi0=np.zeros(nr),
                             ringstart=_U(np.arange(nr) * nphi))
@@ -992,6 +992,8 @@ def _w3j_1(m, m1, d, lmax):
     """Wigner 3j symbols (1, l, l + d; m, m1, -m - m1) for l = 0..lmax (zero where they do not exist), cached."""
     key = (m, m1, d, lmax)
     if key not in _W3J1:
+        if len(_W3J1) >= 512:               # (a few tens of entries per lmax: keep the cache bounded)
+            _W3J1.clear()
         out = np.zeros(lmax + 1)
         for ll in range(max(abs(m1), abs(m + m1) - d, 0), lmax + 1):
             l2 = ll + d

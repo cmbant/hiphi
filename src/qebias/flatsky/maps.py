@@ -137,16 +137,26 @@ def gaussian_teb(C, n, box, rng=None, shift=0.5, nthreads=None):
     return X[0], X[1], X[2]
 
 
+def _off_nyquist(n):
+    """Mask of the (n, n) Fourier modes off the Nyquist row and column (all modes for odd n): for even n those hold
+    one sign of the axis frequency only (qe_flat drops them from its inputs and samples the output there on a
+    larger lattice), so band powers leave them out."""
+    keep = np.ones(n, bool)
+    if n % 2 == 0:
+        keep[n // 2] = False
+    return (keep[:, None] & keep[None, :]).ravel()
+
+
 def annular_power(a, box, edges, b=None, shift=0.5):
     """Band powers box^-2 <Re a conj(b)> (b = a by default) of Fourier arrays in annuli edges[i] <= |l| - shift <
     edges[i + 1]: returns (mean multipole of each annulus, band power); annular_average gives the prediction from a
-    spectrum (e.g. FlatSkyBiases.N0u on a grid of multipoles)."""
+    spectrum (e.g. FlatSkyBiases.N0u on a grid of multipoles).  For even n the Nyquist row and column are left out."""
     n = np.shape(a)[0]
     lx, ly = lgrid(n, box)
     t = (np.hypot(lx, ly) - shift).ravel()
     p = (np.asarray(a) * np.conj(a if b is None else b)).real.ravel() / box ** 2
     k = np.digitize(t, edges) - 1
-    ok = (k >= 0) & (k < len(edges) - 1)
+    ok = (k >= 0) & (k < len(edges) - 1) & _off_nyquist(n)
     cnt = np.bincount(k[ok], minlength=len(edges) - 1)
     with np.errstate(invalid="ignore", divide="ignore"):
         return (np.bincount(k[ok], t[ok], len(edges) - 1) / cnt, np.bincount(k[ok], p[ok], len(edges) - 1) / cnt)
@@ -154,13 +164,14 @@ def annular_power(a, box, edges, b=None, shift=0.5):
 
 def annular_average(spec, n, box, edges, shift=0.5):
     """Band averages over the modes of the annuli of annular_power of the real part of a spectrum given at the
-    multipoles 0, 1, ... (linear interpolation in |l| - shift): the prediction for the band powers of annular_power."""
+    multipoles 0, 1, ... (linear interpolation in |l| - shift): the prediction for the band powers of annular_power
+    (with the same modes)."""
     lx, ly = lgrid(n, box)
     t = (np.hypot(lx, ly) - shift).ravel()
     spec = np.asarray(spec)
     v = np.interp(t, np.arange(len(spec)), spec.real)
     k = np.digitize(t, edges) - 1
-    ok = (k >= 0) & (k < len(edges) - 1)
+    ok = (k >= 0) & (k < len(edges) - 1) & _off_nyquist(n)
     cnt = np.bincount(k[ok], minlength=len(edges) - 1)
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.bincount(k[ok], v[ok], len(edges) - 1) / cnt
@@ -474,13 +485,81 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
     return outs if many else outs[0]
 
 
+def _flat_response_nodes(Lo, Hi, dense=40, ratio=1.1):
+    """Multipoles at which flat_response evaluates the flat-sky response: every L from Lo to Lo + dense, then spaced
+    by about `ratio` up to Hi (included)."""
+    Ls = list(range(Lo, min(Hi, Lo + dense) + 1))
+    x = float(max(Ls[-1], 1))
+    while Ls[-1] < Hi:
+        x *= ratio
+        Ls.append(min(Hi, max(Ls[-1] + 1, int(round(x)))))
+    return np.array(Ls)
+
+
+def flat_response(dl=2.0, dense=40, ratio=1.1):
+    """A `response` callable for normalize_flat, mc_rdn0_flat and mc_n1_flat: the flat-sky (continuum) response of the
+    reconstruction, FlatSkyBiases.response with the same shift, at |L| - shift.  It is evaluated at the `dense`
+    multipoles from just below the smallest nonzero |L| of the lattice and then at multipoles spaced by about
+    `ratio` up to Lmax (or the largest |L| of the lattice), joined by a cubic spline, with integration grid
+    spacing dl (2 gives about 1e-4 at low L, 4 a few 1e-3).  The flat response differs from the spherical one of
+    the same multipole at low L (for temperature by a factor 3 at L = 1, 30% at L = 2, 1.5% at L = 10 and 0.2% at
+    L = 30), which matters for boxes with lattice spacing 2 pi / box of a few multipoles.  Neither accounts for the
+    discreteness of the lattice sums: for temperature at lmax = 3000 the response of the actual lattice differs
+    from the continuum by 0.1-0.4% (10 degree box) and up to 0.5% at its lowest mode (20 degrees), and by more
+    for coarse lattices; calibrate with simulations (the cross-spectrum with the input) for that.  The table of
+    each reconstruction, lattice and shift is computed once per callable (pass the same callable to calls that
+    share them); response="flat" in those functions makes one."""
+    from scipy.interpolate import CubicSpline
+    dl = float(dl)
+    if not dl > 0:
+        raise ValueError("dl must be positive")
+    cache = {}
+
+    def response(rec, n, box, shift):
+        from .biases import FlatSkyBiases
+        need = ("est", "Ctot", "Cresp", "Lmax", "field")
+        if not all(hasattr(rec, k) for k in need):
+            raise TypeError("flat_response needs a Reconstruction (with est, Ctot, Cresp, Lmax and field)")
+        lx, ly = lgrid(n, box)
+        t = np.hypot(lx, ly) - shift
+        key = (id(rec), int(n), float(box), float(shift))
+        hit = cache.get(key)
+        if hit is None or hit[0] is not rec:
+            # only the multipoles that the lattice samples: from below its smallest nonzero |L| to Lmax
+            Lo = int(max(0, min(np.floor(2 * np.pi / box - shift) - 1, rec.Lmax)))
+            Hi = int(min(rec.Lmax, np.ceil(t.max()) + 1))
+            Hi = max(Hi, Lo)
+            fb = FlatSkyBiases(rec.est, rec.est, rec.Ctot, rec.Cresp, shift=shift, Cperp=getattr(rec, "Cperp", None),
+                               Clen=getattr(rec, "Clen", None), Lmax=rec.Lmax)
+            Ln = _flat_response_nodes(Lo, Hi, dense, ratio)
+            Rn = np.real_if_close(fb.response(Ln, field=rec.field, dl=dl))
+            L = np.arange(Lo, Hi + 1)
+            R = np.zeros(rec.Lmax + 1, Rn.dtype)
+            R[Lo:Hi + 1] = CubicSpline(Ln, Rn)(L) if len(Ln) < len(L) else Rn
+            R[:Lo], R[Hi + 1:] = R[Lo], R[Hi]      # (outside the modes of the lattice)
+            hit = cache[key] = (rec, R)
+        return _interp(hit[1], t, band=False)
+
+    return response
+
+
+def _resolve_response(response):
+    if isinstance(response, str):
+        if response != "flat":
+            raise ValueError(f"response must be None, 'flat' or a callable, not {response!r}")
+        return flat_response()
+    return response
+
+
 def normalize_flat(rec, xbar, box, norm="phi", shift=0.5, response=None):
     """Normalized estimate on the (n, n) Fourier grid from the unnormalized xbar of qe_flat for the Reconstruction
     rec: xbar(L) / R at |L| - shift (the response rec.response(), interpolated), times L(L+1)/2 for norm="kappa"
     (sqrt(L(L+1)) for "deflection") for lensing and curl; zero where the response vanishes or beyond rec.Lmax.  The default
     uses the spherical convention. Unit response on the box requires response(rec, n, box, shift) returning
-    the response of the actual lattice as an (n, n) array. A spherical noise curve is only an approximation."""
+    the response of the actual lattice as an (n, n) array; response="flat" (or flat_response()) uses the flat-sky
+    response, which is close to it. A spherical noise curve is only an approximation."""
     from ..reconstruction import field_norm
+    response = _resolve_response(response)
     xbar = np.asarray(xbar)
     lx, ly = lgrid(xbar.shape[0], box)
     t = np.hypot(lx, ly) - shift
@@ -499,6 +578,7 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response):
     cache)."""
     cross = hasattr(rec, "a") and hasattr(rec, "b")
     a, b = (rec.a, rec.b) if cross else (rec, rec)
+    response = _resolve_response(response)          # one table per reconstruction for all simulations
     Lmax = max(a.Lmax, b.Lmax)
     grids = {}
     sizes = set()

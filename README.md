@@ -188,9 +188,10 @@ The Monte Carlo version, `4 <|x[d, S]|^2> - 2 <|x[S, S']|^2>` over simulations `
 of the data and of each pair are kept over the three products, which is 1.3-2 times faster; `cache=False` uses
 15-35% less memory); on a periodic box
 `flatsky.mc_rdn0_flat(rec, d, sims, box, edges)` gives its band powers, and `flatsky.normalize_flat(rec, xbar, box)`
-uses the spherical response by default. For a unit-response box estimate supply a lattice calibration via
-`response(rec, n, box, shift)` to the flat normalization and MC helpers. Spherical noise curves can differ
-substantially at low L. Keep all annuli within the output band and below the axis Nyquist frequency.
+uses the spherical response by default. `response="flat"` (or `flatsky.flat_response()`) uses the flat-sky
+response instead, which differs from the spherical one at L of a few (large boxes); for a unit-response box
+estimate at the per-mille level supply a lattice calibration from simulations via `response(rec, n, box, shift)` to
+the flat normalization and MC helpers. Spherical noise curves can differ substantially at low L. Keep all annuli within the output band and below the axis Nyquist frequency.
 `maps.mc_n1(rec, same, diff)` (`flatsky.mc_n1_flat` on a box) is the Monte Carlo N1, `2 <|x[S_phi, S'_phi]|^2> -
 2 <|x[S, S']|^2>`, from pairs of simulations with independent CMB and noise that share the lenses (`same`) or do not
 (`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and

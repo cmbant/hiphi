@@ -93,6 +93,13 @@ def library(module, src, compile):
 def _load():
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_smaps.c")
     dll = ctypes.CDLL(library("qebias.fullsky._smaps", src, _compile))
-    for f in (dll.s_maps_r, dll.s_maps_r_flat, dll.s_maps_cart, dll.contract_cart, dll.accum_auto_c):
-        f.restype = None
+    dll.accum_auto_c.restype = None
+    for f in (dll.s_maps_r, dll.s_maps_r_flat, dll.s_maps_cart, dll.contract_cart):
+        f.restype = ctypes.c_int            # 0, or nonzero when a heap allocation failed (see check_alloc)
     return dll
+
+
+def check_alloc(status, name):
+    """Raise MemoryError when the C kernel `name` returned a nonzero status (a failed heap allocation)."""
+    if status:
+        raise MemoryError(f"C kernel allocation failed in {name}")
