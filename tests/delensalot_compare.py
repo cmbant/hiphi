@@ -33,7 +33,9 @@ parser.add_argument("--Lmax", type=int, default=None, help="phi lmax (default lm
 parser.add_argument("--nlev", type=float, default=1.5, help="polarization noise, muK-arcmin")
 parser.add_argument("--beam", type=float, default=1.0, help="FWHM, arcmin")
 parser.add_argument("--n-iter", type=int, default=8)
-parser.add_argument("--cg-tol", type=float, default=1e-5)
+parser.add_argument("--cg-tol", type=float, default=1e-5, help="qebias Wiener-filter tolerance (|M r| / |M b|)")
+parser.add_argument("--dl-cg-tol", type=float, default=1e-5,
+                    help="delensalot tolerance (unpreconditioned |r| / |r_0|, a much weaker test; x0.1 after it 1)")
 parser.add_argument("--mf", choices=["none", "pert", "mc"], default="none",
                     help="mc: qebias exact phi-dependent Monte Carlo mean field (delensalot then uses pert)")
 parser.add_argument("--mf-sims", type=int, default=10)
@@ -267,7 +269,7 @@ if "d" not in args.skip:
         return _apply(elm)
 
     filt.apply_alm = counted
-    chain = [[0, ["diag_cl"], lu, 2048, np.inf, args.cg_tol, cd_solve.tr_cg, cd_solve.cache_mem()]]
+    chain = [[0, ["diag_cl"], lu, 2048, np.inf, args.dl_cg_tol, cd_solve.tr_cg, cd_solve.cache_mem()]]
     stepper = steps.harmonicbump(Lmax, Lmax, a=0.5, b=0.499, xa=400, xb=1500)
     libdir = os.path.join(args.ckpt, "delensalot") if args.ckpt else tempfile.mkdtemp(prefix="dlensalot_cmp_")
     kw = dict(lib_dir=libdir, h="p", lm_max_dlm=(Lmax, Lmax), dat_maps=eblm_dat, plm0=plm0, pp_h0=R_unl,
@@ -288,7 +290,7 @@ if "d" not in args.skip:
         if it <= len(d_rows) and itlib.is_iter_done(it, "p"):
             d_phis.append(itlib.get_hlm(it, "p"))
             continue
-        itlib.chain_descr = [[0, ["diag_cl"], lu, 2048, np.inf, args.cg_tol if it <= 1 else 0.1 * args.cg_tol,
+        itlib.chain_descr = [[0, ["diag_cl"], lu, 2048, np.inf, args.dl_cg_tol if it <= 1 else 0.1 * args.dl_cg_tol,
                               cd_solve.tr_cg, cd_solve.cache_mem()]]
         n_apply[0] = 0
         t1 = time.time()
@@ -299,7 +301,7 @@ if "d" not in args.skip:
             np.save(rows_fn, np.array(d_rows))
     t_run = time.time() - t_run
     results["delensalot"] = d_phis
-    print(f"\ndelensalot: setup {t_setup:.1f}s, run {t_run:.1f}s (cg tol {args.cg_tol:g}, then x0.1 after it 1)")
+    print(f"\ndelensalot: setup {t_setup:.1f}s, run {t_run:.1f}s (cg tol {args.dl_cg_tol:g}, then x0.1 after it 1)")
     print(f"  it   cg   sec   rho(phi, input) in L bins {bins}")
     for i, p in enumerate(d_phis):
         cg, sec = (int(d_rows[i - 1][0]), d_rows[i - 1][1]) if i > 0 else ("", 0.0)
