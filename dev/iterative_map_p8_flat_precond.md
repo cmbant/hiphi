@@ -48,12 +48,70 @@ Tried and not adopted (15 deg, n = 256, lmax 1500, `T`):
   entirely outside the patch, half of it within 16 pixels of the corners. A Galerkin term on the signals of the
   pixels around the corners (observed or not) reduces 89 to 52 (324 columns) or 40 (1156), but costs 11 s and 27 s:
   not worth it. Corner pixels inside the patch only, or all modes below l = 150 or 300, do not help (72 to 80).
-- **Octagons and discs.** Sweeps over all four directions do not converge (150 to 300 iterations, residual 1e-2),
-  in any order, and neither does a two-reference sweep of nearly exact rectangle and diamond inverses. Why two
-  perpendicular strips work and these do not is not understood; such footprints keep the earlier solver.
+- **Octagons and discs** with sweeps over all four directions: 150 to 300 iterations without convergence. Now
+  explained, and solved by tiles in a prototype: Sec. 0b.
 
-Open: footprints that are not rectangles or diamonds; real cos/sin blocks, per-field caps and HODLR for boxes where
+Open: footprints that are not rectangles or diamonds (Sec. 0b); real cos/sin blocks, per-field caps and HODLR for boxes where
 the dense complex blocks are too large; stage 5.
+
+## 0b. Reassessment: any footprint (prototype, not in the package)
+
+`dev/proto_flat_tiles.py`; `T`, `EB`, `TEB`, 4' beam, lmax 1500, tolerance 1e-6, box 15 deg at n = 256.
+
+**Why the strips work, and why the octagon did not.** The strip sweep is overlapping Schwarz on the *masked* region:
+each strip solves for part of it exactly, and the parts overlap at the corners. The octagon test failed because a
+diagonal strip on the torus repeats every box/sqrt(2): with a patch 0.7 of the box wide, the diagonal profiles had no
+empty part and never saw the cut corners. With a patch of half the box the same four-direction sweep takes 23
+iterations. A disc still does not converge (2e-5 after 150): the slivers between it and the octagon are left out.
+
+**Tiles.** With w_max the peak weight, A = A_full - U U^T with one column of U per pixel of missing weight
+(w_max - w: mask, holes, apodization and depth alike), and A^-1 = F + F U K^-1 U^T F with F = A_full^-1 diagonal in l
+and K = 1 - U^T F U a table look-up. K^-1 is replaced by the sum of its inverses on overlapping tiles (16 pixels plus
+8 on each side). An application costs two FFT pairs and small dense products; fully masked tiles share one inverse.
+Tiles alone slow down as the box grows (116 iterations at n = 128, 229 at n = 256): a global part is needed. The best
+found is the present strip sweep of the bounding rectangle, applied before and after the tiles:
+
+| `phi = 0` iterations, n = 256, `T` | tiles | tiles + modes l < 300 | tiles + strips |
+|---|---|---|---|
+| disc, 3 muK-arcmin | 229 | 113 | **56** |
+| disc, 1 muK-arcmin | - | > 250 | **127** |
+| irregular outline, island, 30 holes, depth varying by 2.3 | > 250 | 106 | **100** |
+| disc apodized to zero | 197 | 100 | **62** |
+| sharp rectangle (strips alone: 39) | - | 117 | **19** |
+| disc, `TEB`, n = 128 | 115 | 87 | **42** |
+| disc, `EB`, n = 128 | 54 | **23** | 27 |
+
+The isotropic preconditioner is at 1e-3 after 3000 iterations on the disc (n = 128). With tiles + strips in the
+existing lensed solver, unchanged:
+
+| case | `phi = 0` | lensed `phi`, outer iterations |
+|---|---|---|
+| disc `T`, n = 256 | 56, 10 s | 8, 27 s |
+| irregular `T`, n = 256 | 100, 30 s | 8, 59 s |
+| disc `TEB`, n = 128 | 42, 14 s | 13, 32 s |
+| disc `EB`, n = 128 | 27, 14 s | 14, 27 s |
+
+Times include the set-up (2 to 13 s each for `phi = 0` and lensed; 41 to 127 MB) and are for unoptimized Python.
+The lensed count is as for rectangles, so the time is all in the inner solves.
+
+**Rejected: hierarchical low-rank (HODLR) inverse of the pixel covariance** (n = 128 and 256, `T`). Compressed to the
+noise level it is accurate (3 iterations) but the rank is about the number of modes in half the patch (2700; set-up
+over 200 s), also when the band limit is moved out to where S/N < 1. Compressing the scaled off-diagonal blocks
+instead gives small ranks (about 100) but the smallest eigenvalue of the preconditioned matrix is about 1e-5: the
+halves nearly cancel at high S/N, so each would be needed to a relative accuracy of about N/S.
+
+**Recommended order**
+1. Move tiles + strips into `flatstrip.py` and use them whenever the footprint guard now refuses. Then remove the
+   guard and the earlier flat pixel-dual fallback. For rectangles, use tiles only if they save time, not just
+   iterations. Batch over simulations as for the strips.
+2. `"whitened"`: extend the inverse noise of `M_iso` to lmax_unl (`_extrapolate_noise` exists): 213 to 25 iterations at
+   lmax 2000 (`delensalot_comparison.md`, Sec. 5). Small, both skies; `"delens"` stays the default.
+3. Outer iteration: the analytic mean-field response is 4 to 5 times too large at the true phi for deep EB
+   (same note, Sec. 3). This is an error in the answer, not a matter of convergence, and tighter Wiener filters do not
+   help; the mean field at finite phi and its curvature in H0 should be settled before tuning `cg_tol`.
+4. Sphere: the same algebra holds on HEALPix with the ring sweep as the global part and K from Legendre sums. It would
+   replace the separate hole, corner and block-Jacobi terms, but tile inverses are not shared between pixels at
+   different latitudes, so memory at high nside has to be checked first. Untested.
 
 ## 1. Where the two skies stand
 
