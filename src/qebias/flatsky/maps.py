@@ -505,9 +505,9 @@ def _h_groups(est):
         h = np.abs(np.atleast_1d(np.asarray(tm.h, complex)))
         for g in groups:
             ref = g[1]
-            if len(ref) == len(h) and ref.any():
+            if len(ref) == len(h) and ref.any() and h.any():
                 c = np.dot(h, ref) / np.dot(ref, ref)
-                if np.max(np.abs(h - c * ref)) <= 1e-10 * ref.max():
+                if np.max(np.abs(h - c * ref)) <= 1e-10 * h.max():
                     g[0].append(tm)
                     if h.max() > ref.max():
                         g[1] = h
