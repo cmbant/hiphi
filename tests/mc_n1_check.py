@@ -4,7 +4,9 @@ test "Polarization simulations"), with maps.mc_n1 / flatsky.mc_n1_flat and skies
 
 Each set g has two lensing potentials and two unlensed skies with noise: X_ak = lens(u_k, scale * phi_a) + n_k.  The
 pairs with the same lenses, (X11, X12), (X21, X22), minus those with different lenses, (X11, X22), (X21, X12), give
-one estimate of N1 per set, in which the Gaussian power cancels.  The lenses reach 2 lmax, the modes that source N1.
+one estimate of N1 per set, in which the Gaussian power cancels.  The lenses reach 2 lmax, the modes that source N1,
+and the unlensed CMB lmax + 1000 by default: for polarization it must supply the E modes that are lensed to B in the
+data band, which the lensed gradient spectra of the prediction include.
 
 With --scale s != 1 the potentials are multiplied by s (same random numbers), which lowers the terms of second order
 in C^phiphi by s^2 relative to N1, and the prediction is s^2 times the first-order N1 (unlensed spectra in the

@@ -175,7 +175,10 @@ normalizes the output of `qe_flat` like `rec.normalize`.
 (`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and
 `group=2` the Gaussian part of the power cancels within each group (`MAPLensing.simulate(rng, phi=phi)` makes such
 skies); the lenses must reach `2 lmax`, the modes that source N1, or the comparison is with `rec.N1(clpp=...)` of the
-simulated lensing power. For polarization on the full sky at 1 muK-arcmin and `30 <= l <= 1000`, where N1 is 9-29%
+simulated lensing power, and for polarization the unlensed CMB should reach well beyond `lmax` (`lmax_unl`): the
+lensed gradient spectra in the response of `rec.N1()` include the B modes lensed from E modes at higher multipoles
+(at lmax 150 with the unlensed CMB and lenses cut at 300 the simulations follow the N1 with unlensed response
+spectra, up to 7% lower). For polarization on the full sky at 1 muK-arcmin and `30 <= l <= 1000`, where N1 is 9-29%
 of N0, 70 groups agree with `rec.N1()` within their errors of 0.2-0.4% of N1 in ten bands from L = 30 to 1000 (the GMV
 estimator likewise, and the curl estimators to about 1e-3 N0, the size of the terms of second order in C^phiphi);
 with the lenses scaled by 1/4 the simulations agree with the first-order N1 at the same precision. 40 groups on a 20
