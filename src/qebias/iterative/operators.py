@@ -315,12 +315,18 @@ class CurvedLensingOp:
         tw, ew, bw = xwf
         npix = len(self.grid.wpix)
         V = np.zeros(npix, complex)
+        is_zero = bool(st.get("is_zero", False))
         if tb is not None and tw is not None:
             Tbar = self._synth(_cut(tb, ld), 0, ld)
-            dT = synthesis_general(alm=np.atleast_2d(_cut(tw, lu).astype(complex)), spin=1, lmax=lu, loc=st["loc"],
-                                   epsilon=self.epsilon, nthreads=self.nthreads, mode="DERIV1")
-            dT = np.ascontiguousarray(dT[0] + 1j * dT[1])
-            ducc0.misc.lensing_rotate(dT, st["gamma"], 1, self.nthreads)
+            if is_zero:
+                dT = ducc0.sht.synthesis_deriv1(alm=np.atleast_2d(_cut(tw, lu).astype(complex)), lmax=lu,
+                                                nthreads=self.nthreads, **self._geom)
+                dT = np.ascontiguousarray(dT[0] + 1j * dT[1])
+            else:
+                dT = synthesis_general(alm=np.atleast_2d(_cut(tw, lu).astype(complex)), spin=1, lmax=lu, loc=st["loc"],
+                                       epsilon=self.epsilon, nthreads=self.nthreads, mode="DERIV1")
+                dT = np.ascontiguousarray(dT[0] + 1j * dT[1])
+                ducc0.misc.lensing_rotate(dT, st["gamma"], 1, self.nthreads)
             V += Tbar * (-dT)                                           # DERIV1 gives -eth T
         pol = (eb_ is not None or bb is not None) and (ew is not None or bw is not None)
         if pol:
@@ -331,10 +337,14 @@ class CurvedLensingOp:
             lw = _alm_l(lu).astype(float)
             s_up = np.sqrt(np.maximum((lw - 2) * (lw + 3), 0.0))
             s_dn = -np.sqrt(np.maximum((lw + 2) * (lw - 1), 0.0))
-            p3 = self._synth_gen(EBw * s_up, 3, lu, st)                  # eth _2X (spin 3)
-            p1 = self._synth_gen(EBw * s_dn, 1, lu, st)                  # ethbar _2X (spin 1)
+            if is_zero:
+                p3 = self._synth(EBw * s_up, 3, lu)                      # eth _2X (spin 3)
+                p1 = self._synth(EBw * s_dn, 1, lu)                      # ethbar _2X (spin 1)
+            else:
+                p3 = self._synth_gen(EBw * s_up, 3, lu, st)              # eth _2X (spin 3)
+                p1 = self._synth_gen(EBw * s_dn, 1, lu, st)              # ethbar _2X (spin 1)
             V += 0.5 * (np.conj(Pbar) * p3 + Pbar * np.conj(p1))
-        if exact_geodesic:
+        if exact_geodesic and not is_zero:
             d = st["d1"][0] + 1j * st["d1"][1]
             alpha = np.abs(d)
             nz = alpha > 1e-12

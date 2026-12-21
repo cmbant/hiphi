@@ -33,6 +33,8 @@ fields ("T", "EB" or "TEB") in the coefficient layout of the operator (packed co
 import contextlib
 import ctypes
 import hashlib
+import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -968,10 +970,69 @@ def _get_openblas_handles():
     return handles
 
 
+def _hole_nest_keys(nside, hole_pix):
+    """NEST indices of RING pixels `hole_pix` at nside, for grouping hole pixels into hierarchical super-pixels, and
+    the NEST base pixel area.  NEST ordering needs a power-of-two nside, so for other nside the pixel centres are
+    assigned to the NEST pixels of the next power of two."""
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    if nside & (nside - 1) == 0:
+        return hb.ring2nest(hole_pix), 4.0 * np.pi / (12.0 * nside * nside)
+    nside_h = 1 << int(np.ceil(np.log2(nside)))
+    nest = ducc0.healpix.Healpix_Base(nside_h, "NEST").ang2pix(hb.pix2ang(hole_pix))
+    return nest, 4.0 * np.pi / (12.0 * nside_h * nside_h)
+
+
+_RING_POOLS = {}
+_BLAS_GUARD_LOCK = threading.Lock()
+_BLAS_GUARD_STATE = {"depth": 0, "prev": []}
+
+
+def _reset_after_fork():
+    # worker threads do not survive fork: a child process builds its own pools and starts with a fresh guard
+    global _BLAS_GUARD_LOCK
+    _RING_POOLS.clear()
+    _BLAS_GUARD_LOCK = threading.Lock()
+    _BLAS_GUARD_STATE.update(depth=0, prev=[])
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
+def _get_ring_pool(nt):
+    pool = _RING_POOLS.get(nt)
+    if pool is None:
+        import atexit
+        pool = ThreadPoolExecutor(max_workers=nt)
+        _RING_POOLS[nt] = pool
+        atexit.register(pool.shutdown, False)
+    return pool
+
+
 @contextlib.contextmanager
 def _blas_single_thread():
     """Temporarily set OpenBLAS to 1 thread to prevent spin-wait contention during batched small-matrix work
     and outer ThreadPoolExecutor parallelism across m."""
+    # Prefer direct cached OpenBLAS C handles (microsecond overhead vs threadpoolctl scanning loaded libs every call)
+    handles = _get_openblas_handles()
+    if handles:
+        # the thread count is process-global: only the outermost of overlapping (possibly concurrent) uses saves
+        # and restores it, so interleaved exits cannot leave OpenBLAS stuck at one thread
+        with _BLAS_GUARD_LOCK:
+            if _BLAS_GUARD_STATE["depth"] == 0:
+                _BLAS_GUARD_STATE["prev"] = [g() for g, _ in handles]
+                for _, s in handles:
+                    s(1)
+            _BLAS_GUARD_STATE["depth"] += 1
+        try:
+            yield
+        finally:
+            with _BLAS_GUARD_LOCK:
+                _BLAS_GUARD_STATE["depth"] -= 1
+                if _BLAS_GUARD_STATE["depth"] == 0:
+                    for (_, s), n in zip(handles, _BLAS_GUARD_STATE["prev"]):
+                        s(n)
+        return
     try:
         from threadpoolctl import threadpool_limits
     except ImportError:
@@ -980,17 +1041,7 @@ def _blas_single_thread():
         with threadpool_limits(limits=1, user_api="blas"):
             yield
         return
-    # fallback (Linux): call the set_num_threads entry points of the loaded OpenBLAS libraries directly
-    handles = _get_openblas_handles()
-    prev = []
-    for g, s in handles:
-        prev.append(g())
-        s(1)
-    try:
-        yield
-    finally:
-        for (g, s), n in zip(handles, prev):
-            s(n)
+    yield
 
 
 def _hodlr_factor(F_list, snr_vec, n0=160, r_max=28, sigma_tol=1e-7, oversample=6, n_power=1, rng=None):
@@ -1106,38 +1157,117 @@ def _hodlr_solve(fac, X):
     return _hodlr_apply_LTinv(fac, _hodlr_apply_Linv(fac, X))
 
 
+def _parse_l_mb_caps(l_mb_max):
+    """Parse ring_lmax / l_mb_max into per-field caps (T, E, B), each None or int."""
+    if l_mb_max is None:
+        return {"T": None, "E": None, "B": None}
+    if isinstance(l_mb_max, dict):
+        return {
+            "T": None if l_mb_max.get("T") is None else int(l_mb_max["T"]),
+            "E": None if l_mb_max.get("E", l_mb_max.get("P")) is None else int(l_mb_max.get("E", l_mb_max.get("P"))),
+            "B": None if l_mb_max.get("B", l_mb_max.get("P")) is None else int(l_mb_max.get("B", l_mb_max.get("P"))),
+        }
+    if isinstance(l_mb_max, (tuple, list)) and len(l_mb_max) == 2:
+        cT = None if l_mb_max[0] is None else int(l_mb_max[0])
+        cP = None if l_mb_max[1] is None else int(l_mb_max[1])
+        return {"T": cT, "E": cP, "B": cP}
+    c = int(l_mb_max)
+    return {"T": c, "E": c, "B": c}
+
+
+def _auto_l_mb_fields(noise, C_arr, fields, ld, l_mb_max):
+    """Select per-field ring-block multipole caps {T, E, B} <= ld: for each active field with nonzero signal,
+    cover all multipoles where peak C_l N_inv,max(l) > 2 (floored at min(ld, 256) so small problems stay exact),
+    capped by l_mb_max (None, int, (l_T, l_P) tuple, or dict)."""
+    ld = int(ld)
+    caps_in = _parse_l_mb_caps(l_mb_max)
+    Npeak = noise.max_Ninv_spec(ld)
+    out = {"T": 0, "E": 0, "B": 0}
+    for name, i in (("T", 0), ("E", 1), ("B", 2)):
+        if i not in FIELDS[fields]:
+            continue
+        if not np.any(C_arr[:ld + 1, i, i] > 0):
+            continue
+        cap = caps_in[name]
+        if cap is not None:
+            out[name] = min(ld, max(0, int(cap)))
+        else:
+            snr_l = C_arr[:ld + 1, i, i] * Npeak[:ld + 1, i, i]
+            nz = np.flatnonzero(snr_l > 2.0)
+            l_need = int(nz[-1]) if len(nz) else 0
+            out[name] = min(ld, max(min(ld, 256), l_need))
+    return out
+
+
 def _auto_l_mb(noise, C_arr, fields, ld, l_mb_max):
-    """Select ring-block multipole cap l_mb <= ld: when l_mb_max is None, cover all multipoles where peak
-    signal-to-noise C_l N_inv,max(l) > 2 (floored at min(ld, 256) so small problems stay exact)."""
-    if l_mb_max is not None:
-        return min(int(ld), int(l_mb_max))
-    Npeak = noise.max_Ninv_spec(int(ld))
-    l_need = min(int(ld), 256)
-    for i in FIELDS[fields]:
-        snr_l = C_arr[:ld + 1, i, i] * Npeak[:ld + 1, i, i]
-        nz = np.flatnonzero(snr_l > 2.0)
-        if len(nz):
-            l_need = max(l_need, int(nz[-1]))
-    return min(int(ld), l_need)
+    """Select maximum ring-block multipole cap l_mb <= ld across active fields."""
+    caps = _auto_l_mb_fields(noise, C_arr, fields, ld, l_mb_max)
+    return max(caps.values()) if caps else 0
+
+
+def _should_build_spin2_holes(noise, hole_pix, l_mb_E, max_snr_E, max_hole_modes_P, force=False):
+    """Return True when polarization point-source holes are deep and resolved enough at l_mb_E that a spin-2
+    hole Woodbury correction pays off (saving 3-5x iterations on resolved holes while avoiding setup overhead
+    on tiny sub-resolution holes)."""
+    if len(hole_pix) == 0 or l_mb_E < 2:
+        return False
+    f_hole = float(np.sum(noise.wpix[hole_pix])) / (4.0 * np.pi)
+    if len(hole_pix) > 80000 or f_hole > 0.10:
+        return False
+    if force:
+        return True
+    if max_snr_E <= 200.0:
+        return False
+    wp_mean = float(np.mean(noise.wpix[hole_pix]))
+    if noise.nside is not None:
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+        hb = ducc0.healpix.Healpix_Base(noise.nside, "RING")
+        pos = np.full(noise.npix, -1, dtype=np.int64)
+        pos[hole_pix] = np.arange(len(hole_pix))
+        nb = hb.neighbors(hole_pix).reshape(len(hole_pix), -1)
+        ii = np.repeat(np.arange(len(hole_pix)), nb.shape[1])
+        jj = nb.ravel()
+        ok = jj >= 0
+        ok[ok] = pos[jj[ok]] >= 0
+        graph = coo_matrix((np.ones(int(ok.sum()), dtype=np.int8), (ii[ok], pos[jj[ok]])),
+                           shape=(len(hole_pix), len(hole_pix)))
+        ncomp, _ = connected_components(graph, directed=False)
+        avg_pix = len(hole_pix) / max(int(ncomp), 1)
+        r_eff = np.sqrt(avg_pix * wp_mean / np.pi)
+        if l_mb_E * r_eff < 5.0:
+            return False
+        # Skip if super-pixel grouping to <= max_hole_modes_P would make super-pixels nearly as large as the holes
+        if len(hole_pix) > max_hole_modes_P:
+            nest, wp_nest = _hole_nest_keys(noise.nside, hole_pix)
+            shift = 2
+            while shift < 14 and len(np.unique(nest >> shift)) > max_hole_modes_P:
+                shift += 2
+            sp_rad = np.sqrt((4 ** (shift // 2)) * wp_nest / np.pi)
+            if sp_rad > 0.7 * r_eff or l_mb_E * sp_rad > 2.0:
+                return False
+        return True
+    return len(hole_pix) <= max_hole_modes_P and f_hole > 1e-4
 
 
 class _RingBlockPrecond:
     """Strictly symmetric positive-definite per-m ring-block preconditioner for masked curved-sky whitened
     systems A_0 = I + S B^T P^T N_pix^-1 P B S (T, EB, TEB; HEALPix, Gauss-Legendre or custom rings).
 
-    For each m <= l_mb (automatically covering all multipoles with peak C/N > 2 up to lmax_dat when
-    l_mb_max=None), factors the azimuthally-averaged ring coupling matrix per field exploiting half-hemisphere
-    parity (exact decoupling of even/odd l - m when ring weights are North-South symmetric to within 3%), using
-    exact dense Cholesky (storing L^{-1}) on blocks N <= n0 and an approximate-upper-bound HODLR factorization
+    For each active field (T, E, B), automatically chooses its own multipole cap l_mb_f <= lmax_dat covering
+    all multipoles where peak C_l N_inv,max(l) > 2 (saving memory and set-up when E reaches C/N = 2 below T),
+    factors the azimuthally-averaged ring coupling matrix per field exploiting half-hemisphere parity (exact
+    decoupling of even/odd l - m when ring weights are North-South symmetric to within 3%), using exact dense
+    Cholesky (storing L^{-1}) on blocks N <= n0 and an approximate-upper-bound HODLR factorization
     (M_hodlr >~ A_ring, O(N log N) memory and setup per m) on larger blocks.  Decouples T and E in X-space via
     exact per-l 2x2 S^{-1} S_diag congruence (kappa <= (1+rho)/(1-rho) ~ 3.5 for TEB at all C/N), automatically
-    aligns tilted masks with the z-axis via unitary ducc0.sht.rotate_alm, and adds an exact low-rank Woodbury
-    correction for compact point-source holes inside observed rings (cached in RAM for small l_mb, matrix-free
-    via ducc0.sht.synthesis_general / adjoint_synthesis_general on only the hole pixels for large l_mb)."""
+    aligns tilted masks with the z-axis via unitary ducc0.sht.rotate_alm, and adds exact low-rank Woodbury
+    corrections for compact point-source holes inside observed rings (spin-0 for T, and spin-2 for P when holes
+    are deep and resolved at l_mb_E)."""
 
     def __init__(self, op, noise, C, fields, M_iso=None, l_mb_max=None, auto_rotate=True,
-                 hole_correction=True, max_hole_modes=1500, ns_sym_tol=0.03, hole_cache_mb=64.0,
-                 hodlr_n0=None, _ring_override=None):
+                 hole_correction=True, max_hole_modes=1500, max_hole_modes_P=1000, ns_sym_tol=0.03,
+                 hole_cache_mb=64.0, hodlr_n0=None, _ring_override=None):
         self.op, self.noise, self.fields = op, noise, fields
         ld, lu = int(op.lmax_dat), int(op.lmax_unl)
         self.ld, self.lu = ld, lu
@@ -1149,14 +1279,19 @@ class _RingBlockPrecond:
         if M_iso is None:
             M_iso = self.S.one_plus_inv(PerMode(op, noise.mean_Ninv_spec("full"), "unl", fields))
         self.M_iso = M_iso
-        self.l_mb = _auto_l_mb(noise, C_arr, fields, ld, l_mb_max)
+        caps = _auto_l_mb_fields(noise, C_arr, fields, ld, l_mb_max)
+        self.l_mb_T = caps["T"]
+        self.l_mb_E = caps["E"]
+        self.l_mb_B = caps["B"]
+        self.l_mb = max(self.l_mb_T, self.l_mb_E, self.l_mb_B)
         lmb = self.l_mb
         active_c = [k for k, i in enumerate(idx) if np.any(C_arr[:lmb + 1, i, i] > 0)]
         self.active = bool(active_c) and (lmb >= 2) and not getattr(noise, "is_uniform", False)
         if not self.active:
             return
-        self.has_B = ("E" in fields) and bool(np.any(C_arr[:lmb + 1, 2, 2] > 0))
+        self.has_B = ("E" in fields) and (self.l_mb_B >= 2)
         self.has_TE = (fields == "TEB") and bool(np.any(C_arr[:lmb + 1, 0, 1] != 0))
+        self._lidx_mb = _alm_l(lmb)
         if self.has_TE:
             S_sub = self.S.table[:lmb + 1, :2, :2]
             s_diag = np.sqrt(np.maximum(np.stack([C_arr[:lmb + 1, 0, 0], C_arr[:lmb + 1, 1, 1]], axis=1), 0.0))
@@ -1170,7 +1305,15 @@ class _RingBlockPrecond:
                 else:
                     T_mat[l] = np.eye(2)
             self._T_mat = T_mat
-            self._lidx_mb = _alm_l(lmb)
+
+        # Per-field isotropic tail weights on l_mb_f < l <= lmb (keeps T diag(M_T, M_E) T^T strictly SPD!)
+        Ninv_full = noise.mean_Ninv_spec("full")
+        self._iso_tail_T = (1.0 / (1.0 + C_arr[:lmb + 1, 0, 0] * Ninv_full[:lmb + 1, 0, 0]))[self._lidx_mb] if (
+            0 < self.l_mb_T < lmb) else None
+        self._iso_tail_E = (1.0 / (1.0 + C_arr[:lmb + 1, 1, 1] * Ninv_full[:lmb + 1, 1, 1]))[self._lidx_mb] if (
+            0 < self.l_mb_E < lmb) else None
+        self._iso_tail_B = (1.0 / (1.0 + C_arr[:lmb + 1, 2, 2] * Ninv_full[:lmb + 1, 2, 2]))[self._lidx_mb] if (
+            self.has_B and 0 < self.l_mb_B < lmb) else None
 
         self.euler = None
         if _ring_override is None and auto_rotate:
@@ -1178,7 +1321,15 @@ class _RingBlockPrecond:
             if rot is not None:
                 self.euler, best_ax = rot
 
-        has_compact_holes = False
+        Npeak = noise.max_Ninv_spec(lmb)
+        snr_T = C_arr[:lmb + 1, 0, 0] * Npeak[:lmb + 1, 0, 0] if "T" in fields else np.zeros(lmb + 1)
+        snr_E = C_arr[:lmb + 1, 1, 1] * Npeak[:lmb + 1, 1, 1] if "E" in fields else np.zeros(lmb + 1)
+        snr_B = C_arr[:lmb + 1, 2, 2] * Npeak[:lmb + 1, 2, 2] if self.has_B else np.zeros(lmb + 1)
+        force_holes = (hole_correction == "force")
+        do_holes = bool(hole_correction)
+
+        has_compact_holes_T = False
+        has_compact_holes_P = False
         if _ring_override is not None:
             theta, W_T, W_P = _ring_override
             nring = len(theta)
@@ -1195,40 +1346,52 @@ class _RingBlockPrecond:
                 return out
 
             W_T = get_ring_w(noise.ninv_T) if "T" in fields else None
-            W_P = get_ring_w(0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) if "E" in fields else None
+            tr_P = 0.5 * (noise.ninv_P[0] + noise.ninv_P[2]) if "E" in fields else None
+            W_P = get_ring_w(tr_P) if tr_P is not None else None
 
-            # When compact point-source holes are present inside observed rings, smoothly interpolate W_T across
-            # hole-affected rings (0 < frac_zero < 0.35) so the ring operator stays low-rank for HODLR while
-            # _build_hole_woodbury subtracts the exact delta_w = W_T_sm/nphi - ninv_T >= 0 on the hole pixels.
-            if hole_correction and W_T is not None:
+            def smooth_ring_holes(ninv_arr):
                 wp = noise.wpix
                 dens = np.empty(nring, dtype=np.float64)
                 has_hole_r = np.zeros(nring, dtype=bool)
                 for r in range(nring):
                     sl = slice(rs[r], rs[r] + nphi[r])
-                    nr = noise.ninv_T[sl]
+                    nr = ninv_arr[sl]
                     wsum = float(np.sum(wp[sl]))
                     dens[r] = float(np.sum(nr)) / max(wsum, 1e-300)
                     fz = float(np.mean(nr <= 0.0))
                     if 0.0 < fz < 0.35:
                         has_hole_r[r] = True
                 clean_obs = (~has_hole_r) & (dens > 0.0)
-                if np.any(has_hole_r) and np.any(clean_obs):
-                    dens_sm = dens.copy()
-                    dens_sm[has_hole_r] = np.interp(
-                        np.flatnonzero(has_hole_r), np.flatnonzero(clean_obs), dens[clean_obs]
-                    )
-                    W_T_sm = np.empty(nring, dtype=np.float64)
-                    w_ring_pix = np.empty(noise.npix, dtype=np.float64)
-                    for r in range(nring):
-                        sl = slice(rs[r], rs[r] + nphi[r])
-                        W_T_sm[r] = dens_sm[r] * float(np.sum(wp[sl]))
-                        w_ring_pix[sl] = W_T_sm[r] / nphi[r]
-                    hole_pix = np.flatnonzero((noise.ninv_T <= 1e-6 * w_ring_pix) & (w_ring_pix > 0))
-                    f_hole = float(np.sum(wp[hole_pix])) / (4.0 * np.pi)
-                    if 0 < len(hole_pix) <= 80000 and f_hole <= 0.10:
-                        W_T = W_T_sm
-                        has_compact_holes = True
+                if not (np.any(has_hole_r) and np.any(clean_obs)):
+                    return None, np.zeros(0, dtype=int)
+                dens_sm = dens.copy()
+                dens_sm[has_hole_r] = np.interp(
+                    np.flatnonzero(has_hole_r), np.flatnonzero(clean_obs), dens[clean_obs]
+                )
+                W_sm = np.empty(nring, dtype=np.float64)
+                w_ring_pix = np.empty(noise.npix, dtype=np.float64)
+                for r in range(nring):
+                    sl = slice(rs[r], rs[r] + nphi[r])
+                    W_sm[r] = dens_sm[r] * float(np.sum(wp[sl]))
+                    w_ring_pix[sl] = W_sm[r] / nphi[r]
+                hp = np.flatnonzero((ninv_arr <= 1e-6 * w_ring_pix) & (w_ring_pix > 0))
+                return W_sm, hp
+
+            # Smoothly interpolate W_T across hole-affected rings (0 < frac_zero < 0.35) so the ring operator stays
+            # low-rank for HODLR while _build_hole_woodbury subtracts delta_w = W_T_sm/nphi - ninv_T >= 0.
+            if do_holes and W_T is not None:
+                W_T_sm, hp_T = smooth_ring_holes(noise.ninv_T)
+                if W_T_sm is not None and 0 < len(hp_T) <= 80000 and float(np.sum(noise.wpix[hp_T])) / (4.0 * np.pi) <= 0.10:
+                    W_T = W_T_sm
+                    has_compact_holes_T = True
+            if do_holes and W_P is not None and self.l_mb_E >= 2:
+                W_P_sm, hp_P = smooth_ring_holes(tr_P)
+                max_snr_E = float(np.max(snr_E[:self.l_mb_E + 1])) if self.l_mb_E >= 2 else 0.0
+                if W_P_sm is not None and _should_build_spin2_holes(
+                    noise, hp_P, self.l_mb_E, max_snr_E, int(max_hole_modes_P), force=force_holes
+                ):
+                    W_P = W_P_sm
+                    has_compact_holes_P = True
         else:
             # 1D Gauss-Legendre quadrature rings (2*lmb + 4 points, ~50 KB instead of a full 2D GLGrid)
             nring = 2 * lmb + 4
@@ -1307,38 +1470,46 @@ class _RingBlockPrecond:
             swP_nz = np.sqrt(np.maximum((WP_p if sym_th else W_P)[nz_mask], 0.0)) if W_P is not None else None
         sin_nz = np.sin(th_nz)
 
-        self._m_starts = np.zeros(lmb + 2, dtype=int)
-        for m in range(lmb + 1):
-            self._m_starts[m + 1] = self._m_starts[m] + (lmb + 1 - m)
+        def _make_m_layout(lf):
+            ms = np.zeros(lf + 2, dtype=int)
+            for m in range(lf + 1):
+                ms[m + 1] = ms[m] + (lf + 1 - m)
+            dims = [(max(m, 2), lf + 1 - max(m, 2)) for m in range(lf + 1)]
+            return ms, dims
 
-        Npeak = noise.max_Ninv_spec(lmb)
+        self._m_starts, self.m_dims = _make_m_layout(lmb)
+        self._m_starts_T, self.m_dims_T = _make_m_layout(self.l_mb_T) if self.l_mb_T >= 2 else (None, None)
+        self._m_starts_E, self.m_dims_E = _make_m_layout(self.l_mb_E) if self.l_mb_E >= 2 else (None, None)
+        self._m_starts_B, self.m_dims_B = _make_m_layout(self.l_mb_B) if self.has_B else (None, None)
+
         sT = np.sqrt(np.maximum(C_arr[:lmb + 1, 0, 0], 0.0)) * noise.beam_T[:lmb + 1]
         sE = np.sqrt(np.maximum(C_arr[:lmb + 1, 1, 1], 0.0)) * noise.beam_P[:lmb + 1]
         sB = np.sqrt(np.maximum(C_arr[:lmb + 1, 2, 2], 0.0)) * noise.beam_P[:lmb + 1] if self.has_B else None
-        snr_T = C_arr[:lmb + 1, 0, 0] * Npeak[:lmb + 1, 0, 0] if "T" in fields else np.zeros(lmb + 1)
-        snr_E = C_arr[:lmb + 1, 1, 1] * Npeak[:lmb + 1, 1, 1] if "E" in fields else np.zeros(lmb + 1)
-        snr_B = C_arr[:lmb + 1, 2, 2] * Npeak[:lmb + 1, 2, 2] if self.has_B else np.zeros(lmb + 1)
 
-        # Adaptive HODLR leaf size: exact dense leaves for small/moderate l_mb, O(N log N) HODLR above.
-        if hodlr_n0 is not None:
-            n0 = int(hodlr_n0)
-        elif lmb <= 512:
-            n0 = 256
-        elif lmb <= 1500:
-            n0 = 160
-        else:
-            n0 = 112
-        # Tight HODLR tolerance on T when hole Woodbury will be built (since K = I - U^T M_ring U has small
+        def _pick_n0(lf):
+            if hodlr_n0 is not None:
+                return int(hodlr_n0)
+            if lf <= 512:
+                return 256
+            if lf <= 1500:
+                return 160
+            return 112
+
+        n0_T = _pick_n0(self.l_mb_T)
+        n0_E = _pick_n0(self.l_mb_E)
+        n0_B = _pick_n0(self.l_mb_B)
+        # Tight HODLR tolerance on T / P when hole Woodbury will be built (since K = I - U^T M_ring U has small
         # eigenvalues on resolved holes); 1e-4 otherwise.  Double r_max when N-S asymmetric (even+odd coupled).
-        stol_T = 1e-7 if has_compact_holes else 1e-4
-        rmax_T = (28 if has_compact_holes else 18) * (1 if self.ns_sym_T else 2)
-        stol_P = 1e-4
-        rmax_P = 18 * (1 if self.ns_sym_P else 2)
+        stol_T = 1e-7 if has_compact_holes_T else 1e-4
+        rmax_T = (28 if has_compact_holes_T else 18) * (1 if self.ns_sym_T else 2)
+        stol_P = 1e-7 if has_compact_holes_P else 1e-4
+        rmax_P = (28 if has_compact_holes_P else 18) * (1 if self.ns_sym_P else 2)
 
-        self.m_dims = [(max(m, 2), lmb + 1 - max(m, 2)) for m in range(lmb + 1)]
-        self.chols_T = [None] * (lmb + 1) if "T" in fields else None
-        self.chols_E = [None] * (lmb + 1) if "E" in fields else None
-        self.chols_B = [None] * (lmb + 1) if self.has_B else None
+        l_T, l_E, l_B = self.l_mb_T, self.l_mb_E, self.l_mb_B
+        l_P = max(l_E, l_B)
+        self.chols_T = [None] * (l_T + 1) if ("T" in fields and l_T >= 2) else None
+        self.chols_E = [None] * (l_E + 1) if ("E" in fields and l_E >= 2) else None
+        self.chols_B = [None] * (l_B + 1) if self.has_B else None
 
         chunk = 32 if lmb >= 256 else 64
         chunks = [(m0, min(lmb + 1, m0 + chunk)) for m0 in range(0, lmb + 1, chunk)]
@@ -1352,169 +1523,224 @@ class _RingBlockPrecond:
             res_T, res_E, res_B = [], [], []
             if not np.any(keep_r):
                 for m in range(m0, m1):
-                    _, nl = self.m_dims[m]
-                    if nl <= 0:
-                        if self.chols_T is not None:
+                    if self.chols_T is not None and m <= l_T:
+                        _, nl = self.m_dims_T[m]
+                        if nl <= 0:
                             res_T.append(None)
-                        if self.chols_E is not None:
+                        else:
+                            ne, no = (nl + 1) // 2, nl // 2
+                            res_T.append((("leaf", np.eye(ne)), ("leaf", np.eye(no)) if no else None)
+                                         if self.ns_sym_T else ("leaf", np.eye(nl)))
+                    if self.chols_E is not None and m <= l_E:
+                        _, nl = self.m_dims_E[m]
+                        if nl <= 0:
                             res_E.append(None)
-                        if self.has_B:
+                        else:
+                            ne, no = (nl + 1) // 2, nl // 2
+                            res_E.append((("leaf", np.eye(ne)), ("leaf", np.eye(no)) if no else None)
+                                         if self.ns_sym_P else ("leaf", np.eye(nl)))
+                    if self.has_B and m <= l_B:
+                        _, nl = self.m_dims_B[m]
+                        if nl <= 0:
                             res_B.append(None)
-                        continue
-                    ne = (nl + 1) // 2
-                    no = nl // 2
-                    id_e = ("leaf", np.eye(ne, dtype=np.float64))
-                    id_o = ("leaf", np.eye(no, dtype=np.float64)) if no else None
-                    id_f = ("leaf", np.eye(nl, dtype=np.float64))
-                    if self.chols_T is not None:
-                        res_T.append((id_e, id_o) if self.ns_sym_T else id_f)
-                    if self.chols_E is not None:
-                        res_E.append((id_e, id_o) if self.ns_sym_P else id_f)
-                        if self.has_B:
-                            res_B.append((id_e, id_o) if self.ns_sym_P else id_f)
+                        else:
+                            ne, no = (nl + 1) // 2, nl // 2
+                            res_B.append((("leaf", np.eye(ne)), ("leaf", np.eye(no)) if no else None)
+                                         if self.ns_sym_P else ("leaf", np.eye(nl)))
                 return m0, m1, res_T, res_E, res_B
 
             th_c = th_nz[keep_r]
             swT_c = swT_nz[keep_r] if swT_nz is not None else None
             swP_c = swP_nz[keep_r] if swP_nz is not None else None
-            if "E" in fields:
-                L0, Fp, Fm = _spin2_leg_chunk(lmb, th_c, mvals)
-            else:
-                L0 = _spin0_leg_chunk(lmb, th_c, mvals)
+            need_T = (self.chols_T is not None) and (m0 <= l_T)
+            need_P = ("E" in fields) and (l_P >= 2) and (m0 <= l_P)
+            L0_T = Fp = Fm = None
+            if need_P:
+                mvals_P = mvals[mvals <= l_P]
+                L0_P, Fp, Fm = _spin2_leg_chunk(l_P, th_c, mvals_P)
+                if need_T and l_T <= l_P and m1 - 1 <= l_P:
+                    L0_T = L0_P
+                elif need_T:
+                    L0_T = _spin0_leg_chunk(l_T, th_c, mvals[mvals <= l_T])
+            elif need_T:
+                L0_T = _spin0_leg_chunk(l_T, th_c, mvals[mvals <= l_T])
+
             rng_c = np.random.default_rng(10007 + m0)
             for j, m in enumerate(range(m0, m1)):
-                l_start, nl = self.m_dims[m]
-                if nl <= 0:
-                    if self.chols_T is not None:
+                if self.chols_T is not None and m <= l_T:
+                    l_start, nl = self.m_dims_T[m]
+                    if nl <= 0:
                         res_T.append(None)
-                    if self.chols_E is not None:
-                        res_E.append(None)
-                    if self.has_B:
-                        res_B.append(None)
-                    continue
-                sl = slice(l_start - m0, lmb + 1 - m0)
-                ev = np.arange(0, nl, 2)
-                od = np.arange(1, nl, 2)
-                if self.chols_T is not None:
-                    A0 = L0[sl, :, j]
-                    sm = sT[l_start:lmb + 1]
-                    snm = snr_T[l_start:lmb + 1]
-                    if self.ns_sym_T:
-                        fe = _hodlr_factor([(sm[ev, None] * A0[ev]) * swT_c[None, :]], snm[ev],
-                                           n0=n0, r_max=rmax_T, sigma_tol=stol_T, rng=rng_c)
-                        fo = _hodlr_factor([(sm[od, None] * A0[od]) * swT_c[None, :]], snm[od],
-                                           n0=n0, r_max=rmax_T, sigma_tol=stol_T, rng=rng_c) if len(od) else None
-                        res_T.append((fe, fo))
                     else:
-                        res_T.append(_hodlr_factor([(sm[:, None] * A0) * swT_c[None, :]], snm,
-                                                   n0=n0, r_max=rmax_T, sigma_tol=stol_T, rng=rng_c))
-                if self.chols_E is not None:
-                    fp_m, fm_m = Fp[sl, :, j], Fm[sl, :, j]
-                    sm = sE[l_start:lmb + 1]
-                    snm = snr_E[l_start:lmb + 1]
-                    if self.ns_sym_P:
-                        fe = _hodlr_factor([(sm[ev, None] * fp_m[ev]) * swP_c[None, :],
-                                            (sm[ev, None] * fm_m[ev]) * swP_c[None, :]], snm[ev],
-                                           n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c)
-                        fo = _hodlr_factor([(sm[od, None] * fp_m[od]) * swP_c[None, :],
-                                            (sm[od, None] * fm_m[od]) * swP_c[None, :]], snm[od],
-                                           n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c) if len(od) else None
-                        res_E.append((fe, fo))
-                        if self.has_B:
-                            smb = sB[l_start:lmb + 1]
-                            snb = snr_B[l_start:lmb + 1]
+                        sl = slice(l_start - m0, l_T + 1 - m0)
+                        A0 = L0_T[sl, :, j]
+                        sm = sT[l_start:l_T + 1]
+                        snm = snr_T[l_start:l_T + 1]
+                        if self.ns_sym_T:
+                            ev = np.arange(0, nl, 2)
+                            od = np.arange(1, nl, 2)
+                            fe = _hodlr_factor([(sm[ev, None] * A0[ev]) * swT_c[None, :]], snm[ev],
+                                               n0=n0_T, r_max=rmax_T, sigma_tol=stol_T, rng=rng_c)
+                            fo = _hodlr_factor([(sm[od, None] * A0[od]) * swT_c[None, :]], snm[od],
+                                               n0=n0_T, r_max=rmax_T, sigma_tol=stol_T, rng=rng_c) if len(od) else None
+                            res_T.append((fe, fo))
+                        else:
+                            res_T.append(_hodlr_factor([(sm[:, None] * A0) * swT_c[None, :]], snm,
+                                                       n0=n0_T, r_max=rmax_T, sigma_tol=stol_T, rng=rng_c))
+                if self.chols_E is not None and m <= l_E:
+                    l_start, nl = self.m_dims_E[m]
+                    if nl <= 0:
+                        res_E.append(None)
+                    else:
+                        sl = slice(l_start - m0, l_E + 1 - m0)
+                        fp_m, fm_m = Fp[sl, :, j], Fm[sl, :, j]
+                        sm = sE[l_start:l_E + 1]
+                        snm = snr_E[l_start:l_E + 1]
+                        if self.ns_sym_P:
+                            ev = np.arange(0, nl, 2)
+                            od = np.arange(1, nl, 2)
+                            fe = _hodlr_factor([(sm[ev, None] * fp_m[ev]) * swP_c[None, :],
+                                                (sm[ev, None] * fm_m[ev]) * swP_c[None, :]], snm[ev],
+                                               n0=n0_E, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c)
+                            fo = _hodlr_factor([(sm[od, None] * fp_m[od]) * swP_c[None, :],
+                                                (sm[od, None] * fm_m[od]) * swP_c[None, :]], snm[od],
+                                               n0=n0_E, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c) if len(od) else None
+                            res_E.append((fe, fo))
+                        else:
+                            res_E.append(_hodlr_factor([(sm[:, None] * fp_m) * swP_c[None, :],
+                                                        (sm[:, None] * fm_m) * swP_c[None, :]], snm,
+                                                       n0=n0_E, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c))
+                if self.has_B and m <= l_B:
+                    l_start, nl = self.m_dims_B[m]
+                    if nl <= 0:
+                        res_B.append(None)
+                    else:
+                        sl = slice(l_start - m0, l_B + 1 - m0)
+                        fp_m, fm_m = Fp[sl, :, j], Fm[sl, :, j]
+                        smb = sB[l_start:l_B + 1]
+                        snb = snr_B[l_start:l_B + 1]
+                        if self.ns_sym_P:
+                            ev = np.arange(0, nl, 2)
+                            od = np.arange(1, nl, 2)
                             fbe = _hodlr_factor([(smb[ev, None] * fp_m[ev]) * swP_c[None, :],
                                                  (smb[ev, None] * fm_m[ev]) * swP_c[None, :]], snb[ev],
-                                                n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c)
+                                                n0=n0_B, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c)
                             fbo = _hodlr_factor([(smb[od, None] * fp_m[od]) * swP_c[None, :],
                                                  (smb[od, None] * fm_m[od]) * swP_c[None, :]], snb[od],
-                                                n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c) if len(od) else None
+                                                n0=n0_B, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c) if len(od) else None
                             res_B.append((fbe, fbo))
-                    else:
-                        res_E.append(_hodlr_factor([(sm[:, None] * fp_m) * swP_c[None, :],
-                                                    (sm[:, None] * fm_m) * swP_c[None, :]], snm,
-                                                   n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c))
-                        if self.has_B:
-                            smb = sB[l_start:lmb + 1]
-                            snb = snr_B[l_start:lmb + 1]
+                        else:
                             res_B.append(_hodlr_factor([(smb[:, None] * fp_m) * swP_c[None, :],
                                                         (smb[:, None] * fm_m) * swP_c[None, :]], snb,
-                                                       n0=n0, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c))
+                                                       n0=n0_B, r_max=rmax_P, sigma_tol=stol_P, rng=rng_c))
             return m0, m1, res_T, res_E, res_B
 
         nt = max(1, int(noise.nthreads))
         with _blas_single_thread():
             if nt > 1 and len(chunks) > 1 and lmb >= 128:
-                with ThreadPoolExecutor(max_workers=nt) as ex:
-                    for m0, m1, rT, rE, rB in ex.map(lambda c: build_chunk(c[0], c[1]), chunks):
-                        if self.chols_T is not None:
-                            self.chols_T[m0:m1] = rT
-                        if self.chols_E is not None:
-                            self.chols_E[m0:m1] = rE
-                        if self.chols_B is not None:
-                            self.chols_B[m0:m1] = rB
+                pool = _get_ring_pool(nt)
+                for m0, m1, rT, rE, rB in pool.map(lambda c: build_chunk(c[0], c[1]), chunks):
+                    if self.chols_T is not None and rT:
+                        self.chols_T[m0:m0 + len(rT)] = rT
+                    if self.chols_E is not None and rE:
+                        self.chols_E[m0:m0 + len(rE)] = rE
+                    if self.chols_B is not None and rB:
+                        self.chols_B[m0:m0 + len(rB)] = rB
             else:
                 for m0, m1 in chunks:
                     m0, m1, rT, rE, rB = build_chunk(m0, m1)
-                    if self.chols_T is not None:
-                        self.chols_T[m0:m1] = rT
-                    if self.chols_E is not None:
-                        self.chols_E[m0:m1] = rE
-                    if self.chols_B is not None:
-                        self.chols_B[m0:m1] = rB
+                    if self.chols_T is not None and rT:
+                        self.chols_T[m0:m0 + len(rT)] = rT
+                    if self.chols_E is not None and rE:
+                        self.chols_E[m0:m0 + len(rE)] = rE
+                    if self.chols_B is not None and rB:
+                        self.chols_B[m0:m0 + len(rB)] = rB
 
         self._hole_mode = None
-        if hole_correction and "T" in fields and self.euler is None and _ring_override is None:
+        self._hole_P_data = None
+        if do_holes and "T" in fields and self.l_mb_T >= 2 and self.euler is None and _ring_override is None:
             # Must use the exact ring weights factored into chols_T (N-S symmetrized when ns_sym_T is True)
             # so M_ring - U U^T >= I and the Woodbury capacitance K = I - U^T M_ring^-1 U stays SPD (up to the
             # HODLR approximation, hence the eigenvalue floor on K).
             W_T_used = 0.5 * (W_T + W_T[::-1]) if self.ns_sym_T else W_T
             self._build_hole_woodbury(noise, W_T_used, sT, int(max_hole_modes), float(hole_cache_mb))
+        if has_compact_holes_P and self.euler is None and _ring_override is None:
+            W_P_used = 0.5 * (W_P + W_P[::-1]) if self.ns_sym_P else W_P
+            self._build_hole_woodbury_P(noise, W_P_used, sE, sB, int(max_hole_modes_P))
 
-    def _solve_chols_batch(self, chols, ns_sym, X_batch):
-        K = X_batch.shape[0]
-        out = X_batch.copy()
+    def _solve_chols_batch(self, chols, ns_sym, X_batch, l_f=None, m_dims_f=None, m_starts_f=None, iso_tail=None):
+        if l_f is None:
+            l_f, m_dims_f, m_starts_f = self.l_mb, self.m_dims, self._m_starts
+        sub = (l_f < self.l_mb)
+        X_in = np.stack([_cut(x, l_f) for x in X_batch]) if sub else X_batch
+        K = X_in.shape[0]
+        out = X_in.copy()
         nt = max(1, int(self.noise.nthreads))
 
         def work(m0, m1):
             for m in range(m0, m1):
-                l_start, nl = self.m_dims[m]
+                l_start, nl = m_dims_f[m]
                 if nl <= 0:
                     continue
                 cf = chols[m]
                 if cf is None:
                     continue
-                s0 = self._m_starts[m] + (l_start - m)
+                s0 = m_starts_f[m] + (l_start - m)
                 s1 = s0 + nl
-                rhs = X_batch[:, s0:s1].T
-                if ns_sym:
-                    fe, fo = cf
-                    if m == 0:
-                        out[:, s0:s1:2] = _hodlr_solve(fe, np.ascontiguousarray(rhs[0::2].real)).T
-                        if fo is not None:
-                            out[:, s0 + 1:s1:2] = _hodlr_solve(fo, np.ascontiguousarray(rhs[1::2].real)).T
+                if K == 1:
+                    v_r = X_in[0, s0:s1].view(np.float64).reshape(nl, 2)
+                    o_r = out[0, s0:s1].view(np.float64).reshape(nl, 2)
+                    if ns_sym:
+                        fe, fo = cf
+                        if m == 0:
+                            o_r[0::2, 0] = _hodlr_solve(fe, v_r[0::2, :1])[:, 0]
+                            o_r[0::2, 1] = 0.0
+                            if fo is not None:
+                                o_r[1::2, 0] = _hodlr_solve(fo, v_r[1::2, :1])[:, 0]
+                                o_r[1::2, 1] = 0.0
+                        else:
+                            o_r[0::2] = _hodlr_solve(fe, v_r[0::2])
+                            if fo is not None:
+                                o_r[1::2] = _hodlr_solve(fo, v_r[1::2])
                     else:
-                        re = _hodlr_solve(fe, np.hstack([rhs[0::2].real, rhs[0::2].imag]))
-                        out[:, s0:s1:2] = (re[:, :K] + 1j * re[:, K:]).T
-                        if fo is not None:
-                            ro = _hodlr_solve(fo, np.hstack([rhs[1::2].real, rhs[1::2].imag]))
-                            out[:, s0 + 1:s1:2] = (ro[:, :K] + 1j * ro[:, K:]).T
+                        if m == 0:
+                            o_r[:, 0] = _hodlr_solve(cf, v_r[:, :1])[:, 0]
+                            o_r[:, 1] = 0.0
+                        else:
+                            o_r[:] = _hodlr_solve(cf, v_r)
                 else:
-                    if m == 0:
-                        out[:, s0:s1] = _hodlr_solve(cf, np.ascontiguousarray(rhs.real)).T
+                    rhs = X_in[:, s0:s1].T
+                    if ns_sym:
+                        fe, fo = cf
+                        if m == 0:
+                            out[:, s0:s1:2] = _hodlr_solve(fe, np.ascontiguousarray(rhs[0::2].real)).T
+                            if fo is not None:
+                                out[:, s0 + 1:s1:2] = _hodlr_solve(fo, np.ascontiguousarray(rhs[1::2].real)).T
+                        else:
+                            re = _hodlr_solve(fe, np.hstack([rhs[0::2].real, rhs[0::2].imag]))
+                            out[:, s0:s1:2] = (re[:, :K] + 1j * re[:, K:]).T
+                            if fo is not None:
+                                ro = _hodlr_solve(fo, np.hstack([rhs[1::2].real, rhs[1::2].imag]))
+                                out[:, s0 + 1:s1:2] = (ro[:, :K] + 1j * ro[:, K:]).T
                     else:
-                        r2 = _hodlr_solve(cf, np.hstack([rhs.real, rhs.imag]))
-                        out[:, s0:s1] = (r2[:, :K] + 1j * r2[:, K:]).T
+                        if m == 0:
+                            out[:, s0:s1] = _hodlr_solve(cf, np.ascontiguousarray(rhs.real)).T
+                        else:
+                            r2 = _hodlr_solve(cf, np.hstack([rhs.real, rhs.imag]))
+                            out[:, s0:s1] = (r2[:, :K] + 1j * r2[:, K:]).T
 
         with _blas_single_thread():
-            if nt > 1 and self.l_mb >= 256:
-                blk = max(32, (self.l_mb + 1) // (4 * nt))
-                ranges = [(s, min(self.l_mb + 1, s + blk)) for s in range(0, self.l_mb + 1, blk)]
-                with ThreadPoolExecutor(max_workers=nt) as ex:
-                    list(ex.map(lambda r: work(r[0], r[1]), ranges))
+            if nt > 1 and l_f >= 256:
+                blk = max(32, (l_f + 1) // (4 * nt))
+                ranges = [(s, min(l_f + 1, s + blk)) for s in range(0, l_f + 1, blk)]
+                list(_get_ring_pool(nt).map(lambda r: work(r[0], r[1]), ranges))
             else:
-                work(0, self.l_mb + 1)
-        return out
+                work(0, l_f + 1)
+        if not sub:
+            return out
+        full_out = X_batch * iso_tail[None, :] if iso_tail is not None else X_batch.copy()
+        full_out[:, self._lidx_mb <= l_f] = out
+        return full_out
 
     def _apply_mblock_batch(self, R_batch):
         if self.has_TE:
@@ -1532,11 +1758,14 @@ class _RingBlockPrecond:
         sol = X.copy()
         iE = 1 if "T" in self.fields else 0
         if self.chols_T is not None:
-            sol[:, 0] = self._solve_chols_batch(self.chols_T, self.ns_sym_T, X[:, 0])
+            sol[:, 0] = self._solve_chols_batch(self.chols_T, self.ns_sym_T, X[:, 0],
+                                                self.l_mb_T, self.m_dims_T, self._m_starts_T, self._iso_tail_T)
         if self.chols_E is not None:
-            sol[:, iE] = self._solve_chols_batch(self.chols_E, self.ns_sym_P, X[:, iE])
+            sol[:, iE] = self._solve_chols_batch(self.chols_E, self.ns_sym_P, X[:, iE],
+                                                 self.l_mb_E, self.m_dims_E, self._m_starts_E, self._iso_tail_E)
         if self.chols_B is not None:
-            sol[:, iE + 1] = self._solve_chols_batch(self.chols_B, self.ns_sym_P, X[:, iE + 1])
+            sol[:, iE + 1] = self._solve_chols_batch(self.chols_B, self.ns_sym_P, X[:, iE + 1],
+                                                     self.l_mb_B, self.m_dims_B, self._m_starts_B, self._iso_tail_B)
         if self.euler is not None:
             psi, th, ph = self.euler
             sol = np.stack([ducc0.sht.rotate_alm(np.ascontiguousarray(x), self.l_mb, -ph, -th, -psi,
@@ -1551,7 +1780,7 @@ class _RingBlockPrecond:
         return sol
 
     def _build_hole_woodbury(self, noise, W_T, sT, max_hole_modes, hole_cache_mb=64.0):
-        """Low-rank Woodbury correction for compact point-source holes inside observed rings.
+        """Low-rank Woodbury correction for compact point-source holes inside observed rings (spin-0 T).
         Uses cached dense basis when <= hole_cache_mb, and matrix-free sparse-location SHTs (with fast exact
         per-m BLAS dsyrk assembly of K = I - U^T M_ring U) for larger problems."""
         nphi = noise.geom["nphi"].astype(int)
@@ -1568,8 +1797,7 @@ class _RingBlockPrecond:
             for p in hole_pix:
                 groups.append(np.array([p]))
         elif noise.nside is not None:
-            hb = ducc0.healpix.Healpix_Base(noise.nside, "RING")
-            nest = hb.ring2nest(hole_pix)
+            nest = _hole_nest_keys(noise.nside, hole_pix)[0]
             shift = 2
             while True:
                 keys = nest >> shift
@@ -1595,11 +1823,11 @@ class _RingBlockPrecond:
         ang = np.ascontiguousarray(ang, dtype=np.float64)
         loc_map = np.full(noise.npix, -1, dtype=int)
         loc_map[hole_pix] = np.arange(len(hole_pix))
-        lmb, nt = self.l_mb, noise.nthreads
-        lidx_mb = _alm_l(lmb)
-        bT_mb = noise.beam_T[:lmb + 1][lidx_mb]
-        S_mb = self.S.table[:lmb + 1]
-        nalm_mb = len(lidx_mb)
+        lmb_T, lmb, nt = self.l_mb_T, self.l_mb, noise.nthreads
+        lidx_T = _alm_l(lmb_T)
+        bT_T = noise.beam_T[:lmb_T + 1][lidx_T]
+        S_T = self.S.table[:lmb_T + 1]
+        nalm_T = len(lidx_T)
         delta_w = np.maximum(w_ring_pix - noise.ninv_T, 0.0)
 
         # Group index and per-hole-pixel weight for vectorized U^T and U
@@ -1610,23 +1838,23 @@ class _RingBlockPrecond:
             grp_id[li_g] = j
             pix_wt[li_g] = np.sqrt(delta_w[g]) / np.sqrt(len(g))
 
-        # Choose cached vs matrix-free mode based on memory footprint
-        cache_dense = (mh * self.nf * nalm_mb * 16) <= (hole_cache_mb * 1024.0 * 1024.0)
+        # Choose cached vs matrix-free mode based on memory footprint (dense only when l_mb_T == l_mb)
+        cache_dense = (lmb_T == lmb) and ((mh * self.nf * nalm_T * 16) <= (hole_cache_mb * 1024.0 * 1024.0))
         if cache_dense:
-            U_batch = np.zeros((mh, self.nf, nalm_mb), dtype=np.complex128)
+            U_batch = np.zeros((mh, self.nf, nalm_T), dtype=np.complex128)
             for j, g in enumerate(groups):
                 li_g = loc_map[g]
                 alm_g = ducc0.sht.adjoint_synthesis_general(
                     map=np.ascontiguousarray(pix_wt[li_g][None, :], dtype=np.float64),
-                    spin=0, lmax=lmb, loc=np.ascontiguousarray(ang[li_g], dtype=np.float64),
+                    spin=0, lmax=lmb_T, loc=np.ascontiguousarray(ang[li_g], dtype=np.float64),
                     epsilon=1e-11, nthreads=nt,
-                )[0] * bT_mb
+                )[0] * bT_T
                 for i in range(self.nf):
-                    c = S_mb[:, i, 0]
+                    c = S_T[:, i, 0]
                     if np.any(c):
-                        U_batch[j, i] = c[lidx_mb] * alm_g
+                        U_batch[j, i] = c[lidx_T] * alm_g
             MU_batch = self._apply_mblock_batch(U_batch)
-            _, mi = packed_index(lmb)
+            _, mi = packed_index(lmb_T)
             wt_f = np.tile(np.sqrt(np.where(mi == 0, 1.0, 2.0)), self.nf)
             U_flat = U_batch.reshape(mh, -1)
             MU_flat = MU_batch.reshape(mh, -1)
@@ -1647,16 +1875,19 @@ class _RingBlockPrecond:
             # Matrix-free: assemble K = I - U^T M_ring U per-m using exact real Legendre recurrence + BLAS dsyrk.
             # Because T^T S [b_l P_lm, 0, 0]^T = [sT_l P_lm, 0, 0]^T identically even for TEB, only chols_T enters K!
             from scipy.special import gammaln
-            S_t_cols = [S_mb[:, i, 0][lidx_mb] if np.any(S_mb[:, i, 0]) else None for i in range(self.nf)]
+            S_t_cols = [S_T[:, i, 0][lidx_T] if np.any(S_T[:, i, 0]) else None for i in range(self.nf)]
+            sub_T = (lmb_T < lmb)
+            keep_T = (self._lidx_mb <= lmb_T) if sub_T else None
 
             def apply_U_T(x_mb):
-                t_alm = np.zeros(nalm_mb, dtype=np.complex128)
+                t_alm = np.zeros(nalm_T, dtype=np.complex128)
                 for i, sc in enumerate(S_t_cols):
                     if sc is not None:
-                        t_alm += sc * x_mb[i]
-                t_alm *= bT_mb
+                        xi = x_mb[i, keep_T] if sub_T else x_mb[i]
+                        t_alm += sc * xi
+                t_alm *= bT_T
                 m_h = ducc0.sht.synthesis_general(
-                    alm=t_alm[None], spin=0, lmax=lmb, loc=ang, epsilon=1e-11, nthreads=nt
+                    alm=t_alm[None], spin=0, lmax=lmb_T, loc=ang, epsilon=1e-11, nthreads=nt
                 )[0]
                 return np.bincount(grp_id, weights=pix_wt * m_h, minlength=mh)
 
@@ -1664,28 +1895,27 @@ class _RingBlockPrecond:
                 pix_h = sol[grp_id] * pix_wt
                 alm_h = ducc0.sht.adjoint_synthesis_general(
                     map=np.ascontiguousarray(pix_h[None, :], dtype=np.float64),
-                    spin=0, lmax=lmb, loc=ang, epsilon=1e-11, nthreads=nt,
-                )[0] * bT_mb
-                out = np.zeros((self.nf, nalm_mb), dtype=np.complex128)
+                    spin=0, lmax=lmb_T, loc=ang, epsilon=1e-11, nthreads=nt,
+                )[0] * bT_T
+                out = np.zeros((self.nf, len(self._lidx_mb)), dtype=np.complex128)
                 for i, sc in enumerate(S_t_cols):
                     if sc is not None:
-                        out[i] = sc * alm_h
+                        if sub_T:
+                            out[i, keep_T] = sc * alm_h
+                        else:
+                            out[i] = sc * alm_h
                 return out
 
             th_h, ph_h = ang[:, 0], ang[:, 1]
             nhp = len(hole_pix)
             grouped = mh < nhp
-            # Deduplicate identical ring colatitudes: all hole pixels on a ring share the same Y_lm(theta),
-            # cutting the Legendre recurrence and triangular solves by 10-80x for large holes on ring grids.
             th_u, inv_th = np.unique(th_h, return_inverse=True)
             nu = len(th_u)
             x = np.cos(th_u)
             sinth = np.sqrt(np.maximum(1.0 - x * x, 1e-300))
             log_sin = np.log(sinth)
             c_ph, s_ph = np.cos(ph_h), np.sin(ph_h)
-            cm = np.ones(nhp, dtype=np.float64)
-            sm = np.zeros(nhp, dtype=np.float64)
-            m_arr = np.arange(lmb + 1, dtype=np.float64)
+            m_arr = np.arange(lmb_T + 1, dtype=np.float64)
             log_pref = 0.5 * (
                 np.log((2.0 * m_arr + 1.0) / (4.0 * np.pi))
                 + gammaln(m_arr + 0.5) - 0.5 * np.log(np.pi) - gammaln(m_arr + 1.0)
@@ -1720,10 +1950,10 @@ class _RingBlockPrecond:
                     sc = np.where(lp < -650.0, np.clip(-500.0 - lp, 0.0, 680.0), 0.0)
                     p_mm = np.where(lp > -1180.0, np.exp(np.maximum(lp + sc, -700.0)), 0.0)
                     exp_nsc = np.exp(-sc)
-                    V_chunk = np.zeros((lmb + 1 - m0, nu, nm), dtype=np.float64)
+                    V_chunk = np.zeros((lmb_T + 1 - m0, nu, nm), dtype=np.float64)
                     p_prev2 = np.zeros((nu, nm), dtype=np.float64)
                     p_prev1 = np.zeros((nu, nm), dtype=np.float64)
-                    for l in range(m0, lmb + 1):
+                    for l in range(m0, lmb_T + 1):
                         act = mvals <= l
                         is_mm = (mvals == l)
                         if np.any(is_mm):
@@ -1742,14 +1972,14 @@ class _RingBlockPrecond:
                             p_prev2[:, step] = p_prev1[:, step]
                             p_prev1[:, step] = cur
                     for j, m in enumerate(range(m0, m1)):
-                        l_start, nl = self.m_dims[m]
+                        l_start, nl = self.m_dims_T[m]
                         if m > m_start:
                             cm_new = cm_w * c_ph - sm_w * s_ph
                             sm_w = sm_w * c_ph + cm_w * s_ph
                             cm_w = cm_new
                         if nl <= 0:
                             continue
-                        Vu = V_chunk[l_start - m0:lmb + 1 - m0, :, j] * sT[l_start:lmb + 1, None]
+                        Vu = V_chunk[l_start - m0:lmb_T + 1 - m0, :, j] * sT[l_start:lmb_T + 1, None]
                         Yu = _solve_T_m(m, Vu)
                         w_p = pix_wt * exp_nsc[inv_th, j]
                         if not grouped:
@@ -1780,14 +2010,13 @@ class _RingBlockPrecond:
 
             n_w = max(1, int(nt))
             with _blas_single_thread():
-                if n_w > 1 and lmb >= 32:
-                    blk = max(16, (lmb + 1) // (4 * n_w))
-                    ranges = [(s, min(lmb + 1, s + blk)) for s in range(0, lmb + 1, blk)]
-                    with ThreadPoolExecutor(max_workers=n_w) as ex:
-                        for Kl in ex.map(lambda r: _hole_worker(r[0], r[1]), ranges):
-                            K += Kl
+                if n_w > 1 and lmb_T >= 32:
+                    blk = max(16, (lmb_T + 1) // (4 * n_w))
+                    ranges = [(s, min(lmb_T + 1, s + blk)) for s in range(0, lmb_T + 1, blk)]
+                    for Kl in _get_ring_pool(n_w).map(lambda r: _hole_worker(r[0], r[1]), ranges):
+                        K += Kl
                 else:
-                    K += _hole_worker(0, lmb + 1)
+                    K += _hole_worker(0, lmb_T + 1)
 
             iu = np.triu_indices(mh, 1)
             K[iu[1], iu[0]] = K[iu]
@@ -1802,20 +2031,346 @@ class _RingBlockPrecond:
             self._hole_mode = "matfree"
             self._hole_data = (apply_U_T, apply_U, cf, K_inv)
 
+    def _build_hole_woodbury_P(self, noise, W_P, sE, sB, max_hole_modes_P=1000):
+        """Low-rank spin-2 (Q, U) Woodbury correction for resolved compact point-source holes inside observed rings.
+        Orthogonal to the spin-0 T hole correction under T_mat (U_T^T M_ring U_P == 0 identically even for TEB),
+        so K_P (size 2*mh_P x 2*mh_P) is assembled independently per-m via BLAS dsyrk up to l_mb_E."""
+        from scipy.special import gammaln
+        nphi = noise.geom["nphi"].astype(int)
+        rs = noise.geom["ringstart"].astype(int)
+        w_ring_pix = np.empty(noise.npix, dtype=np.float64)
+        for r in range(len(nphi)):
+            w_ring_pix[rs[r]:rs[r] + nphi[r]] = W_P[r] / nphi[r]
+        trP = 0.5 * (noise.ninv_P[0] + noise.ninv_P[2])
+        hole_pix = np.flatnonzero((trP <= 1e-6 * w_ring_pix) & (w_ring_pix > 0))
+        f_hole = float(np.sum(noise.wpix[hole_pix])) / (4.0 * np.pi)
+        if len(hole_pix) == 0 or f_hole > 0.10 or len(hole_pix) > 80000:
+            return
+        groups = []
+        if len(hole_pix) <= max_hole_modes_P:
+            for p in hole_pix:
+                groups.append(np.array([p]))
+        elif noise.nside is not None:
+            nest = _hole_nest_keys(noise.nside, hole_pix)[0]
+            shift = 2
+            while True:
+                keys = nest >> shift
+                uniq = np.unique(keys)
+                if len(uniq) <= max_hole_modes_P or shift >= 14:
+                    break
+                shift += 2
+            for u in uniq:
+                groups.append(hole_pix[keys == u])
+        else:
+            for g in np.array_split(hole_pix, max_hole_modes_P):
+                if len(g):
+                    groups.append(g)
+        mh = len(groups)
+        if noise.nside is not None:
+            ang = ducc0.healpix.Healpix_Base(noise.nside, "RING").pix2ang(hole_pix)
+        else:
+            th_all = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
+            ph_all = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
+                                     for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
+            ang = np.column_stack([th_all[hole_pix], ph_all[hole_pix]])
+        ang = np.ascontiguousarray(ang, dtype=np.float64)
+        loc_map = np.full(noise.npix, -1, dtype=int)
+        loc_map[hole_pix] = np.arange(len(hole_pix))
+        lmb_P = max(self.l_mb_E, self.l_mb_B) if self.has_B else self.l_mb_E
+        l_E, l_B, lmb, nt = self.l_mb_E, self.l_mb_B, self.l_mb, noise.nthreads
+        lidx_P = _alm_l(lmb_P)
+        bP_P = noise.beam_P[:lmb_P + 1][lidx_P]
+        S_P = self.S.table[:lmb_P + 1]
+        nalm_P = len(lidx_P)
+        iE = 1 if "T" in self.fields else 0
+        iB = iE + 1
+        delta_w_Q = np.maximum(w_ring_pix - noise.ninv_P[0], 0.0)
+        delta_w_U = np.maximum(w_ring_pix - noise.ninv_P[2], 0.0)
+        grp_id = np.empty(len(hole_pix), dtype=int)
+        pix_wt_Q = np.empty(len(hole_pix), dtype=np.float64)
+        pix_wt_U = np.empty(len(hole_pix), dtype=np.float64)
+        for j, g in enumerate(groups):
+            li_g = loc_map[g]
+            grp_id[li_g] = j
+            inv_sq = 1.0 / np.sqrt(len(g))
+            pix_wt_Q[li_g] = np.sqrt(delta_w_Q[g]) * inv_sq
+            pix_wt_U[li_g] = np.sqrt(delta_w_U[g]) * inv_sq
+
+        # Truncate E to l_mb_E and B to l_mb_B so K_P matches chols_E / chols_B exactly
+        keep_E_in_P = (lidx_P <= l_E)
+        keep_B_in_P = (lidx_P <= l_B) if self.has_B else None
+        S_e_cols = [(S_P[:, i, iE][lidx_P] * keep_E_in_P) if np.any(S_P[:, i, iE]) else None for i in range(self.nf)]
+        S_b_cols = [(S_P[:, i, iB][lidx_P] * keep_B_in_P) if (self.has_B and np.any(S_P[:, i, iB])) else None
+                    for i in range(self.nf)]
+        sub_P = (lmb_P < lmb)
+        keep_P = (self._lidx_mb <= lmb_P) if sub_P else None
+
+        def apply_UP_T(x_mb):
+            e_alm = np.zeros(nalm_P, dtype=np.complex128)
+            for i, sc in enumerate(S_e_cols):
+                if sc is not None:
+                    xi = x_mb[i, keep_P] if sub_P else x_mb[i]
+                    e_alm += sc * xi
+            e_alm *= bP_P
+            if self.has_B:
+                b_alm = np.zeros(nalm_P, dtype=np.complex128)
+                for i, sc in enumerate(S_b_cols):
+                    if sc is not None:
+                        xi = x_mb[i, keep_P] if sub_P else x_mb[i]
+                        b_alm += sc * xi
+                b_alm *= bP_P
+                qu_h = ducc0.sht.synthesis_general(
+                    alm=np.ascontiguousarray(np.stack([e_alm, b_alm]), dtype=np.complex128),
+                    spin=2, lmax=lmb_P, loc=ang, epsilon=1e-11, nthreads=nt,
+                )
+            else:
+                qu_h = ducc0.sht.synthesis_general(
+                    alm=np.ascontiguousarray(e_alm[None], dtype=np.complex128),
+                    spin=2, lmax=lmb_P, loc=ang, epsilon=1e-11, nthreads=nt, mode="GRAD_ONLY",
+                )
+            rQ = np.bincount(grp_id, weights=pix_wt_Q * qu_h[0], minlength=mh)
+            rU = np.bincount(grp_id, weights=pix_wt_U * qu_h[1], minlength=mh)
+            return np.concatenate([rQ, rU])
+
+        def apply_UP(sol):
+            pix_Q = sol[:mh][grp_id] * pix_wt_Q
+            pix_U = sol[mh:][grp_id] * pix_wt_U
+            qu_in = np.ascontiguousarray(np.stack([pix_Q, pix_U]), dtype=np.float64)
+            if self.has_B:
+                eb_h = ducc0.sht.adjoint_synthesis_general(
+                    map=qu_in, spin=2, lmax=lmb_P, loc=ang, epsilon=1e-11, nthreads=nt,
+                )
+                e_h, b_h = eb_h[0] * bP_P, eb_h[1] * bP_P
+            else:
+                e_h = ducc0.sht.adjoint_synthesis_general(
+                    map=qu_in, spin=2, lmax=lmb_P, loc=ang, epsilon=1e-11, nthreads=nt, mode="GRAD_ONLY",
+                )[0] * bP_P
+                b_h = None
+            out = np.zeros((self.nf, len(self._lidx_mb)), dtype=np.complex128)
+            for i, sc in enumerate(S_e_cols):
+                if sc is not None:
+                    if sub_P:
+                        out[i, keep_P] += sc * e_h
+                    else:
+                        out[i] += sc * e_h
+            if b_h is not None:
+                for i, sc in enumerate(S_b_cols):
+                    if sc is not None:
+                        if sub_P:
+                            out[i, keep_P] += sc * b_h
+                        else:
+                            out[i] += sc * b_h
+            return out
+
+        th_h, ph_h = ang[:, 0], ang[:, 1]
+        nhp = len(hole_pix)
+        grouped = mh < nhp
+        th_u, inv_th = np.unique(th_h, return_inverse=True)
+        nu = len(th_u)
+        x = np.cos(th_u)
+        sinth = np.sqrt(np.maximum(1.0 - x * x, 1e-300))
+        inv_s2 = 1.0 / np.maximum(sinth * sinth, 1e-300)
+        log_sin = np.log(sinth)
+        c_ph, s_ph = np.cos(ph_h), np.sin(ph_h)
+        m_arr = np.arange(lmb_P + 1, dtype=np.float64)
+        log_pref = 0.5 * (
+            np.log((2.0 * m_arr + 1.0) / (4.0 * np.pi))
+            + gammaln(m_arr + 0.5) - 0.5 * np.log(np.pi) - gammaln(m_arr + 1.0)
+        )
+        K = np.eye(2 * mh, dtype=np.float64)
+        dsyrk = scipy.linalg.blas.dsyrk
+
+        def _solve_P_m(chols, m_i, rhs_m):
+            cf = chols[m_i]
+            if cf is None:
+                return rhs_m
+            if self.ns_sym_P:
+                fe, fo = cf
+                Ye = _hodlr_apply_Linv(fe, rhs_m[0::2])
+                if fo is not None:
+                    Yo = _hodlr_apply_Linv(fo, rhs_m[1::2])
+                    return np.vstack([Ye, Yo])
+                return Ye
+            return _hodlr_apply_Linv(cf, rhs_m)
+
+        def _hole_worker_P(m_start, m_end):
+            K_loc = np.asfortranarray(np.zeros((2 * mh, 2 * mh), dtype=np.float64))
+            cm_w = np.cos(m_start * ph_h)
+            sm_w = np.sin(m_start * ph_h)
+            c_sz = 32
+            xv = x[:, None]
+            inv_s2_v = inv_s2[:, None]
+            for m0 in range(m_start, m_end, c_sz):
+                m1 = min(m_end, m0 + c_sz)
+                mvals = np.arange(m0, m1, dtype=int)
+                nm = len(mvals)
+                lp = log_pref[mvals][None, :] + log_sin[:, None] * mvals[None, :]
+                sc = np.where(lp < -650.0, np.clip(-500.0 - lp, 0.0, 680.0), 0.0)
+                p_mm = np.where(lp > -1180.0, np.exp(np.maximum(lp + sc, -700.0)), 0.0)
+                sgn = np.where((mvals % 2) == 1, -1.0, 1.0)[None, :]
+                p_mm = sgn * p_mm
+                exp_nsc = np.exp(-sc)
+                L0 = np.zeros((lmb_P + 1 - m0, nu, nm), dtype=np.float64)
+                p_prev2 = np.zeros((nu, nm), dtype=np.float64)
+                p_prev1 = np.zeros((nu, nm), dtype=np.float64)
+                for l in range(m0, lmb_P + 1):
+                    act = mvals <= l
+                    is_mm = (mvals == l)
+                    if np.any(is_mm):
+                        L0[l - m0, :, is_mm] = p_mm[:, is_mm].T
+                        p_prev1[:, is_mm] = p_mm[:, is_mm]
+                    step = act & (~is_mm)
+                    if np.any(step):
+                        ms = mvals[step].astype(np.float64)
+                        c1 = np.sqrt((4.0 * l * l - 1.0) / (l * l - ms * ms))
+                        lm1 = l - 1.0
+                        denom = np.where(lm1 > ms, lm1 * lm1 - ms * ms, 1.0)
+                        denom_4 = np.where(lm1 > ms, 4.0 * lm1 * lm1 - 1.0, 1.0)
+                        inv_c_prev = np.where(lm1 > ms, np.sqrt(denom / denom_4), 0.0)
+                        cur = c1[None, :] * (xv * p_prev1[:, step] - inv_c_prev * p_prev2[:, step])
+                        L0[l - m0, :, step] = cur.T
+                        p_prev2[:, step] = p_prev1[:, step]
+                        p_prev1[:, step] = cur
+                Fp = np.zeros_like(L0)
+                Fm = np.zeros_like(L0)
+                for l in range(max(m0, 2), lmb_P + 1):
+                    act = mvals <= l
+                    if not np.any(act):
+                        continue
+                    ms = mvals[act].astype(np.float64)[None, :]
+                    norm = 1.0 / np.sqrt((l - 1.0) * l * (l + 1.0) * (l + 2.0))
+                    Y_l = L0[l - m0][:, act]
+                    Y_lm1 = L0[l - 1 - m0][:, act] if l - 1 >= m0 else np.zeros_like(Y_l)
+                    c_lm1 = np.sqrt(((2.0 * l + 1.0) / (2.0 * l - 1.0)) * np.maximum(l * l - ms * ms, 0.0))
+                    fp = norm * ((2.0 * (ms * ms - l) * inv_s2_v - l * (l - 1.0)) * Y_l + 2.0 * c_lm1 * (xv * inv_s2_v) * Y_lm1)
+                    fm = norm * (2.0 * ms * inv_s2_v) * ((l - 1.0) * xv * Y_l - c_lm1 * Y_lm1)
+                    Fp[l - m0, :, act] = fp.T
+                    Fm[l - m0, :, act] = fm.T
+
+                for j, m in enumerate(range(m0, m1)):
+                    if m > m_start:
+                        cm_new = cm_w * c_ph - sm_w * s_ph
+                        sm_w = sm_w * c_ph + cm_w * s_ph
+                        cm_w = cm_new
+                    e_sc = exp_nsc[inv_th, j]
+                    wq = pix_wt_Q * e_sc
+                    wu = pix_wt_U * e_sc
+                    if grouped:
+                        if m == 0:
+                            W0q = np.zeros((nu, mh), dtype=np.float64)
+                            np.add.at(W0q, (inv_th, grp_id), wq)
+                            if self.has_B:
+                                W0u = np.zeros((nu, mh), dtype=np.float64)
+                                np.add.at(W0u, (inv_th, grp_id), wu)
+                        else:
+                            Wqc = np.zeros((nu, mh), dtype=np.float64)
+                            Wqs = np.zeros((nu, mh), dtype=np.float64)
+                            Wuc = np.zeros((nu, mh), dtype=np.float64)
+                            Wus = np.zeros((nu, mh), dtype=np.float64)
+                            np.add.at(Wqc, (inv_th, grp_id), wq * cm_w)
+                            np.add.at(Wqs, (inv_th, grp_id), wq * sm_w)
+                            np.add.at(Wuc, (inv_th, grp_id), wu * cm_w)
+                            np.add.at(Wus, (inv_th, grp_id), wu * sm_w)
+
+                    # ducc0 spin-2 signs: Q = -E*Fp - B*Fm_s, U = +E*Fm_s - B*Fp
+                    if m <= l_E:
+                        l_start, nl = self.m_dims_E[m]
+                        if nl > 0:
+                            sl = slice(l_start - m0, l_E + 1 - m0)
+                            Yp = _solve_P_m(self.chols_E, m, Fp[sl, :, j] * sE[l_start:l_E + 1, None])
+                            if m == 0:
+                                Y0 = np.zeros((Yp.shape[0], 2 * mh), dtype=np.float64)
+                                Y0[:, :mh] = (Yp @ W0q) if grouped else (Yp[:, inv_th] * wq[None, :])
+                                K_loc = dsyrk(-1.0, Y0, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                            else:
+                                Ym = _solve_P_m(self.chols_E, m, Fm[sl, :, j] * sE[l_start:l_E + 1, None])
+                                Y1 = np.empty((Yp.shape[0], 2 * mh), dtype=np.float64)
+                                Y2 = np.empty((Yp.shape[0], 2 * mh), dtype=np.float64)
+                                if grouped:
+                                    Y1[:, :mh] = Yp @ Wqc
+                                    Y1[:, mh:] = -(Ym @ Wus)
+                                    Y2[:, :mh] = -(Yp @ Wqs)
+                                    Y2[:, mh:] = -(Ym @ Wuc)
+                                else:
+                                    Y1[:, :mh] = Yp[:, inv_th] * (wq * cm_w)[None, :]
+                                    Y1[:, mh:] = -(Ym[:, inv_th] * (wu * sm_w)[None, :])
+                                    Y2[:, :mh] = -(Yp[:, inv_th] * (wq * sm_w)[None, :])
+                                    Y2[:, mh:] = -(Ym[:, inv_th] * (wu * cm_w)[None, :])
+                                K_loc = dsyrk(-2.0, Y1, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                                K_loc = dsyrk(-2.0, Y2, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                    if self.has_B and m <= l_B:
+                        l_start, nl = self.m_dims_B[m]
+                        if nl > 0:
+                            sl = slice(l_start - m0, l_B + 1 - m0)
+                            Yp = _solve_P_m(self.chols_B, m, Fp[sl, :, j] * sB[l_start:l_B + 1, None])
+                            if m == 0:
+                                Y0 = np.zeros((Yp.shape[0], 2 * mh), dtype=np.float64)
+                                Y0[:, mh:] = (Yp @ W0u) if grouped else (Yp[:, inv_th] * wu[None, :])
+                                K_loc = dsyrk(-1.0, Y0, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                            else:
+                                Ym = _solve_P_m(self.chols_B, m, Fm[sl, :, j] * sB[l_start:l_B + 1, None])
+                                Y1 = np.empty((Yp.shape[0], 2 * mh), dtype=np.float64)
+                                Y2 = np.empty((Yp.shape[0], 2 * mh), dtype=np.float64)
+                                if grouped:
+                                    Y1[:, :mh] = Ym @ Wqs
+                                    Y1[:, mh:] = Yp @ Wuc
+                                    Y2[:, :mh] = Ym @ Wqc
+                                    Y2[:, mh:] = -(Yp @ Wus)
+                                else:
+                                    Y1[:, :mh] = Ym[:, inv_th] * (wq * sm_w)[None, :]
+                                    Y1[:, mh:] = Yp[:, inv_th] * (wu * cm_w)[None, :]
+                                    Y2[:, :mh] = Ym[:, inv_th] * (wq * cm_w)[None, :]
+                                    Y2[:, mh:] = -(Yp[:, inv_th] * (wu * sm_w)[None, :])
+                                K_loc = dsyrk(-2.0, Y1, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+                                K_loc = dsyrk(-2.0, Y2, beta=1.0, c=K_loc, trans=1, lower=0, overwrite_c=True)
+            return K_loc
+
+        n_w = max(1, int(nt))
+        with _blas_single_thread():
+            if n_w > 1 and lmb_P >= 32:
+                blk = max(16, (lmb_P + 1) // (4 * n_w))
+                ranges = [(s, min(lmb_P + 1, s + blk)) for s in range(0, lmb_P + 1, blk)]
+                for Kl in _get_ring_pool(n_w).map(lambda r: _hole_worker_P(r[0], r[1]), ranges):
+                    K += Kl
+            else:
+                K += _hole_worker_P(0, lmb_P + 1)
+
+        iu = np.triu_indices(2 * mh, 1)
+        K[iu[1], iu[0]] = K[iu]
+        K = 0.5 * (K + K.T)
+        wK, vK = np.linalg.eigh(K)
+        if wK[0] <= 1e-8:
+            K_inv = (vK * (1.0 / np.maximum(wK, 1e-4))[None, :]) @ vK.T
+            cf = None
+        else:
+            cf = scipy.linalg.cho_factor(K)
+            K_inv = None
+        self._hole_P_data = (apply_UP_T, apply_UP, cf, K_inv)
+
     def _apply_lmb(self, rmb):
-        x_mb = self._apply_mblock_batch(rmb[None])[0]
+        x0_mb = self._apply_mblock_batch(rmb[None])[0]
+        x_mb = x0_mb
+        corr_in = None
         if self._hole_mode == "dense":
             U_real, MU_flat, wt_f, cf, K_inv = self._hole_data
-            xf = x_mb.ravel()
+            xf = x0_mb.ravel()
             xr = np.concatenate([xf.real * wt_f, xf.imag * wt_f])
             rhs = U_real @ xr
             sol = scipy.linalg.cho_solve(cf, rhs) if cf is not None else (K_inv @ rhs)
             x_mb = x_mb + (sol @ MU_flat).reshape(x_mb.shape)
         elif self._hole_mode == "matfree":
             apply_U_T, apply_U, cf, K_inv = self._hole_data
-            rhs = apply_U_T(x_mb)
+            rhs = apply_U_T(x0_mb)
             sol = scipy.linalg.cho_solve(cf, rhs) if cf is not None else (K_inv @ rhs)
-            x_mb = x_mb + self._apply_mblock_batch(apply_U(sol)[None])[0]
+            corr_in = apply_U(sol)
+        if self._hole_P_data is not None:
+            apply_UP_T, apply_UP, cf_P, K_P_inv = self._hole_P_data
+            rhs_p = apply_UP_T(x0_mb)
+            sol_p = scipy.linalg.cho_solve(cf_P, rhs_p) if cf_P is not None else (K_P_inv @ rhs_p)
+            up_v = apply_UP(sol_p)
+            corr_in = up_v if corr_in is None else (corr_in + up_v)
+        if corr_in is not None:
+            x_mb = x_mb + self._apply_mblock_batch(corr_in[None])[0]
         return x_mb
 
     def apply_dat(self, r_dat, M_iso_dat=None):
@@ -1963,7 +2518,7 @@ class _MultiAxisRingPrecond:
                 WP_k = make_z_rings(0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) if "E" in fields else None
                 self.Bs.append(_RingBlockPrecond(
                     self.op_d, noise, C_arr[:ld + 1], fields, self.M_iso_d,
-                    l_mb_max=lmb, auto_rotate=False, hole_correction=False,
+                    l_mb_max=l_mb_max, auto_rotate=False, hole_correction=False,
                     _ring_override=(theta_z, WT_k, WP_k),
                 ))
             else:
@@ -1989,7 +2544,7 @@ class _MultiAxisRingPrecond:
                 WP_k = make_gl_rings(0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) if "E" in fields else None
                 Mk = _RingBlockPrecond(
                     self.op_d, noise, C_arr[:ld + 1], fields, self.M_iso_d,
-                    l_mb_max=lmb, auto_rotate=False, hole_correction=False,
+                    l_mb_max=l_mb_max, auto_rotate=False, hole_correction=False,
                     _ring_override=(theta_gl, WT_k, WP_k),
                 )
                 alpha = float(np.arctan2(ax[1], ax[0]))
@@ -2303,7 +2858,9 @@ class _DisjointCapPrecond:
         ld, lu = int(op.lmax_dat), int(op.lmax_unl)
         self.ld, self.lu = ld, lu
         C_arr = np.asarray(C, float)
-        self.l_mb = _auto_l_mb(noise, C_arr, fields, ld, l_mb_max)
+        # per-field caps from the full noise, shared by every patch so all patches use the same l ranges
+        self.l_mb_fields = _auto_l_mb_fields(noise, C_arr, fields, ld, l_mb_max)
+        self.l_mb = max(self.l_mb_fields.values())
         lmb = self.l_mb
         self.S = PerMode(op, C_arr[:lu + 1], "unl", fields).sqrt()
         if M_iso is None:
@@ -2342,7 +2899,7 @@ class _DisjointCapPrecond:
                 nm_c._mask_axis_cache = ((-alpha, -beta, 0.0), ax)
             else:
                 nm_c._mask_axis_cache = None
-            M_c = _RingBlockPrecond(self.op_d, nm_c, C_arr[:ld + 1], fields, l_mb_max=lmb,
+            M_c = _RingBlockPrecond(self.op_d, nm_c, C_arr[:ld + 1], fields, l_mb_max=dict(self.l_mb_fields),
                                     auto_rotate=True, hole_correction=False)
             self.patches.append((cm, nm_c, M_c))
 
@@ -3156,7 +3713,9 @@ class WienerFilter:
                 raise ValueError(f"Clen ends at l = {len(Clen) - 1} < lmax_dat = {op.lmax_dat}")
             self._Clen_arr = np.asarray(Clen, float)[:ld + 1].copy()
         self._chol_max = int(chol_max)
-        self._ring_lmax = None if ring_lmax is None else int(ring_lmax)
+        self._ring_lmax = None if ring_lmax is None else (
+            int(ring_lmax) if isinstance(ring_lmax, (int, np.integer)) else ring_lmax
+        )
         self.C = PerMode(op, C_arr, "unl", fields)
         self.S = self.C.sqrt()
         # Safe GRAD_ONLY fast path when unlensed B is identically decoupled/zero
@@ -3296,6 +3855,27 @@ class WienerFilter:
         tol_in = float(np.clip(1e-3 / np.sqrt(snr_max), 1e-11, 1e-3))
         self._ring_len_cache = (op_d, M_ring_len, S_len, tol_in, snr_max)
         return self._ring_len_cache
+
+    @staticmethod
+    def _phi0_data_key(d):
+        """Content hash of pixel data tuple `d` used to key the phi = 0 perturbation FGMRES cache."""
+        hsh = hashlib.blake2b(digest_size=16)
+        for xi in d:
+            hsh.update(np.ascontiguousarray(xi).view(np.uint8))
+        return (len(d), hsh.hexdigest())
+
+    def _cache_phi0_pert(self, d, u0_len, xbar0):
+        """Store a converged phi = 0 lensed-covariance solution (u0_len, xbar0) in the bounded LRU cache
+        (e.g. from MAPLensing.qe_start so the first lensed solve avoids recomputing phi = 0)."""
+        ld_i = int(self.op.lmax_dat)
+        u0_d = np.stack([_cut(a, ld_i) for a in u0_len])
+        xb_d = np.stack([_cut(a, ld_i) for a in xbar0])
+        d_sig = self._phi0_data_key(d)
+        self._phi0_pert_cache.pop(d_sig, None)
+        n_keep = int(max(1, min(32, 1e9 // max(u0_d.nbytes + xb_d.nbytes, 1))))
+        while len(self._phi0_pert_cache) >= n_keep:
+            self._phi0_pert_cache.pop(next(iter(self._phi0_pert_cache)))
+        self._phi0_pert_cache[d_sig] = (u0_d, xb_d)
 
     def stack(self, t=None, e=None, b=None):
         """Stacked harmonic vector of the used fields from (T, E, B) (unused ones may be None)."""
@@ -3457,10 +4037,7 @@ class WienerFilter:
                     if can_pert and b_sig[0] != 0.0:
                         # (u_0, Xbar_0) at phi = 0, cached per data map; key on the exact data bytes, since a
                         # stale entry from another map would give a wrong y
-                        hsh = hashlib.blake2b(digest_size=16)
-                        for xi in d:
-                            hsh.update(np.ascontiguousarray(xi).view(np.uint8))
-                        d_sig = (b_sig[1], hsh.hexdigest())
+                        d_sig = self._phi0_data_key(d)
                         cached_p0 = self._phi0_pert_cache.pop(d_sig, None)
                         if cached_p0 is None:
                             b_wh0 = S_len(noise.data_to_harm(d))
@@ -3508,6 +4085,36 @@ class WienerFilter:
                         def hnorm(a_v):
                             return np.sqrt(max(_dot(op_d, a_v, a_v), 0.0))
 
+                        # Deep polarization delensing correction inside perturbation FGMRES:
+                        # When C_unl^BB << C_len^BB and observed-sky lensed-B S/N > 0.3, the isotropic G^-1
+                        # preconditioner misses the O(1) lensed-B and E-B covariance of D C_unl D^T.
+                        # Apply a mask-localized Jacobian-weighted delensing correction:
+                        #   w0 = G^-1 v, q = N_eff^-1 S_len w0 (strictly zero inside the mask),
+                        #   fs = (C_len + N_obs) q, md = M_J D (C_unl + N_unl)^-1 D^T M_J fs,
+                        #   delta = S_len^-1 ((C_len + N_obs) md - fs),  w = w0 + G^-1 delta.
+                        use_pol_delens = False
+                        snr_B_obs = 0.0
+                        if "E" in fields and self._Clen_arr is not None:
+                            Ninv_obs_d = noise.mean_Ninv_spec("obs")
+                            cB_len = self._Clen_arr[:ld_i + 1, 2, 2]
+                            cB_unl = self._C_arr[:ld_i + 1, 2, 2]
+                            nzB_o = Ninv_obs_d[:, 2, 2] > 0
+                            if np.any(nzB_o) and float(np.max(cB_unl)) < 0.5 * float(np.max(cB_len)):
+                                snr_B_obs = float(np.max(cB_len[nzB_o] * Ninv_obs_d[nzB_o, 2, 2]))
+                                use_pol_delens = (snr_B_obs > 0.3)
+                        if use_pol_delens:
+                            lu_i = int(op.lmax_unl)
+                            Ninv_obs_pm = PerMode(op_d, Ninv_obs_d, "dat", fields)
+                            CpN_obs = PerMode(op_d, self._Clen_arr, "dat", fields) + Ninv_obs_pm.pinv()
+                            active_m = (np.einsum("kii->ki", Ninv_obs_pm.table) > 0).astype(float).T[:, Ninv_obs_pm.idx]
+                            N_unl_obs = _extrapolate_noise(Ninv_obs_d, lu_i, fields)
+                            CpN_u = self._C_arr[:lu_i + 1] + N_unl_obs
+                            CpN_u[:2] = 0.0
+                            Q_obs_unl = PerMode(op, CpN_u, "unl", fields).pinv()
+                            J_del = op.jacobian(st_eff)
+                            eps_del = max(min(float(self.prec_epsilon), 1e-2), float(op.epsilon))
+                            sp_del = bool(getattr(op, "single_prec_ok", False))
+
                         sx0 = S_len(xbar0)
                         rhs = u0_len - apply_R(sx0)
                         # u_0 sets the scale of the solution; |rhs| (the residual of the phi = 0 solve plus the lensing
@@ -3529,6 +4136,7 @@ class WienerFilter:
 
                         tol_out = 0.5 * tol
                         tol_in_fg = float(np.clip(5e-3 if tol >= 1e-7 else min(5e-3, 1e4 * tol), 1e-6, 5e-3))
+                        tol_in_w1 = tol_in_fg if snr_B_obs > 5.0 else min(2e-2, 4.0 * tol_in_fg)
                         res = [hnorm(r_p) / ref_scale]
                         it = 0
                         m_rs = 40      # restart length (bounds the stored Krylov basis)
@@ -3551,6 +4159,19 @@ class WienerFilter:
                                     if not hnorm(w_fg) > 0.0:
                                         stalled = True      # inner breakdown: stop and fall back below
                                         break
+                                    if use_pol_delens:
+                                        q_d = noise.apply_Ninv(S_len(w_fg))
+                                        fs_d = CpN_obs(q_d) * active_m
+                                        y_d = _apply_D(op, st_eff, fs_d, fields, adjoint=True, weight=J_del,
+                                                       epsilon=eps_del, single_prec=sp_del, grad_only_P=False)
+                                        md_d = _apply_D(op, st_eff, Q_obs_unl(y_d), fields, weight=J_del,
+                                                        epsilon=eps_del, single_prec=sp_del, grad_only_P=False)
+                                        delta_d = S_len_inv((CpN_obs(md_d) - fs_d) * active_m)
+                                        w_d, _, _ = _solve_harm_pcg_energy(
+                                            op_d, A0_wh_len, M_ring_len, delta_d, tol=tol_in_w1,
+                                            maxiter=maxiter_in, both_norms=False
+                                        )
+                                        w_fg = w_fg + w_d
                                     it += 1
                                     Z_fg.append(w_fg)
                                     u_vec = apply_B(w_fg)

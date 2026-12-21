@@ -31,7 +31,7 @@ from ..flatsky.maps import _interp
 from ..maps import packed_index
 from ..reconstruction import norm_factor
 from .operators import CurvedLensingOp, FlatLensingOp
-from .wiener import WienerFilter, FIELDS, _detect_disjoint_caps
+from .wiener import WienerFilter, FIELDS, _detect_disjoint_caps, _detect_mask_axes
 from .meanfield import MCMeanField, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise
 
@@ -270,6 +270,12 @@ class MAPLensing:
                 if fields == "EB":
                     if healpix_over and lu == ld:
                         cg_method = "whitened"
+                    elif (sky == "full" and not healpix_over and not getattr(noise, "is_uniform", False)
+                          and (snr_cut > 15.0 or snr_max > 1e4)
+                          and (len(_detect_mask_axes(noise)) <= 1 or _detect_disjoint_caps(noise) is not None)):
+                        cg_method = "dual_fcg"
+                        if wf_prec == "auto":
+                            wf_prec = "multigrid"
                     else:
                         cg_method = "data" if snr_cut <= 15.0 else "delens"
                 elif snr_cut <= 15.0 and snr_max <= 1e4:
@@ -435,8 +441,15 @@ class MAPLensing:
         qe_method = "whitened" if self.cg_method == "whitened" else (
             "dual_fcg" if (self.sky == "full" and self.cg_method == "dual_fcg") else "data"
         )
-        xwf, xbar, _, qinfo = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
+        xwf, xbar, u_qe, qinfo = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
         _warn_cg("qe_start: the Wiener filter of the data", 0 if qinfo["converged"] else 1, 1)
+        if (self.sky == "full" and self.cg_method == "dual_fcg" and qe_method == "dual_fcg"
+                and qinfo["converged"] and cg_tol <= 1e-4 and self.wf._Clen_arr is not None
+                and wf_qe.noise is self.wf.noise):
+            # wf_qe solves the same phi = 0 lensed-covariance system the perturbation FGMRES caches per data map
+            ld_c = len(self.wf._Clen_arr)
+            if np.array_equal(wf_qe._C_arr[:ld_c], self.wf._Clen_arr):
+                self.wf._cache_phi0_pert(d, u_qe, xbar)
         gqd, _ = self.op.grad_qd(st0, wf_qe.unstack(xbar), wf_qe.unstack(xwf), self.Lmax)
         if mf_qe is None and self.mf != "none":
             mf_qe, minfo = mc_mean_field(self.op, wf_qe, None, self.Lmax, n_sims=mf_sims, seed=mf_seed + 1000003,

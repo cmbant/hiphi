@@ -1417,3 +1417,251 @@ def test_curved_corner_galerkin_matfree_and_gl_proj(cmb):
     assert _dot(op, v1, M._Bc(v1)) >= -1e-14
     sm1, sm2 = _dot(op, v1, M(v2)), _dot(op, v2, M(v1))
     assert abs(sm1 - sm2) < 1e-12 * max(abs(sm1), 1.0) and _dot(op, v1, M(v1)) > 0.0
+
+
+def test_curved_deep_pol_delens_pert_and_eb_auto(cmb):
+    """Deep curved-sky TEB and EB trigger delensing-enhanced perturbation FGMRES (C_unl^BB=0, snr_B_obs > 0.3),
+    curved pure EB auto-selects dual_fcg/multigrid on deep single-axis masks (and data on shallow masks),
+    and qe_start populates wf._phi0_pert_cache so the first lensed solve reuses it."""
+    rng = np.random.default_rng(904)
+    nside, ld, lu, Lmax = 64, 128, 160, 128
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    wp = 4.0 * np.pi / npix
+    sb = np.abs(np.cos(th))
+    t = np.clip((sb - np.sin(np.radians(17.0))) / (np.sin(np.radians(23.0)) - np.sin(np.radians(17.0))), 0.0, 1.0)
+    mask = 0.5 * (1.0 - np.cos(np.pi * t))
+    aniso = 0.7 + 0.8 * np.sin(th) ** 2
+    beam = gaussian_beam(3.0, ld, lmin=2)
+    Cu = spectra.matrices(cmb, lu, response="unl")[1]
+    T0, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
+    Cp = np.zeros((Lmax + 1, 3, 3)); Cp[:, 0, 0] = np.asarray(cmb["pp"])[:Lmax + 1]
+    phi = maps.gaussian_alm(Cp, rng=rng)[0]
+
+    # Shallow EB -> auto keeps "data"
+    nP_sh = mask * aniso * wp / (80.0 * spectra.ARCMIN) ** 2
+    noise_sh = CurvedPixelNoise.healpix(nside, ld, ninv_P=nP_sh, beam_P=beam, fields="EB", nthreads=2)
+    mp_sh = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise_sh, mf="none", nthreads=2)
+    assert mp_sh.cg_method == "data"
+
+    # Deep TEB and EB (dT=2.0, dP=2.83 -> snr_B_obs > 3)
+    dT, dP = 2.0, 2.0 * np.sqrt(2.0)
+    nT = mask * aniso * wp / (dT * spectra.ARCMIN) ** 2
+    nP = mask * aniso * wp / (dP * spectra.ARCMIN) ** 2
+    for fields in ("EB", "TEB"):
+        noise = CurvedPixelNoise.healpix(
+            nside, ld,
+            ninv_T=nT if "T" in fields else None, ninv_P=nP,
+            beam_T=beam if "T" in fields else None, beam_P=beam,
+            fields=fields, nthreads=2,
+        )
+        mp = MAPLensing(spec=cmb, Lmax=Lmax, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-7, nthreads=2)
+        assert mp.cg_method == "dual_fcg" and mp.prec == "multigrid"
+        st = mp.op.deflection(phi)
+        Tl, El, Bl = mp.op.forward(st, T0 if "T" in fields else None, E0, B0)
+        xl = np.stack([a for a in (Tl, El, Bl) if a is not None])
+        d = tuple(a + b for a, b in zip(noise.signal_to_data(xl), noise.simulate_noise(rng)))
+
+        # qe_start seeds wf._phi0_pert_cache for the exact data map d
+        assert len(mp.wf._phi0_pert_cache) == 0
+        if fields == "EB":
+            phi_qe = mp.qe_start(q=d[0], u=d[1], cg_tol=1e-5, cg_maxiter=80)
+        else:
+            phi_qe = mp.qe_start(d[0], q=d[1], u=d[2], cg_tol=1e-5, cg_maxiter=80)
+        assert np.all(np.isfinite(phi_qe)) and len(mp.wf._phi0_pert_cache) == 1
+
+        # Lensed solve uses delensing-enhanced perturbation FGMRES and reuses the cached phi=0 entry
+        xwf, xbar, u1, inf1 = mp.wf.solve(st, d, tol=1e-6, maxiter=30, method=mp.cg_method)
+        assert inf1["converged"] and inf1["iters"] <= 14 and len(mp.wf._phi0_pert_cache) == 1
+        xwr, xbr, ur, infr = mp.wf.solve(st, d, tol=1e-9, maxiter=40, method=mp.cg_method, u0=u1)
+        assert infr["converged"]
+        J1 = noise.data_quad(d, xbar, r_ninv_r=inf1["r_ninv_r"], u=u1, op=mp.op)
+        Jr = noise.data_quad(d, xbr, r_ninv_r=infr["r_ninv_r"], u=ur, op=mp.op)
+        assert np.sqrt(_dot(mp.op, xwf - xwr, xwf - xwr) / _dot(mp.op, xwr, xwr)) < 5e-5
+        assert np.sqrt(_dot(mp.op, xbar - xbr, xbar - xbr) / _dot(mp.op, xbr, xbr)) < 1e-5
+        assert abs(J1 - Jr) / abs(Jr) < 1e-9
+
+
+def test_curved_spin2_hole_woodbury(cmb):
+    """Spin-2 hole Woodbury K_P matches direct I - U_P^T M_ring U_P to < 1e-11 for EB and TEB (both C_BB=0 and
+    C_BB>0), keeps the combined T+P preconditioner strictly SPD symmetric, and accelerates resolved pol holes."""
+    from qebias.iterative.wiener import _RingBlockPrecond, WienerFilter
+    rng = np.random.default_rng(905)
+    # 1. Exactness and strict SPD symmetry at nside=32, ld=48
+    nside, ld = 32, 48
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    wp = 4.0 * np.pi / npix
+    V = np.column_stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+    obs = np.flatnonzero(np.abs(np.cos(th)) > np.sin(np.radians(25.0)))
+    for c in V[rng.choice(obs, size=6, replace=False)]:
+        mask[(V @ c) > np.cos(np.radians(3.0))] = 0.0
+    nT = mask * wp / (3.0 * spectra.ARCMIN) ** 2
+    nP = mask * wp / (4.24 * spectra.ARCMIN) ** 2
+    beam = gaussian_beam(3.0, ld, lmin=2)
+    op = CurvedLensingOp(ld, ld, band=3 * ld, epsilon=1e-7, nthreads=2)
+    for fields in ("EB", "TEB"):
+        nf = len(FIELDS[fields])
+        noise = CurvedPixelNoise.healpix(
+            nside, ld,
+            ninv_T=nT if "T" in fields else None, ninv_P=nP,
+            beam_T=beam if "T" in fields else None, beam_P=beam,
+            fields=fields, nthreads=2,
+        )
+        for resp in ("unl", "len"):
+            C = spectra.matrices(cmb, ld, response=resp)[0 if resp == "len" else 1]
+            M = _RingBlockPrecond(op, noise, C, fields, hole_correction="force", hodlr_n0=1000)
+            assert M._hole_P_data is not None
+            apply_UP_T, apply_UP, cf_P, K_P_inv = M._hole_P_data
+            n_col = cf_P[0].shape[0] if cf_P is not None else K_P_inv.shape[0]
+            K_dir = np.zeros((n_col, n_col))
+            for j in range(n_col):
+                ej = np.zeros(n_col); ej[j] = 1.0
+                K_dir[:, j] = ej - apply_UP_T(M._apply_mblock_batch(apply_UP(ej)[None])[0])
+            if cf_P is not None:
+                L = np.tril(cf_P[0]) if cf_P[1] else np.triu(cf_P[0])
+                K_fast = (L @ L.T) if cf_P[1] else (L.T @ L)
+            else:
+                K_fast = np.linalg.inv(K_P_inv)
+            assert np.linalg.norm(K_fast - K_dir) / np.linalg.norm(K_dir) < 1e-11
+            v1 = np.stack([_ralm(rng, ld, 1.0) for _ in range(nf)])
+            v2 = np.stack([_ralm(rng, ld, 1.0) for _ in range(nf)])
+            s1, s2 = _dot(op, v1, M(v2)), _dot(op, v2, M(v1))
+            assert abs(s1 - s2) < 1e-12 * max(abs(s1), 1.0) and _dot(op, v1, M(v1)) > 0.0
+
+    # 2. Resolved polarization holes converge much faster with spin-2 Woodbury than without
+    nside2, ld2 = 64, 128
+    hb2 = ducc0.healpix.Healpix_Base(nside2, "RING")
+    npix2 = hb2.npix()
+    th2, ph2 = hb2.pix2ang(np.arange(npix2)).T
+    wp2 = 4.0 * np.pi / npix2
+    V2 = np.column_stack([np.sin(th2) * np.cos(ph2), np.sin(th2) * np.sin(ph2), np.cos(th2)])
+    mask2 = (np.abs(np.cos(th2)) > np.sin(np.radians(20.0))).astype(float)
+    obs2 = np.flatnonzero(np.abs(np.cos(th2)) > np.sin(np.radians(26.0)))
+    for c in V2[rng.choice(obs2, size=8, replace=False)]:
+        mask2[(V2 @ c) > np.cos(np.radians(3.5))] = 0.0
+    nP2 = mask2 * wp2 / (3.0 * spectra.ARCMIN) ** 2
+    beam2 = gaussian_beam(3.0, ld2, lmin=2)
+    noise2 = CurvedPixelNoise.healpix(nside2, ld2, ninv_P=nP2, beam_P=beam2, fields="EB", nthreads=2)
+    op2 = CurvedLensingOp(ld2, ld2, band=3 * ld2, epsilon=1e-7, nthreads=2)
+    Cu2 = spectra.matrices(cmb, ld2, response="unl")[1]
+    _, E2, B2 = maps.gaussian_alm(Cu2, rng=rng)
+    d2 = tuple(a + b for a, b in zip(noise2.signal_to_data(np.stack([E2, B2])), noise2.simulate_noise(rng)))
+    M_no = _RingBlockPrecond(op2, noise2, Cu2, "EB", hole_correction=False)
+    M_sp2 = _RingBlockPrecond(op2, noise2, Cu2, "EB", hole_correction=True)
+    assert M_sp2._hole_P_data is not None
+    _, _, _, inf_no = WienerFilter(op2, Cu2, fields="EB", noise=noise2, prec="multigrid", _shared_M=M_no).solve(
+        None, d2, tol=1e-6, maxiter=150, method="whitened"
+    )
+    _, _, _, inf_sp2 = WienerFilter(op2, Cu2, fields="EB", noise=noise2, prec="multigrid", _shared_M=M_sp2).solve(
+        None, d2, tol=1e-6, maxiter=150, method="whitened"
+    )
+    assert inf_sp2["converged"] and inf_sp2["iters"] <= max(10, inf_no["iters"] // 2)
+
+
+def test_curved_separate_l_mb_caps(cmb):
+    """Separate per-field l_mb_T and l_mb_E caps automatically choose l_mb_E < l_mb_T when E reaches C/N = 2
+    below T, accept tuple and dict ring_lmax overrides, stay strictly SPD symmetric, and converge cleanly."""
+    from qebias.iterative.wiener import _RingBlockPrecond, _auto_l_mb_fields, WienerFilter
+    rng = np.random.default_rng(906)
+    # 1. Verify realistic 3 uK' T / 4.24 uK' P cap split at lmax=3000 (E drops below C/N=2 near l~2300)
+    sp3 = spectra.camb_spectra(3050)
+    Cu3 = spectra.matrices(sp3, 3000, response="unl")[1]
+    hb0 = ducc0.healpix.Healpix_Base(32, "RING")
+    wp0 = 4.0 * np.pi / hb0.npix()
+    nT3 = np.full(hb0.npix(), wp0 / (3.0 * spectra.ARCMIN) ** 2); nT3[:50] = 0.0
+    nP3 = np.full(hb0.npix(), wp0 / (3.0 * np.sqrt(2.0) * spectra.ARCMIN) ** 2); nP3[:50] = 0.0
+    b3 = gaussian_beam(3.0, 3000, lmin=2)
+    noise3 = CurvedPixelNoise.healpix(32, 3000, ninv_T=nT3, ninv_P=nP3, beam_T=b3, beam_P=b3, fields="TEB", nthreads=1)
+    caps3 = _auto_l_mb_fields(noise3, Cu3, "TEB", 3000, None)
+    assert caps3["T"] == 3000 and 2150 <= caps3["E"] <= 2450 and caps3["B"] == 0
+
+    # 2. Strict SPD symmetry and convergence with l_mb_E < l_mb_T and l_mb_T < l_mb_E (tuple & dict caps)
+    nside, ld = 32, 64
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    th, _ = hb.pix2ang(np.arange(hb.npix())).T
+    wp = 4.0 * np.pi / hb.npix()
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+    nT = mask * wp / (500.0 * spectra.ARCMIN) ** 2
+    nP = mask * wp / (100.0 * spectra.ARCMIN) ** 2
+    beam = gaussian_beam(300.0, ld, lmin=2)
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, ninv_P=nP, beam_T=beam, beam_P=beam, fields="TEB", nthreads=2)
+    op = CurvedLensingOp(ld, ld, band=3 * ld, epsilon=1e-7, nthreads=2)
+    Cu = spectra.matrices(cmb, ld, response="unl")[1]
+    T0, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
+    d = tuple(a + b for a, b in zip(noise.signal_to_data(np.stack([T0, E0, B0])), noise.simulate_noise(rng)))
+
+    for rcap, exp_T, exp_E in [((56, 32), 56, 32), ({"T": 32, "E": 56}, 32, 56)]:
+        M = _RingBlockPrecond(op, noise, Cu, "TEB", l_mb_max=rcap, hole_correction=False)
+        assert M.l_mb_T == exp_T and M.l_mb_E == exp_E
+        v1 = np.stack([_ralm(rng, ld, 1.0) for _ in range(3)])
+        v2 = np.stack([_ralm(rng, ld, 1.0) for _ in range(3)])
+        s1, s2 = _dot(op, v1, M(v2)), _dot(op, v2, M(v1))
+        assert abs(s1 - s2) < 1e-12 * max(abs(s1), 1.0) and _dot(op, v1, M(v1)) > 0.0
+        _, _, _, inf = WienerFilter(op, Cu, fields="TEB", noise=noise, prec="multigrid", _shared_M=M).solve(
+            None, d, tol=1e-6, maxiter=80, method="whitened"
+        )
+        assert inf["converged"]
+
+
+def test_curved_grad_qd_zero_fast_path():
+    """Fast phi = 0 regular-SHT path in CurvedLensingOp.grad_qd matches the irregular path to < 1e-12."""
+    rng = np.random.default_rng(907)
+    ld, lu, Lmax = 32, 40, 32
+    op = CurvedLensingOp(ld, lu, band=ld + lu + Lmax, epsilon=1e-13, nthreads=2)
+    st0 = op.deflection(np.zeros(len(op.ells("dat")), dtype=np.complex128))
+    assert st0["is_zero"]
+    st_gen = dict(st0, is_zero=False)
+    aT, aE, aB = _ralm(rng, ld, 1.0), _ralm(rng, ld, 1.0), _ralm(rng, ld, 1.0)
+    bT, bE, bB = _ralm(rng, lu, 1.0), _ralm(rng, lu, 1.0), _ralm(rng, lu, 1.0)
+    for a, b in [((aT, None, None), (bT, None, None)),
+                 ((None, aE, aB), (None, bE, bB)),
+                 ((aT, aE, aB), (bT, bE, bB))]:
+        g_fast, c_fast = op.grad_qd(st0, a, b, Lmax)
+        g_gen, c_gen = op.grad_qd(st_gen, a, b, Lmax)
+        assert np.max(np.abs(g_fast - g_gen)) / max(np.max(np.abs(g_gen)), 1e-30) < 1e-12
+        assert np.max(np.abs(c_fast - c_gen)) / max(np.max(np.abs(c_gen)), 1e-30) < 1e-12
+
+
+def test_curved_holes_non_power_of_two_nside_and_disjoint_caps(cmb):
+    """Grouped T and spin-2 hole corrections work at a non-power-of-two nside (NEST ordering is unavailable there, so
+    holes are grouped on the NEST pixels of the next power of two), and disjoint-cap patches share the parent's
+    per-field multipole caps."""
+    from qebias.iterative.wiener import _RingBlockPrecond, _DisjointCapPrecond, _hole_nest_keys
+    nside, ld = 24, 48
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    npix = hb.npix()
+    th, ph = hb.pix2ang(np.arange(npix)).T
+    wp = 4.0 * np.pi / npix
+    V = np.column_stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    nest, wp_nest = _hole_nest_keys(nside, np.arange(npix))
+    assert wp_nest == pytest.approx(4.0 * np.pi / (12 * 32 ** 2)) and len(np.unique(nest)) == npix
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)
+    rng = np.random.default_rng(3)
+    obs = np.flatnonzero(np.abs(np.cos(th)) > np.sin(np.radians(32.0)))
+    for c in V[rng.choice(obs, size=12, replace=False)]:
+        mask[(V @ c) > np.cos(np.radians(9.0))] = 0.0
+    nP = mask * wp / (1.0 * spectra.ARCMIN) ** 2
+    beam = gaussian_beam(2.0, ld, lmin=2)
+    op = CurvedLensingOp(ld, ld, band=3 * ld, epsilon=1e-7, nthreads=2)
+    C = spectra.matrices(cmb, ld, response="len")[0]
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_P=nP, beam_P=beam, fields="EB", nthreads=2)
+    M = _RingBlockPrecond(op, noise, C, "EB", hole_correction="force", max_hole_modes_P=50)
+    assert M._hole_P_data is not None
+    v = np.stack([_ralm(rng, ld) for _ in range(2)])
+    assert np.all(np.isfinite(M(v)))
+    noiseT = CurvedPixelNoise.healpix(nside, ld, ninv_T=nP, beam_T=beam, fields="T", nthreads=2)
+    MT = _RingBlockPrecond(op, noiseT, C, "T", max_hole_modes=50)
+    assert np.all(np.isfinite(MT(v[:1])))
+    # two caps with very different depths: each patch uses the full-noise caps
+    deep = (V @ np.array([0.0, 0.0, 1.0])) > np.cos(np.radians(30.0))
+    shallow = (V @ np.array([1.0, 0.0, 0.0])) > np.cos(np.radians(30.0))
+    nP2 = (deep * 1.0 + shallow * 1e-4) * wp / (1.0 * spectra.ARCMIN) ** 2
+    noise2 = CurvedPixelNoise.healpix(nside, ld, ninv_P=nP2, beam_P=beam, fields="EB", nthreads=2)
+    Md = _DisjointCapPrecond(op, noise2, C, "EB")
+    assert len(Md.patches) == 2
+    for _, _, M_c in Md.patches:
+        assert (M_c.l_mb_E, M_c.l_mb_B) == (Md.l_mb_fields["E"], Md.l_mb_fields["B"])
