@@ -175,9 +175,12 @@ normalizes the output of `qe_flat` like `rec.normalize`.
 (`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and
 `group=2` the Gaussian part of the power cancels within each group (`MAPLensing.simulate(rng, phi=phi)` makes such
 skies); the lenses must reach `2 lmax`, the modes that source N1, or the comparison is with `rec.N1(clpp=...)` of the
-simulated lensing power. For polarization at 0.3 muK-arcmin and lmax 700, where N1 is 10-20% of N0, 60 groups on a
-16 degree box agree with `rec.N1()` within their 5% errors in every band, as do 24 groups on the full sky at lmax 300
-(errors of 4-10%).
+simulated lensing power. For polarization on the full sky at 1 muK-arcmin and `30 <= l <= 1000`, where N1 is 9-29%
+of N0, 70 groups agree with `rec.N1()` within their errors of 0.2-0.4% of N1 in ten bands from L = 30 to 1000 (the GMV
+estimator likewise, and the curl estimators to about 1e-3 N0, the size of the terms of second order in C^phiphi);
+with the lenses scaled by 1/4 the simulations agree with the first-order N1 at the same precision. 40 groups on a 20
+degree box at lmax 2000 agree within 1.2-2.7%. `tests/mc_n1_check.py` runs these ensembles (about 25 s a group on the
+full sky).
 
 **Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions, at
 multipoles L1, L2, L3 respectively; `rec.cross(other).bispectrum(z)` is `rec.bispectrum(other, z)`) gives the

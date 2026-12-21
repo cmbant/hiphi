@@ -1,0 +1,144 @@
+"""
+Monte Carlo N1 of lensing and curl estimators against the analytic N1, on the full sky or a flat-sky box (method note,
+test "Polarization simulations"), with maps.mc_n1 / flatsky.mc_n1_flat and skies from MAPLensing.simulate.
+
+Each set g has two lensing potentials and two unlensed skies with noise: X_ak = lens(u_k, scale * phi_a) + n_k.  The
+pairs with the same lenses, (X11, X12), (X21, X22), minus those with different lenses, (X11, X22), (X21, X12), give
+one estimate of N1 per set, in which the Gaussian power cancels.  The lenses reach 2 lmax, the modes that source N1.
+
+With --scale s != 1 the potentials are multiplied by s (same random numbers), which lowers the terms of second order
+in C^phiphi by s^2 relative to N1, and the prediction is s^2 times the first-order N1 (unlensed spectra in the
+response; the estimator is unchanged).  The difference of two runs with the same seeds isolates the second-order part.
+
+  python tests/mc_n1_check.py run --sets 70                    # full sky, lmax 1000, 1 muK-arcmin: about 25 s a set
+  python tests/mc_n1_check.py run --sets 70 --scale 0.25       # first-order test
+  python tests/mc_n1_check.py run --sky flat --lmax 2000 --lmax-unl 2500 --n 512 --box 20 --fwhm 1 --sets 40
+  python tests/mc_n1_check.py report [the same options]        # table from all saved runs of this configuration
+
+Runs are saved under --out (one npz per run, named by the configuration and the first set); a later run with
+--first continues the ensemble with new seeds.
+"""
+import argparse
+import glob
+import os
+import time
+import warnings
+
+import numpy as np
+
+import qebias as qb
+from qebias import config, maps
+from qebias.flatsky import annular_average, mc_n1_flat
+from qebias.hybrid import LensingBiases
+from qebias.iterative import MAPLensing
+
+FULL_EDGES = [2, 30, 100, 200, 300, 400, 500, 600, 700, 800, 900]
+FLAT_EDGES = [30, 100, 200, 400, 600, 900, 1200, 1600]
+
+
+def parse():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("cmd", choices=("run", "report"))
+    p.add_argument("--sky", choices=("full", "flat"), default="full")
+    p.add_argument("--ests", default="EB,EBc", help="comma-separated fields (T, EB, TEB), with a final c for curl")
+    p.add_argument("--lmin", type=int, default=30)
+    p.add_argument("--lmax", type=int, default=1000)
+    p.add_argument("--dT", type=float, default=1.0, help="temperature noise, muK-arcmin")
+    p.add_argument("--fwhm", type=float, default=1.4, help="beam, arcmin")
+    p.add_argument("--lmax-unl", type=int, default=None, help="unlensed CMB band (default lmax + 1000)")
+    p.add_argument("--n", type=int, default=512, help="flat sky: modes per side")
+    p.add_argument("--box", type=float, default=20.0, help="flat sky: side in degrees")
+    p.add_argument("--scale", type=float, default=1.0, help="factor multiplying the lensing potentials")
+    p.add_argument("--sets", type=int, default=10)
+    p.add_argument("--first", type=int, default=0, help="index of the first set (seeds follow from the set index)")
+    p.add_argument("--nthreads", type=int, default=None)
+    p.add_argument("--out", default=os.path.join(config.cache_dir(), "mc_n1"))
+    return p.parse_args()
+
+
+def setup(a):
+    lu = a.lmax_unl or a.lmax + 1000
+    spec = qb.spectra.camb_spectra(max(6000, a.lmax + 2500))
+    exp = qb.Experiment(delta_T=a.dT, fwhm=a.fwhm, lmin=a.lmin, lmax_T=a.lmax, lmax_P=a.lmax)
+    recs = {e: qb.Reconstruction(exp, e.rstrip("c"), curl=e.endswith("c"), spec=spec, Lmax=a.lmax)
+            for e in a.ests.split(",")}
+    tag = f"{a.sky}_l{a.lmin}-{a.lmax}_u{lu}_dT{a.dT:g}_b{a.fwhm:g}_s{a.scale:g}"
+    if a.sky == "flat":
+        tag += f"_n{a.n}_box{a.box:g}"
+        edges = np.array([e for e in FLAT_EDGES if e < a.lmax] + [a.lmax])
+    else:
+        edges = np.array([e for e in FULL_EDGES if e < a.lmax] + [a.lmax + 1])
+    return spec, exp, recs, lu, tag, edges
+
+
+def prediction(r, scale):
+    """N1 and N0 (kappa normalization, L = 0..Lmax): the standard N1, or for scale != 1 scale^2 times the first-order
+    N1, with unlensed spectra in the response and the same estimator and normalization."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")           # truncation-angle advice for lmax < 1000
+        if scale == 1:
+            return np.real(r.N1()), np.real(r.N0())
+        Cunl = qb.spectra.matrices(r.spec, r.lmax, response="unl")[1]
+        h = LensingBiases(r.est, r.est, r.Ctot, Cunl, r.Lmax, Clen=r.Clen)
+        n1 = r._normalize(h.N1u(r.clpp), np.arange(r.Lmax + 1), "kappa")
+        return scale ** 2 * np.real(n1), np.real(r.N0())
+
+
+def bands(a, x, edges):
+    """Band powers of a spectrum x_L: sums weighted by 2L + 1 on the full sky, annular means on the box."""
+    if a.sky == "flat":
+        return annular_average(x, a.n, np.radians(a.box), edges)
+    w = 2 * np.arange(len(x)) + 1
+    return np.array([np.sum((w * x)[lo:hi]) for lo, hi in zip(edges[:-1], edges[1:])])
+
+
+def run(a):
+    spec, exp, recs, lu, tag, edges = setup(a)
+    if a.nthreads:
+        qb.set_nthreads(a.nthreads)
+    kw = dict(sky="flat", n=a.n, box=np.radians(a.box)) if a.sky == "flat" else dict(sky="full")
+    mp = MAPLensing(exp, "TEB", spec=spec, Lmax=2 * a.lmax, lmax_unl=lu, **kw)
+    grid = maps.GLGrid(3 * a.lmax, a.lmax, thin=True) if a.sky == "full" else None
+    est = {e: [] for e in recs}
+    t0 = time.time()
+    for g in range(a.first, a.first + a.sets):
+        phis = [a.scale * mp.simulate(rng=1000 * g + i)[1] for i in (1, 2)]
+        X = [[mp.simulate(rng=1000 * g + 10 + k, phi=p)[0] for k in (0, 1)] for p in phis]
+        same = [(X[0][0], X[0][1]), (X[1][0], X[1][1])]
+        diff = [(X[0][0], X[1][1]), (X[1][0], X[0][1])]
+        for e, r in recs.items():
+            if a.sky == "flat":
+                est[e].append(mc_n1_flat(r, same, diff, np.radians(a.box), edges, group=2)[1])
+            else:
+                est[e].append(bands(a, np.real(maps.mc_n1(r, same, diff, grid=grid, group=2)[0]), edges))
+        print(f"set {g}: {time.time() - t0:.0f} s", flush=True)
+    os.makedirs(a.out, exist_ok=True)
+    for e in recs:
+        np.savez(os.path.join(a.out, f"{tag}_{e}_{a.first}.npz"), est=np.array(est[e]), edges=edges)
+    report(a)
+
+
+def report(a):
+    spec, exp, recs, lu, tag, edges = setup(a)
+    np.set_printoptions(linewidth=200, precision=4, suppress=True)
+    print(f"{tag}: bands {edges}")
+    for e, r in recs.items():
+        files = sorted(glob.glob(os.path.join(a.out, f"{tag}_{e}_*.npz")))
+        if not files:
+            print(f"{e}: no runs saved under {a.out}")
+            continue
+        b = np.concatenate([np.load(f)["est"] for f in files])
+        n1, n0 = (bands(a, x, edges) for x in prediction(r, a.scale))
+        m, err = b.mean(0), b.std(0, ddof=1) / np.sqrt(len(b)) if len(b) > 1 else np.full(b.shape[1], np.nan)
+        pull = (m - n1) / err
+        print(f"{e}: {len(b)} sets")
+        print("  N1 / N0 (prediction)", n1 / n0)
+        print("  MC / prediction     ", m / n1)
+        print("  error / prediction  ", err / np.abs(n1))
+        print("  (MC - prediction)/N0", (m - n1) / n0)
+        print("  pull                ", pull, f"  chi2 = {np.sum(pull ** 2):.1f} for {len(pull)} bands")
+
+
+if __name__ == "__main__":
+    args = parse()
+    run(args) if args.cmd == "run" else report(args)
