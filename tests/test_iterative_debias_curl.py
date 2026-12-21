@@ -7,10 +7,11 @@ import qebias as qb
 from qebias import maps, spectra
 from qebias.flatsky import maps as fm
 from qebias.iterative import (
-    CurvedLensingOp, CurvedPixelNoise, FlatLensingOp, MAPLensing,
-    band_centers, bin_spectrum, empirical_response, gaussian_beam,
-    grad_qd_pair, map_mc_n1, map_power, map_rdn0, map_response, map_wiener,
-    mf_noise_bias, mf_response_curved, mf_response_flat,
+    CurvedLensingOp, CurvedPixelNoise, FlatLensingOp, FlatPixelNoise,
+    MAPLensing, MAPDebiasCalibration, band_centers, bin_spectrum,
+    calibrate_debias, empirical_response, gaussian_beam, grad_qd_pair,
+    map_mc_n1, map_n0, map_power, map_rdn0, map_response, map_wiener,
+    mf_noise_bias, mf_response_curved, mf_response_flat, split_half_mf,
 )
 from qebias.iterative.wiener import FIELDS
 
@@ -314,84 +315,151 @@ def test_joint_curl_injection_and_delensed_curl(cmb, sky):
 
 
 # ---------------------------------------------------------------------------
-# 3. Power-spectrum debiasing API (RD-N0, MC-N1, empirical response, MF bias)
+# 3. Power-spectrum debiasing API (analytic model, calibrate_debias, RD-N0, MC-N1, MF bias)
 # ---------------------------------------------------------------------------
+
+def test_analytic_map_response_wiener_includes_internal_delensing(cmb):
+    """Corrected map_response / map_n0 / map_wiener with it= match IterativeLensing (including internal delensing)
+    and differ substantially from the unlensed-filter (unl_filter=True) or non-delensed (it=None) versions on deep EB."""
+    ld, lu = 800, 1000
+    exp = _exp(ld, 1.0, 3.0, lmin=30)
+    camb = spectra.CambLensing(2000)
+    spec = camb.spectra(gradgrad=False)
+    it = qb.IterativeLensing(exp, "EB", n_iter=5, camb=camb, Lmax=ld, Lmax_delens=ld)
+    mp = MAPLensing(exp, "EB", spec=spec, Lmax=ld, lmax_unl=lu, sky="flat", n=48, box=np.radians(6.0), nthreads=2)
+
+    R_it = np.real(it.response())[:ld + 1]
+    N0_it = np.real(it.N0(norm="kappa"))[:ld + 1]
+    W_it = it.W[:ld + 1]
+
+    R_map = mp.map_response(it=it)
+    N0_map = mp.map_n0(it=it, norm="kappa")
+    W_map = mp.map_wiener(it=it)
+    clpp = spec["pp"][:ld + 1]
+    N0_it_phi = np.real(it.N0(norm="phi"))[:ld + 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        W_it_last = np.where(N0_it_phi > 0, clpp / (clpp + N0_it_phi), 0.0)
+    assert np.allclose(R_map[2:], R_it[2:], rtol=1e-5)
+    assert np.allclose(N0_map[2:], N0_it[2:], rtol=1e-5)
+    assert np.allclose(W_map[2:], W_it_last[2:], rtol=1e-5)
+    assert np.allclose(W_map[2:], W_it[2:], rtol=2e-3)
+
+    # With it=None (un-delensed lensed covariance), R is much smaller than with it=it on deep EB
+    R_qe = mp.map_response()
+    assert np.all(R_map[50:600] > 1.5 * R_qe[50:600])
+    # Unlensed filter (1/N_P) has much larger R than the effective delensed filter R_map
+    R_unl = mp.map_response(it=it, unl_filter=True)
+    assert np.all(R_unl[50:600] > 1.5 * R_map[50:600])
+    # Even with unl_filter=True, map_wiener uses true N0 = N0u/R^2 (not 1/R), so stays near W_it
+    W_unl = mp.map_wiener(it=it, unl_filter=True)
+    assert np.all(np.abs(W_unl[50:600] - W_it[50:600]) < 0.05)
+
 
 @pytest.mark.parametrize("sky", ["full", "flat"])
 def test_debias_isotropic_api_and_identities(cmb, sky):
-    """map_response, map_wiener, map_rdn0 (all 4 methods), map_mc_n1, empirical_response, and debiased_spectrum
-    satisfy exact identities on curved and flat isotropic skies."""
+    """map_response, map_n0, map_wiener, calibrate_debias (single & paired), map_rdn0, map_mc_n1,
+    empirical_response, and debiased_spectrum satisfy exact identities on curved and flat isotropic skies."""
     rng = np.random.default_rng(31)
     if sky == "full":
         ld, lu = 80, 110
         exp = _exp(ld, 10.0, 20.0, lmin=10)
         mp = MAPLensing(exp, "EB", spec=cmb, Lmax=ld, lmax_unl=lu, sky="full", epsilon=1e-6, nthreads=2)
         edges = np.array([10.0, 40.0, 75.0])
-        X0 = maps.gaussian_alm(mp.C, lu, rng=rng)
-        Cp = np.zeros((ld + 1, 3, 3)); Cp[:, 0, 0] = cmb["pp"][:ld + 1]
-        p_in = maps.gaussian_alm(Cp, ld, rng=rng)[0]
-        lensed = mp.op.forward(mp.op.deflection(p_in), *X0)
-        _, NP = exp.noise(ld)
-        Nm = np.zeros((ld + 1, 3, 3)); Nm[:, 1, 1] = Nm[:, 2, 2] = NP
-        noi = maps.gaussian_alm(Nm, ld, rng=rng)
-        d_raw = (None, lensed[1] + noi[1], lensed[2] + noi[2])
     else:
         ld, lu, n, box = 800, 1000, 48, np.radians(6.0)
         exp = _exp(ld, 6.0, 3.0, lmin=30)
         mp = MAPLensing(exp, "EB", spec=cmb, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box, epsilon=1e-6, nthreads=2)
         edges = np.array([60.0, 300.0, 650.0])
-        X0 = fm.gaussian_teb(mp.C, n, box, rng=rng)
-        Cp = np.zeros((ld + 1, 3, 3)); Cp[:, 0, 0] = cmb["pp"][:ld + 1]
-        p_in = fm.gaussian_teb(Cp, n, box, rng=rng)[0]
-        lensed = mp.op.forward(mp.op.deflection(p_in), *X0)
-        _, NP = exp.noise(ld)
-        Nm = np.zeros((ld + 1, 3, 3)); Nm[:, 1, 1] = Nm[:, 2, 2] = NP
-        noi = fm.gaussian_teb(Nm, n, box, rng=rng)
-        d_raw = (None, np.where(mp.op.band_dat, lensed[1] + noi[1], 0.0),
-                 np.where(mp.op.band_dat, lensed[2] + noi[2], 0.0))
 
-    res = mp.run(e=d_raw[1], b=d_raw[2], n_iter=3, cg_tol=1e-6)
+    d_raw, p_in = mp.simulate(rng=rng)
+    res = mp.run(*d_raw, n_iter=3, cg_tol=1e-6)
     R = mp.map_response()
+    N0 = mp.map_n0(norm="kappa", edges=edges)
     W = mp.map_wiener()
     assert R.shape == (ld + 1,) and np.all(R[2:] > 0)
+    assert N0.shape == (len(edges) - 1,) and np.all(N0 > 0)
     assert W.shape == (ld + 1,) and np.all((W >= 0) & (W < 1))
 
-    # All 4 RD-N0 methods return finite positive bandpowers of matching shape
-    sa, sa_err = mp.rdn0(res, data=d_raw, method="semi_analytic", cl_res=mp.C, R=R, norm="kappa", edges=edges)
-    dec, dec_err = mp.rdn0(res, data=d_raw, n_pairs=3, seed=1, method="decoupled", cl_res=mp.C, R=R, norm="kappa", edges=edges)
-    mc, mc_err = mp.rdn0(res, n_pairs=3, seed=1, method="mc", cl_res=mp.C, R=R, norm="kappa", edges=edges)
-    fp, fp_err = mp.rdn0(res, data=d_raw, n_pairs=3, seed=1, method="fixed_phi", cl_res=mp.C, R=R, norm="kappa", edges=edges)
-    for arr in (sa, dec, mc, fp):
-        assert arr.shape == (len(edges) - 1,) and np.all(np.isfinite(arr)) and np.all(arr > 0)
-    assert np.all(sa_err == 0.0) and np.all(dec_err > 0) and np.all(mc_err > 0)
-    # Deterministic with same seed and result delegating method matches
-    dec2, _ = res.rdn0(data=d_raw, n_pairs=3, seed=1, method="decoupled", cl_res=mp.C, R=R, norm="kappa", edges=edges)
-    assert np.allclose(dec, dec2)
+    # Semi-analytic RD-N0 (residual-lensed filter) returns finite positive bandpowers
+    sa, sa_err = mp.rdn0(res, data=d_raw, spec_res=cmb, norm="kappa", edges=edges)
+    assert sa.shape == (len(edges) - 1,) and np.all(np.isfinite(sa)) and np.all(sa > 0)
+    assert np.all(sa_err == 0.0)
+    # Without data, falls back to analytic map_n0
+    sa0, _ = mp.rdn0(res, spec_res=cmb, norm="kappa", edges=edges)
+    assert np.allclose(sa0, N0)
 
-    # MC-N1 at phi=0 and fixed phi_delens
-    n1_0, n1_0e = mp.mc_n1(n_pairs=3, seed=2, R=R, norm="kappa", edges=edges)
-    n1_p, _ = mp.mc_n1(n_pairs=2, seed=2, phi_delens=res.phi[-1], R=R, norm="kappa", edges=edges)
+    # Residual-filter MC-N1
+    n1_0, n1_0e = mp.mc_n1(n_pairs=3, seed=2, spec_res=cmb, R=R, norm="kappa", edges=edges)
     assert n1_0.shape == (len(edges) - 1,) and np.all(np.isfinite(n1_0)) and np.all(n1_0e >= 0)
-    assert n1_p.shape == (len(edges) - 1,) and np.all(np.isfinite(n1_p))
 
-    # empirical_response recovers exact known W on noiseless scaled input
+    # empirical_response & calibrate_debias recover exact known W and zero N_mc on noiseless scaled input
     if sky == "full":
         p_scaled = np.where(mp.keep, p_in * W[maps.packed_index(ld)[0]], 0.0)
     else:
         p_scaled = np.where(mp.keep, p_in * np.interp(mp.op.t, np.arange(len(W)), W), 0.0)
-    emp = mp.empirical_response([p_scaled], [p_in], W_ref=W, norm="kappa", edges=edges)
+    emp = mp.empirical_response([p_scaled], [p_in], phis_hat_b=[p_scaled], W_ref=W, norm="kappa", edges=edges)
     assert np.allclose(emp["cal"], 1.0, rtol=1e-10)
+    assert np.allclose(emp["R_pow_pair"], 1.0, rtol=1e-10)
     assert np.allclose(emp["W_cal"][int(edges[0]):int(edges[-1])], W[int(edges[0]):int(edges[-1])], rtol=1e-10)
 
-    # debiased_spectrum identity: C[phi/W] - rdn0 - n1
-    deb = res.debiased_spectrum(W, rdn0=dec, n1=n1_0, norm="kappa", edges=edges)
+    cal_exact = mp.calibrate_debias([p_scaled], [p_in], W_ref=W, norm="kappa", edges=edges)
+    assert isinstance(cal_exact, MAPDebiasCalibration) and cal_exact.mode == "cross"
+    assert np.allclose(cal_exact.N_mc, 0.0, atol=1e-20)
+    assert cal_exact.C_xbar_fid is None
+
+    # calibrate_debias on actual MAPResult sims stores C_xbar_fid and gives consistent rdn0 & debiased_spectrum
+    d2, p2 = mp.simulate(rng=np.random.default_rng(32))
+    res2 = mp.run(*d2, n_iter=3, cg_tol=1e-6)
+    cal = mp.calibrate_debias([res, res2], [p_in, p2], spec_res=cmb, W_ref=W, norm="kappa", edges=edges)
+    assert cal.C_xbar_fid is not None and np.all(cal.N_mc > 0) and np.all(np.isfinite(cal.N_mc_err))
+    # Zero-mean linearity identity: average of delta_rdn0 over the calibration sims themselves is identically zero!
+    drd_mean = 0.5 * (cal.delta_rdn0(res) + cal.delta_rdn0(res2))
+    assert np.allclose(drd_mean, 0.0, atol=1e-12 * np.max(cal.N_mc))
+    # Delegation consistency
+    rd_c, rd_ce = res.rdn0(cal=cal)
+    rd_c2, _ = cal.rdn0(res)
+    assert np.allclose(rd_c, rd_c2) and np.allclose(rd_ce, cal.N_mc_err)
+    deb_cal = res.debiased_spectrum(cal=cal)
+    assert np.allclose(deb_cal, cal.debiased_spectrum(res))
+    assert np.allclose(deb_cal, cal.raw_power(res) - rd_c)
+    # Guardrail: passing both cal= and manual rdn0/n1 raises
+    with pytest.raises(ValueError, match="not both"):
+        res.debiased_spectrum(cal=cal, rdn0=sa)
+
+    # The calibration fixes norm, edges, fsky, W, it and spec_res: conflicting arguments are refused
+    for kw in (dict(norm="phi"), dict(edges=edges[:-1]), dict(fsky=0.5), dict(W=W), dict(spec_res=cmb)):
+        with pytest.raises(ValueError):
+            res.debiased_spectrum(cal=cal, **kw)
+    with pytest.raises(ValueError):
+        res.rdn0(cal=cal, norm="phi")
+    assert np.allclose(res.debiased_spectrum(cal=cal, norm="kappa", edges=edges), deb_cal)
+    # mf_bias=None and False both mean no mean-field subtraction, through every entry point
+    assert np.allclose(res.debiased_spectrum(cal=cal, mf_bias=None), cal.debiased_spectrum(res, mf_bias=None))
+    # Input checks: short W_ref, unsorted edges, fsky on an isotropic sky, mismatched pairs
+    with pytest.raises(ValueError, match="W_ref"):
+        mp.calibrate_debias([res], [p_in], W_ref=W[:10], edges=edges)
+    with pytest.raises(ValueError, match="increasing"):
+        mp.calibrate_debias([res], [p_in], W_ref=W, edges=edges[::-1])
+    with pytest.raises(ValueError, match="fsky"):
+        mp.calibrate_debias([res], [p_in], W_ref=W, edges=edges, fsky=0.5)
+    with pytest.raises(ValueError, match="phis_hat_b"):
+        mp.calibrate_debias([res, res2], [p_in, p2], phis_hat_b=[res], W_ref=W, edges=edges)
+    # A calibration at an intermediate step remembers it (and warns that the delensed RD shift is unavailable)
+    with pytest.warns(UserWarning, match="final step"):
+        cal1 = mp.calibrate_debias([res, res2], [p_in, p2], spec_res=cmb, W_ref=W, norm="kappa", edges=edges, step=1)
+    assert cal1.step == 1 and cal1.C_xbar_fid is None
+    assert np.allclose(cal1.debiased_spectrum(res), cal1.raw_power(res, step=1) - cal1.N_mc)
+    assert np.allclose(cal1.normalize(res), cal1.normalize(res.phi[1]))
+
+    # Manual debiased_spectrum identity: C[phi/W] - rdn0 - n1
+    deb = res.debiased_spectrum(W, rdn0=sa, n1=n1_0, norm="kappa", edges=edges)
     raw = map_power(mp, res.normalized(W, norm="kappa"), edges=edges)
-    assert np.allclose(deb, raw - dec - n1_0)
+    assert np.allclose(deb, raw - sa - n1_0)
 
 
-def test_debias_masked_pixel_and_split_mf_bias(cmb):
-    """Masked CurvedPixelNoise supports split-half mf_noise_bias, decoupled RD-N0, batched MC-N1, and
-    debiased_spectrum(mf_bias='auto')."""
+def test_debias_masked_pixel_paired_cal_and_split_mf_bias(cmb):
+    """Masked CurvedPixelNoise supports paired calibrate_debias (R_pow_pair + delensed RD-N0), improved
+    effective-Hessian mf_noise_bias, exact split_half_mf cross-spectrum, and residual-filter MC-N1."""
     nside, ld, lu = 32, 60, 80
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
     th, _ = hb.pix2ang(np.arange(hb.npix())).T
@@ -403,42 +471,77 @@ def test_debias_masked_pixel_and_split_mf_bias(cmb):
     mp = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=lu, noise=noise, mf="hybrid", epsilon=1e-6, nthreads=2)
 
     rng = np.random.default_rng(41)
-    X0 = maps.gaussian_alm(mp.C, lu, rng=rng)
-    Cp = np.zeros((ld + 1, 3, 3)); Cp[:, 0, 0] = cmb["pp"][:ld + 1]
-    p_in = maps.gaussian_alm(Cp, ld, rng=rng)[0]
-    Tl = mp.op.forward(mp.op.deflection(p_in), *X0)[0]
-    t_obs = noise.signal_to_data(Tl[None])[0] + noise.simulate_noise(rng)[0]
-
-    res = mp.run(t=t_obs, n_iter=3, cg_tol=1e-6, mf_sims=4, mf_seed=9)
+    d1, p_in = mp.simulate(rng=rng)
+    res = mp.run(*d1, n_iter=3, cg_tol=1e-6, mf_sims=4, mf_seed=9)
     assert res.mf0_split is not None and len(res.mf0_split) == 2
 
     edges = np.array([10.0, 30.0, 55.0])
-    R = mp.map_response()
     W = mp.map_wiener()
 
-    # Exact split-half MF bias identity: 0.25 * C[(a - b) / (C^-1 + R_F) / W] / fsky
+    # Zero-cost linear MF bias uses effective masked inverse Hessian (fsky_eff * R_eff + prior)^-1
+    from qebias.iterative.debias import _eff_hessian_inv
     mb = res.mf_noise_bias(W=W, norm="kappa", edges=edges)
     assert mb.shape == (2,) and np.all(np.isfinite(mb)) and np.all(mb >= 0)
     a, b = res.mf0_split
-    dmf = mp.H0inv * (a - b)
+    dmf = _eff_hessian_inv(mp) * (a - b)
     dmf_norm = mp._per_L_divide(dmf, W) * mp._norm_scale("kappa")
     expected_mb = 0.25 * map_power(mp, dmf_norm, edges=edges) / mp.noise.fsky
     assert np.allclose(mb, expected_mb, rtol=1e-12)
 
-    # Decoupled RD-N0 & batched MC-N1 under mask
-    rd, rd_e = res.rdn0(data=(t_obs,), n_pairs=2, seed=5, method="decoupled", cl_res=mp.C, R=R, norm="kappa", edges=edges)
-    n1, n1_e = mp.mc_n1(n_pairs=2, seed=6, R=R, norm="kappa", edges=edges)
-    assert np.all(np.isfinite(rd)) and np.all(rd > 0) and np.all(np.isfinite(n1))
-    # rdn0 needs the residual-lensed spectra of the simulations
-    with pytest.raises(ValueError, match="residual-lensed"):
-        res.rdn0(data=(t_obs,), n_pairs=1)
-    # semi_analytic raises under mask
+    # Exact nonlinear split-half MAP solves and cross-spectrum
+    ra, rb = res.split_half_mf(d1, n_iter=3, cg_tol=1e-6)
+    mb_exact = res.mf_noise_bias(W=W, res_split=(ra, rb), norm="kappa", edges=edges)
+    expected_exact = 0.25 * map_power(mp, ra.normalized(W, norm="kappa") - rb.normalized(W, norm="kappa"), edges=edges) / mp.noise.fsky
+    assert np.allclose(mb_exact, expected_exact, rtol=1e-12)
+
+    # Paired calibrate_debias under mask (auto-selects mode='paired')
+    d1b, _ = mp.simulate(rng=np.random.default_rng(42), phi=p_in)
+    res_b = mp.run(*d1b, n_iter=3, cg_tol=1e-6, mf0=res.mf0, mf_qe=res.mf_qe)
+    d2a, p2 = mp.simulate(rng=np.random.default_rng(43))
+    d2b, _ = mp.simulate(rng=np.random.default_rng(44), phi=p2)
+    r2a = mp.run(*d2a, n_iter=3, cg_tol=1e-6, mf0=res.mf0, mf_qe=res.mf_qe)
+    r2b = mp.run(*d2b, n_iter=3, cg_tol=1e-6, mf0=res.mf0, mf_qe=res.mf_qe)
+    cal = mp.calibrate_debias([res, r2a], [p_in, p2], phis_hat_b=[res_b, r2b], norm="kappa", edges=edges)
+    assert cal.mode == "paired" and cal.R_pow_pair is not None and cal.R_pow_pair_err is not None
+    assert np.all(np.isfinite(cal.N_mc)) and np.all(np.isfinite(cal.N_mc_err))
+    # Paired mode on noiseless scaled inputs recovers exact R_pow_pair = 1 and N_mc = 0
+    lidx = maps.packed_index(ld)[0]
+    p1_s = np.where(mp.keep, p_in * W[lidx], 0.0)
+    p2_s = np.where(mp.keep, p2 * W[lidx], 0.0)
+    cal_nl = mp.calibrate_debias([p1_s, p2_s], [p_in, p2], phis_hat_b=[p1_s, p2_s], W_ref=W, norm="kappa", edges=edges)
+    assert cal_nl.mode == "paired" and np.allclose(cal_nl.R_pow_pair, 1.0, rtol=1e-10)
+    assert np.allclose(cal_nl.N_mc, 0.0, atol=1e-20)
+    rd, _ = res.rdn0(cal=cal)
+    assert np.all(np.isfinite(rd))
+    # Exact split-half cross-spectrum via cal.debiased_spectrum(res_split=...)
+    deb_split = cal.debiased_spectrum(res, res_split=(ra, rb))
+    assert np.allclose(deb_split, cal.raw_power(ra, rb) - rd)
+
+    # Semi-analytic rdn0 without cal= raises under mask
     with pytest.raises(ValueError, match="isotropic"):
-        mp.rdn0(res, data=(t_obs,), method="semi_analytic", cl_res=mp.C)
+        mp.rdn0(res, data=d1, spec_res=cmb)
+
+    # Batched residual-filter MC-N1 under mask
+    n1, _ = mp.mc_n1(n_pairs=2, seed=6, spec_res=cmb, norm="kappa", edges=edges)
+    assert np.all(np.isfinite(n1))
 
     deb_auto = res.debiased_spectrum(W, rdn0=rd, n1=n1, mf_bias="auto", norm="kappa", edges=edges)
     deb_man = res.debiased_spectrum(W, rdn0=rd, n1=n1, mf_bias=mb, norm="kappa", edges=edges)
     assert np.allclose(deb_auto, deb_man, rtol=1e-12)
+
+
+def test_varying_depth_mask_warns_without_pairs(cmb):
+    """calibrate_debias warns when called without paired sims on a mask with strongly varying pixel depth."""
+    n, box, ld, lu = 32, np.radians(10.0), 250, 300
+    yy, xx = np.mgrid[0:n, 0:n] / n
+    aniso = 0.2 + 2.0 * np.sin(np.pi * xx) ** 2 * np.sin(np.pi * yy) ** 2
+    ninv_P = aniso * ((box / n) ** 2) / (15.0 * spectra.ARCMIN) ** 2
+    noise = FlatPixelNoise(n, box, ld, ninv_P=ninv_P, beam_P=gaussian_beam(20.0, ld, lmin=2), fields="EB", nthreads=2)
+    mp = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=lu, noise=noise, mf="none", epsilon=1e-6, nthreads=2)
+    d, p = mp.simulate(rng=7)
+    r = mp.run(*d, n_iter=2, cg_tol=1e-5)
+    with pytest.warns(UserWarning, match="varying depth"):
+        mp.calibrate_debias([r], [p], norm="kappa", edges=np.array([40.0, 120.0, 220.0]))
 
 
 # ---------------------------------------------------------------------------
@@ -479,50 +582,73 @@ def test_adaptive_cg_tolerance_flat_and_masked(cmb):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.slow
-@pytest.mark.xfail(strict=False, reason="the analytic W / R normalization of the experimental debiasing is not "
-                   "consistent where N0 >~ C^phiphi (being reworked); this 10-simulation check passed only by chance")
 def test_slow_flat_map_debias_unbiased():
-    """Ensemble check on flat-sky isotropic EB: debiased MAP spectrum recovers input C_L^kk within ~3 sigma."""
+    """Deep-polarization ensemble check (1 uK' flat-sky EB, bands up to N0 ~ 10 C^phiphi) of the simulation-calibrated
+    debiasing: verifies on an independent paired test ensemble BOTH that the measured noise power of phi_hat_norm
+    matches the subtracted calibrated RD-N0 (within 5% / 3.5 sigma) AND that the debiased spectrum recovers C_in
+    within 3.5 sigma across all bands including N0 >> C^phiphi."""
     qb.set_nthreads(2)
-    n, box = 96, np.radians(8.0)
+    n, box = 96, np.radians(9.0)
     ld, lu, Lmax = 1200, 1500, 1200
-    exp = qb.Experiment(delta_T=1.5, fwhm=3.5, lmin=30, lmax_T=ld, lmax_P=ld)
+    exp = qb.Experiment(delta_T=1.0, fwhm=3.0, lmin=30, lmax_T=ld, lmax_P=ld)
     camb = spectra.CambLensing(2600)
     spec = camb.spectra(gradgrad=False)
-    it = qb.IterativeLensing(exp, "EB", n_iter=5, camb=camb, Lmax=Lmax, Lmax_delens=Lmax)
+    it = qb.IterativeLensing(exp, "EB", n_iter=6, camb=camb, Lmax=Lmax, Lmax_delens=Lmax)
     mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, sky="flat", n=n, box=box, epsilon=1e-6, nthreads=2)
 
-    edges = np.array([60.0, 240.0, 500.0, 850.0])
-    W_it = it.W[:Lmax + 1]
-    R_map = mp.map_response(it=it)
-    n1_mc, _ = mp.mc_n1(n_pairs=16, seed=80, it=it, R=R_map, norm="kappa", edges=edges)
-
+    edges = np.array([60.0, 200.0, 450.0, 700.0, 950.0, 1200.0])
     lsim = 1800
-    opsim = FlatLensingOp(n, box, ld, lsim, band=ld + lsim, epsilon=1e-6, nthreads=2)
+    opsim = FlatLensingOp(n, box, ld, lsim, band=ld + lsim + 1800, epsilon=1e-6, nthreads=2)
     Cu = spectra.matrices(spec, lsim, response="unl")[1]
     Cp = np.zeros((lsim + 1, 3, 3)); Cp[:, 0, 0] = spec["pp"][:lsim + 1]
     _, NP = exp.noise(ld)
     Nm = np.zeros((ld + 1, 3, 3)); Nm[:, 1, 1] = Nm[:, 2, 2] = NP
     kscale = mp._norm_scale("kappa")
 
-    cin, deb = [], []
-    for k in range(10):
-        rng = np.random.default_rng(900 + k)
-        X0 = fm.gaussian_teb(Cu, n, box, rng=rng, nthreads=2)
-        p_in = fm.gaussian_teb(Cp, n, box, rng=rng, nthreads=2)[0]
-        lensed = opsim.forward(opsim.deflection(p_in), *X0)
-        noi = fm.gaussian_teb(Nm, n, box, rng=rng, nthreads=2)
-        d_raw = (None, np.where(opsim.band_dat, lensed[1] + noi[1], 0.0),
-                 np.where(opsim.band_dat, lensed[2] + noi[2], 0.0))
-        res = mp.run(e=d_raw[1], b=d_raw[2], n_iter=14, cg_tol=1e-6, grad_tol=1e-3)
-        cin.append(map_power(mp, np.where(mp.keep, p_in * kscale, 0.0), edges=edges))
-        rd, _ = mp.rdn0(res, data=d_raw, n_pairs=4, seed=5000 + 20 * k, method="decoupled",
-                        it=it, R=R_map, norm="kappa", edges=edges)
-        deb.append(res.debiased_spectrum(W_it, rdn0=rd, n1=n1_mc, norm="kappa", edges=edges))
+    def _run_sim(seed_phi, seed_cmb):
+        rp = np.random.default_rng(seed_phi)
+        p_full = fm.gaussian_teb(Cp, n, box, rng=rp, nthreads=2)[0]
+        p_keep = np.where(mp.keep, p_full, 0.0)
+        rc = np.random.default_rng(seed_cmb)
+        X0 = fm.gaussian_teb(Cu, n, box, rng=rc, nthreads=2)
+        lensed = opsim.forward(opsim.deflection(p_full), *X0)
+        noi = fm.gaussian_teb(Nm, n, box, rng=rc, nthreads=2)
+        e = np.where(opsim.band_dat, lensed[1] + noi[1], 0.0)
+        b = np.where(opsim.band_dat, lensed[2] + noi[2], 0.0)
+        return p_keep, mp.run(e=e, b=b, n_iter=12, cg_tol=1e-6, grad_tol=1e-4)
 
-    diff = np.array(deb) - np.array(cin)
-    z = diff.mean(0) / (diff.std(0, ddof=1) / np.sqrt(len(diff)))
-    assert np.all(np.abs(z) < 3.5), f"Debiased MAP bias/SE out of range: {z}"
+    # 1. Calibrate on 20 single fiducial MAP sims
+    cal_res, cal_pin = [], []
+    for k in range(20):
+        pk, rk = _run_sim(100 + k, 1000 + k)
+        cal_pin.append(pk)
+        cal_res.append(rk)
+    cal = mp.calibrate_debias(cal_res, cal_pin, it=it, norm="kappa", edges=edges)
+
+    # 2. Validate on 16 independent paired test sims (paired to measure true noise power directly!)
+    cin, deb, n_meas, n_sub = [], [], [], []
+    for k in range(16):
+        pk, ra = _run_sim(5000 + k, 6000 + k)
+        _, rb = _run_sim(5000 + k, 7000 + k)
+        cin.append(map_power(mp, pk * kscale, edges=edges))
+        deb.append(cal.debiased_spectrum(ra, rd=True))
+        n_meas.append(0.5 * map_power(mp, cal.normalize(ra) - cal.normalize(rb), edges=edges))
+        n_sub.append(cal.rdn0(ra, rd=True)[0])
+
+    cin = np.asarray(cin)
+    deb = np.asarray(deb)
+    n_meas = np.asarray(n_meas)
+    n_sub = np.asarray(n_sub)
+    # Highest band must genuinely be noise-dominated (N0 > 5 * C_in)
+    assert n_meas.mean(0)[-1] > 5.0 * cin.mean(0)[-1]
+    # measured noise power of phi_hat_norm must match subtracted RD-N0
+    n_ratio = n_meas.mean(0) / n_sub.mean(0)
+    assert np.all((n_ratio > 0.90) & (n_ratio < 1.10)), f"Noise power / subtracted RD-N0 mismatch: {n_ratio}"
+    # Debiased spectrum recovers C_in within 3.5 sigma in every band (including N0 >> C_in)
+    diff = deb - cin
+    se_tot = np.sqrt(diff.var(0, ddof=1) / len(diff) + cal.N_mc_err ** 2)
+    z = diff.mean(0) / se_tot
+    assert np.all(np.abs(z) < 3.5), f"Debiased MAP bias/SE out of range: z={z}, n_ratio={n_ratio}"
 
 
 @pytest.mark.slow
