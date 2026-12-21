@@ -553,9 +553,9 @@ class FlatSkyBiases:
         zero): <~1e-4 for the lensing N1 of temperature, polarization and GMV.  Lswitch <= 0: two-centre at all L.
         self.info holds the timings."""
         from . import twocentre
-        clpp = np.asarray(clpp, dtype=float)
         Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
         Lp = lens_lmax(clpp, Lpmax, self.lmax)
+        clpp = np.asarray(clpp, dtype=float)
         cl = clpp[:Lp + 1]
         t0 = time.time()
         Lswitch = max(int(Lswitch), 0)
@@ -581,7 +581,9 @@ class FlatSkyBiases:
             from ..fullsky.biases import _h
             scale = sum((np.abs(_h(t, Ltop + 1) * _h(u, Ltop + 1)) for t in self.x.terms for u in self.y.terms),
                         np.zeros(Ltop + 1))
-            nodes = [0, 1, 3, 8, 18] if nodes is None else nodes
+            if nodes is None:
+                standard = all(getattr(e, "standard", False) for e in (self.x, self.y))
+                nodes = [0, 1, 3, 8, 18] if standard else Llo
             nodes = {int(L) for L in nodes if 0 <= L < len(Llo) and scale[int(L)] > 0}
             if not anchors and scale[Llo[-1]] > 0:
                 nodes.add(int(Llo[-1]))                       # Lmax < Lswitch: the last multipole is a node
@@ -636,8 +638,8 @@ class FlatSkyBiases:
         exactly by a non-uniform FFT onto rings.  Rings are taken at every L' up to Lp_dense and every Lp_step
         above, with a cubic spline in between (the matrix rows are smooth in L')."""
         Ls = _check_Ls(Ls)
-        clpp = np.asarray(clpp, dtype=float)
         Lp = lens_lmax(clpp, Lpmax, self.lmax)
+        clpp = np.asarray(clpp, dtype=float)
         cl = clpp[:Lp + 1].copy()
         cl[0] = 0.0                  # a lens monopole does not deflect
         out = np.zeros(len(Ls), complex)

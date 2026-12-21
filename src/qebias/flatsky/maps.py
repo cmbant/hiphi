@@ -128,7 +128,7 @@ def gaussian_teb(C, n, box, rng=None, shift=0.5, nthreads=None):
     mask = t < len(C) - 0.5
     for i in range(3):
         for j in range(i, 3):
-            M[..., i, j] = M[..., j, i] = _interp(np.append(C[:, i, j], 0.0), t, band=False) * mask
+            M[..., i, j] = M[..., j, i] = _interp(C[:, i, j], t, band=False) * mask
     w, v = np.linalg.eigh(M)
     S = np.einsum("...ik,...k,...jk->...ij", v, np.sqrt(np.clip(w, 0, None)), v)      # symmetric square root
     raw = np.stack([rng.normal(size=(n, n)) for _ in range(3)], axis=0)
@@ -267,7 +267,8 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
     maps and identical products are shared, e.g. lensing gradient and curl).  Pass `grid` (a `FlatGrid` for this
     box, n, lmax, Lmax and shift) to reuse the geometry and interpolated weights across an ensemble of skies.
     Returns xbar on the same (n, n) Fourier grid, zero for |L| >= Lmax + 0.5 + shift (default: the estimator's
-    Lmax, the length of its h_L)."""
+    Lmax, the length of its h_L). On even grids the input Nyquist axes are discarded. Output coefficients there
+    sample the negative Nyquist frequency of the padded transform, so exclude those axes before a real inverse FFT."""
     many = isinstance(est, (list, tuple))
     raw = list(est) if many else [est]
     ests = [getattr(e, "est", e) for e in raw]
@@ -475,24 +476,26 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
     return outs if many else outs[0]
 
 
-def normalize_flat(rec, xbar, box, norm="phi", shift=0.5):
+def normalize_flat(rec, xbar, box, norm="phi", shift=0.5, response=None):
     """Normalized estimate on the (n, n) Fourier grid from the unnormalized xbar of qe_flat for the Reconstruction
     rec: xbar(L) / R at |L| - shift (the response rec.response(), interpolated), times L(L+1)/2 for norm="kappa"
-    (sqrt(L(L+1)) for "deflection") for lensing and curl; zero where the response vanishes or beyond rec.Lmax.  Its
-    band powers (annular_power) have the mean of annular_average(rec.N0(norm)) plus signal: the flat-sky counterpart
-    of Reconstruction.normalize."""
+    (sqrt(L(L+1)) for "deflection") for lensing and curl; zero where the response vanishes or beyond rec.Lmax.  The default
+    uses the spherical convention. Unit response on the box requires response(rec, n, box, shift) returning
+    the response of the actual lattice as an (n, n) array. A spherical noise curve is only an approximation."""
     from ..reconstruction import field_norm
     xbar = np.asarray(xbar)
     lx, ly = lgrid(xbar.shape[0], box)
     t = np.hypot(lx, ly) - shift
-    R = np.asarray(rec.response())
-    r = _interp(R, t, band=False)
-    ok = (t >= 0) & (t < len(R) - 0.5) & (np.abs(r) > 0)
+    r = (_interp(np.asarray(rec.response()), t, band=False) if response is None else
+         np.asarray(response(rec, xbar.shape[0], box, shift)))
+    if r.shape != xbar.shape or not np.isfinite(r).all():
+        raise ValueError("expected a finite response on the same grid as xbar")
+    ok = (t >= 0) & (t < rec.Lmax + 0.5) & (np.abs(r) > 0)
     f = field_norm(np.where(ok, t, 1.0), norm, rec.field)
     return np.where(ok, xbar * f / np.where(ok, r, 1.0), 0.0)
 
 
-def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache):
+def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response):
     """power(X, Y, sx, sy), the band (cross-)powers (annular_power) of the normalized symmetrized estimates of two
     skies for a Reconstruction or CrossReconstruction, and store(), a new leg-map store for one sky (None without
     cache)."""
@@ -500,15 +503,19 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache):
     a, b = (rec.a, rec.b) if cross else (rec, rec)
     Lmax = max(a.Lmax, b.Lmax)
     grids = {}
+    sizes = set()
 
     def estimate(r, X, Y, sx, sy):
         n = np.shape(next(x for x in X if x is not None))[0]
+        sizes.add(n)
+        if len(sizes) != 1:
+            raise ValueError("all simulations must use the same lattice")
         if (r.lmax, n) not in grids:
             grids[r.lmax, n] = FlatGrid(n, box, r.lmax, Lmax, shift=shift, nthreads=nthreads)
         legs = None if sx is None else (sx.setdefault(r.lmax, ({}, {})), sy.setdefault(r.lmax, ({}, {})))
         x = qe_flat(r, *X, box, Lmax=Lmax, shift=shift, nthreads=nthreads, fields2=Y, grid=grids[r.lmax, n],
                     _legs=legs)
-        return normalize_flat(r, x, box, norm, shift)
+        return normalize_flat(r, x, box, norm, shift, response)
 
     def power(X, Y, sx, sy):
         xa = estimate(a, X, Y, sx, sy)
@@ -521,16 +528,17 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache):
     return power, store
 
 
-def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True):
+def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True, response=None):
     """Monte Carlo realization-dependent N0 on a periodic box, the flat-sky counterpart of maps.mc_rdn0: band powers
     (annular_power in the annuli `edges`) of 4 <C[d, S]> - 2 <C[S, S']>, where C[X, Y] is the power (for rec =
     a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X and Y (qe_flat with fields2,
     normalize_flat).  rec: a Reconstruction or CrossReconstruction; data: the data (T, E, B), (n, n) Fourier arrays;
     sims: an iterable of pairs (S, S') of independent simulations (T, E, B) with the model spectra (e.g.
     gaussian_teb(rec.Ctot, n, box)).  Returns the mean multipoles of the annuli, the mean over pairs and its standard
-    error; the semi-analytic counterpart is FlatSkyBiases.RDN0u (rec.flat) or rec.RDN0 of the measured data spectra.
+    error. Compare with FlatSkyBiases.RDN0u using the same normalization and converged mode sampling.
+    response is passed to normalize_flat.
     cache: keep the leg maps of the data and of the simulations of a pair over the three products (as maps.mc_rdn0)."""
-    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache)
+    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response)
 
     est, Lc = [], None
     sd = store()
@@ -548,7 +556,7 @@ def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=
     return Lc, est.mean(0), err
 
 
-def mc_n1_flat(rec, same, diff, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True, group=1):
+def mc_n1_flat(rec, same, diff, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True, group=1, response=None):
     """Monte Carlo N1 on a periodic box, the flat-sky counterpart of maps.mc_n1: band powers (annular_power in the
     annuli `edges`) of 2 <C[S_phi, S'_phi]> - 2 <C[S, S']>, with C[X, Y] as in mc_rdn0_flat.  same: an iterable of
     pairs (S_phi, S'_phi) of simulations (T, E, B), (n, n) Fourier arrays, lensed by the same phi with independent
@@ -556,9 +564,9 @@ def mc_n1_flat(rec, same, diff, box, edges, norm="kappa", shift=0.5, nthreads=No
     pairs of each list that give one estimate and share the leg maps of skies passed as the same objects (2 when
     X_ak = lens(u_k, phi_a) + n_k are paired as same = (X_11, X_12), (X_21, X_22), diff = (X_11, X_22),
     (X_21, X_12), which cancels the Gaussian part of the power).  Returns the mean multipoles of the annuli, the
-    mean over groups and its standard error; the analytic counterpart is annular_average of rec.N1() (plus the pair
-    bias rec.N2 at second order, as for maps.mc_n1)."""
-    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache)
+    mean over groups and its standard error. response is passed to normalize_flat. A continuum comparison needs
+    the same normalization, flat N1 and the pair bias at second order. rec.N1() uses spherical low-L rows."""
+    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response)
     group = int(group)
     if group < 1:
         raise ValueError("group must be at least 1")
@@ -575,6 +583,8 @@ def mc_n1_flat(rec, same, diff, box, edges, norm="kappa", shift=0.5, nthreads=No
     for cs, cd in itertools.zip_longest(chunks(same), chunks(diff)):
         if cs is None or cd is None or len(cs) != len(cd):
             raise ValueError("same and diff must have the same number of pairs")
+        if len(cs) != group:
+            raise ValueError("incomplete final group of simulation pairs")
         stores = {}
 
         def legs(X):

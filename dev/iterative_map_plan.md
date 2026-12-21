@@ -45,7 +45,7 @@ All equations below use the exact conventions of `estimators.py`, `maps.py`, `fl
     matching `FlatSkyBiases.response(curl=False/True)` and `flatsky.maps.qe_flat`.
 - **Real-field inner products (CRITICAL for CG and L-BFGS):**
   All dot products in CG and L-BFGS must use the full-$m$ Euclidean inner product so that $m = 0$ and $m > 0$ modes
-  carry equal statistical weight (using raw `np.vdot` on packed $m \ge 0$ alms underweights $m = 0$ by 2 and
+  carry equal statistical weight (using raw `np.vdot` on packed $m \ge 0$ alms underweights $m > 0$ by 2 and
   corrupts CG orthogonality and L-BFGS curvature):
   $$\langle a, b \rangle_{\rm alm} = \sum_{\ell} a_{\ell 0} b_{\ell 0} + 2 \sum_{\ell,\, m > 0} \mathrm{Re}(a_{\ell m}^* b_{\ell m}) = \sum_{\ell, m=-\ell}^{\ell} a_{\ell m}^* b_{\ell m},$$
   $$\langle a, b \rangle_{\rm flat} = \frac{1}{\mathrm{box}^2} \sum_{\mathbf{k}} \mathrm{Re}\!\left(a(\mathbf{k})^* b(\mathbf{k})\right) \quad (\text{Nyquist row/col zeroed}).$$
@@ -500,17 +500,18 @@ res = mapest.run(
   4. Flat-sky vs curved-sky consistency of iterative $N_0$ and $\rho_L$ at high $L \gtrsim 100$.
 - Add README section and an example notebook cell (`examples/biases.ipynb` or `examples/iterative_map.ipynb`).
 
-### Phase P6 — Deferred Extensions (Later)
-Left explicitly out of P0–P5, while ensuring P0–P4 interfaces do not preclude them:
-1. **Masks and anisotropic pixel noise:** Plug pixel-space $\mathcal{N}^{-1} = B^\dagger \mathcal{Y}_{\rm obs}^\dagger N_{\rm pix}^{-1} \mathcal{Y}_{\rm obs} B$
-   into `wiener_filter`; add a real-space / multigrid preconditioner (Carron & Lewis 2017 Sec. III.A); switch
-   `mc_mean_field` to full MC without $\phi = 0$ subtraction (since $g^{\rm MF}(0) \ne 0$ under a mask).
-2. **Joint gradient + curl $(\phi, \Omega)$ MAP optimization:** `operators.py` already supports $\Omega \ne 0$ and
-   returns $g^{\rm QD}_\Omega$ at zero extra SHT cost in P0–P2; P6 adds the curl prior/curvature block (e.g.
-   regularized null-test prior or Fisher-only step), curl analytic mean field $\mathcal{R}_L^{\rm MF,\Omega}$, and
-   joint 2-component L-BFGS vector.
-3. **Realization-dependent MAP power spectrum debiasing:** MAP RD-$N_0$ and iterative $N_1$ subtraction on data
-   power spectra (Legrand & Carron 2022).
+### Phase P6 — Extensions (Implemented)
+All three Phase P6 extensions are now implemented and verified:
+1. **Masks and anisotropic pixel noise:** Implemented in `noise.py`, `wiener.py`, `meanfield.py`, `solver.py`;
+   see `iterative_map_p6_masks.md`.
+2. **Joint gradient + curl $(\phi, \Omega)$ MAP optimization:** Implemented in `meanfield.py` (`curl=True` analytic
+   curved/flat mean-field responses and zero-extra-SHT MC curl mean field) and `solver.py` (`MAPLensing(curl=True,
+   cloo=...)`, `res.omega`, `res.normalized(..., field="curl")`, and zero-extra-WF `res.delensed_curl()` null test);
+   see `iterative_map_p7_debias.md`.
+3. **Realization-dependent MAP power spectrum debiasing & adaptive CG tolerance:** Implemented in `debias.py`,
+   and `solver.py` (`map_response`, `map_wiener`, `rdn0` with decoupled/MC/fixed-phi/semi-analytic modes,
+   `mc_n1`, `empirical_response`, split-half `mf_noise_bias`, `debiased_spectrum`, and Eisenstat–Walker adaptive CG
+   tolerance `cg_tol_adapt=True`); see `iterative_map_p7_debias.md`.
 
 ---
 

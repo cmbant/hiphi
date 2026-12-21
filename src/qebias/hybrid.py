@@ -75,9 +75,9 @@ class LensingBiases:
         A sharp cut of the filtered weights where the signal to noise is still high (at lmin, or at lmax) makes the
         kernels ring, which needs the wide run at low L (Lswitch = 2 is only safe for weights that go smoothly to
         zero at both ends; see fullsky_biases.tex, Sec. IV.B)."""
-        clpp = np.asarray(clpp, dtype=float)
         Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
         Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
+        clpp = np.asarray(clpp, dtype=float)
         if kw.pop("per_beta", False):
             raise ValueError("per_beta is only available from FullSkyBiases.N1u")
         # beta_max, rk (the names of FullSkyBiases.N1u and FlatSkyBiases.N1u) set the upper tier's beta_hi, rk_hi
@@ -140,9 +140,9 @@ class LensingBiases:
         24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10 for lmax = 3000, from the curvature of the sky; at
         L >= 30 it is within about 0.3% of the full sky.  self.info["mismatch"]: the relative difference of the two at
         L = Lswitch.  The flat-sky normalization is self.flat.response."""
-        clpp = np.asarray(clpp, dtype=float)
         Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
         Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
+        clpp = np.asarray(clpp, dtype=float)
         sw = int(Lswitch)
         t0 = time.time()
         if sw > 2 and Lmax <= sw:

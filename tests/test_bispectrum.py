@@ -298,8 +298,7 @@ def test_N2_M(cmb):
         k.N2_M([150], cmb["pp"][:100])
     with pytest.raises(ValueError, match="Lmax"):
         rT.N2_M([600], f2="grad", nq=(8, 6), nr=32, nphi=24)
-    with pytest.warns(UserWarning, match="clpp"):
-        k.N2_M([300], cmb["pp"][:601], nq=(8, 6), qmax=600)
+    assert k.N2_Mu([300], cmb["pp"], nq=(8, 6), qmax=140)[0] == 0
     # the default lens modes run to max(2 lmax, lmax + 2000) (2 lmax is 5-20% low at this lmax), and clpp and the
     # response spectra must reach what is used
     with pytest.raises(ValueError, match="default qmax"):
@@ -356,6 +355,8 @@ def test_N2_M_brute(cmb):
         qn = np.hypot(*q.T)
         q, qn = q[qn < qm], qn[qn < qm]
         d = np.hypot(Lv[0] - q[:, 0], q[:, 1])
+        keep = (qn >= 2) & (d >= 2) & (d <= qm)
+        q, qn, d = q[keep], qn[keep], d[keep]
         brute = 0.5 * np.sum(np.abs(k.R2u(Lv, q)) ** 2 * _interp(pp, qn - k.shift) * _interp(pp, d - k.shift)) * h * h \
             / (2 * np.pi) ** 2
         assert np.isclose(k.N2_Mu([L], pp, qmax=qm)[0], brute, rtol=3e-3), fields

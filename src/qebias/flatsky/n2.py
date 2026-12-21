@@ -7,12 +7,12 @@ the ring of two second-order links whose lens legs are contracted with each othe
 
 l2 = L - l1, l4 = L - l3, P = l1 - l3, int_l = int d^2l / (2 pi)^2; G is the flat-sky weight of FlatSkyBiases._G and
 Gbar_y its symmetrization in the two legs (which accounts for the second pairing of the legs).  N2u is unnormalized:
-the bias of the normalized cross spectrum is N2u / (R^x conj(R^y)), times L^4/4 for kappa (or omega).
+the bias of the normalized cross spectrum is N2u / (R^x conj(R^y)), times [L(L+1)/2]^2 for two lens or curl legs in kappa units.
 
 Second-order response of the sky covariance (spin basis, u_b(l) = exp(-i b phi_l); flat-sky remapping of each spin
 component, with the response spectra C, e.g. lensed gradient spectra):
   <X_b(l1) conj(X_c(l3))> contains (1/2) int_q f2^{bc}(l1, l3; q, l1 - l3 - q) phi(q) phi(l1 - l3 - q),
-  f2^{bc}(l, l'; q1, q2) = sum_{S in {1, 2}} (-1)^|S| (q1.p_S)(q2.p_S) u_b(l) conj(u_b(p_S)) C^{bc}(p_S) u_c(p_S)
+  f2^{bc}(l, l'; q1, q2) = sum_{S subset of {1, 2}} (-1)^|S| (q1.p_S)(q2.p_S) u_b(l) conj(u_b(p_S)) C^{bc}(p_S) u_c(p_S)
                            conj(u_c(l')),          p_S = l - sum_{k in S} q_k,
 which is the spin-basis form of the TEB response of qe.QE.fn (Lewis, Challinor & Hanson 2011 for the gradient
 spectra).  With the gradient-gradient spectra (gradgrad: CAMB's get_lensed_gradient_gradient_cls, flat sky) the

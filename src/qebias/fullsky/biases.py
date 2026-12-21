@@ -262,7 +262,7 @@ class FullSkyBiases:
             # which matters where the dipole response is small or zero (lensing TB; curl T, E-E, B-B, for which a
             # curl dipole is a rigid rotation; for polarization a curl dipole also rotates the polarization)
             R[1] = self._response_L1(est, curl)
-        R[2 * self.lmax + 1:] = 0
+        R[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
         return R
 
     def _response_L1(self, est, curl):
@@ -406,7 +406,7 @@ class FullSkyBiases:
             if self.Lmax >= 1:
                 v1_tot = np.sum(r1_d) + np.sum(r1_o)
                 R[1] += 0.0 if abs(v1_tot) <= 1e-13 * r1_abs else v1_tot
-        R[2 * self.lmax + 1:] = 0
+        R[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
         return R
 
     def _xi(self, estA, A, estC, C, th):
@@ -426,7 +426,7 @@ class FullSkyBiases:
                       + self._xi(x, t.A, y, u.B, th) * self._xi(x, t.B, y, u.A, th))
                 out += (_h(t, self.Lmax + 1) * np.conj(_h(u, self.Lmax + 1)) * 2 * np.pi
                         * wigner.wigc(w * Xi, th, t.S, u.S, self.Lmax))
-        out[2 * self.lmax + 1:] = 0
+        out[min(getattr(e, "sky_top", 2 * e.lmax) for e in (x, y)) + 1:] = 0
         return out
 
     # ---- N1 ------------------------------------------------------------------------------
@@ -724,6 +724,7 @@ class FullSkyBiases:
             for (_, (_, _, sgn)), wv in zip(dspin_items, w_res):
                 rows[L] += sgn * pref_lp * wv
         rows[:, 0] = 0.0
+        rows[min(getattr(e, "sky_top", 2 * e.lmax) for e in (x, y)) + 1:] = 0
         return (rows @ cl, rows) if matrix else rows @ cl
 
     def N1u(self, clpp, beta_max=np.radians(8.0), Lsplit=None, rk=np.radians(6.0), Lpmax=None, os_=32, taper=0.2,
@@ -973,9 +974,10 @@ class FullSkyBiases:
                         for ib in np.nonzero(X)[0]:
                             contrib[ib] += h * 2 * np.pi * bw[ib] * X[ib] * wigner.wigc(np.ones(1), bth[ib:ib + 1],
                                                                                     S1, S2, Lmax)
-        out[2 * lmax + 1:] = 0
+        stop = min(getattr(e, "sky_top", 2 * e.lmax) for e in (self.x, self.y)) + 1
+        out[stop:] = 0
         if per_beta:
-            contrib[:, 2 * lmax + 1:] = 0
+            contrib[:, stop:] = 0
         if matrix:
             return out @ cl, out
         if per_beta:

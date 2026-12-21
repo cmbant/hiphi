@@ -107,7 +107,7 @@ def test_flatgrid_conjugate_and_gaussian_teb(n=32, lmax=50):
         M = np.empty((nt, nt, 3, 3))
         for i in range(3):
             for j in range(i, 3):
-                M[..., i, j] = M[..., j, i] = _interp(np.append(Ctot[:, i, j], 0.0), t, band=False) * (t < len(Ctot) - 0.5)
+                M[..., i, j] = M[..., j, i] = _interp(Ctot[:, i, j], t, band=False) * (t < len(Ctot) - 0.5)
         w, v = np.linalg.eigh(M)
         S = np.einsum("...ik,...k,...jk->...ij", v, np.sqrt(np.clip(w, 0, None)), v)
         W = np.stack([np.fft.fft2(rng.normal(size=(nt, nt))) for _ in range(3)], axis=-1) * (bt / nt)
