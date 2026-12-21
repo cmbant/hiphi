@@ -259,7 +259,8 @@ def test_simulate(cmb):
     seen = []
     res_cb = mp.run(*data, n_iter=3, callback=lambda p, info: seen.append((p, info["J"])) or len(seen) == 2)
     assert len(seen) == 2 and len(res_cb.phi) == 4 and np.allclose(res_cb.phi[-1], res.phi[3], rtol=0, atol=1e-6 * np.abs(res.phi[3]).max())
-    assert seen[1][1] == res_cb.info[-1]["J"] and seen[1][0] is res_cb.phi[-1]
+    # (the final iterate is re-solved at cg_tol after an early stop, so its J may move at the solve tolerance)
+    assert np.isclose(seen[1][1], res_cb.info[-1]["J"], rtol=1e-8) and seen[1][0] is res_cb.phi[-1]
     d = mp.data(*data)
     J1, G1, _ = mp.evaluate(res.phi[1], d, cg_maxiter=300)
     J2, G2, _ = mp.evaluate(res.phi[1], d, maxiter=300)

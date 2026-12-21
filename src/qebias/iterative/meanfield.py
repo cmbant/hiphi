@@ -47,9 +47,9 @@ def _ethbar(l, s):
     return -np.sqrt(np.maximum((l + s) * (l - s + 1.0), 0.0))
 
 
-def T2_curved(C, F, Lmax, fields="TEB", ntheta=None):
+def T2_curved(C, F, Lmax, fields="TEB", ntheta=None, curl=False):
     """T2_L, L = 0..Lmax, for unlensed covariance C ((lmax_unl + 1, 3, 3) TEB) and inverse covariance F ((lmax_dat + 1,
-    3, 3), zero outside the observed multipoles and fields)."""
+    3, 3), zero outside the observed multipoles and fields); curl=True computes the curl potential Omega counterpart."""
     idx = list(FIELDS[fields])
     C = np.zeros((len(C), 3, 3)) + _restrict(np.asarray(C, float), idx)
     F = np.zeros((len(F), 3, 3)) + _restrict(np.asarray(F, float), idx)
@@ -84,7 +84,8 @@ def T2_curved(C, F, Lmax, fields="TEB", ntheta=None):
         ll = lF[:m + 1]
         diag += mult * np.sum((2 * ll + 1) * f[:m + 1] * c[:m + 1] * (2 * ll * (ll + 1) - s * s - sp * sp))
     L = np.arange(Lmax + 1.0)
-    conv = (np.pi / 2) * L * (L + 1) * (wigner.wigc(w * G1, th, 1, 1, Lmax) - wigner.wigc(w * G2, th, 1, -1, Lmax))
+    sg = 1.0 if curl else -1.0
+    conv = (np.pi / 2) * L * (L + 1) * (wigner.wigc(w * G1, th, 1, 1, Lmax) + sg * wigner.wigc(w * G2, th, 1, -1, Lmax))
     out = conv - L * (L + 1) / (16 * np.pi) * diag
     return np.real(out)
 
@@ -97,19 +98,20 @@ def _restrict(M, idx):
     return out
 
 
-def mf_response_curved(C, F, Lmax, fields="TEB", ntheta=None):
+def mf_response_curved(C, F, Lmax, fields="TEB", ntheta=None, curl=False):
     """(R^MF_L, T2_L, R^F_L), L = 0..Lmax, on the full sky: C the unlensed covariance ((lmax_unl + 1, 3, 3) TEB), F the
     inverse data covariance at phi = 0 ((lmax_dat + 1, 3, 3), zero outside the observed multipoles and fields).
-    R^F is the response of the lensing estimator with weights C and filter F (FullSkyBiases)."""
+    R^F is the response of the lensing (or curl when curl=True) estimator with weights C and filter F (FullSkyBiases)."""
     from .. import estimators as es
     from ..fullsky.biases import FullSkyBiases
     C = np.asarray(C, float)
     F = np.asarray(F, float)
     ld = len(F) - 1
-    T2 = T2_curved(C, F, Lmax, fields, ntheta)
-    x = es.lensing(ld, C[:ld + 1], F, fields, Lmax=Lmax)
+    T2 = T2_curved(C, F, Lmax, fields, ntheta, curl=curl)
+    x = es.lensing(ld, C[:ld + 1], F, fields, Lmax=Lmax, curl=curl)
     RF = np.zeros(Lmax + 1)
-    r = np.real(np.asarray(FullSkyBiases(x, x, C[:ld + 1], C, Lmax=Lmax).response()))[:Lmax + 1]
+    r = np.real(np.asarray(FullSkyBiases(x, x, C[:ld + 1], C, Lmax=Lmax).response(
+        field="curl" if curl else "lens")))[:Lmax + 1]
     RF[:len(r)] = r
     return T2 - RF, T2, RF
 
@@ -169,9 +171,10 @@ def _corr(A, B, n, nthreads=1):
     return out
 
 
-def corr_trace(op, P, Q, poly):
+def corr_trace(op, P, Q, poly, curl=False):
     """sum_l1 tr[P(l1) R(phi_1 - phi_2) Q(l2) R^T] poly(L, l1, l2), l2 = l1 - L, for every lattice L of the flat operator
-    `op`: P, Q per-mode (n, n, 3, 3) arrays, poly one of "11", "22", "12" for (L.l1)^2, (L.l2)^2, (L.l1)(L.l2)."""
+    `op`: P, Q per-mode (n, n, 3, 3) arrays, poly one of "11", "22", "12" for (L.l1)^2, (L.l2)^2, (L.l1)(L.l2)
+    (with L replaced by L_perp = (-Ly, Lx) when curl=True)."""
     n = op.n
     N = 2 * n
     p, q = (n + 1) // 2, n // 2
@@ -179,6 +182,7 @@ def corr_trace(op, P, Q, poly):
     lx, ly = op.lx, op.ly
     phi = np.arctan2(ly, lx)
     comps = (lx, ly)
+    Lcomps = (-ly, lx) if curl else (lx, ly)
     # Fast spin-basis path when P, Q are real and have no TB/BT/EB/BE entries (the standard TEB case):
     # tr[P R Q R^T] = P_TT Q_TT + (1/2)(P_EE + P_BB)(Q_EE + Q_BB)
     #               + Re[(P_TE Q_ET + P_ET Q_TE) e^{2i(phi1-phi2)}]
@@ -226,7 +230,8 @@ def corr_trace(op, P, Q, poly):
                 acc[2] += scale * np.real(fay * fby)
         out = np.zeros((n, n), np.complex128)
         invN2 = 1.0 / (N * N)
-        for idx_ij, wL in enumerate((lx * lx, 2.0 * lx * ly, ly * ly)):
+        wLs = (ly * ly, -2.0 * lx * ly, lx * lx) if curl else (lx * lx, 2.0 * lx * ly, ly * ly)
+        for idx_ij, wL in enumerate(wLs):
             Rh = ducc0.fft.r2c(acc[idx_ij], axes=(0, 1), forward=True, inorm=0, nthreads=nt)
             out += wL * _gather_r2c(Rh, n, N, p, q) * invN2
         return out
@@ -250,7 +255,7 @@ def corr_trace(op, P, Q, poly):
                     for i in range(2):
                         for j in range(i, 2):
                             w = 1.0 if i == j else 2.0
-                            Li, Lj = comps[i], comps[j]
+                            Li, Lj = Lcomps[i], Lcomps[j]
                             if poly == "11":
                                 out += w * Li * Lj * _corr(a * comps[i] * comps[j], b, n, nt)
                             elif poly == "22":
@@ -261,13 +266,14 @@ def corr_trace(op, P, Q, poly):
     return out
 
 
-def mf_response_flat(op, C, F, fields="TEB", Ninv=None):
+def mf_response_flat(op, C, F, fields="TEB", Ninv=None, curl=False):
     """(R^MF, T2, R^F) on the lattice of the flat operator `op` (n x n arrays over L, FFT ordering): C the unlensed
     covariance ((lmax_unl + 1, 3, 3)), F the inverse data covariance at phi = 0 ((lmax_dat + 1, 3, 3), or an (n, n, 3,
     3) per-mode lattice array); spectra on the lattice as in wiener.PerMode.  When `Ninv` ((lmax_dat + 1, 3, 3)) is
     given, the per-mode inverse covariance F on the lattice is formed directly from the interpolated C and Ninv
     (matching WienerFilter exactly even across step discontinuities where lmin_P != lmin or lmax_T != lmax_P).  Exact
-    for the lattice sums (no interpolation in L), symmetrized over +-L."""
+    for the lattice sums (no interpolation in L), symmetrized over +-L.  curl=True computes the curl potential Omega
+    counterpart."""
     from .wiener import PerMode
     idx = list(FIELDS[fields])
     def full(M, space):
@@ -292,16 +298,19 @@ def mf_response_flat(op, C, F, fields="TEB", Ninv=None):
         Fd = full(F, "dat")
     box2 = op.box ** 2
     lx, ly = op.lx, op.ly
-    conv = corr_trace(op, Fd, Cu, "22")
+    conv = corr_trace(op, Fd, Cu, "22", curl=curl)
     trFC = np.einsum("xyij,xyji->xy", Fd, Cd)
     Sxx, Sxy, Syy = (np.sum(trFC * a) for a in (lx * lx, lx * ly, ly * ly))
-    diag = lx * lx * Sxx + 2 * lx * ly * Sxy + ly * ly * Syy
+    if curl:
+        diag = ly * ly * Sxx - 2 * lx * ly * Sxy + lx * lx * Syy
+    else:
+        diag = lx * lx * Sxx + 2 * lx * ly * Sxy + ly * ly * Syy
     T2 = (conv - diag) / box2
     CFC = np.einsum("xyij,xyjk,xykl->xyil", Cd, Fd, Cd)
     FC = np.einsum("xyij,xyjk->xyik", Fd, Cd)
     # For symmetric isotropic C and F: corr_trace(CFC, Fd, "11") == corr_trace(Fd, CFC, "22")
     # and corr_trace(CF, CF, "12") == corr_trace(FC, FC, "12") by l1 <-> -l2.
-    RF = (corr_trace(op, Fd, CFC, "22") - corr_trace(op, FC, FC, "12")) / box2
+    RF = (corr_trace(op, Fd, CFC, "22", curl=curl) - corr_trace(op, FC, FC, "12", curl=curl)) / box2
     sym = lambda a: 0.5 * (a + a[(-np.arange(op.n)) % op.n][:, (-np.arange(op.n)) % op.n])
     T2, RF = sym(T2).real, sym(RF).real
     return T2 - RF, T2, RF
@@ -351,7 +360,7 @@ class MCMeanField:
       * "std": standard full-data g^QD(phi; Xbar(M X + n), X_WF(M X + n)).
       * "noi": noise-only g^QD(phi; B^T P^T N_pix^-1 n, X_WF(n))."""
 
-    def __init__(self, op, wf, Lmax, n_sims=20, seed=0, method="sig_cv"):
+    def __init__(self, op, wf, Lmax, n_sims=20, seed=0, method="sig_cv", curl=False):
         if method not in ("sig_cv", "sig", "std", "noi"):
             raise ValueError("method must be 'sig_cv', 'sig', 'std' or 'noi'")
         if int(n_sims) < 1:
@@ -361,6 +370,7 @@ class MCMeanField:
         self.Lmax = int(Lmax)
         self.n_sims = int(n_sims)
         self.method = method
+        self.curl = bool(curl)
         self.curved = np.issubdtype(op.ells("dat").dtype, np.integer)
         rng = np.random.default_rng(seed)
         nf = len(FIELDS[wf.fields])
@@ -388,11 +398,12 @@ class MCMeanField:
     def _ensure_g_cvs(self):
         if self._g_cvs is None:
             self._g_cvs = [self.op.grad_qd(self._st0, self.wf.unstack(self._cv_xbar(X)),
-                                           self.wf.unstack(X), self.Lmax)[0] for X in self.Xs]
+                                           self.wf.unstack(X), self.Lmax) for X in self.Xs]
         return self._g_cvs
 
     def evaluate(self, st=None, cg_tol=1e-6, cg_maxiter=200, cg_method=None, warm_start=True):
-        """Return (g_mf, info) at deflection state `st` (pass st=None for phi = 0)."""
+        """Return (g_mf, info) at deflection state `st` (pass st=None for phi = 0).  When curl=True, g_mf is the
+        tuple (g_mf_phi, g_mf_omega); info['split'] carries the means of two equal halves (the first 2 (n_sims // 2) simulations) when n_sims >= 2."""
         import time
         from .wiener import _apply_D
         t0 = time.time()
@@ -400,9 +411,15 @@ class MCMeanField:
         is_zero = (st is None) or bool(st.get("is_zero", False))
         st_grad = self._st0 if is_zero else st
         st_wf = None if is_zero else st
-        gs = []
+        gs, gcs = [], []
         cg_iters = []
         cg_bad = 0
+
+        def _record(gp_gc):
+            gs.append(gp_gc[0])
+            if self.curl:
+                gcs.append(gp_gc[1])
+
         # Fast batched phi = 0 path for curved pixel noise with ring-block preconditioners:
         # solves all n_sims right-hand sides through batched HODLR applies + parallel SHTs,
         # and for signal-only estimators ("sig", "sig_cv") avoids allocating pixel maps d_sim.
@@ -413,15 +430,15 @@ class MCMeanField:
                                            method=cg_method)
                 for k, (X, (_, xbar, u, info)) in enumerate(zip(self.Xs, sols)):
                     if self.method == "sig_cv":
-                        g = op.grad_qd(st_grad, wf.unstack(xbar - self._cv_xbar(X)), wf.unstack(X), self.Lmax)[0]
+                        g = op.grad_qd(st_grad, wf.unstack(xbar - self._cv_xbar(X)), wf.unstack(X), self.Lmax)
                     else:
-                        g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(X), self.Lmax)[0]
+                        g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(X), self.Lmax)
                     if warm_start and u is not None:
                         self.u_list[k] = compact_warm_start(u)
                     cg_iters.append(info["iters"])
                     if not info["converged"]:
                         cg_bad += 1
-                    gs.append(g)
+                    _record(g)
             elif self.method == "std":
                 d_list = []
                 for X, n_sim in zip(self.Xs, self.ns):
@@ -431,25 +448,25 @@ class MCMeanField:
                 sols = wf.solve_zero_batch(d_list, is_harm_signal=False, tol=cg_tol, maxiter=cg_maxiter,
                                            method=cg_method)
                 for k, (xwf, xbar, u, info) in enumerate(sols):
-                    g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(xwf), self.Lmax)[0]
+                    g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(xwf), self.Lmax)
                     if warm_start and u is not None:
                         self.u_list[k] = compact_warm_start(u)
                     cg_iters.append(info["iters"])
                     if not info["converged"]:
                         cg_bad += 1
-                    gs.append(g)
+                    _record(g)
             else:  # "noi"
                 sols = wf.solve_zero_batch(self.ns, is_harm_signal=False, tol=cg_tol, maxiter=cg_maxiter,
                                            method=cg_method)
                 for k, (n_sim, (xwf, _, u, info)) in enumerate(zip(self.ns, sols)):
                     ntilde = noise.data_to_harm(n_sim)
-                    g = op.grad_qd(st_grad, wf.unstack(ntilde), wf.unstack(xwf), self.Lmax)[0]
+                    g = op.grad_qd(st_grad, wf.unstack(ntilde), wf.unstack(xwf), self.Lmax)
                     if warm_start and u is not None:
                         self.u_list[k] = compact_warm_start(u)
                     cg_iters.append(info["iters"])
                     if not info["converged"]:
                         cg_bad += 1
-                    gs.append(g)
+                    _record(g)
         else:
             if self.method == "sig_cv" and not is_zero:
                 g_cvs = self._ensure_g_cvs()
@@ -466,11 +483,11 @@ class MCMeanField:
                         _, xbar, u, info = wf.solve(st_wf, d_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
                     if self.method == "sig_cv" and is_zero:
                         # Combine legs into a single grad_qd call at phi = 0
-                        g = op.grad_qd(st_grad, wf.unstack(xbar - self._cv_xbar(X)), wf.unstack(X), self.Lmax)[0]
+                        g = op.grad_qd(st_grad, wf.unstack(xbar - self._cv_xbar(X)), wf.unstack(X), self.Lmax)
                     else:
-                        g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(X), self.Lmax)[0]
+                        g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(X), self.Lmax)
                         if self.method == "sig_cv":
-                            g = g - g_cvs[k]
+                            g = (g[0] - g_cvs[k][0], g[1] - g_cvs[k][1])
                 elif self.method == "std":
                     X, n_sim = self.Xs[k], self.ns[k]
                     Dx = _apply_D(op, st_wf, X, wf.fields, grad_only_P=wf._zero_B)
@@ -481,7 +498,7 @@ class MCMeanField:
                         u, info = None, dict(iters=0, converged=True)
                     else:
                         xwf, xbar, u, info = wf.solve(st_wf, d_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
-                    g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(xwf), self.Lmax)[0]
+                    g = op.grad_qd(st_grad, wf.unstack(xbar), wf.unstack(xwf), self.Lmax)
                 else:  # "noi"
                     n_sim = self.ns[k]
                     if is_zero and noise.is_isotropic:
@@ -490,28 +507,49 @@ class MCMeanField:
                     else:
                         xwf, _, u, info = wf.solve(st_wf, n_sim, u0=u0, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
                     ntilde = noise.data_to_harm(n_sim)
-                    g = op.grad_qd(st_grad, wf.unstack(ntilde), wf.unstack(xwf), self.Lmax)[0]
+                    g = op.grad_qd(st_grad, wf.unstack(ntilde), wf.unstack(xwf), self.Lmax)
                 if warm_start and u is not None:
                     self.u_list[k] = compact_warm_start(u)
                 cg_iters.append(info["iters"])
                 if not info["converged"]:
                     cg_bad += 1
-                gs.append(g)
+                _record(g)
         arr = np.stack(gs, axis=0)
         mean = arr.mean(axis=0)
+        half = self.n_sims // 2
+        if self.curl:
+            arrc = np.stack(gcs, axis=0)
+            meanc = arrc.mean(axis=0)
+            if self.n_sims > 1:
+                diffs = arr - mean[None]
+                diffsc = arrc - meanc[None]
+                var_norm = float(np.mean([op.dot(d, d) + op.dot(dc, dc) for d, dc in zip(diffs, diffsc)])) * (
+                    self.n_sims / (self.n_sims - 1))
+                se_norm = float(np.sqrt(var_norm / self.n_sims))
+                split = ((arr[:half].mean(axis=0), arrc[:half].mean(axis=0)),
+                         (arr[half:2 * half].mean(axis=0), arrc[half:2 * half].mean(axis=0)))
+            else:
+                se_norm = float("nan")
+                split = None
+            return (mean, meanc), dict(n_sims=self.n_sims, cg_iters=cg_iters, cg_bad=cg_bad, se_norm=se_norm,
+                                       split=split, seconds=time.time() - t0)
         if self.n_sims > 1:
             diffs = arr - mean[None]
             var_norm = float(np.mean([op.dot(d, d) for d in diffs])) * (self.n_sims / (self.n_sims - 1))
             se_norm = float(np.sqrt(var_norm / self.n_sims))
+            split = (arr[:half].mean(axis=0), arr[half:2 * half].mean(axis=0))
         else:
             se_norm = float("nan")
+            split = None
         return mean, dict(n_sims=self.n_sims, cg_iters=cg_iters, cg_bad=cg_bad, se_norm=se_norm,
-                          seconds=time.time() - t0)
+                          split=split, seconds=time.time() - t0)
 
 
-def mc_mean_field(op, wf, st, Lmax, n_sims=20, seed=0, method="sig_cv", cg_tol=1e-6, cg_maxiter=200, cg_method=None):
+def mc_mean_field(op, wf, st, Lmax, n_sims=20, seed=0, method="sig_cv", cg_tol=1e-6, cg_maxiter=200, cg_method=None,
+                  curl=False):
     """Monte Carlo estimate of the mean-field gradient g^MF(phi) at deflection state `st` (pass st=None for phi = 0).
-    Returns (g_mf, info); see MCMeanField for supported variance-reduction methods."""
-    return MCMeanField(op, wf, Lmax, n_sims=n_sims, seed=seed, method=method).evaluate(
+    Returns (g_mf, info); when curl=True, g_mf is (g_mf_phi, g_mf_omega).  See MCMeanField for variance-reduction
+    methods."""
+    return MCMeanField(op, wf, Lmax, n_sims=n_sims, seed=seed, method=method, curl=curl).evaluate(
         st, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=cg_method, warm_start=False
     )

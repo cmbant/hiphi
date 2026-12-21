@@ -16,7 +16,7 @@ import ducc0
 
 from .. import config
 from ..flatsky import maps as _fm
-from ..maps import GLGrid, gaussian_alm, packed_index, truncate_alm
+from ..maps import GLGrid, gaussian_alm, truncate_alm
 from ..spectra import ARCMIN
 from .operators import _alm_l, rdot
 from .wiener import FIELDS, PerMode

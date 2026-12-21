@@ -5,7 +5,9 @@ Maximum a posteriori (MAP) lensing reconstruction (method note, "Iterative recon
 
 with Cov(phi) = P B D(phi) C D(phi)^T B^T P^T + N_pix and C the unlensed CMB covariance, on the full sky
 (CurvedLensingOp) or a periodic flat box (FlatLensingOp), for either isotropic harmonic noise (IsotropicNoise,
-default from Experiment) or masked/anisotropic pixel noise (CurvedPixelNoise / FlatPixelNoise).
+default from Experiment) or masked/anisotropic pixel noise (CurvedPixelNoise / FlatPixelNoise).  With curl=True,
+jointly optimizes the lensing gradient and curl potentials (phi, Omega) with an additional curl prior
+(1/2) Omega^T Coo^-1 Omega and curl mean field.
 
 Mean-field options for g^MF(phi) = grad (1/2) ln det Cov(phi):
   * "analytic" (default for isotropic noise): linear isotropic response R^MF phi (surrogate objective exact);
@@ -16,8 +18,9 @@ Mean-field options for g^MF(phi) = grad (1/2) ln det Cov(phi):
   * "none": zero mean field.
 
 Minimized by L-BFGS with the isotropic initial inverse Hessian (R^F + Cpp^-1)^-1 (at the observed-sky noise density
-for pixel noise) and backtracking line search; each evaluation is a warm-started Wiener filter (wiener.py) and one
-quadratic gradient (operators.grad_qd).
+for pixel noise), backtracking line search, and optional Eisenstat-Walker adaptive Wiener-filter tolerance
+(loose early, tightened to cg_tol as the gradient norm drops); each evaluation is a warm-started Wiener filter
+(wiener.py) and one quadratic gradient (operators.grad_qd).
 """
 import time
 import warnings
@@ -64,10 +67,13 @@ class MAPResult:
         and phi[2:] are the L-BFGS iterates; with init="zero", phi[1:] are the L-BFGS iterates);
       xwf, xbar: final Wiener-filtered unlensed CMB and inverse-variance-filtered lensed residual (stacked used
         fields; unpack to (T, E, B) with solver.wf.unstack);
-      info: per-iteration dicts with keys J, gnorm, cg, cg_converged, step, seconds, mf_cg_bad (unconverged
+      info: per-iteration dicts with keys J, gnorm, cg, cg_tol, cg_converged, step, seconds, mf_cg_bad (unconverged
         mean-field simulation solves with mf="mc");
       mf0, mf_qe: phi = 0 MAP and QE mean-field estimates used (when applicable; may be passed to subsequent runs
-        to avoid recomputing them)."""
+        to avoid recomputing them);
+      omega: list of curl potential estimates per iteration when solver.curl=True (None otherwise);
+      mf0_split: half-ensemble split (mf0_a, mf0_b) of the phi = 0 MC mean field when computed with mf_sims >= 2
+        (enables zero-extra-solve mean-field noise bias subtraction in power spectra)."""
     phi: list
     xwf: np.ndarray
     xbar: np.ndarray
@@ -75,12 +81,23 @@ class MAPResult:
     solver: object = None
     mf0: np.ndarray = None
     mf_qe: np.ndarray = None
+    omega: list = None
+    mf0_split: tuple = None
 
-    def normalized(self, W, step=-1, norm="phi"):
-        """phi[step] / W (W per multipole L, e.g. IterativeLensing.W, or the IterativeLensing itself; zero where
-        W = 0): an estimate with unit response, whose error power is the reconstruction noise.  norm: "phi" (default),
-        "kappa" (times L(L+1)/2, comparable to IterativeLensing.N0 / N1 defaults) or "deflection" (times sqrt(L(L+1)))."""
-        out = self.solver._per_L_divide(self.phi[step], np.asarray(getattr(W, "W", W)))
+    def normalized(self, W, step=-1, norm="phi", field="lens"):
+        """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, e.g. IterativeLensing.W, or the
+        IterativeLensing itself; zero where W = 0): an estimate with unit response, whose error power is the
+        reconstruction noise.  norm: "phi" (default), "kappa" (times L(L+1)/2, comparable to IterativeLensing.N0 / N1
+        defaults) or "deflection" (times sqrt(L(L+1)))."""
+        if field == "lens":
+            arr = self.phi[step]
+        elif field == "curl":
+            if self.omega is None:
+                raise ValueError("field='curl' requires a curl=True MAPLensing run (or use res.delensed_curl())")
+            arr = self.omega[step]
+        else:
+            raise ValueError("field must be 'lens' or 'curl'")
+        out = self.solver._per_L_divide(arr, np.asarray(getattr(W, "W", W)))
         if norm != "phi":
             out = out * self.solver._norm_scale(norm)
         return out
@@ -94,7 +111,36 @@ class MAPResult:
         if "E" not in mp.fields:
             raise ValueError("the B template needs polarization data (fields 'EB' or 'TEB')")
         e = mp.wf.unstack(self.xwf)[1]
-        return mp.op.forward(mp.op.deflection(self.phi[step]), None, e, None)[2]
+        om = None if self.omega is None else self.omega[step]
+        return mp.op.forward(mp.op.deflection(self.phi[step], om), None, e, None)[2]
+
+    def delensed_curl(self, step=-1, R_curl=None, norm="phi", it=None):
+        """Single-step delensed curl estimate g^QD_Omega(phi[step]; xbar, xwf) / R_curl at zero extra Wiener-filter
+        cost (available for both curl=False and curl=True runs as a null test).  R_curl defaults to the analytic
+        curl map_response (with the residual lensing of `it`, an IterativeLensing, when given)."""
+        mp = self.solver
+        om = None if self.omega is None else self.omega[step]
+        st = mp.op.deflection(self.phi[step], om)
+        _, gc = mp.op.grad_qd(st, mp.wf.unstack(self.xbar), mp.wf.unstack(self.xwf), mp.Lmax)
+        if R_curl is None:
+            from .debias import map_response
+            R_curl = map_response(mp, it=it, curl=True)
+        out = mp._per_L_divide(gc, np.asarray(R_curl, float))
+        if norm != "phi":
+            out = out * mp._norm_scale(norm)
+        return out
+
+    def rdn0(self, data=None, **kw):
+        """Realization-dependent (or MC) N0 bias for this MAPResult; delegates to solver.rdn0(self, data, **kw)."""
+        return self.solver.rdn0(self, data=data, **kw)
+
+    def mf_noise_bias(self, W=None, **kw):
+        """Split-half MC mean-field noise bias for this MAPResult; delegates to solver.mf_noise_bias."""
+        return self.solver.mf_noise_bias(self, W=W, **kw)
+
+    def debiased_spectrum(self, W, rdn0=None, n1=None, mf_bias=None, **kw):
+        """Debiased lensing power spectrum from this MAPResult; delegates to solver.debiased_spectrum."""
+        return self.solver.debiased_spectrum(self, W, rdn0=rdn0, n1=n1, mf_bias=mf_bias, **kw)
 
 
 def _warn_cg(what, n_bad, n, of="solves"):
@@ -137,11 +183,14 @@ class MAPLensing:
     cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
     prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid" or "ring"; pixel noise only) and
     coarse low-l block cap (WienerFilter); ring_lmax: highest multipole of the curved-sky ring-block factorizations
-    (WienerFilter; default all multipoles with peak C_l/N_l > 2)."""
+    (WienerFilter; default all multipoles with peak C_l/N_l > 2);
+    curl: if True, jointly reconstruct the gradient and curl potentials (phi, Omega);
+    cloo: curl prior spectrum C^OmegaOmega_L when curl=True (1D array to Lmax, or scalar multiple of C^phiphi;
+      default spec["oo"] if present and nonzero, else C^phiphi)."""
 
     def __init__(self, exp=None, fields=None, spec=None, Lmax=None, lmax_unl=None, sky=None, n=None, box=None,
                  mf="auto", epsilon=1e-7, band=None, nthreads=None, cg_method="auto", noise=None, prec="auto",
-                 chol_max=400, ring_lmax=None):
+                 chol_max=400, ring_lmax=None, curl=False, cloo=None):
         if noise is not None:
             if fields is None:
                 fields = noise.fields
@@ -183,6 +232,7 @@ class MAPLensing:
         self.exp, self.fields, self.sky = exp, fields, sky
         self.prec, self.chol_max = prec, int(chol_max)
         self.ring_lmax = ring_lmax
+        self.curl = bool(curl)
         self.nthreads = nthreads or config.NTHREADS
         self.C = _spectra.teb_matrix(lu, np.asarray(spec["unl_TT"], float)[:lu + 1],
                                      np.asarray(spec["unl_EE"], float)[:lu + 1],
@@ -248,6 +298,47 @@ class MAPLensing:
         self.RF = per(RF)
         self.Rmf = per(Rmf) if mf in ("analytic", "hybrid") else np.zeros_like(self.prior)
         self.H0inv = np.where(keep, 1.0 / (self.RF + self.prior + ~keep), 0.0)
+
+        # Optional joint curl block (Phase P6 item 2)
+        if self.curl:
+            if cloo is None:
+                if "oo" in spec and np.any(np.asarray(spec["oo"], float)[1:Lmax + 1] > 0):
+                    cloo_arr = np.asarray(spec["oo"], float)[:Lmax + 1].copy()
+                else:
+                    cloo_arr = clpp.copy()
+            elif np.ndim(cloo) == 0:
+                if float(cloo) <= 0:
+                    raise ValueError("scalar cloo multiplier must be > 0")
+                cloo_arr = float(cloo) * clpp
+            else:
+                cloo_arr = np.asarray(cloo, float)[:Lmax + 1].copy()
+                if len(cloo_arr) < Lmax + 1:
+                    raise ValueError(f"cloo ends at L = {len(cloo_arr) - 1} < Lmax = {Lmax}")
+            cloo_arr[0] = 0.0
+            self.cloo = cloo_arr
+            if sky == "full":
+                Rmf_c, _, RF_c_full = mf_response_curved(self.C, self.F0, Lmax, fields, curl=True)
+                RF_c = RF_c_full if noise.is_isotropic else mf_response_curved(self.C, F0_obs, Lmax, fields, curl=True)[2]
+                RF_c_mode = np.asarray(RF_c)[lidx]
+                keep_c = (lidx >= 1) & (cloo_arr[lidx] > 0) & (RF_c_mode > 0)
+                per_c = lambda a: np.where(keep_c, np.asarray(a)[lidx], 0.0)  # noqa: E731
+                coo_mode = per_c(cloo_arr)
+            else:
+                Rmf_c, _, RF_c_full = mf_response_flat(self.op, self.C, self.F0, fields, Ninv=Ninv_full, curl=True)
+                RF_c = RF_c_full if noise.is_isotropic else mf_response_flat(
+                    self.op, self.C, F0_obs, fields, Ninv=Ninv_obs, curl=True)[2]
+                coo_t = _interp(cloo_arr, self.op.t, band=True)
+                keep_c = self.op.band_phi(Lmax) & (self.op.t >= 0.5) & (coo_t > 0) & (RF_c > 0)
+                per_c = lambda a: np.where(keep_c, a, 0.0)                    # noqa: E731
+                coo_mode = np.where(keep_c, coo_t, 0.0)
+            self.keep_curl = keep_c
+            self.prior_curl = np.where(keep_c, 1.0 / np.where(keep_c, coo_mode, 1.0), 0.0)
+            self.RF_curl = per_c(RF_c)
+            self.Rmf_curl = per_c(Rmf_c) if mf in ("analytic", "hybrid") else np.zeros_like(self.prior_curl)
+            self.H0inv_curl = np.where(keep_c, 1.0 / (self.RF_curl + self.prior_curl + ~keep_c), 0.0)
+        else:
+            self.cloo = None
+            self.keep_curl = self.prior_curl = self.RF_curl = self.Rmf_curl = self.H0inv_curl = None
 
         Clen = _spectra.matrices(spec, ld, response="len")[0]
         self._Clen_dat = Clen
@@ -387,6 +478,48 @@ class MAPLensing:
         with np.errstate(invalid="ignore", divide="ignore"):
             return Lc, pab / np.sqrt(paa * pbb)
 
+    def _check_mf_layout(self, mf, name):
+        """A precomputed mean field must match the solver: a (phi, omega) pair when curl=True, else one array."""
+        shape = self.keep.shape
+        if self.curl:
+            ok = isinstance(mf, (tuple, list)) and len(mf) == 2 and all(np.shape(m) == shape for m in mf)
+        else:
+            ok = np.shape(mf) == shape
+        if not ok:
+            raise ValueError(f"{name} does not match this solver (curl={self.curl}): expected "
+                             + (f"a (phi, omega) pair of arrays of shape {shape}" if self.curl else f"shape {shape}"))
+
+    # Vector algebra over either phi (curl=False) or (phi, omega) (curl=True)
+    def _vdot(self, a, b):
+        if self.curl:
+            return self.dot(a[0], b[0]) + self.dot(a[1], b[1])
+        return self.dot(a, b)
+
+    def _vadd(self, a, b, scale=1.0):
+        if self.curl:
+            return (a[0] + scale * b[0], a[1] + scale * b[1])
+        return a + scale * b
+
+    def _vsub(self, a, b):
+        if self.curl:
+            return (a[0] - b[0], a[1] - b[1])
+        return a - b
+
+    def _vneg(self, a):
+        if self.curl:
+            return (-a[0], -a[1])
+        return -a
+
+    def _vcopy(self, a):
+        if self.curl:
+            return (a[0].copy(), a[1].copy())
+        return a.copy()
+
+    def _vprecond(self, a):
+        if self.curl:
+            return (self.H0inv * a[0], self.H0inv_curl * a[1])
+        return self.H0inv * a
+
     @property
     def rec0(self):
         """Reconstruction (quadratic estimator with the lensed spectra and gradient weights, falling back to lensed
@@ -405,6 +538,24 @@ class MAPLensing:
                 self._rec0 = Reconstruction(self.exp, self.fields, spec=sp, Lmax=self.Lmax,
                                             weights="len", perp=False)
         return self._rec0
+
+    @property
+    def rec0_curl(self):
+        """Curl Reconstruction counterpart of rec0, used by isotropic qe_start when curl=True."""
+        if getattr(self, "_rec0_curl", None) is None:
+            if self.exp is None:
+                raise ValueError("rec0_curl requires an Experiment")
+            from ..reconstruction import Reconstruction
+            if "grad_TT" in self.spec:
+                self._rec0_curl = Reconstruction(self.exp, self.fields, curl=True, spec=self.spec, Lmax=self.Lmax)
+            else:
+                sp = dict(self.spec)
+                for k in ("TT", "EE", "BB", "TE"):
+                    if f"len_{k}" in sp:
+                        sp[f"grad_{k}"] = sp[f"len_{k}"]
+                self._rec0_curl = Reconstruction(self.exp, self.fields, curl=True, spec=sp, Lmax=self.Lmax,
+                                                 weights="len", perp=False)
+        return self._rec0_curl
 
     @property
     def wf_qe(self):
@@ -427,40 +578,60 @@ class MAPLensing:
                                        ring_lmax=self.ring_lmax, _shared_M=shared_M)
         return self._wf_qe
 
-    def _qe_norm_inv(self):
-        """(R^len_obs + 1/C^pp)^-1 per mode of phi, for observed-sky Wiener-filtered masked QE normalization."""
-        if getattr(self, "_H_qe_inv", None) is None:
+    def _qe_norm_inv(self, curl=False):
+        """(R^len_obs + 1/C^pp)^-1 per mode of phi (or curl when curl=True), for masked QE normalization."""
+        attr = "_H_qe_inv_curl" if curl else "_H_qe_inv"
+        if getattr(self, attr, None) is None:
             Ninv_obs = self.noise.mean_Ninv_spec("obs")
             F_len = _iso_inv_cov(self._Clen_dat, Ninv_obs, self.fields)
+            keep_m = self.keep_curl if curl else self.keep
+            prior_m = self.prior_curl if curl else self.prior
             if self.sky == "full":
-                R_len = mf_response_curved(self._Clen_dat, F_len, self.Lmax, self.fields)[2]
-                R_mode = np.where(self.keep, np.asarray(R_len)[self._lidx], 0.0)
+                R_len = mf_response_curved(self._Clen_dat, F_len, self.Lmax, self.fields, curl=curl)[2]
+                R_mode = np.where(keep_m, np.asarray(R_len)[self._lidx], 0.0)
             else:
-                # Pad Clen to lmax_unl with zeros (matches wf_qe)
                 C_len_u = np.zeros((self.lmax_unl + 1, 3, 3))
                 C_len_u[:self.lmax + 1] = self._Clen_dat
-                R_len = mf_response_flat(self.op, C_len_u, F_len, self.fields, Ninv=Ninv_obs)[2]
-                R_mode = np.where(self.keep, R_len, 0.0)
-            self._H_qe_inv = np.where(self.keep, 1.0 / (R_mode + self.prior + ~self.keep), 0.0)
-        return self._H_qe_inv
+                R_len = mf_response_flat(self.op, C_len_u, F_len, self.fields, Ninv=Ninv_obs, curl=curl)[2]
+                R_mode = np.where(keep_m, R_len, 0.0)
+            setattr(self, attr, np.where(keep_m, 1.0 / (R_mode + prior_m + ~keep_m), 0.0))
+        return getattr(self, attr)
 
     def qe_start(self, t=None, e=None, b=None, *, q=None, u=None, mf_qe=None, mf_sims=20, mf_seed=0,
                  mf_method="sig_cv", cg_tol=1e-6, cg_maxiter=200, return_mf=False):
-        """Wiener-filtered quadratic estimate of the lensing potential in the layout of phi.  For isotropic noise this
-        is W_L xbar_LM / R_L of `rec0`; for masked/anisotropic pixel noise it solves the phi = 0 lensed-covariance
-        Wiener filter, subtracts the masked QE mean field (computed by MC unless `mf_qe` is provided or mf='none'),
-        and normalizes with the observed-sky response."""
+        """Wiener-filtered quadratic estimate of the lensing potential in the layout of phi (or (phi, omega) when
+        curl=True).  For isotropic noise this is W_L xbar_LM / R_L of `rec0`; for masked/anisotropic pixel noise it
+        solves the phi = 0 lensed-covariance Wiener filter, subtracts the masked QE mean field (computed by MC unless
+        `mf_qe` is provided or mf='none'), and normalizes with the observed-sky response."""
         if self.noise.is_isotropic:
             if q is not None or u is not None:
                 raise ValueError("isotropic noise expects harmonic coefficients (t, e, b), not pixel maps (q, u)")
+            used = FIELDS[self.fields]
+            maps_ = tuple(a if i in used else None for i, a in enumerate((t, e, b)))
             rec = self.rec0
             R = np.asarray(rec.response(), float)
             N0 = np.asarray(rec.N0(norm="phi"), float)
             cpp = np.asarray(self.spec["pp"], float)[:len(R)]
             with np.errstate(divide="ignore", invalid="ignore"):
                 f = np.where((R != 0) & (cpp + N0 > 0), cpp / (cpp + N0) / np.where(R != 0, R, 1.0), 0.0)
-            used = FIELDS[self.fields]
-            maps_ = tuple(a if i in used else None for i, a in enumerate((t, e, b)))
+            if self.curl:
+                rec_c = self.rec0_curl
+                Rc = np.asarray(rec_c.response(), float)
+                N0c = np.asarray(rec_c.N0(norm="phi"), float)
+                coo = self.cloo[:len(Rc)]
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    fc = np.where((Rc != 0) & (coo + N0c > 0), coo / (coo + N0c) / np.where(Rc != 0, Rc, 1.0), 0.0)
+                if self.sky == "full":
+                    from ..maps import packed_from_full, qe_alm
+                    xb, xbc = qe_alm([rec, rec_c], *maps_, Lmax=self.Lmax)
+                    phi = np.where(self.keep, packed_from_full(xb) * f[self._lidx], 0)
+                    om = np.where(self.keep_curl, packed_from_full(xbc) * fc[self._lidx], 0)
+                else:
+                    from ..flatsky.maps import qe_flat
+                    xb, xbc = qe_flat([rec, rec_c], *maps_, self.op.box, Lmax=self.Lmax)
+                    phi = np.where(self.keep, xb * _interp(f, self.op.t, band=True), 0)
+                    om = np.where(self.keep_curl, xbc * _interp(fc, self.op.t, band=True), 0)
+                return ((phi, om), None) if return_mf else (phi, om)
             if self.sky == "full":
                 from ..maps import packed_from_full, qe_alm
                 xb = packed_from_full(qe_alm(rec, *maps_, Lmax=self.Lmax))
@@ -486,11 +657,21 @@ class MAPLensing:
             ld_c = len(self.wf._Clen_arr)
             if np.array_equal(wf_qe._C_arr[:ld_c], self.wf._Clen_arr):
                 self.wf._cache_phi0_pert(d, u_qe, xbar)
-        gqd, _ = self.op.grad_qd(st0, wf_qe.unstack(xbar), wf_qe.unstack(xwf), self.Lmax)
+        gqd, gqd_c = self.op.grad_qd(st0, wf_qe.unstack(xbar), wf_qe.unstack(xwf), self.Lmax)
         if mf_qe is None and self.mf != "none":
             mf_qe, minfo = mc_mean_field(self.op, wf_qe, None, self.Lmax, n_sims=mf_sims, seed=mf_seed + 1000003,
-                                         method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=qe_method)
+                                         method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=qe_method,
+                                         curl=self.curl)
             _warn_cg("qe_start: the Wiener filter of the mean-field simulations", minfo["cg_bad"], minfo["n_sims"])
+        if mf_qe is not None:
+            self._check_mf_layout(mf_qe, "mf_qe")
+        if self.curl:
+            if mf_qe is not None:
+                gqd = gqd - np.asarray(mf_qe[0])
+                gqd_c = gqd_c - np.asarray(mf_qe[1])
+            phi = np.where(self.keep, self._qe_norm_inv(curl=False) * gqd, 0)
+            om = np.where(self.keep_curl, self._qe_norm_inv(curl=True) * gqd_c, 0)
+            return ((phi, om), mf_qe) if return_mf else (phi, om)
         if mf_qe is not None:
             gqd = gqd - np.asarray(mf_qe)
         phi = np.where(self.keep, self._qe_norm_inv() * gqd, 0)
@@ -600,14 +781,23 @@ class MAPLensing:
             out[i] = sig[k] + nz[k]
         return tuple(out), phi
 
-    def evaluate(self, phi, d, u0=None, cg_tol=1e-6, cg_maxiter=200, mf0=None, mc_mf=None, maxiter=None):
+    def evaluate(self, phi, d, u0=None, cg_tol=1e-6, cg_maxiter=200, mf0=None, mc_mf=None, maxiter=None, omega=None):
         """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi, for data d = self.data(...);
         u0: warm start of the Wiener filter (aux["u"] of an earlier call); cg_tol, cg_maxiter: as run() (maxiter is
-        accepted as another name of cg_maxiter).  Returns (J, gradient, aux) with aux a dict of xwf, xbar, u and the
-        conjugate-gradient report cg."""
+        accepted as another name of cg_maxiter).  With curl=True, omega is the curl potential (default zero), phi
+        may also be a tuple (phi, omega), and the gradient is the tuple (G_phi, G_omega).  Returns (J, gradient,
+        aux) with aux a dict of xwf, xbar, u and the conjugate-gradient report cg."""
         maxiter = cg_maxiter if maxiter is None else maxiter
-        st = self.op.deflection(phi)
-        is_zero = not np.any(phi)
+        if self.curl:
+            if isinstance(phi, tuple):
+                phi, omega = phi
+            om = self._zero_phi() if omega is None else np.where(self.keep_curl, omega, 0)
+            st = self.op.deflection(phi, om)
+            is_zero = (not np.any(phi)) and (not np.any(om))
+        else:
+            om = None
+            st = self.op.deflection(phi)
+            is_zero = not np.any(phi)
         if is_zero and self.noise.is_isotropic:
             xwf, xbar = self.wf.solve_zero(d)
             u = _Tagged(xbar, "data")
@@ -621,8 +811,10 @@ class MAPLensing:
             xwf, xbar, u, info = self.wf.solve(st_wf, d, u0=u0, tol=cg_tol, maxiter=maxiter, method=method)
             u = _Tagged(u, space)
         xb, xw = self.wf.unstack(xbar), self.wf.unstack(xwf)
-        gqd, _ = self.op.grad_qd(st, xb, xw, self.Lmax)
+        gqd, gqd_c = self.op.grad_qd(st, xb, xw, self.Lmax)
         gqd = np.where(self.keep, gqd, 0)
+        if self.curl:
+            gqd_c = np.where(self.keep_curl, gqd_c, 0)
         if self.noise.is_isotropic:
             J_data = self.noise.data_quad(d, xbar) + info.get("j_corr", 0.0)
         else:
@@ -632,11 +824,28 @@ class MAPLensing:
                 raise ValueError("mf='mc' requires an MCMeanField instance `mc_mf`")
             g_mf, mf_info = mc_mf.evaluate(None if is_zero else st, cg_tol=cg_tol, cg_maxiter=maxiter,
                                            cg_method=self.cg_method)
+            if self.curl:
+                g_mf_p = np.where(self.keep, g_mf[0], 0)
+                g_mf_c = np.where(self.keep_curl, g_mf[1], 0)
+                Ap = self.prior * phi
+                Ac = self.prior_curl * om
+                J = J_data + 0.5 * self.dot(phi, Ap) + 0.5 * self.dot(om, Ac)
+                return J, (Ap + g_mf_p - gqd, Ac + g_mf_c - gqd_c), dict(xwf=xwf, xbar=xbar, u=u, cg=info, mf=mf_info)
             g_mf = np.where(self.keep, g_mf, 0)
             A = self.prior * phi
             J = J_data + 0.5 * self.dot(phi, A)
             return J, A + g_mf - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info, mf=mf_info)
         A = (self.Rmf + self.prior) * phi
+        if self.curl:
+            Ac = (self.Rmf_curl + self.prior_curl) * om
+            if mf0 is not None and self.mf in ("hybrid", "mc0"):
+                g_mf0_p = np.where(self.keep, mf0[0], 0)
+                g_mf0_c = np.where(self.keep_curl, mf0[1], 0)
+                J = (J_data + self.dot(g_mf0_p, phi) + 0.5 * self.dot(phi, A)
+                     + self.dot(g_mf0_c, om) + 0.5 * self.dot(om, Ac))
+                return J, (A + g_mf0_p - gqd, Ac + g_mf0_c - gqd_c), dict(xwf=xwf, xbar=xbar, u=u, cg=info)
+            J = J_data + 0.5 * self.dot(phi, A) + 0.5 * self.dot(om, Ac)
+            return J, (A - gqd, Ac - gqd_c), dict(xwf=xwf, xbar=xbar, u=u, cg=info)
         if mf0 is not None and self.mf in ("hybrid", "mc0"):
             g_mf0 = np.where(self.keep, mf0, 0)
             J = J_data + self.dot(g_mf0, phi) + 0.5 * self.dot(phi, A)
@@ -646,127 +855,262 @@ class MAPLensing:
 
     def run(self, t=None, e=None, b=None, n_iter=10, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
             grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=20, mf_seed=0,
-            mf_method="sig_cv", mf0=None, mf_qe=None, callback=None):
+            mf_method="sig_cv", mf0=None, mf_qe=None, callback=None, cg_tol_adapt=True, cg_tol_max=None,
+            ew_gamma=2e-2):
         """MAP estimate from the data (t, e, b) (isotropic harmonic) or (t, q, u) (pixel noise; unused fields may be
         None).  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
-        quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi, e.g. res.phi[-1] of an earlier
-        run to continue it.  For Monte Carlo mean-field modes ("hybrid", "mc0", "mc"), `mf_sims`, `mf_seed` and
-        `mf_method` control the simulation ensemble, and precomputed `mf0` / `mf_qe` may be passed in to reuse across
-        data realizations.  callback(phi, info): called after each accepted L-BFGS iteration with the estimate and its
-        info dict (e.g. to save a checkpoint to continue from with init=); returning True stops the iteration.
-        cg_tol, cg_maxiter: tolerance and iteration limit of each Wiener-filter solve (WienerFilter.solve; pixel-noise
-        solves at phi = 0, which need no lensing transforms, may take up to min(1500, 15 cg_maxiter) iterations).
-        Returns a MAPResult."""
+        quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi (or `(phi, omega)` tuple when
+        curl=True), e.g. res.phi[-1] of an earlier run to continue it.  For Monte Carlo mean-field modes ("hybrid",
+        "mc0", "mc"), `mf_sims`, `mf_seed` and `mf_method` control the simulation ensemble, and precomputed `mf0` /
+        `mf_qe` may be passed in to reuse across data realizations.  With `cg_tol_adapt=True` (default), uses an
+        Eisenstat-Walker adaptive Wiener-filter tolerance (loose early, tightened monotonically to `cg_tol` as the
+        gradient norm drops, and always solving the final accepted iterate at exact `cg_tol`).  callback(phi, info):
+        called after each accepted L-BFGS iteration with the estimate (the tuple (phi, omega) when curl=True) and its
+        info dict (e.g. to save a checkpoint to continue from with init=); returning True stops the iteration.  cg_tol, cg_maxiter: tolerance and iteration
+        limit of each Wiener-filter solve (WienerFilter.solve; pixel-noise solves at phi = 0, which need no lensing
+        transforms, may take up to min(1500, 15 cg_maxiter) iterations).  Returns a MAPResult."""
         d = self.data(t, e, b, q=q, u=u)
         mc_mf = None
+        mf0_split = None
         if self.mf in ("hybrid", "mc0"):
             if mf0 is None:
                 mf0, minfo = mc_mean_field(self.op, self.wf, None, self.Lmax, n_sims=mf_sims, seed=mf_seed,
                                            method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter,
-                                           cg_method=self.cg_method)
+                                           cg_method=self.cg_method, curl=self.curl)
                 _warn_cg("MAPLensing.run: the Wiener filter of the phi = 0 mean-field simulations", minfo["cg_bad"],
                          minfo["n_sims"])
-            mf0 = np.where(self.keep, mf0, 0)
+                mf0_split = minfo.get("split")
+            self._check_mf_layout(mf0, "mf0")
+            if self.curl:
+                mf0 = (np.where(self.keep, mf0[0], 0), np.where(self.keep_curl, mf0[1], 0))
+            else:
+                mf0 = np.where(self.keep, mf0, 0)
         elif self.mf == "mc":
-            mc_mf = MCMeanField(self.op, self.wf, self.Lmax, n_sims=mf_sims, seed=mf_seed, method=mf_method)
-        phi = self._zero_phi()
+            mc_mf = MCMeanField(self.op, self.wf, self.Lmax, n_sims=mf_sims, seed=mf_seed, method=mf_method,
+                                curl=self.curl)
+
+        has_exact_J = (self.mf != "mc")
+        use_adapt = bool(cg_tol_adapt) and has_exact_J and int(n_iter) >= 1
+        if cg_tol_max is None:
+            tol_max = (min(3e-4, max(float(cg_tol), 100.0 * float(cg_tol)))
+                       if float(cg_tol) >= 1e-7 else float(cg_tol))
+        else:
+            tol_max = max(float(cg_tol), float(cg_tol_max))
+        if tol_max <= float(cg_tol):
+            use_adapt = False
+
+        x = (self._zero_phi(), self._zero_phi()) if self.curl else self._zero_phi()
         t0 = time.time()
-        J, G, aux = self.evaluate(phi, d, cg_tol=cg_tol, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
-        gn = np.sqrt(self.dot(G, self.H0inv * G))
-        info = [dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=0.0,
+        is_qe_init = isinstance(init, str) and init == "qe"
+        tol_0 = min(tol_max, max(float(cg_tol), 1e-4)) if (use_adapt and is_qe_init and not self.noise.is_isotropic) else float(cg_tol)
+        J, G, aux = self.evaluate(x, d, cg_tol=tol_0, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+        gn = np.sqrt(self._vdot(G, self._vprecond(G)))
+        info = [dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_tol=tol_0, cg_converged=aux["cg"]["converged"], step=0.0,
                      seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0))]
         g0 = gn
-        phis = [phi]
+        phis = [x[0] if self.curl else x]
+        oms = [x[1]] if self.curl else None
+
         start = not isinstance(init, str)
         if start:
-            phi = np.asarray(init)
-            if phi.shape != phis[0].shape:
-                raise ValueError(f"init has shape {phi.shape}, not that of phi {phis[0].shape}")
-            phi = np.where(self.keep, phi, 0).astype(phis[0].dtype)
+            if self.curl:
+                if isinstance(init, tuple) and len(init) == 2:
+                    p0, o0 = np.asarray(init[0]), np.asarray(init[1])
+                else:
+                    p0, o0 = np.asarray(init), self._zero_phi()
+                if p0.shape != phis[0].shape or o0.shape != phis[0].shape:
+                    raise ValueError(f"init has shape ({p0.shape}, {o0.shape}), not {phis[0].shape}")
+                x = (np.where(self.keep, p0, 0).astype(phis[0].dtype),
+                     np.where(self.keep_curl, o0, 0).astype(phis[0].dtype))
+            else:
+                p0 = np.asarray(init)
+                if p0.shape != phis[0].shape:
+                    raise ValueError(f"init has shape {p0.shape}, not that of phi {phis[0].shape}")
+                x = np.where(self.keep, p0, 0).astype(phis[0].dtype)
+
+        tol_cur = float(cg_tol)
         if start or init in ("qe", "newton"):
             if not start:
                 if init == "qe":
-                    phi, mf_qe = self.qe_start(t, e, b, q=q, u=u, mf_qe=mf_qe, mf_sims=mf_sims, mf_seed=mf_seed,
-                                               mf_method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter,
-                                               return_mf=True)
+                    qe_tol = min(tol_max, max(float(cg_tol), 1e-4)) if use_adapt else float(cg_tol)
+                    x, mf_qe = self.qe_start(t, e, b, q=q, u=u, mf_qe=mf_qe, mf_sims=mf_sims, mf_seed=mf_seed,
+                                             mf_method=mf_method, cg_tol=qe_tol, cg_maxiter=cg_maxiter,
+                                             return_mf=True)
                 else:
-                    phi = -self.H0inv * G
-            J, G, aux = self.evaluate(phi, d, u0=None, cg_tol=cg_tol, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
-            gn = np.sqrt(self.dot(G, self.H0inv * G))
-            info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=1.0,
-                             seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0)))
-            phis.append(phi)
+                    x = self._vneg(self._vprecond(G))
+            tol_cur = float(np.clip(ew_gamma * 0.5, cg_tol, tol_max)) if use_adapt else float(cg_tol)
+            J, G, aux = self.evaluate(x, d, u0=None, cg_tol=tol_cur, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+            gn = np.sqrt(self._vdot(G, self._vprecond(G)))
+            info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_tol=tol_cur, cg_converged=aux["cg"]["converged"],
+                             step=1.0, seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0)))
+            phis.append(x[0] if self.curl else x)
+            if self.curl:
+                oms.append(x[1])
         elif init != "zero":
             raise ValueError("init must be 'qe', 'newton', 'zero' or an array")
+        elif use_adapt:
+            tol_cur = tol_max
+
         S, Y = [], []
-        has_exact_J = (self.mf != "mc")
         if g0 > 0 and gn > grad_tol * g0:
             for it in range(n_iter):
-                q_vec = G.copy()
+                if use_adapt:
+                    rel_g = gn / g0
+                    tol_next = float(np.clip(ew_gamma * rel_g, cg_tol, tol_cur))
+                    if rel_g <= 10.0 * grad_tol or it == n_iter - 1:
+                        tol_next = float(cg_tol)
+                else:
+                    tol_next = float(cg_tol)
+
+                q_vec = self._vcopy(G)
                 alphas = []
                 for s, y in zip(reversed(S), reversed(Y)):
-                    rho = 1.0 / self.dot(y, s)
-                    a = rho * self.dot(s, q_vec)
-                    q_vec = q_vec - a * y
+                    rho = 1.0 / self._vdot(y, s)
+                    a = rho * self._vdot(s, q_vec)
+                    q_vec = self._vadd(q_vec, y, -a)
                     alphas.append((a, rho, s, y))
-                r = self.H0inv * q_vec
+                r = self._vprecond(q_vec)
                 for a, rho, s, y in reversed(alphas):
-                    bta = rho * self.dot(y, r)
-                    r = r + (a - bta) * s
-                p = -r
-                slope = self.dot(G, p)
+                    bta = rho * self._vdot(y, r)
+                    r = self._vadd(r, s, a - bta)
+                p = self._vneg(r)
+                slope = self._vdot(G, p)
                 if slope >= 0:
                     S, Y = [], []
-                    p = -self.H0inv * G
-                    slope = self.dot(G, p)
+                    p = self._vneg(self._vprecond(G))
+                    slope = self._vdot(G, p)
                 accepted = False
                 for attempt in range(2):
                     step = 1.0
                     for _ in range(max_backtrack):
-                        phi_new = phi + step * p
-                        J_new, G_new, aux_new = self.evaluate(phi_new, d, u0=aux["u"], cg_tol=cg_tol,
+                        x_new = self._vadd(x, p, step)
+                        J_new, G_new, aux_new = self.evaluate(x_new, d, u0=aux["u"], cg_tol=tol_next,
                                                               cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
                         if has_exact_J:
                             ok = (J_new <= J + 1e-4 * step * slope)
                         else:
-                            gn_try = np.sqrt(self.dot(G_new, self.H0inv * G_new))
+                            gn_try = np.sqrt(self._vdot(G_new, self._vprecond(G_new)))
                             ok = (gn_try <= 1.2 * gn) or (step <= 0.25)
                         if ok:
                             accepted = True
                             break
                         step *= 0.5
-                    if accepted or not S:
+                    if accepted:
                         break
-                    S, Y = [], []
-                    p = -self.H0inv * G
-                    slope = self.dot(G, p)
+                    if tol_next > float(cg_tol) or tol_cur > float(cg_tol):
+                        # Tighten tolerance to requested cg_tol before declaring line-search failure
+                        tol_next = tol_cur = float(cg_tol)
+                        J, G, aux = self.evaluate(x, d, u0=aux["u"], cg_tol=cg_tol, cg_maxiter=cg_maxiter,
+                                                  mf0=mf0, mc_mf=mc_mf)
+                        S, Y = [], []
+                        p = self._vneg(self._vprecond(G))
+                        slope = self._vdot(G, p)
+                    elif S:
+                        S, Y = [], []
+                        p = self._vneg(self._vprecond(G))
+                        slope = self._vdot(G, p)
+                    else:
+                        break
                 if not accepted:
                     warnings.warn("MAPLensing.run: line search failed (inaccurate Wiener filter? check info['cg'] and "
                                   "cg_tol, or lower lmax_unl); stopping", RuntimeWarning, stacklevel=2)
                     break
-                s_, y_ = phi_new - phi, G_new - G
-                sy = self.dot(s_, y_)
-                if sy > 1e-10 * np.sqrt(self.dot(s_, s_) * self.dot(y_, y_)):
+                s_, y_ = self._vsub(x_new, x), self._vsub(G_new, G)
+                sy = self._vdot(s_, y_)
+                if sy > 1e-10 * np.sqrt(self._vdot(s_, s_) * self._vdot(y_, y_)):
                     S.append(s_)
                     Y.append(y_)
                     if len(S) > lbfgs_m:
                         S.pop(0)
                         Y.pop(0)
-                phi, J, G, aux = phi_new, J_new, G_new, aux_new
-                phis.append(phi)
-                gn = np.sqrt(self.dot(G, self.H0inv * G))
-                info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_converged=aux["cg"]["converged"], step=step,
-                                 seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0)))
+                x, J, G, aux = x_new, J_new, G_new, aux_new
+                tol_cur = tol_next
+                phis.append(x[0] if self.curl else x)
+                if self.curl:
+                    oms.append(x[1])
+                gn = np.sqrt(self._vdot(G, self._vprecond(G)))
+                info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_tol=tol_cur,
+                                 cg_converged=aux["cg"]["converged"], step=step, seconds=time.time() - t0,
+                                 mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0)))
                 if verbose:
-                    print(f"iter {it + 1}: J = {J:.10e}, |g| = {gn / g0:.3e}, step = {step}, cg = {aux['cg']['iters']}")
-                if callback is not None and callback(phi, info[-1]) is True:
+                    print(f"iter {it + 1}: J = {J:.10e}, |g| = {gn / g0:.3e}, step = {step}, "
+                          f"cg = {aux['cg']['iters']} (tol={tol_cur:.1e})")
+                if callback is not None and callback(x, info[-1]) is True:
                     break
                 if gn <= grad_tol * g0:
-                    break
+                    if tol_cur > float(cg_tol):
+                        # Refine final Wiener filter at requested cg_tol
+                        tol_cur = float(cg_tol)
+                        J, G, aux = self.evaluate(x, d, u0=aux["u"], cg_tol=cg_tol, cg_maxiter=cg_maxiter,
+                                                  mf0=mf0, mc_mf=mc_mf)
+                        gn = np.sqrt(self._vdot(G, self._vprecond(G)))
+                        info[-1]["J"] = J
+                        info[-1]["gnorm"] = gn
+                        info[-1]["cg"] += aux["cg"]["iters"]
+                        info[-1]["cg_tol"] = tol_cur
+                        info[-1]["cg_converged"] = info[-1]["cg_converged"] and aux["cg"]["converged"]
+                        info[-1]["seconds"] = time.time() - t0
+                        if gn <= grad_tol * g0:
+                            break
+                    else:
+                        break
+        # Ensure final xwf / xbar are solved at exact cg_tol if loop stopped early (e.g., already converged at init)
+        if tol_cur > float(cg_tol) and len(phis) > 1:
+            J, G, aux = self.evaluate(x, d, u0=aux["u"], cg_tol=cg_tol, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+            gn = np.sqrt(self._vdot(G, self._vprecond(G)))
+            info[-1]["J"] = J
+            info[-1]["gnorm"] = gn
+            info[-1]["cg"] += aux["cg"]["iters"]
+            info[-1]["cg_tol"] = float(cg_tol)
+            info[-1]["cg_converged"] = info[-1]["cg_converged"] and aux["cg"]["converged"]
+            info[-1]["seconds"] = time.time() - t0
+
         _warn_cg("MAPLensing.run: the Wiener filter of the data", sum(not i["cg_converged"] for i in info),
                  len(info), "accepted evaluations (J and its gradient are then inaccurate)")
         if self.mf == "mc":
             _warn_cg("MAPLensing.run: the Wiener filter of the mean-field simulations",
                      sum(i.get("mf_cg_bad", 0) for i in info), len(info) * mc_mf.n_sims,
                      "simulation solves of accepted evaluations")
-        return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe)
+        return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe,
+                         omega=oms, mf0_split=mf0_split)
+
+    # ---- power-spectrum debiasing methods (delegating to debias.py) ---------------------------------------------
+    def grad_qd_pair(self, st, xbar1, xwf1, xbar2, xwf2, curl=False):
+        """Symmetrized quadratic gradient g^QD(phi; d_1, d_2) at fixed deflection state `st`."""
+        from .debias import grad_qd_pair
+        return grad_qd_pair(self, st, xbar1, xwf1, xbar2, xwf2, curl=curl)
+
+    def map_response(self, it=None, spec_res=None, perp=True, curl=False):
+        """Analytic isotropic response R_L of the MAP quadratic gradient (debias.map_response)."""
+        from .debias import map_response
+        return map_response(self, it=it, spec_res=spec_res, perp=perp, curl=curl)
+
+    def map_wiener(self, it=None, spec_res=None, perp=True, curl=False):
+        """Analytic isotropic Wiener filter W_L^MAP = C_L R_L^MAP / (1 + C_L R_L^MAP) (debias.map_wiener)."""
+        from .debias import map_wiener
+        return map_wiener(self, it=it, spec_res=spec_res, perp=perp, curl=curl)
+
+    def rdn0(self, res, data=None, **kw):
+        """MAP realization-dependent (or MC) N0 bias (debias.map_rdn0); returns (rdn0, err)."""
+        from .debias import map_rdn0
+        return map_rdn0(self, res, data=data, **kw)
+
+    def mc_n1(self, **kw):
+        """Control-variate Monte Carlo N1 bias for MAP reconstruction (debias.map_mc_n1); returns (n1, err)."""
+        from .debias import map_mc_n1
+        return map_mc_n1(self, **kw)
+
+    def empirical_response(self, phis_hat, phis_in, **kw):
+        """Empirical MAP transfer function W_cross / W_obs / R_pow from simulations (debias.empirical_response)."""
+        from .debias import empirical_response
+        return empirical_response(self, phis_hat, phis_in, **kw)
+
+    def mf_noise_bias(self, res, W=None, **kw):
+        """Zero-extra-solve split-half MC mean-field noise bias (debias.mf_noise_bias)."""
+        from .debias import mf_noise_bias
+        return mf_noise_bias(self, res, W=W, **kw)
+
+    def debiased_spectrum(self, res, W, rdn0=None, n1=None, mf_bias=None, **kw):
+        """Debiased lensing power spectrum from a MAPResult (debias.debiased_spectrum)."""
+        from .debias import debiased_spectrum
+        return debiased_spectrum(self, res, W, rdn0=rdn0, n1=n1, mf_bias=mf_bias, **kw)
