@@ -34,7 +34,9 @@ parser.add_argument("--nlev", type=float, default=1.5, help="polarization noise,
 parser.add_argument("--beam", type=float, default=1.0, help="FWHM, arcmin")
 parser.add_argument("--n-iter", type=int, default=8)
 parser.add_argument("--cg-tol", type=float, default=1e-5)
-parser.add_argument("--mf", choices=["none", "pert"], default="none")
+parser.add_argument("--mf", choices=["none", "pert", "mc"], default="none",
+                    help="mc: qebias exact phi-dependent Monte Carlo mean field (delensalot then uses pert)")
+parser.add_argument("--mf-sims", type=int, default=10)
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--nthreads", type=int, default=os.cpu_count())
 parser.add_argument("--skip", default="", help="'q' to skip qebias, 'd' to skip delensalot")
@@ -137,7 +139,7 @@ results = {}
 if "q" not in args.skip:
     exp = qb.Experiment(delta_T=args.nlev / np.sqrt(2), fwhm=args.beam, lmin=2, lmax_T=ld, lmax_P=ld)
     t0 = time.time()
-    mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, mf="none" if args.mf == "none" else "analytic",
+    mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, mf={"none": "none", "pert": "analytic", "mc": "mc"}[args.mf],
                     nthreads=nth)
     if args.h0_nomf:
         mp.H0inv = np.where(mp.keep, 1.0 / (mp.RF + mp.prior + ~mp.keep), 0.0)
@@ -156,7 +158,7 @@ if "q" not in args.skip:
     mp.evaluate = evaluate
     marks = []
     t0 = time.time()
-    res = mp.run(e=e_d, b=b_d, n_iter=args.n_iter, cg_tol=args.cg_tol,
+    res = mp.run(e=e_d, b=b_d, n_iter=args.n_iter, cg_tol=args.cg_tol, mf_sims=args.mf_sims,
                  callback=lambda phi, info: marks.append(len(evals)) and None)
     t_run = time.time() - t0
     q_phis = [from_packed_phi(p) for p in res.phi[1:]]
