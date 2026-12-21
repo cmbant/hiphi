@@ -1,6 +1,7 @@
 """
 Monte Carlo N1 of lensing and curl estimators against the analytic N1, on the full sky or a flat-sky box (method note,
-test "Polarization simulations"), with maps.mc_n1 / flatsky.mc_n1_flat and skies from MAPLensing.simulate.
+test "Polarization simulations"), with maps.mc_n1 / flatsky.mc_n1_flat and skies from MAPLensing.simulate; also the
+lensing N1 of the other estimators and of cross-spectra (test "Simulations of other estimators").
 
 Each set g has two lensing potentials and two unlensed skies with noise: X_ak = lens(u_k, scale * phi_a) + n_k.  The
 pairs with the same lenses, (X11, X12), (X21, X22), minus those with different lenses, (X11, X22), (X21, X12), give
@@ -15,6 +16,7 @@ response; the estimator is unchanged).  The difference of two runs with the same
   python tests/mc_n1_check.py run --sets 70                    # full sky, lmax 1000, 1 muK-arcmin: about 25 s a set
   python tests/mc_n1_check.py run --sets 70 --scale 0.25       # first-order test
   python tests/mc_n1_check.py run --sky flat --lmax 2000 --lmax-unl 2500 --n 512 --box 20 --fwhm 1 --sets 40
+  python tests/mc_n1_check.py run --lmax 500 --sets 80 --ests T,TxEB,TEBxEB,TEBxTEBc,rot:EB,amp:T,src:T,amp:EB,amp=EE+EB,amp=BB
   python tests/mc_n1_check.py report [the same options]        # table from all saved runs of this configuration
 
 Runs are saved under --out (one npz per run, named by the configuration and the first set); a later run with
@@ -42,7 +44,10 @@ def parse():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("cmd", choices=("run", "report"))
     p.add_argument("--sky", choices=("full", "flat"), default="full")
-    p.add_argument("--ests", default="EB,EBc", help="comma-separated fields (T, EB, TEB), with a final c for curl")
+    p.add_argument("--ests", default="EB,EBc",
+                   help="comma-separated estimators: fields (T, EB, TEB) with a final c for curl; field:fields for "
+                        "another field (amp:EB, rot:EB, src:T) or field=pairs joined by + (amp=EE+EB, lens=EB); AxB "
+                        "for the cross-spectrum of two of these (TEBxEB)")
     p.add_argument("--lmin", type=int, default=30)
     p.add_argument("--lmax", type=int, default=1000)
     p.add_argument("--dT", type=float, default=1.0, help="temperature noise, muK-arcmin")
@@ -58,12 +63,25 @@ def parse():
     return p.parse_args()
 
 
+def estimator(e, exp, spec, Lmax):
+    """Reconstruction or CrossReconstruction for one entry of --ests."""
+    if "x" in e:
+        A, B = (estimator(x, exp, spec, Lmax) for x in e.split("x"))
+        return A.cross(B)
+    if "=" in e:
+        field, f = e.split("=")
+        return qb.Reconstruction(exp, pairs=f.replace("+", ","), field=field, spec=spec, Lmax=Lmax)
+    field, _, f = e.rpartition(":")
+    if field:
+        return qb.Reconstruction(exp, f, field=field, spec=spec, Lmax=Lmax)
+    return qb.Reconstruction(exp, f.rstrip("c"), curl=f.endswith("c"), spec=spec, Lmax=Lmax)
+
+
 def setup(a):
     lu = a.lmax_unl or a.lmax + 1000
     spec = qb.spectra.camb_spectra(max(6000, a.lmax + 2500))
     exp = qb.Experiment(delta_T=a.dT, fwhm=a.fwhm, lmin=a.lmin, lmax_T=a.lmax, lmax_P=a.lmax)
-    recs = {e: qb.Reconstruction(exp, e.rstrip("c"), curl=e.endswith("c"), spec=spec, Lmax=a.lmax)
-            for e in a.ests.split(",")}
+    recs = {e: estimator(e, exp, spec, a.lmax) for e in a.ests.split(",")}
     tag = f"{a.sky}_l{a.lmin}-{a.lmax}_u{lu}_dT{a.dT:g}_b{a.fwhm:g}_s{a.scale:g}"
     if a.sky == "flat":
         tag += f"_n{a.n}_box{a.box:g}"
@@ -75,9 +93,14 @@ def setup(a):
 
 def prediction(r, scale):
     """N1 and N0 (kappa normalization, L = 0..Lmax): the standard N1, or for scale != 1 scale^2 times the first-order
-    N1, with unlensed spectra in the response and the same estimator and normalization."""
+    N1, with unlensed spectra in the response and the same estimator and normalization.  For a cross-spectrum N0
+    is the geometric mean of the two N0, the scale of its errors."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")           # truncation-angle advice for lmax < 1000
+        if hasattr(r, "a"):
+            if scale != 1:
+                raise ValueError("--scale is for auto-spectra")
+            return np.real(r.N1()), np.sqrt(np.abs(np.real(r.a.N0()) * np.real(r.b.N0())))
         if scale == 1:
             return np.real(r.N1()), np.real(r.N0())
         Cunl = qb.spectra.matrices(r.spec, r.lmax, response="unl")[1]
@@ -116,7 +139,7 @@ def run(a):
         print(f"set {g}: {time.time() - t0:.0f} s", flush=True)
     os.makedirs(a.out, exist_ok=True)
     for e in recs:
-        np.savez(os.path.join(a.out, f"{tag}_{e}_{a.first}.npz"), est=np.array(est[e]), edges=edges)
+        np.savez(os.path.join(a.out, f"{tag}_{e.replace(':', '-').replace('=', '-')}_{a.first}.npz"), est=np.array(est[e]), edges=edges)
     report(a)
 
 
@@ -125,7 +148,7 @@ def report(a):
     np.set_printoptions(linewidth=200, precision=4, suppress=True)
     print(f"{tag}: bands {edges}")
     for e, r in recs.items():
-        files = sorted(glob.glob(os.path.join(a.out, f"{tag}_{e}_*.npz")))
+        files = sorted(glob.glob(os.path.join(a.out, f"{tag}_{e.replace(':', '-').replace('=', '-')}_*.npz")))
         if not files:
             print(f"{e}: no runs saved under {a.out}")
             continue
@@ -134,9 +157,12 @@ def report(a):
         m, err = b.mean(0), b.std(0, ddof=1) / np.sqrt(len(b)) if len(b) > 1 else np.full(b.shape[1], np.nan)
         pull = (m - n1) / err
         print(f"{e}: {len(b)} sets")
+        if min(x._bb_lens for x in ((r.a, r.b) if hasattr(r, "a") else (r,))) > 0.3:
+            print("  (BB pairs of a modulation field: the second-order bias from the lensing B power is not in N1)")
         print("  N1 / N0 (prediction)", n1 / n0)
-        print("  MC / prediction     ", m / n1)
-        print("  error / prediction  ", err / np.abs(n1))
+        with np.errstate(divide="ignore", invalid="ignore"):          # a cross-spectrum N1 can vanish by parity
+            print("  MC / prediction     ", m / n1)
+            print("  error / prediction  ", err / np.abs(n1))
         print("  (MC - prediction)/N0", (m - n1) / n0)
         print("  pull                ", pull, f"  chi2 = {np.sum(pull ** 2):.1f} for {len(pull)} bands")
 

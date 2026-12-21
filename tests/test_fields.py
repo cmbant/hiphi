@@ -111,3 +111,28 @@ def test_pairs_and_api(cmb):
         exact0 = (rt.full.N1u_lowL(rt.clpp, 0, Lmin=0)[0] / abs(rt.response()[0]) ** 2).real
         got0 = rt.N1()[0]
         assert abs(got0 / exact0 - 1) < 1e-10, (Lmax_t, got0, exact0)
+
+
+def test_bb_pair_warning(cmb):
+    """N1 of an amplitude estimator with BB pairs (or of one hardened against it) warns when the B modes are mostly
+    lensing: the second-order bias from the covariance of the lensing B power is not part of N1."""
+    low = Experiment(delta_T=1.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=120)
+    high = Experiment(delta_T=20.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=120)
+    kw = dict(spec=cmb, Lmax=20)
+    amp = Reconstruction(low, "EB", field="amp", **kw)
+    assert amp._bb_lens > 0.8 and Reconstruction(low, "TEB", field="tau", **kw)._bb_lens == amp._bb_lens
+    hard = Reconstruction(low, "EB", **kw).hardened("amp")
+    assert hard._bb_lens == amp._bb_lens
+    for r in (amp, hard, amp.cross(amp)):
+        with pytest.warns(UserWarning, match="BB pairs of a modulation field"):
+            r.N1()
+    quiet = [Reconstruction(high, "EB", field="amp", **kw), Reconstruction(low, pairs="EE,EB", field="amp", **kw),
+             Reconstruction(low, "EB", field="rot", **kw), Reconstruction(low, "EB", **kw),
+             Reconstruction(low, "T", field="amp", **kw), Reconstruction(low, "TEB", **kw).hardened("src")]
+    assert quiet[0]._bb_lens < 0.1 and all(r._bb_lens == 0 for r in quiet[1:])
+    import warnings
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*BB pairs.*")
+        quiet[0].N1()
+        quiet[1].N1()
+        amp.cross(quiet[3]).N1()

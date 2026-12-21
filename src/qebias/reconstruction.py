@@ -37,6 +37,22 @@ from .hybrid import LensingBiases
 N2_RESP_MARGIN = 2000   # N2 needs the response spectra to lmax + N2_RESP_MARGIN (FlatN2 sets them to zero beyond)
 
 
+_BB_NOTE = ("the estimator has BB pairs of a modulation field and the B modes in its band are up to {:.0%} lensing: "
+            "its lensing bias then has a part of second order in C^phiphi, the non-Gaussian covariance of the lensing "
+            "B power, that N1 does not include (0.1 N0 at L < 30 for polarization at 1 muK-arcmin); measure it with "
+            "maps.mc_n1, or leave the BB pair out (e.g. pairs='EE,EB')")
+
+
+def _bb_lensing_fraction(field, fields, pairs, exp, Ctot, Clen):
+    """Largest fraction of lensing power in the observed B modes of the band, if the estimator of `field` (an
+    amplitude modulation) has BB pairs; else 0."""
+    if field not in ("amp", "tau") or (2, 2) not in field_pairs(fields, pairs):
+        return 0.0
+    ls = np.arange(max(getattr(exp, "lmin_pol", exp.lmin), 2), min(exp.lmax_P, len(Ctot) - 1) + 1)
+    tot = Ctot[ls, 2, 2].real
+    return float(np.max(np.where(tot > 0, Clen[ls, 2, 2].real / np.where(tot > 0, tot, 1.0), 0.0), initial=0.0))
+
+
 def _lensing_field(field):
     return field in ("lens", "curl")
 
@@ -152,6 +168,9 @@ class Reconstruction:
                                exp.lmax_P if ("E" in used or "B" in used) else -1, joint=joint,
                                lmin_P=getattr(exp, "lmin_pol", None))
             est = quadratic(lmax, Cw, F, field, fields, pairs, Lmax=self.Lmax, Cperp=Cperp if perp_weights else None)
+            self._bb_lens = _bb_lensing_fraction(field, fields, pairs, exp, self.Ctot, self.Clen)
+        else:
+            self._bb_lens = 0.0
         self.est = est
         self._full = self._lb = None
         self._R = None
@@ -302,8 +321,12 @@ class Reconstruction:
                           f"{len(bad)} multipoles from L = {bad[0]}: left unhardened there", stacklevel=2)
         a = np.real_if_close(a)
         est = harden(self.est, srcs, a)
-        return Reconstruction(self.exp, self.fields, spec=self.spec, Lmax=self.Lmax, perp=self.Cperp is not None,
-                              est=est, field=self.field, pairs=self.pairs)
+        rec = Reconstruction(self.exp, self.fields, spec=self.spec, Lmax=self.Lmax, perp=self.Cperp is not None,
+                             est=est, field=self.field, pairs=self.pairs)
+        rec._bb_lens = max([self._bb_lens] + [_bb_lensing_fraction(
+            f, source_fields or self.fields, None if source_fields else self.pairs, self.exp, self.Ctot, self.Clen)
+            for f in against])
+        return rec
 
     def cross(self, other):
         """CrossReconstruction of this estimator with another Reconstruction's (same spectra and noise; lmax and Lmax may differ)."""
@@ -339,7 +362,14 @@ class Reconstruction:
         (in the same normalization for N1, per unit C^phiphi_L').  clpp: the lensing spectrum in the trispectrum
         (default the model's, self.clpp; e.g. a residual spectrum after delensing); flat=True: the flat-sky
         two-centre N1 with exact full-sky rows below Lswitch = 30 (LensingBiases.N1u_flat, same output, about three
-        times faster).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax."""
+        times faster).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax.
+
+        N1 is the bias of first order in C^phiphi (with the non-perturbative response spectra).  An amplitude
+        estimator ("amp", "tau") that uses BB pairs, or an estimator hardened against one, has in addition a bias
+        of second order from the non-Gaussian covariance of the lensing B power, comparable to N1 when the B modes
+        are lensing dominated: a warning is given when more than 30% of the B power is lensing."""
+        if self._bb_lens > 0.3:
+            warnings.warn(_BB_NOTE.format(self._bb_lens), stacklevel=2)
         h = self.hybrid
         res = (h.N1u_flat if flat else h.N1u)(self.clpp if clpp is None else clpp, matrix=matrix, **kw)
         L = np.arange(len(res[0] if matrix else res))
@@ -527,7 +557,10 @@ class CrossReconstruction:
 
     def N1(self, norm="kappa", matrix=False, clpp=None, flat=False, **kw):
         """N1 of the cross-spectrum (full sky, LensingBiases.N1u); matrix=True also returns dN1_L / dC^phiphi_L';
-        clpp and flat as Reconstruction.N1."""
+        clpp and flat as Reconstruction.N1 (with its warning for BB pairs of a modulation field, when both
+        estimators have them)."""
+        if min(self.a._bb_lens, self.b._bb_lens) > 0.3:
+            warnings.warn(_BB_NOTE.format(min(self.a._bb_lens, self.b._bb_lens)), stacklevel=2)
         h = self.hybrid
         res = (h.N1u_flat if flat else h.N1u)(self.a.clpp if clpp is None else clpp, matrix=matrix, **kw)
         L = np.arange(len(res[0] if matrix else res))

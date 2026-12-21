@@ -103,6 +103,21 @@ rot = qb.Reconstruction(exp, field="rot", pairs="EB", spec=rec.spec)
 R_src = rec.response("src")               # point-source response of the GMV lensing estimator
 ```
 
+In simulations (`maps.mc_n1`, full sky, 1 muK-arcmin, `30 <= l <= 500`, 80-130 groups) the lensing N1 of the
+polarization rotation estimator (N1 from 13% to -17% of N0) agrees with `rec.N1()` within errors of 0.2-0.9% of N1
+for L >= 30, the cross-spectrum of the GMV and polarization lensing estimators within 0.4-0.6% (1e-3 N0 higher at
+L >= 400, the size of the second-order terms), and the temperature amplitude and point-source estimators and the
+temperature x polarization lensing cross-spectrum, whose N1 is below 0.6% of N0 there, within errors of 1-3e-4 N0.
+**An amplitude (or tau) estimator with BB pairs is different**: when the observed B modes are mostly lensing its
+lensing bias has a part of second order in C^phiphi, the non-Gaussian covariance of the lensing B power, that N1 (first
+order) does not include. For the polarization amplitude estimator at 1 muK-arcmin the simulated bias exceeds N1 by
+0.10 N0 at L < 30 and 0.02 N0 at 30 <= L < 100 (for the BB pair alone it is 0.33 N0 at L < 30, 30-90 times its N1,
+and falls 17-19 times when the lensing potential is halved), while with `pairs="EE,EB"` the simulations agree with
+N1 within 0.6-1.7%. The default `"EB"` and `"TEB"` fields include the BB pair, as does an estimator hardened against
+`"amp"` or `"tau"` in polarization: `rec.N1()` warns when more than 30% of the B power in the band is lensing. Leave
+the BB pair out with `pairs=` (e.g. `"TT,TE,EE,EB,TB"`, with `joint=True` for the joint filter), or take the bias from
+`maps.mc_n1`. `tests/mc_n1_check.py --ests rot:EB,amp=EE+EB,amp=BB,TEBxEB ...` runs these ensembles.
+
 **Bias hardening and crosses.** `rec.hardened("src")` (or `("src", "amp")`, any fields) is the bias-hardened
 reconstruction: the estimator minus the quadratic estimators of those fields with the same filter, weighted per L
 so that the response to each of them vanishes (Namikawa, Hanson & Takahashi 2013); it is a `Reconstruction` like any
