@@ -9,8 +9,8 @@ the flat sky is not used for it.  In the plane (L, L') of estimator and lens mul
   lens position:  L' <= Lsplit [100]  whole sphere: the response to the lowest lens multipoles is a cancellation
                                       over the whole kernel (and the flat sky is 2% wrong for L' < 15 at every L);
                   L' >  Lsplit        a cap of radius beta/2 + rk about the midpoint of the pair;
-  separation:     L >= Lswitch [30]   beta <= beta_hi [8 deg], rk = rk_hi [6 deg];
-  low L:          L <  Lswitch        N1 is a cancellation in the separation (N1u ~ L^2), so it is not truncated:
+  separation:     L >  Lswitch [30]   beta <= beta_hi [8 deg], rk = rk_hi [6 deg];
+  low L:          L <= Lswitch        N1 is a cancellation in the separation (N1u ~ L^2), so it is not truncated:
                                       exact rows from FullSkyBiases.N1u_lowL (default; cost ~ Lswitch^2 lmax^2), or
                                       (low="wide") a second run with beta <= beta_wide [30 deg], rk = rk_wide [12 deg].
 
@@ -61,7 +61,7 @@ class LensingBiases:
         """Unnormalized full-sky N1 for L = 0..Lmax (complex in general), and with matrix=True also the
         (Lmax + 1, Lpmax + 1) array of its derivative with respect to C^phiphi_L'.
 
-        Lswitch: multipoles below it come from the exact rows of FullSkyBiases.N1u_lowL (low="exact", cost growing as
+        Lswitch: multipoles up to and including it come from the exact rows of FullSkyBiases.N1u_lowL (low="exact", cost growing as
         Lswitch^2), or with low="wide" from a second run with separations up to beta_wide and the cap margin rk_wide;
         the others use beta_hi and rk_hi (Lswitch <= 2: one pass; beta_max and rk, as in FullSkyBiases.N1u and
         FlatSkyBiases.N1u, are accepted for beta_hi and rk_hi).  Lsplit: lens multipoles analysed on the whole
@@ -127,7 +127,7 @@ class LensingBiases:
             a, b = (rlow[Lswitch] @ cl, res[Lswitch] @ cl) if matrix else (rlow[Lswitch], res[Lswitch])
             m = complex(b / a - 1) if a != 0 else complex("nan")
             info["mismatch"] = m.real if m.imag == 0 else m        # complex only for a complex cross N1
-            res[:Lswitch] = rlow[:Lswitch]
+            res[:Lswitch + 1] = rlow[:Lswitch + 1]     # rows 0..Lswitch exact, whatever Lmax
         info["t_total"] = time.time() - t0
         if matrix:
             return res @ clpp[:Lp + 1], res
@@ -135,7 +135,7 @@ class LensingBiases:
 
     def N1u_flat(self, clpp, matrix=False, Lswitch=30, Lpmax=None, Lmax=None, **kw):
         """Unnormalized N1 for L = 0..Lmax (and its matrix) from the flat-sky two-centre method (FlatSkyBiases.N1u,
-        with the same truncations as the full sky; keywords go there), with the multipoles below Lswitch from the
+        with the same truncations as the full sky; keywords go there), with the multipoles up to Lswitch from the
         exact full-sky rows of FullSkyBiases.N1u_lowL (Lswitch <= 2: flat sky at all L).  The flat-sky N1 is
         24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10 for lmax = 3000, from the curvature of the sky; at
         L >= 30 it is within about 0.3% of the full sky.  self.info["mismatch"]: the relative difference of the two at
@@ -165,12 +165,12 @@ class LensingBiases:
             mat, mlow = res[1], rlow[1]
             a, b = mlow[sw] @ cl, mat[sw] @ cl
             mat = np.array(mat, dtype=np.result_type(mat, mlow))
-            mat[:sw] = mlow[:sw]
+            mat[:sw + 1] = mlow[:sw + 1]
             out = (np.real_if_close(mat @ cl), np.real_if_close(mat))
         else:
             a, b = rlow[sw], res[sw]
             res = np.array(res, dtype=np.result_type(res, rlow))
-            res[:sw] = rlow[:sw]
+            res[:sw + 1] = rlow[:sw + 1]
             out = np.real_if_close(res)
         m = complex(b / a - 1) if a != 0 else complex("nan")
         info["mismatch"] = m.real if m.imag == 0 else m

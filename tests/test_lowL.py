@@ -92,3 +92,18 @@ def test_n1_matrix(cmb, lmax=40):
     L = slice(2, 2 * lmax)
     assert np.abs(m[L] - ref[L]).max() < 1e-6 * np.abs(ref[L]).max()
     assert np.abs(n1 - fb.N1u(clpp, beta_max=np.pi, taper=0.0, Lsplit=None)).max() < 1e-10 * np.abs(n1).max()
+
+
+def test_hybrid_switch_row_independent_of_Lmax(cmb, lmax=12):
+    """The row L = Lswitch comes from the exact low-L tier whether or not Lmax exceeds Lswitch (full and flat)."""
+    from qebias import LensingBiases
+    Ctot, Cg, clpp, est = setup(cmb, lmax)
+    eT = est("T")
+    lb = LensingBiases(eT, eT, Ctot, Cg)
+    ref = lb.full.N1u_exact(clpp)
+    sw = 6
+    for f in (lambda **k: lb.N1u(clpp, Lswitch=sw, beta_hi=np.radians(40.0), rk_hi=np.radians(30.0), **k),
+              lambda **k: lb.N1u_flat(clpp, Lswitch=sw, **k)):
+        a, b = f(Lmax=sw), f(Lmax=sw + 4)
+        assert np.allclose(a, b[:sw + 1], rtol=1e-12, atol=0)
+        assert abs(b[sw] / ref[sw] - 1) < 1e-10

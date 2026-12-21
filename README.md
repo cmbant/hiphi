@@ -144,7 +144,7 @@ to the full C^phiphi at fixed W; `it.N1(step=k)`, `it.N0(step=k)` those of step 
 The reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)), so a small output `Lmax`
 does not cut the delensing short; `camb=` (a `CambLensing`), `camb_pars=` or CAMB keywords choose the model.
 `qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` takes `clpp=` (the lensing spectrum
-in the trispectrum) and `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L < 30 come
+in the trispectrum) and `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L <= 30 come
 from the exact full-sky rows, as the unnormalized flat-sky N1 — or N1u_flat normalized by the full-sky response — is
 24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10):
 

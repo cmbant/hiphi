@@ -74,7 +74,8 @@ class MAPResult:
         to avoid recomputing them);
       omega: list of curl potential estimates per iteration when solver.curl=True (None otherwise);
       mf0_split: half-ensemble split (mf0_a, mf0_b) of the phi = 0 MC mean field when computed with mf_sims >= 2
-        (enables zero-extra-solve mean-field noise bias subtraction in power spectra)."""
+        (enables zero-extra-solve mean-field noise bias subtraction in power spectra);
+      mf0_n: number of simulations in mf0 when computed here (the halves of mf0_split use 2 (mf0_n // 2))."""
     phi: list
     xwf: np.ndarray
     xbar: np.ndarray
@@ -84,6 +85,7 @@ class MAPResult:
     mf_qe: np.ndarray = None
     omega: list = None
     mf0_split: tuple = None
+    mf0_n: int = None
 
     def normalized(self, W, step=-1, norm="phi", field="lens"):
         """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, e.g. IterativeLensing.W, or the
@@ -912,7 +914,7 @@ class MAPLensing:
             warnings.warn("explicit harmonic noise has no matching Experiment QE, using Newton start", stacklevel=2)
             init = "newton"
         mc_mf = None
-        mf0_split = None
+        mf0_split = mf0_n = None
         if self.mf in ("hybrid", "mc0"):
             if mf0 is None:
                 mf0, minfo = mc_mean_field(self.op, self.wf, None, self.Lmax, n_sims=mf_sims, seed=mf_seed,
@@ -921,6 +923,7 @@ class MAPLensing:
                 _warn_cg("MAPLensing.run: the Wiener filter of the phi = 0 mean-field simulations", minfo["cg_bad"],
                          minfo["n_sims"])
                 mf0_split = minfo.get("split")
+                mf0_n = minfo.get("n_sims")
             self._check_mf_layout(mf0, "mf0")
             if self.curl:
                 mf0 = (np.where(self.keep, mf0[0], 0), np.where(self.keep_curl, mf0[1], 0))
@@ -1119,7 +1122,7 @@ class MAPLensing:
                      sum(i.get("mf_cg_bad", 0) for i in info), len(info) * mc_mf.n_sims,
                      "simulation solves of accepted evaluations")
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe,
-                         omega=oms, mf0_split=mf0_split)
+                         omega=oms, mf0_split=mf0_split, mf0_n=mf0_n)
 
     # ---- power-spectrum debiasing methods (delegating to debias.py) ---------------------------------------------
     def grad_qd_pair(self, st, xbar1, xwf1, xbar2, xwf2, curl=False):

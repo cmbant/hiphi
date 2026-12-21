@@ -1376,6 +1376,8 @@ def mf_noise_bias(mp, res, W=None, *, cal=None, it=None, spec_res=None, res_spli
         remains an isotropic-Hessian approximation (ignoring off-diagonal mask mode coupling at low L); for exact
         masked MF removal use `res_split=mp.split_half_mf(res, data)` or raise `mf_sims`.
     With `cal=`, the calibration fixes `W`, `norm`, `edges`, `fsky` and the default `it` / `spec_res` / `step`.
+    With an odd number of mean-field simulations (`res.mf0_n`) the halves hold 2 (n // 2) of them, and the
+    estimate is rescaled to the noise of the n-simulation mean field.
     Returns None when there is neither `res_split` nor `res.mf0_split`."""
     if cal is not None:
         _check_cal_args(cal, norm=norm, edges=edges, fsky=fsky, W=W)
@@ -1422,6 +1424,10 @@ def mf_noise_bias(mp, res, W=None, *, cal=None, it=None, spec_res=None, res_spli
         if norm != "phi":
             dphi = dphi * mp._norm_scale(norm)
     raw = map_power(mp, dphi, edges=edges)
+    n_mf = getattr(res, "mf0_n", None)
+    if n_mf:
+        # The halves hold 2 (n // 2) simulations: rescale their noise to that of the n-simulation mean field
+        raw = raw * (2 * (int(n_mf) // 2) / int(n_mf))
     if np.ndim(denom) > 0:
         with np.errstate(divide="ignore", invalid="ignore"):
             return np.divide(raw, denom, out=np.full_like(raw, np.nan), where=denom > 0)

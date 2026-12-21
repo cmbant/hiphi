@@ -484,6 +484,11 @@ def test_debias_masked_pixel_paired_cal_and_split_mf_bias(cmb):
     dmf_norm = mp._per_L_divide(dmf, W) * mp._norm_scale("kappa")
     expected_mb = 0.25 * map_power(mp, dmf_norm, edges=edges) / mp.noise.fsky
     assert np.allclose(mb, expected_mb, rtol=1e-12)
+    # An odd number of mean-field simulations: the halves use 2 (n // 2) of n, so their noise is rescaled by 2/3
+    import dataclasses
+    assert res.mf0_n == 4
+    mb3 = dataclasses.replace(res, mf0_n=3).mf_noise_bias(W=W, norm="kappa", edges=edges)
+    assert np.allclose(mb3, mb * 2.0 / 3.0, rtol=1e-12)
 
     # Exact nonlinear split-half MAP solves and cross-spectrum
     ra, rb = res.split_half_mf(d1, n_iter=3, cg_tol=1e-6)
