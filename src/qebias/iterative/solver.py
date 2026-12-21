@@ -319,7 +319,11 @@ class MAPLensing:
         self.prior = np.where(keep, 1.0 / np.where(keep, cpp_mode, 1.0), 0.0)
         self.RF = per(RF)
         self.Rmf = per(Rmf) if mf in ("analytic", "hybrid") else np.zeros_like(self.prior)
-        self.H0inv = np.where(keep, 1.0 / (self.RF + self.prior + ~keep), 0.0)
+        # initial inverse Hessian: Fisher response, prior and the curvature R^MF of the analytic mean-field term (left
+        # out, full L-BFGS steps overshoot where R^MF is comparable to R^F, e.g. deep polarization at high L), floored
+        # at half the Fisher-plus-prior curvature where R^MF < 0
+        H0 = self.RF + self.prior
+        self.H0inv = np.where(keep, 1.0 / (np.maximum(H0 + self.Rmf, 0.5 * H0) + ~keep), 0.0)
 
         # Optional joint curl block (Phase P6 item 2)
         if self.curl:
@@ -360,7 +364,8 @@ class MAPLensing:
             self.prior_curl = np.where(keep_c, 1.0 / np.where(keep_c, coo_mode, 1.0), 0.0)
             self.RF_curl = per_c(RF_c)
             self.Rmf_curl = per_c(Rmf_c) if mf in ("analytic", "hybrid") else np.zeros_like(self.prior_curl)
-            self.H0inv_curl = np.where(keep_c, 1.0 / (self.RF_curl + self.prior_curl + ~keep_c), 0.0)
+            H0c = self.RF_curl + self.prior_curl
+            self.H0inv_curl = np.where(keep_c, 1.0 / (np.maximum(H0c + self.Rmf_curl, 0.5 * H0c) + ~keep_c), 0.0)
         else:
             self.cloo = None
             self.keep_curl = self.prior_curl = self.RF_curl = self.Rmf_curl = self.H0inv_curl = None
