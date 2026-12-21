@@ -271,6 +271,21 @@ def test_simulate(cmb):
         mp.simulate(lmax_sim=500)
     with pytest.raises(ValueError, match="Fourier grid"):
         mp.simulate(phi=phi[:10])
+    # a curl potential adds to the deflection: the same CMB and noise for the same seed, lensed by (phi, omega)
+    omega = 0.5 * phi[::-1, ::-1].conj() * (mp.op.t < 400)
+    omega = 0.5 * (omega + fm._refl2d(omega).conj())          # a real curl potential
+    d_c, _ = mp.simulate(rng=5, phi=phi, omega=omega)
+    d_0, _ = mp.simulate(rng=5, phi=phi)
+    d_z, _ = mp.simulate(rng=5, phi=phi, omega=np.zeros_like(phi))
+    assert all(np.array_equal(x, y) for x, y in zip(d_0, d_z))
+    cmb_sky = fm.gaussian_teb(mp.C, n, box, rng=np.random.default_rng(5), shift=mp.op.shift, nthreads=2)
+    ref = mp.op.forward(mp.op.deflection(phi, omega), *cmb_sky), mp.op.forward(mp.op.deflection(phi), *cmb_sky)
+    for i in range(3):
+        # the noise is the same, so the difference of the data is that of the lensed skies
+        dd, dr = d_c[i] - d_0[i], np.asarray(mp.noise.signal_to_data(np.stack(ref[0]))[i] - mp.noise.signal_to_data(np.stack(ref[1]))[i])
+        assert np.abs(dr).max() > 0 and np.abs(dd - dr).max() < 1e-6 * np.abs(dr).max()
+    with pytest.raises(ValueError, match="omega must be"):
+        mp.simulate(phi=phi, omega=omega[:10])
     # full sky, polarization only: unused T is None; a solver with a coarse operator grid still simulates on a fine one
     exp = qb.Experiment(delta_T=5.0, fwhm=5.0, lmin=2, lmax_T=60, lmax_P=60)
     mc = MAPLensing(exp, "EB", spec=cmb, Lmax=60, lmax_unl=80, nthreads=2, epsilon=1e-10)
@@ -279,6 +294,17 @@ def test_simulate(cmb):
     assert t is None and e.shape == b.shape == (maps.packed_index(60)[0].size,) and plm.shape == mc.keep.shape
     (_, e2, b2), plm2 = coarse.simulate(rng=6)
     assert np.array_equal(plm, plm2) and np.abs(b2 - b).max() < 1e-7 * np.abs(b).max()
+    # a curl deflection alone: phi = 0 with omega; no lens at all returns the unlensed sky plus noise
+    (_, e_c, b_c), _ = mc.simulate(rng=6, phi=np.zeros_like(plm), omega=plm)
+    (_, e_u, b_u), _ = mc.simulate(rng=6, phi=np.zeros_like(plm))
+    (_, e_g, b_g), _ = mc.simulate(rng=6, phi=plm)
+    for x in (e_c, b_c, e_g, b_g):
+        assert x.shape == e_u.shape
+    # gradient and curl lenses of the same potential both change the sky at first order, differently
+    assert np.abs(b_c - b_u).max() > 1e-3 * np.abs(e_u).max() and np.abs(b_g - b_u).max() > 1e-3 * np.abs(e_u).max()
+    assert np.abs(b_c - b_g).max() > 1e-3 * np.abs(e_u).max()
+    with pytest.raises(ValueError, match="omega must be packed"):
+        mc.simulate(phi=plm, omega=plm.reshape(1, -1))
     L, cl = mc.band_power(plm)
     assert np.array_equal(L, np.arange(61)) and np.allclose(cl, maps.alm_power(plm))
     Lb, pb = mc.band_power(plm, 2.0 * plm, edges=[2, 10, 61, 80])

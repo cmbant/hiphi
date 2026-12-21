@@ -251,9 +251,11 @@ b_tmpl = res.b_template()                        # lensing B-mode template [D(ph
 Lb, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   # rho^2 ~ C^pp / (C^pp + N0 + N1)
 ```
 
-`mp.simulate(rng, phi=None, lmax_sim=None)` draws the unlensed CMB and `phi` from the solver's spectra, lenses on a
-grid fine enough for the remapping and adds the noise model's beam, pixels and noise; it returns `(data, phi)` with
-`data` in the layout `run(*data)` takes (`None` for unused fields), for isotropic and pixel noise alike.
+`mp.simulate(rng, phi=None, lmax_sim=None, omega=None)` draws the unlensed CMB and `phi` from the solver's spectra,
+lenses on a grid fine enough for the remapping and adds the noise model's beam, pixels and noise; it returns
+`(data, phi)` with `data` in the layout `run(*data)` takes (`None` for unused fields), for isotropic and pixel noise
+alike. `omega` adds a curl potential to the deflection (null tests, curl responses); with `phi` given, calls with
+the same seed share the unlensed CMB and the noise, so that differences isolate the effect of the lenses.
 `mp.band_power(a, b, edges)` and `mp.correlation(a, b, edges)` give band powers and cross-correlation coefficients
 of lensing coefficients in the solver's layout on either sky.
 On the full sky (`sky="full"`, the default), the same calls take packed `alm` arrays (`maps.alm_power(kappa_hat)`

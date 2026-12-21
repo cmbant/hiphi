@@ -510,13 +510,28 @@ class MAPLensing:
         from ..reconstruction import IterativeLensing
         return IterativeLensing(self.exp, self.fields, n_iter=n_iter, Lmax=self.Lmax, Lmax_delens=self.Lmax, **kw)
 
-    def simulate(self, rng=None, phi=None, lmax_sim=None):
+    def _lens_band(self, x, name):
+        """A lensing or curl potential given to simulate as a complex array, and its band."""
+        x = np.asarray(x, complex)
+        if self.sky == "full":
+            if x.ndim != 1:
+                raise ValueError(f"{name} must be packed alm on the full sky")
+            return x, int(round((np.sqrt(8 * len(x) + 1) - 3) / 2))
+        if x.shape != (self.op.n, self.op.n):
+            raise ValueError(f"{name} must be an ({self.op.n}, {self.op.n}) Fourier grid on the flat sky")
+        nz = np.abs(x) > 0
+        return x, float(np.max(self.op.t[nz])) if np.any(nz) else 0.0
+
+    def simulate(self, rng=None, phi=None, lmax_sim=None, omega=None):
         """Simulated data for this solver: a Gaussian unlensed CMB of the solver's spectra to lmax_sim (default
         lmax_unl; larger values include the power lensed in from beyond the solver's unlensed band, within the
         spectra and, on the flat sky, the grid), lensed by `phi` (default: a Gaussian realization of C^phiphi to
         Lmax; or packed alm / an n x n Fourier grid) on a grid fine enough for the remapping (band at least
         lmax + lmax_sim + the band of phi), observed with the noise model (beam and pixels) plus a
         noise realization (pixels of zero weight keep the noiseless signal; the solver does not use them).  rng: a numpy Generator or seed.
+        omega: an optional curl potential in the layout of phi, added to the deflection (for null tests and the
+        response of curl estimators; phi = zeros for a curl deflection alone).  With the same seed and phi given,
+        calls with different lenses share the unlensed CMB and the noise.
 
         Returns (data, phi): data = (t, e, b) harmonic coefficients for isotropic noise or (t, q, u) pixel maps for
         pixel noise, with None for the unused fields, so that run(*data) and qe_start(*data) take it directly; phi
@@ -542,16 +557,10 @@ class MAPLensing:
             phi = np.where(self.keep, phi, 0)
             lphi = self.Lmax
         else:
-            phi = np.asarray(phi, complex)
-            if full:
-                if phi.ndim != 1:
-                    raise ValueError("phi must be packed alm on the full sky")
-                lphi = int(round((np.sqrt(8 * len(phi) + 1) - 3) / 2))
-            else:
-                if phi.shape != (self.op.n, self.op.n):
-                    raise ValueError(f"phi must be an ({self.op.n}, {self.op.n}) Fourier grid on the flat sky")
-                nz = np.abs(phi) > 0
-                lphi = float(np.max(self.op.t[nz])) if np.any(nz) else 0.0
+            phi, lphi = self._lens_band(phi, "phi")
+        if omega is not None:
+            omega, lomega = self._lens_band(omega, "omega")
+            lphi = max(lphi, lomega)
         band = ld + lu + lphi
         op = self.op
         if lu != self.lmax_unl or op.band < band:
@@ -566,7 +575,7 @@ class MAPLensing:
             cmb = _fm.gaussian_teb(C, op.n, op.box, rng=rng, shift=op.shift, nthreads=self.nthreads)
         used = FIELDS[self.fields]
         cmb = [cmb[i] if i in used else None for i in range(3)]
-        lensed = op.forward(op.deflection(phi), *cmb)
+        lensed = op.forward(op.deflection(phi) if omega is None else op.deflection(phi, omega), *cmb)
         sig = self.noise.signal_to_data(np.stack([lensed[i] for i in used]))
         nz = self.noise.simulate_noise(rng)
         out = [None, None, None]
