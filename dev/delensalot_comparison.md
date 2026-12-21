@@ -25,16 +25,23 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
   `qresp.get_mf_resp` given the same unlensed filters, to all digits printed.
 - delensalot's pipeline (`handler.get_response_meanfield`) passes lensed-CMB filters (lensed BB in the B filter):
   about 10x smaller at L > 100 for deep EB, so its `iterator_pertmf` is then close to zero mean field.
-- **Which is better:** 16 simulations at lmax 500, 8 iterations, the same qebias solver with each response. Paired
-  differences of the correlation with the input:
+- **Neither is the mean field at the real phi.** Direct test (lmax 500, 1.5 muK-arcmin): simulated mean field at fixed
+  phi (12 signal-only simulations, `MCMeanField` "sig_cv"), response <g_MF phi>/<phi phi> as a fraction of the
+  unlensed-filter R^MF:
 
-  | Responses compared | Difference above L = 10 | Significance |
-  |---|---|---|
-  | unlensed-filter minus lensed-filter | +0.0015 to +0.0051 | 2.5 sigma at L = 10-29, 6-17 sigma above |
-  | lensed-filter minus none | +0.0007 to +0.0022 | 5-22 sigma |
+  | phi | L = 100-199 | 200-299 | 300-399 | 400-500 |
+  |---|---|---|---|---|
+  | 0.1 phi_true | 0.95 | 0.95 | 0.95 | 0.96 |
+  | 0.5 phi_true | 0.45 | 0.45 | 0.49 | 0.53 |
+  | phi_true | 0.18 | 0.19 | 0.21 | 0.25 |
 
-  The exact derivative (unlensed filters) does best, by a small amount. The runs are stopped at 8 iterations, not
-  converged, and R^MF also enters H0, so part of the difference may be convergence speed.
+  (errors below 0.5% of each value). So the unlensed-filter response is the right derivative at phi = 0, and the
+  code is confirmed there, but at the true phi it is 4-5 times too large. The lensed-filter response is 1.8-2.9
+  times too small at the true phi, so it is the closer of the two. qebias `mf="analytic"` over-shrinks for deep EB.
+- **Correlation with the input** (16 simulations, 8 iterations): unlensed- minus lensed-filter +0.0015 to +0.0051
+  above L = 10 (2.5 sigma at L = 10-29, 6-17 sigma above); lensed-filter minus none +0.0007 to +0.0022. An earlier
+  version of this note took this to mean that the unlensed filters are the better mean field. It does not follow:
+  the correlation can gain from extra shrinkage or from convergence speed. Runs to convergence are in progress.
 
 ## 4. Effective normalization W of the MAP depends on the mean-field treatment
 
@@ -57,7 +64,10 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
 - **Starting inverse Hessian:** L-BFGS started from H0 = (R^F + 1/C^phiphi)^-1 without the curvature R^MF of the
   analytic mean-field term. Where R^MF ~ R^F (deep EB at high L) nearly every full step overshot and was halved.
   H0 now includes R^MF, floored at half of R^F + 1/C^phiphi (solver.py, lensing and curl blocks). At lmax 500 this
-  took 10 iterations from 209 s to 106 s, with lower J at every iteration.
+  took 10 iterations from 209 s to 106 s, with lower J at every iteration. Checked by finite differences at the MAP:
+  the data term's curvature is 0.4-0.8 R^F for L > 100, so at L = 400-500 the total is 9.7e17, against 4.3e17 for the
+  old H0 and 1.06e18 for the new one. At the QE start the data term is strongly concave above L = 300, so the first
+  step can still overshoot.
 - **delensalot is 2.7x faster at lmax 2000** (513 s against 1381 s; no mean field 599 s against 1625 s). Our run used
   about 440 lensing operator pairs ("delens" takes two per CG iteration) against 171. How much of this is solution
   accuracy, line-search evaluations or the preconditioner is not yet separated.
@@ -72,6 +82,10 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   | "whitened", inverse noise extended to lmax_unl | 45 | 2e-4 |
   | "delens" (two operator pairs per iteration) | 22 | 4e-6 |
 
+  At lmax 2000: 25 iterations / 146 s with the extension (213 iterations without it) against 11 / 94 s for "delens",
+  which is also more accurate. "delens" therefore stays the right default, and the missing extension does not explain
+  the speed difference between the codes. (Two jobs shared the CPU; rely on the iteration counts more than the times.)
+
   Not yet changed in the package. An earlier version of this note blamed delensalot's stopping rule; that was wrong.
 - **qebias methods at lmax 2000 (same phi, tolerance 1e-5):**
 
@@ -81,8 +95,8 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   | "whitened" | 213 | 1060 s |
   | "data" | 238 | 1185 s |
 
-  "delens" is the best of the three as they stand; "whitened" with the extended preconditioner is not in this table.
-- Open: whether a looser qebias cg_tol (1e-4, 3e-4) keeps the MAP. Runs queued: `cmp1000_pert_q*`.
+  "delens" is the best of the three.
+- Open: whether a looser qebias cg_tol (1e-4, 3e-4) keeps the MAP. Not yet run.
 
 ## 6. lenspyx
 
