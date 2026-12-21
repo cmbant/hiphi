@@ -30,10 +30,11 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
 
   | Responses compared | Difference above L = 10 | Significance |
   |---|---|---|
-  | unlensed-filter minus lensed-filter | +0.0015 to +0.0051 | 5-20 sigma |
-  | lensed-filter minus none | +0.0007 to +0.0022 | |
+  | unlensed-filter minus lensed-filter | +0.0015 to +0.0051 | 2.5 sigma at L = 10-29, 6-17 sigma above |
+  | lensed-filter minus none | +0.0007 to +0.0022 | 5-22 sigma |
 
-  The exact derivative (unlensed filters) is best. Small but consistent.
+  The exact derivative (unlensed filters) does best, by a small amount. The runs are stopped at 8 iterations, not
+  converged, and R^MF also enters H0, so part of the difference may be convergence speed.
 
 ## 4. Effective normalization W of the MAP depends on the mean-field treatment
 
@@ -57,16 +58,21 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   analytic mean-field term. Where R^MF ~ R^F (deep EB at high L) nearly every full step overshot and was halved.
   H0 now includes R^MF, floored at half of R^F + 1/C^phiphi (solver.py, lensing and curl blocks). At lmax 500 this
   took 10 iterations from 209 s to 106 s, with lower J at every iteration.
-- **delensalot is 2.7x faster at lmax 2000** (513 s against 1381 s; no mean field 599 s against 1625 s), because
-  it stops CG much earlier:
-  - delensalot (`cd_monitors.monitor_basic`) stops on the *unpreconditioned* residual of
-    (C^-1 + D^T N^-1 D) x = b relative to the initial residual. That norm is dominated by noise-dominated high l,
-    where C^-1 is large and convergence is fast.
-  - At the same phi (lmax 1000), its 49 diagonal-preconditioned iterations reach the solution of qebias "delens"
-    (27 iterations, about two lensing transform pairs each) to 3e-5 at l < 500, 6e-4 at l = 500-1000.
-  - qebias "whitened", the same algorithm as delensalot but stopped on |M r| / |M b| < 1e-5, needs more than 500
-    iterations.
-  - Our run used about 440 lensing operator pairs against delensalot's 171.
+- **delensalot is 2.7x faster at lmax 2000** (513 s against 1381 s; no mean field 599 s against 1625 s). Our run used
+  about 440 lensing operator pairs ("delens" takes two per CG iteration) against 171. How much of this is solution
+  accuracy, line-search evaluations or the preconditioner is not yet separated.
+- **Missing piece in qebias "whitened":** delensalot runs the same diagonal-preconditioned CG, but its preconditioner
+  (`MAP_opfilt_iso_p.pre_op_diag`) extrapolates the inverse noise from lmax to lmax_unl. In qebias `M_iso` it is zero
+  there, so the modes lmax < l <= lmax_unl, which lensing couples to the data, are not preconditioned. Test at fixed
+  phi (lmax 500, lmax_unl 800; error of E_WF at l = 250-500 against a "delens" solution at tolerance 1e-8):
+
+  | Solver, tolerance 1e-5 | Iterations | Error |
+  |---|---|---|
+  | "whitened" as it is | 150 (stopped, not converged) | 1e-2 |
+  | "whitened", inverse noise extended to lmax_unl | 45 | 2e-4 |
+  | "delens" (two operator pairs per iteration) | 22 | 4e-6 |
+
+  Not yet changed in the package. An earlier version of this note blamed delensalot's stopping rule; that was wrong.
 - **qebias methods at lmax 2000 (same phi, tolerance 1e-5):**
 
   | Method | Iterations | Time |
@@ -75,7 +81,7 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   | "whitened" | 213 | 1060 s |
   | "data" | 238 | 1185 s |
 
-  The auto choice of "delens" for deep isotropic EB is right.
+  "delens" is the best of the three as they stand; "whitened" with the extended preconditioner is not in this table.
 - Open: whether a looser qebias cg_tol (1e-4, 3e-4) keeps the MAP. Runs queued: `cmp1000_pert_q*`.
 
 ## 6. lenspyx

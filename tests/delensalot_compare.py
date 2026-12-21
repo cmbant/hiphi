@@ -35,7 +35,7 @@ parser.add_argument("--beam", type=float, default=1.0, help="FWHM, arcmin")
 parser.add_argument("--n-iter", type=int, default=8)
 parser.add_argument("--cg-tol", type=float, default=1e-5, help="qebias Wiener-filter tolerance (|M r| / |M b|)")
 parser.add_argument("--dl-cg-tol", type=float, default=1e-5,
-                    help="delensalot tolerance (unpreconditioned |r| / |r_0|, a much weaker test; x0.1 after it 1)")
+                    help="delensalot tolerance (unpreconditioned |r| / |r_0|; x0.1 after it 1)")
 parser.add_argument("--mf", choices=["none", "pert", "mc"], default="none",
                     help="mc: qebias exact phi-dependent Monte Carlo mean field (delensalot then uses pert)")
 parser.add_argument("--mf-sims", type=int, default=10)
@@ -165,7 +165,7 @@ q_cg = (f"CG tolerance {args.cg_tol:g}" if args.mf == "mc" else
 print(f"  qebias:     mean field {q_mf}; {q_cg}; "
       f"L-BFGS with line search; remapping grid band lmax + lmax_unl + Lmax")
 print(f"  delensalot: mean field {d_mf}; CG tolerance {args.dl_cg_tol:g} at iteration 1, then {0.1 * args.dl_cg_tol:g} "
-      f"(of the unpreconditioned residual relative to the initial one, a weaker test than qebias's |M r| / |M b|); "
+      f"(of the unpreconditioned residual relative to the initial one); "
       f"harmonic-bump step; remapping grid lmax_unl + 300")
 results = {}
 
