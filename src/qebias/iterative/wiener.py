@@ -31,12 +31,12 @@ Spectra are (lmax + 1, 3, 3) TEB matrices (estimators.teb_matrix); harmonic vect
 fields ("T", "EB" or "TEB") in the coefficient layout of the operator (packed coefficients, or n x n Fourier grids).
 """
 import contextlib
-import copy
 import ctypes
 import hashlib
 import os
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -5042,9 +5042,9 @@ class WienerFilter:
         """(S, M) on the flat data band for the whitened phi = 0 operator I + S B^T P^T N^-1 P B S: S the square
         root of the unlensed (which="unl": self.C restricted to the data band, the covariance of D(0) C D(0)^T) or
         lensed ("len") covariance, M the preconditioner of flatstrip.py (strip blocks, tiles or both), or the
-        isotropic one when neither is needed.  M is kept with the noise model, so that filters with the same
-        covariance (the quadratic-estimator and MAP filters of MAPLensing) share it (the weights of a noise model must
-        not be changed after its first use)."""
+        isotropic one when neither is needed.  The noise model refers (weakly) to M, so that existing filters with the
+        same covariance (the quadratic-estimator and MAP filters of MAPLensing) share it; its weights must not be
+        changed after the first use."""
         cache = self.__dict__.setdefault("_flat_strip_cache", {})
         if which not in cache:
             from .flatstrip import make_flat_strip_precond
@@ -5054,16 +5054,14 @@ class WienerFilter:
             else:
                 S = PerMode(op, self._Clen_arr, "dat", fields).sqrt()
             shared = noise.__dict__.setdefault("_flat_strip_shared", [])
-            M = next((m for tab, m in shared if tab.shape == S.table.shape
+            shared[:] = [x for x in shared if x[2]() is not None]
+            M = next((m() for nt, tab, m in shared if nt == noise.nthreads and tab.shape == S.table.shape
                       and np.allclose(tab, S.table, rtol=1e-10, atol=1e-14 * np.max(np.abs(tab)))), None)
             if M is None:
-                noise._ensure_sqrt_cache()
-                own = copy.copy(noise)                       # without the list, so that M does not refer to itself
-                M = make_flat_strip_precond(op, own, S, fields)
+                M = make_flat_strip_precond(op, noise, S, fields)
                 if M is None:
                     M = S.one_plus_inv(PerMode(op, noise.mean_Ninv_spec("full"), "dat", fields))
-                shared.append((S.table, M))
-                del shared[:-2]                              # (the unlensed and the lensed covariance)
+                shared.append((noise.nthreads, S.table, weakref.ref(M)))
             cache[which] = (S, M)
         return cache[which]
 

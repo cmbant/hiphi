@@ -232,13 +232,13 @@ def test_tiles_spectrum(fields, case):
 
 
 def test_tile_over_the_box_is_exact():
-    """Tiles as large as the box (core of half the box and the largest overlap: four copies, damped by 1/4), without
+    """Tiles as large as the box (cells of half the box: four copies, damped by 1/4), without
     truncation or depth threshold, give the exact inverse for any weight."""
     from qebias.iterative.flatstrip import _TileSchwarz
     n = 20
     rng = np.random.default_rng(3)
     op, noise, S, _ = _setup(n, "EB", rng.uniform(0.0, 1.0, (n, n)) * (rng.uniform(size=(n, n)) > 0.4), snr=30.0)
-    T = _TileSchwarz(op, noise, S, "EB", [(n // 2, n // 4)], drop=1e-12, depth_ratio=1.0)
+    T = _TileSchwarz(op, noise, S, "EB", [n // 2], drop=1e-12, depth_ratio=1.0)
     v = _rand(op, rng, 2)
     err = T(v + S(noise.apply_Ninv(S(v)))) - v
     assert T.n_tiles == 4 and np.max(np.abs(err)) < 1e-4 * np.max(np.abs(v))

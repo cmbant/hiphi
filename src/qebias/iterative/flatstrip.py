@@ -207,8 +207,10 @@ class _TileSchwarz:
     Only pixels whose weight (for Q and U the smaller eigenvalue of the 2 x 2 weight) is below `depth_ratio` of the
     peak enter the tiles; the others are treated as having the peak weight.  This changes A by a factor between
     depth_ratio and 1 at most, and the number of different tiles then grows with the length of the edges instead of
-    the area, unless a large area is shallower than that (with a deep centre most tiles need their own factor).  sizes: (core, overlap) in pixels per channel group, T then (Q, U).  A tile inverse is stored as
-    1 + V V^T, without the terms below `drop`; all fully masked tiles share one."""
+    the area, unless a large area is shallower than that (with a deep centre most tiles need their own factor).
+    (The peak is that of all but the deepest 1% of the pixels, _typical_peak: a deeper pixel weakens the bound.)
+    sizes: cell size in pixels per channel group, T then (Q, U); tiles are 2 x 2 cells.  A tile inverse is stored as
+    1 + V V^T, without the terms below `drop`; fully masked tiles of one shape share it."""
 
     is_multi_axis = True
 
@@ -233,15 +235,19 @@ class _TileSchwarz:
         # square root of the missing weight per pixel, zero outside the pixels the tiles act on
         wT, wP = wT * noise.dx2, wP * noise.dx2
         self._dT = self._dP = None
+
+        def low_weight(w, peak):
+            return depth_ratio * (_typical_peak(w) if depth_ratio < 1.0 else peak)
         groups, masked, snr2 = [], [], 0.0
         if "T" in fields:
             w = noise.ninv_T
-            self._dT = np.sqrt(np.where(w < depth_ratio * wT, wT - w, 0.0))
+            self._dT = np.sqrt(np.where(w < low_weight(w, wT), np.maximum(wT - w, 0.0), 0.0))
             groups.append([0])
             masked.append((self._dT > 0, w == 0))
         if "E" in fields:
             qq, qu, uu = noise.ninv_P
-            low = 0.5 * (qq + uu - np.hypot(qq - uu, 0.0 if qu is None else 2.0 * qu)) < depth_ratio * wP
+            low = 0.5 * (qq + uu - np.hypot(qq - uu, 0.0 if qu is None else 2.0 * qu)) \
+                < low_weight(_peak_weights(noise)[1], wP)
             # (clipped: wP can be a rounding error below the largest weight)
             self._dP = _sqrt_ninv_P((np.where(low, np.maximum(wP - qq, 0.0), 0.0),
                                      None if qu is None else np.where(low, -qu, 0.0),
@@ -261,69 +267,75 @@ class _TileSchwarz:
         dtype = np.float32 if snr2 < 3e8 else np.float64     # rounding of the factors matters only at extreme S/N
         cut = drop / (1.0 + drop)
 
-        def root(g, p):
-            """Square root of the missing weight of the pixels p, (len(p), nc_g, nc_g)."""
-            if len(g) == 1:
-                return self._dT.ravel()[p][:, None, None]
-            a, b, c = [None if x is None else x.ravel()[p] for x in self._dP]
-            b = np.zeros_like(a) if b is None else b
+        def root(p):
+            """Square root of the missing (Q, U) weight of the pixels p, (len(p), 2, 2)."""
+            a, b, c = [x.ravel()[p] for x in self._dP]
             return np.stack([np.stack([a, b], -1), np.stack([b, c], -1)], -2)
 
         def factor(job):
             g, p, est = job
             q, r = np.divmod(p, n)
             off = ((q[:, None] - q) % n) * n + (r[:, None] - r) % n
-            m, D = len(p), root(g, p)
+            m = len(p)
             G = np.empty((len(g), m, len(g), m))
             for a, ga in enumerate(g):
                 for b, gb in enumerate(g):
                     G[a, :, b, :] = table[ga, gb].ravel()[off]
-            if len(g) == 1:
-                d = D[:, 0, 0]
-                B = d[:, None] * G[0, :, 0, :] * d
+            if len(g) == 1 or self._dP[1] is None:
+                d = np.concatenate([x.ravel()[p] for x in ((self._dT,) if len(g) == 1 else self._dP[::2])])
+                B = d[:, None] * G.reshape(len(d), len(d)) * d
             else:
+                D = root(p)
                 B = np.einsum("iac,cidj->aidj", D, G, optimize=True)
                 B = np.einsum("aidj,jdb->aibj", B, D, optimize=True).reshape(2 * m, 2 * m)
             return _low_rank_tile(0.5 * (B + B.T), cut, est).astype(dtype)
 
         jobs, full = [], {}
-        nband = np.count_nonzero(noise.band_dat)
-        for (core, ov), g, (miss, zero) in zip(sizes, groups, masked):
-            core = min(int(core), max(n // 2, 1))
-            ov = min(int(ov), (n - core) // 2)
-            W = core + 2 * ov
-            est = int(1.25 * len(g) * nband * (W / n) ** 2) + 40           # modes of the band in a tile
-            omega = (core / W) ** 2                          # the inverse of the number of tiles over a pixel
-            for i in range(0, n, core):
-                for j in range(0, n, core):
-                    if not np.any(miss[i:i + core, j:j + core]):
-                        continue
-                    I = (np.arange(i - ov, i + core + ov) % n)[:, None]
-                    J = (np.arange(j - ov, j + core + ov) % n)[None, :]
-                    p = (I * n + J).ravel()
-                    if np.all(zero[I, J]):
-                        full.setdefault((g[0], W), (g, est, omega, []))[3].append(p)
+        snr = np.einsum("kij,kij->ki", S.table, S.table) * np.einsum("kii->ki", tab)
+        for core, g, (miss, zero) in zip(sizes, groups, masked):
+            # a tile is two consecutive cells, along each axis, of an even grid of about `core` pixels: every pixel is in
+            # exactly 4 tiles also when the cells do not divide n (coverage that varies inside a hole spoils the
+            # convergence)
+            nc_ax = max(2, int(round(n / core)))
+            edge = np.round(np.arange(nc_ax + 2) * n / nc_ax).astype(int)
+            spans = [(edge[i], edge[i + 2] - edge[i]) for i in range(nc_ax)]
+            dens = 1.25 * np.count_nonzero(snr[:, g] > cut) / n ** 2         # modes above the truncation per pixel
+            for i, wi in spans:
+                for j, wj in spans:
+                    I, J = (i + np.arange(wi)) % n, (j + np.arange(wj)) % n
+                    if not np.any(miss[np.ix_(I[wi // 4: wi - wi // 4], J[wj // 4: wj - wj // 4])]):
+                        continue                             # nothing missing in the central part
+                    p = (I[:, None] * n + J).ravel()
+                    if np.all(zero[np.ix_(I, J)]):
+                        full.setdefault((g[0], wi, wj), (g, int(dens * len(p)) + 40, []))[2].append(p)
                     else:
-                        jobs.append((g, p[miss[I, J].ravel()], est, omega))
+                        p = p[miss[np.ix_(I, J)].ravel()]
+                        jobs.append((g, p, int(dens * len(p)) + 40))
         with _blas_single_thread():
-            todo = [(g, ps[0], est) for g, est, _, ps in full.values()] + [job[:3] for job in jobs]
+            todo = [(g, ps[0], est) for g, est, ps in full.values()] + jobs
             # (at most 8 at a time: a T or P tile takes up to about 0.25 GB while it is factorized)
             Vs = list(_get_ring_pool(min(nt, 8)).map(factor, todo)) if nt > 1 else [factor(t) for t in todo]
 
-        # work items (flat indices (t, m) of t tiles sharing V, V, omega), split into chunks of similar cost
+        # missing weight with the damping of the tiles (the sum over tiles divided by 4), for the applications
+        if self._dT is not None:
+            self._dT = 0.5 * self._dT
+        if self._dP is not None:
+            self._dP = tuple(None if x is None else 0.5 * x for x in self._dP)
+
+        # work items (flat indices (t, m) of t tiles sharing V, V), split into chunks of similar cost
         def flat(g, p):
             return np.concatenate([c * n * n + p for c in g])
         items = []
-        for (g, est, omega, ps), V in zip(full.values(), Vs):
+        for (g, _, ps), V in zip(full.values(), Vs):
             for a in range(0, len(ps), 16):
-                items.append((np.stack([flat(g, p) for p in ps[a:a + 16]]), V, omega))
-        for (g, p, est, omega), V in zip(jobs, Vs[len(full):]):
-            items.append((flat(g, p)[None], V, omega))
+                items.append((np.stack([flat(g, p) for p in ps[a:a + 16]]), V))
+        for (g, p, _), V in zip(jobs, Vs[len(full):]):
+            items.append((flat(g, p)[None], V))
         items.sort(key=lambda t: -t[0].shape[0] * t[1].size)
         self._chunks = [items[a::nt] for a in range(min(nt, len(items)))]
         self._diag = np.zeros(nc * n * n)                    # the identity part of the tile inverses
-        for idx, _, omega in items:
-            self._diag += omega * np.bincount(idx.ravel(), minlength=len(self._diag))
+        for idx, _ in items:
+            self._diag += np.bincount(idx.ravel(), minlength=len(self._diag))
         self.n_tiles, self.n_factors = sum(len(t[0]) for t in items), len(Vs)
         self.max_rank = max((V.shape[1] for V in Vs), default=0)
         self._nbytes = int(sum(V.nbytes for V in Vs))
@@ -365,9 +377,9 @@ class _TileSchwarz:
 
         def run(items):
             o = np.zeros((K, npix))
-            for idx, V, omega in items:
+            for idx, V in items:
                 t, q = idx.shape
-                y = omega * ((mf[:, idx].reshape(K * t, q) @ V) @ V.T).reshape(K, t, q)
+                y = ((mf[:, idx].reshape(K * t, q) @ V) @ V.T).reshape(K, t, q)
                 if t == 1:
                     o[:, idx[0]] += y[:, 0]
                 else:
@@ -398,10 +410,16 @@ def _profile(w, ax):
     """Peak of w along the lines on which a direction-`ax` profile is constant, and the profile index of each pixel."""
     n = w.shape[0]
     i, j = np.indices(w.shape)
-    key = (i, j, (i + j) % n, (i - j) % n)[ax]
+    key = i if ax == 0 else j if ax == 1 else (i + j) % n if ax == 2 else (i - j) % n
     out = np.zeros(n)
     np.maximum.at(out, key.ravel(), w.ravel())
     return out, key
+
+
+def _typical_peak(w):
+    """Largest weight apart from the deepest 1% of the observed pixels: a few very deep pixels are not the patch."""
+    obs = w[w > 0]
+    return float(np.percentile(obs, 99)) if len(obs) >= 100 else float(np.max(w))
 
 
 def _peak_weights(noise):
@@ -431,7 +449,7 @@ def _strip_choice(noise, flat_ratio=0.3, faint=1e-3):
         for k, w in enumerate(ws):
             if w is None:
                 continue
-            peak = np.max(w)
+            peak = _typical_peak(w)
             obs = w > faint * peak
             inside = np.ones(w.shape, bool)
             for ax in pair:
@@ -469,9 +487,9 @@ def strip_footprint_ok(noise, max_missing=0.05, max_gap=None):
 
 
 def _tile_sizes(op, noise, S, fields):
-    """((core, overlap) in pixels for T and for (Q, U), scale): scale = pi / l_eff in pixels, the smallest over the
-    groups, with l_eff the largest multipole in the band of signal-to-noise above 1.  The overlap has to span about
-    4 pi / l_eff, and grow with the width of the unobserved regions that the strips leave out."""
+    """(cell sizes in pixels for T and for (Q, U), scale): scale = pi / l_eff in pixels, the smallest over the
+    groups, with l_eff the largest multipole in the band of signal-to-noise above 1.  The overlap (a cell) has to span
+    about 4 pi / l_eff, and grow with the width of the unobserved regions that the strips leave out."""
     noise._ensure_sqrt_cache()
     gap = _strip_choice(noise)[2]
     l = 2.0 * np.pi * np.hypot(*np.meshgrid(*[np.fft.fftfreq(op.n, 1.0 / op.n)] * 2, indexing="ij")).ravel() / op.box
@@ -486,7 +504,7 @@ def _tile_sizes(op, noise, S, fields):
         leff = max(float(np.max(l[seen], initial=0.0)), min(256.0, float(op.lmax_dat)))
         scale = np.pi / leff / (op.box / op.n)
         ov = int(np.clip(np.ceil(max(3.8 * scale, 0.4 * gap)), 4, wide // 4))
-        sizes.append((2 * ov, ov))
+        sizes.append(2 * ov)
         scales.append(scale)
     return sizes, min(scales)
 
