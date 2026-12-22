@@ -310,6 +310,9 @@ class MAPLensing:
         if mf == "hybrid":
             from .debias import _eff_ninv_and_fsky
             Ninv_mf, self._mf_fsky = _eff_ninv_and_fsky(noise)
+            pol = Ninv_mf[:, 2, 2] > 0
+            if np.any(pol):                                            # the finite-phi term is of the B data alone
+                self._mf_fsky = float(np.max(Ninv_full[pol, 2, 2] / Ninv_mf[pol, 2, 2]))
         else:
             Ninv_mf, self._mf_fsky = Ninv_full, 1.0
         F0_mf = self.F0 if noise.is_isotropic else _iso_inv_cov(self.C, Ninv_mf, fields)
@@ -936,24 +939,27 @@ class MAPLensing:
             A = self.prior * phi
             J = J_data + 0.5 * self.dot(phi, A)
             return J, A + g_mf - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info, mf=mf_info)
-        A = (self.Rmf + self.prior) * phi
+        # mean field: linear and finite-phi terms, and the value at phi = 0 where there is one
         Pf, gf, gf_c = self._mf_finite(phi, om)
-        if self.curl:
-            Ac = (self.Rmf_curl + self.prior_curl) * om
-            if mf0 is not None and self.mf in ("hybrid", "mc0"):
-                g_mf0_p = np.where(self.keep, mf0[0], 0)
-                g_mf0_c = np.where(self.keep_curl, mf0[1], 0)
-                J = (J_data + self.dot(g_mf0_p, phi) + 0.5 * self.dot(phi, A)
-                     + self.dot(g_mf0_c, om) + 0.5 * self.dot(om, Ac))
-                return J, (A + g_mf0_p - gqd, Ac + g_mf0_c - gqd_c), dict(xwf=xwf, xbar=xbar, u=u, cg=info)
-            J = J_data + 0.5 * self.dot(phi, A) + 0.5 * self.dot(om, Ac) + Pf
-            return J, (A + gf - gqd, Ac + gf_c - gqd_c), dict(xwf=xwf, xbar=xbar, u=u, cg=info)
-        if mf0 is not None and self.mf in ("hybrid", "mc0"):
-            g_mf0 = np.where(self.keep, mf0, 0)
-            J = J_data + self.dot(g_mf0, phi) + 0.5 * self.dot(phi, A)
-            return J, A + g_mf0 - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info)
+        aux = dict(xwf=xwf, xbar=xbar, u=u, cg=info)
+        with_mf0 = mf0 is not None and self.mf in ("hybrid", "mc0")
+        A = (self.Rmf + self.prior) * phi
         J = J_data + 0.5 * self.dot(phi, A) + Pf
-        return J, A + gf - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info)
+        G = A + gf - gqd
+        if with_mf0:
+            g0 = np.where(self.keep, mf0[0] if self.curl else mf0, 0)
+            J += self.dot(g0, phi)
+            G = G + g0
+        if not self.curl:
+            return J, G, aux
+        Ac = (self.Rmf_curl + self.prior_curl) * om
+        J += 0.5 * self.dot(om, Ac)
+        Gc = Ac + gf_c - gqd_c
+        if with_mf0:
+            g0 = np.where(self.keep_curl, mf0[1], 0)
+            J += self.dot(g0, om)
+            Gc = Gc + g0
+        return J, (G, Gc), aux
 
     def run(self, t=None, e=None, b=None, n_iter=10, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
             grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=20, mf_seed=0,

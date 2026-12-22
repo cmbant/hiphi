@@ -69,8 +69,9 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
 - **Masked skies** (`mf="hybrid"`): the term added to the Monte Carlo g_MF(0) now uses the same functional, at the mean
   depth of the observed area and with the power of phi per observed area. It used the phi = 0 response at the
   full-sky-averaged depth, i.e. times fsky, although a MAP phi is already confined to the observed area. Simulated /
-  model at two masked MAP estimates (flat sky, fsky 0.47, EB, 1.5 muK-arcmin, lmax 500), L = 100-500: 0.90-1.01 now,
-  0.67-0.91 before (first estimate only). Below L = 100 the simulations are too noisy to tell.
+  model at the MAP estimates of three simulations (flat sky, fsky 0.47, EB, 1.5 muK-arcmin, lmax 500), L = 100-500:
+  0.91-1.02. For the former term (first simulation) it was 0.67-0.91, two errors partly cancelling. Below L = 100 the
+  simulations are too noisy to tell.
 - **Effect on the estimate** (EB, lmax 500, 4 simulations, 30 iterations; correlation with the input, and in brackets
   W = <phi_MAP phi_in> / <phi_in phi_in>):
 

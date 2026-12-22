@@ -200,3 +200,44 @@ def test_masked_hybrid_response(cmb):
         ratio = mp.dot(g, y) / model
         assert mp.dot(g, y) < 0.7 * mp.dot(mp.Rmf * phi, y)
     assert abs(ratio - 1) < 0.12
+
+
+@pytest.mark.parametrize("curl", [False, True])
+@pytest.mark.parametrize("sky", ["full", "flat"])
+def test_masked_solver_gradient(cmb, sky, curl):
+    """The objective that run() minimizes under a mask (with the phi = 0 mean field) contains the finite-phi term, and
+    its gradient is that of the objective."""
+    ld, lu = 40, 60
+    beam = qb.iterative.gaussian_beam(10.0, ld, lmin=2)
+    nv = (1.0 * spectra.ARCMIN) ** 2
+    if sky == "flat":
+        n, box = 40, 2 * np.pi / 6
+        mask = np.where(np.arange(n) < 25, 1.0, 0.0)[:, None] * np.ones(n)
+        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=mask * (box / n) ** 2 / nv, beam_P=beam, fields="EB")
+    else:
+        gl = maps.GLGrid(2 * ld, ld, nthreads=1)
+        mask = np.arange(gl.wpix.size) < 0.6 * gl.wpix.size
+        noise = qb.iterative.CurvedPixelNoise.gl(2 * ld, ld, ninv_P=mask * gl.wpix / nv, beam_P=beam, fields="EB")
+    spec = dict(cmb)
+    spec["pp"] = 100 * np.asarray(cmb["pp"])
+    mp = MAPLensing(noise=noise, spec=spec, Lmax=ld, lmax_unl=lu, epsilon=1e-11, nthreads=2, curl=curl)
+    assert mp.mf == "hybrid" and mp._mf_fsky < 0.8
+    rng = np.random.default_rng(3)
+    data, phi = mp.simulate(rng)
+    _, v = mp.simulate(rng)
+    d = mp.data(*data)
+    om, m0 = 0.3 * v, 1e-3 * mp.RF * v
+    x = (phi, om) if curl else phi
+    mf0 = (m0, m0) if curl else m0
+    ev = lambda y, m=mf0: mp.evaluate(y, d, cg_tol=1e-12, cg_maxiter=3000, mf0=m)                    # noqa: E731
+    G, G0 = ev(x)[1], ev(x, None)[1]
+    gf = mp._mf_finite(phi, om if curl else None)[1:]
+    for part in range(2 if curl else 1):
+        h = 1e-3
+        step = lambda s: ((phi + s * h * v * (part == 0), om + s * h * v * (part == 1)) if curl       # noqa: E731
+                          else phi + s * h * v)
+        g, g0 = (G[part], G0[part]) if curl else (G, G0)
+        keep = mp.keep_curl if part else mp.keep
+        assert np.allclose(g - g0, np.where(keep, m0, 0), atol=1e-6 * np.max(np.abs(g)))
+        assert np.isclose((ev(step(1))[0] - ev(step(-1))[0]) / (2 * h), mp.dot(g, v), rtol=1e-4)
+        assert abs(mp.dot(gf[part], v)) > 1e-3 * abs(mp.dot(g, v))

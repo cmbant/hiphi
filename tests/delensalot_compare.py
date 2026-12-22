@@ -43,6 +43,7 @@ parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--nthreads", type=int, default=os.cpu_count())
 parser.add_argument("--skip", default="", help="'q' to skip qebias, 'd' to skip delensalot")
 parser.add_argument("--h0-nomf", action="store_true", help="qebias: leave R^MF out of the initial inverse Hessian")
+parser.add_argument("--h0-damp", type=float, default=1.0, help="qebias: factor on the initial inverse Hessian")
 parser.add_argument("--dl-mf-len", action="store_true",
                     help="delensalot mean-field response from lensed-CMB filters, as its pipeline (default: unlensed, "
                          "the phi = 0 covariance of its posterior, as qebias)")
@@ -187,6 +188,7 @@ if "q" not in args.skip:
         mp.H0inv = np.where(mp.keep, 1.0 / (np.maximum(H0 + mp.Rmf, 0.5 * H0) + ~mp.keep), 0.0)
     if args.h0_nomf:
         mp.H0inv = np.where(mp.keep, 1.0 / (mp.RF + mp.prior + ~mp.keep), 0.0)
+    mp.H0inv = mp.H0inv * args.h0_damp
     t_setup = time.time() - t0
     e_d, b_d = (to_packed(almxfl(a, np.where(transf > 0, 1 / np.where(transf > 0, transf, 1), 0), ld, False))
                 for a in eblm_dat)
@@ -330,4 +332,9 @@ if len(results) == 2:
           + " ".join(f"{r:6.3f}" for r in binned_rho(results["qebias"][-1], results["delensalot"][-1])))
 if args.save:
     sel = (lambda v: [v[0], v[-1]]) if args.save_last else (lambda v: v)
-    np.savez(args.save, plm_in=plm_in, **{k: np.array(sel(v)) for k, v in results.items()})
+    sec = {}
+    if "qebias" in results:
+        sec.update(qebias_rows=np.array(rows))                        # evals, cg, step, seconds, J, |g|
+    if "delensalot" in results:
+        sec.update(delensalot_rows=np.array(d_rows))                  # cg, seconds
+    np.savez(args.save, plm_in=plm_in, **sec, **{k: np.array(sel(v)) for k, v in results.items()})
