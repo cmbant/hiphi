@@ -216,6 +216,11 @@ but 1e6 and more at low l, 0.4 needs 118 iterations at nside 256 and 82 at nside
 memory. Small maps show this only with a beam that leaves the same S/N at the cut as the large map (6 muK-arcmin, 46.6' at
 lmax 500).
 
+**Softening of the interior term** (`SOFT`). For polarization 0.02 was too small, which showed only on deep maps: `EB`, nside
+1024, lmax 2000, 2 muK-arcmin: 89 iterations, and 27 with 1, the value of `T`. At nside 256 (lmax 500, 12' beam) 134 and 65 at 1
+muK-arcmin, 71 and 36 at 2, but 12 and 14 at 8. A value of 3 is worse for both. The other settings change little there
+(modes kept 0.1: 56 to 53).
+
 **Storage.** The factors are 8-bit integers with a scale per mode: the same counts as with 16 bits wherever it converges.
 
 **Choice between tiles and ring blocks** (`_ring_blocks_fail`). The misfit in area used first chose wrongly in nine cases that the
@@ -238,9 +243,10 @@ iterations and 4 s; with ring blocks it is not converged after 30 and 60 s.
 | nside, lmax, muK-arcmin, beam | fields | S/N of `T` at lmax | set-up | iterations | s/iteration | peak memory |
 |---|---|---|---|---|---|---|
 | 2048, 3000, 6, 1.4' | T | 5 | 84 s | 54 | 7.8 | 6.0 GB |
-| 2048, 3000, 6, 1.4' | EB | | 62 s | 12 | 9.2 | 7.7 GB |
+| 2048, 3000, 6, 1.4' | EB | | 64 s | 14 | 9.6 | 7.7 GB |
+| 1024, 2000, 2, 1.4' | EB | | 60 s | 27 | 4.8 | 3.5 GB |
 | 2048, 3000, 6, 1.4' | TEB | 5 | 141 s | 53 | 18 | 11.7 GB |
-| 1024, 2000, 6, 1.4' | TEB | 105 | 91 s | 53 | 8.5 | 4.8 GB |
+| 1024, 2000, 6, 1.4' | TEB | 105 | 76 s | 53 | 7.8 | 4.7 GB |
 | 2048, 1000, 10, 3' | TEB | 680 | 55 s | 68 | 4.5 | 7.9 GB |
 | 256, 500, 40, 12' | TEB | 262 | 10 s | 40 | 0.47 | 1.1 GB |
 | 1024, 500, 40, 12' | TEB | 262 | 15 s | 39 | 1.1 | 2.5 GB |

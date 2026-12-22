@@ -50,7 +50,7 @@ SHALLOW = 0.3           # pixels below this fraction of the reference depth are 
 REACH = 5.0             # half-width in pi / lmax of the neighbourhood of a tile in Z^T A Z
 EDGE = (2.5, 12.5)      # distances from the data (pi / lmax) over which the interior term replaces the tiles
 TAPER = 0.7             # the coarse level is tapered as exp(-(l / (TAPER lmax_coarse))^4)
-SOFT = (1.0, 0.02)      # spin 0, 2: softening of the interior term at low l (the T spectrum spans a larger range)
+SOFT = 1.0              # softening of the interior term at low l
 ROLL, LEAK = 0.8, 300.0  # with S/N > LEAK at lmax, the tile functions are tapered from ROLL lmax
 HIGHPASS = 0.3          # the interior term is high-passed at HIGHPASS lmax: the coarse levels do the rest
 
@@ -485,7 +485,7 @@ class _Level:
         hp = 1 - np.exp(-(np.arange(lmax + 1) / (HIGHPASS * lmax)) ** 2)
         sr = np.sqrt(self.s ** 2 + 1)
         self.ja = (t * hp / sr).astype(np.float32)[:, self.l]
-        self.jb = ((sr * hp / (SOFT[self.spin // 2] + hp ** 2)) ** 2).astype(np.float32)[:, self.l]
+        self.jb = ((sr * hp / (SOFT + hp ** 2)) ** 2).astype(np.float32)[:, self.l]
 
     def _distant(self, f, r0, r1):
         """Spectrum of the kernel K K^T, with K the kernel Y f Y^T at separations beyond r0 to r1 only: the energy that

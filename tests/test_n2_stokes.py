@@ -2,7 +2,7 @@
 FlatSkyBiases._G: the estimator matrix comes from probing a real-space Stokes (T, Q, U) estimator
 -div(Xbar grad X^w) (and its curl) on unit modes, the second-order covariance response from the Stokes form of the
 remapping, itself checked against pixel-grid Taylor operators and against a non-perturbative remapping f(x + grad phi)
-by finite differences.  (Adapted from an agy review; a Gaussian-phi Monte Carlo of the same box confirmed the N2
+by finite differences.  (A Gaussian-phi Monte Carlo of the same box confirmed the N2
 normalization to 3%.)"""
 import numpy as np
 

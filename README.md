@@ -358,11 +358,12 @@ with an irregular edge (`fsky` 0.44) and 3000 holes at nside 2048, 6 muK-arcmin 
 | `phi = 0` solve, `lmax_dat=3000` | set-up | iterations | solve | peak memory |
 |---|---|---|---|---|
 | `T` | 1.5 min | 54 | 7 min | 6 GB |
-| `EB` | 1 min | 12 | 2 min | 8 GB |
+| `EB` | 1 min | 14 | 2 min | 8 GB |
 | `TEB` | 2.5 min | 53 | 16 min | 12 GB |
 
 The number of iterations grows slowly with the S/N per mode of `T` at `lmax_dat`: 53 at 5 and at 100, 68 at 700, about 100 at
-2000; at 2e4 it does not converge. With such an S/N at the cut, raise `lmax_dat` towards the beam scale.
+2000; at 2e4 it does not converge. With such an S/N at the cut, raise `lmax_dat` towards the beam scale. For `EB` the depth
+matters: 27 iterations at 2 muK-arcmin in `T` (nside 1024, `lmax_dat=2000`, 1.4' beam).
 
 On the flat sky `"dual_fcg"` handles any footprint, holes, apodization and depth map with two kinds of block
 (`iterative/flatstrip.py`), chosen automatically. *Strip blocks* are the counterpart of the ring blocks: for a weight

@@ -8,7 +8,8 @@ import pytest
 from qebias import FullSkyBiases as Biases
 from qebias.estimators import lensing, teb_matrix
 
-sys.path.insert(0, os.environ.get("CURVED_N1_REF", "/home/user/scratch/pr1"))
+if "CURVED_N1_REF" in os.environ:                     # directory of the prototype
+    sys.path.insert(0, os.environ["CURVED_N1_REF"])
 curved_n1 = pytest.importorskip("curved_n1")
 n1_tt, toy_spectra = curved_n1.n1_tt, curved_n1.toy_spectra
 
