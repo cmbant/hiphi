@@ -437,13 +437,20 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
     `N1` again: `N_mc` already includes it. The calibration fixes `norm`, `edges`, the MAP iteration `step` and
     `it` / `spec_res`, and refuses conflicting arguments.
 
+  The simulations need the full lensing power of the sky: `mp.simulate` stops the lenses at `mp.Lmax` and the
+  unlensed CMB at `mp.lmax_unl` unless told otherwise (for a low lmax take both to about 2000), which makes N0 about 6% too low for EB at 3 μK′ with
+  lmax = Lmax = 1000 (0.7% with the arguments below). Run them with the `mf` mode of the data: `N_mc` then includes the
+  Monte Carlo noise of the mean field, and nothing more is subtracted for it.
+
   In validation ensembles (flat EB at 1 and 5 μK′ with lmax 1200, curved isotropic EB, masked flat EB) the debiased
   spectra recovered the input within about 2σ in every band, including bands with $N_0$ up to 80 $C^{\phi\phi}$. Check new
   configurations on simulations.
 - **Analytic iterative model (zero MAP sims):** `mp.map_response(it=it)`, `mp.map_n0(it=it)`, and
   `mp.map_wiener(it=it)` use the residual-lensed filter $(C_{\rm res} + N_{\rm eff})^{-1}$ (matching
   `IterativeLensing` on isotropic skies and extending to apodized masks via `<w>^2/<w^2>`), paired with
-  residual-filter semi-analytic `res.rdn0(data=..., it=it)` (isotropic skies) and `mp.mc_n1(it=it)`. Adequate at
+  residual-filter semi-analytic `res.rdn0(data=..., it=it)` (isotropic skies) and N1 from `it.N1()` or `mp.mc_n1(it=it)`
+  (all with `norm="kappa"` by default; second example below). Use `it=` rather than `spec_res=` spectra from CAMB, which lack
+  the B modes from unmeasured E. Adequate at
   moderate noise ($\ge 5\,\mu\mathrm{K}'$) or signal-dominated bands, but at deep polarization ($1\,\mu\mathrm{K}'$
   EB) or low-$l_{\max}$ EB in $N_0 \gtrsim C^{\phi\phi}$ bands—and under varying-depth masks—use `calibrate_debias`.
 - **Mean-field noise bias under masks:** `res.mf_noise_bias(cal=cal)` gives a zero-extra-solve linear
@@ -459,10 +466,18 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
 
 ```python
 edges = np.array([60.0, 120.0, 200.0, 300.0, 450.0, 650.0, 900.0, 1200.0])
-cal = mp.calibrate_debias(sim_results, phi_in_list, phis_hat_b=sim_results_b, it=it, norm="kappa", edges=edges)
+it = mp.forecast()
+sims = [mp.simulate(rng=i, lmax_sim=mp.lmax + 1500, Lmax_sim=2 * mp.lmax) for i in range(40)]    # (data, phi_in)
+cal = mp.calibrate_debias([mp.run(*d) for d, _ in sims], [p for _, p in sims], it=it, edges=edges)
 cl_kk_hat = cal.debiased_spectrum(res)                 # calibrated total noise and delensed RD correction
 rdn0_plus_n1, err = cal.rdn0(res)                      # calibrated realization-dependent total MAP noise bias
 curl_null = res.delensed_curl(it=it, norm="kappa")     # zero-extra-WF delensed curl null test
+
+# without MAP simulations (isotropic noise): analytic W, realization-dependent N0 of the data and N1
+from qebias.iterative import bin_spectrum
+rdn0, _ = res.rdn0(data=(t, e, b), it=it, edges=edges)
+n1 = bin_spectrum(mp, it.N1(flat=True), edges)
+cl_kk_analytic = res.debiased_spectrum(mp.map_wiener(it=it), rdn0=rdn0, n1=n1, edges=edges)
 ```
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early
