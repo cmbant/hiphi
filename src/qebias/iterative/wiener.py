@@ -5407,6 +5407,8 @@ class WienerFilter:
                     return u_v + S_d(noise.apply_Ninv(S_d(u_v)))
 
                 b = None
+                if len(d[0]) > 1e7:
+                    noise.release_sqrt_cache()                        # large maps not needed in the harmonic solve
                 b_wh_d = S_d(noise.data_to_harm(d))
                 u0_wh_d = None
                 if u0 is not None:

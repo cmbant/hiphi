@@ -5,20 +5,27 @@ uniform reference depth w0 >= w it splits as A = A0 - S Y^T (w0 - w) Y S, where 
 F A <= 1 for F = 1 / A0.  Where data are missing F is much too small.  The correction uses signals localized in the
 masked pixels,
 
-  Z = F S Y^T D^(1/2) Q,   D = w0 - w,   T = sum over tiles of Z (Z^T A Z)^-1 Z^T / 4,
+  Z = F t S Y^T D^(1/2) Q,   D = w0 - w,   T = sum over tiles of Z (Z^T A Z)^-1 Z^T / 4,
 
-with Q the leading eigenvectors of D^(1/2) K1 D^(1/2) in each tile (the modes that the mask leaves undetermined).  Tiles are
-the 2 x 2 blocks of cells around each vertex of a coarse HEALPix grid, so each pixel is in four of them.  With G = S^2 the
-matrices need only the correlation functions of K1 = G F and K2 = G F^2:
+with Q the leading eigenvectors of D^(1/2) K0 D^(1/2) in each tile (the modes that the mask leaves undetermined).
+Tiles are the 2 x 2 blocks of cells around each vertex of a coarse HEALPix grid, so each pixel is in four of them.  With
+G = S^2 the matrices need only the correlation functions of K0 = G F, K1 = G F t and K2 = G F^2 t^2:
 
   Z^T A Z = Q^T D^(1/2) [K2 + K1 w K1] D^(1/2) Q.
 
+The filter t is 1 unless the S/N at lmax is above LEAK: the kernels then have side lobes, because the band ends sharply,
+which couple distant tiles in proportion to that S/N, and t tapers them.
+
 Deep inside the mask A = 1, and tiles there are replaced by a smooth projection on signals of the masked interior
-(_Level._make_interior), so that the number of tiles grows with the length of the mask edges and not with the masked area.
-Larger scales are left to the same problem at half the band and resolution (tapered in l), down to a dense matrix.
-The levels are combined as F -> (T + interior + coarse) -> F, a symmetric sweep that is positive definite as every
-correction is.  The kernels are compact only if S is smooth in l, so that for the temperature l = 0, 1 are given the
-variance of l = 2 and then projected out exactly (_ScalarOrSpin2.__call__)."""
+(_Level._make_interior, on a Gauss-Legendre grid), so that the number of tiles grows with the length of the mask edges
+and not with the masked area.  Larger scales are left to the same problem at half the band and resolution (tapered in l),
+down to a dense matrix.  The levels are combined as F -> (T + interior + coarse) -> F, a symmetric sweep that is positive
+definite as every correction is.  The kernels are compact only if S is smooth in l, so that for the temperature l = 0, 1
+are given the variance of l = 2 and then projected out exactly (_ScalarOrSpin2.__call__).
+
+A of the finest level uses the pixels and weights of the data.  Data on other grids than the HEALPix grid of the tiles
+are resampled for the tile matrices and the coarse levels only; if they are too sparse for that, the tile matrices use
+their own points.  The factors of T are stored as 16-bit integers, and its maps are in single precision."""
 from concurrent.futures import ThreadPoolExecutor
 
 import ducc0
@@ -44,7 +51,7 @@ HIGHPASS = 0.3          # the interior term is high-passed at HIGHPASS lmax: the
 
 
 def _alm_l(lmax):
-    return np.concatenate([np.arange(m, lmax + 1) for m in range(lmax + 1)])
+    return np.concatenate([np.arange(m, lmax + 1, dtype=np.int32) for m in range(lmax + 1)])
 
 
 def _alm_m(lmax):
@@ -142,29 +149,34 @@ class _Kernel:
 
 class _Rings:
     """Transforms of a scalar or of polarization (E, or E and B) on the rings of a grid where the map w is not zero
-    (sel: their pixels), or on all of them."""
+    (sel: their pixels), or on all of them.  Maps are in single precision if single."""
 
-    def __init__(self, geom, spin, nc, lmax, nthreads, w=None):
+    def __init__(self, geom, spin, nc, lmax, nthreads, w=None, single=False):
         g = {k: np.asarray(v) for k, v in geom.items()}
         n = g["nphi"].astype(np.int64)
         self.sel = slice(None)
         if w is not None:
             first = g["ringstart"].astype(np.int64)
-            c = np.concatenate([[0], np.cumsum(w != 0)])
+            c = np.concatenate([[0], np.cumsum(w != 0, dtype=np.int32)])
             use = c[first + n] > c[first]
-            on = np.zeros(len(w) + 1, np.int64)
-            np.add.at(on, first[use], 1)
-            np.add.at(on, (first + n)[use], -1)
-            self.sel = np.flatnonzero(np.cumsum(on)[:-1])
+            i, j = np.min(first[use], initial=len(w)), np.max((first + n)[use], initial=0)
+            if np.sum(n[use]) == j - i:                                     # contiguous: a view of the map
+                self.sel, g["ringstart"] = slice(i, j), (first - i * use).astype(np.uint64)
+            else:
+                on = np.zeros(len(w) + 1, np.int8)
+                np.add.at(on, first[use], 1)
+                np.add.at(on, (first + n)[use], -1)
+                self.sel = np.flatnonzero(np.cumsum(on, dtype=np.int8)[:-1])
+                g["ringstart"] = np.zeros(len(n), np.uint64)
+                g["ringstart"][use] = np.searchsorted(self.sel, first[use])
             g = {k: v[use] for k, v in g.items()}
-            g["ringstart"] = np.searchsorted(self.sel, first[use]).astype(np.uint64)
-        self.nt = nthreads
+        self.nt, self.dtype = nthreads, np.complex64 if single else np.complex128
         self.kw = dict(spin=spin, lmax=lmax, **g)
         if spin and nc == 1:
             self.kw["mode"] = "GRAD_ONLY"
 
     def synth(self, x):
-        return ducc0.sht.synthesis(alm=x, nthreads=self.nt, **self.kw)
+        return ducc0.sht.synthesis(alm=x.astype(self.dtype, copy=False), nthreads=self.nt, **self.kw)
 
     def adj(self, m):
         return ducc0.sht.adjoint_synthesis(map=m, nthreads=self.nt, **self.kw)
@@ -185,7 +197,7 @@ class _Grid:
         self.hb = ducc0.healpix.Healpix_Base(self.ns, "RING")
         self.npix = self.hb.npix()
         self.px = np.sqrt(4 * np.pi / self.npix)
-        self.sht = _Rings(self.hb.sht_info(), spin, nc, lmax, nthreads)
+        self.sht = _Rings(self.hb.sht_info(), spin, nc, lmax, nthreads, single=True)
         self.synth, self.adj = self.sht.synth, self.sht.adj
 
     def frame(self, p):
@@ -233,7 +245,8 @@ def _tile_factors(fr, d, ba, data, w, bd, K0, K1, K2, nthreads):
     vo = np.concatenate([[0], np.cumsum((npol * np.diff(ba)) ** 2)]).astype(np.int64)
     out, rank = np.empty(vo[-1], np.float32), np.empty(nt, np.int32)
     dll.tiles_build(K1.spin, nt, ba.ctypes.data, fr.ctypes.data, d.ctypes.data, bd.ctypes.data, data.ctypes.data,
-                    w.ctypes.data, K1.dt, K1.n, *(t.ctypes.data for K in (K0, K1, K2) for t in (K.tab[0], K.tab[-1])), EIG_CUT, vo.ctypes.data, out.ctypes.data, rank.ctypes.data, dll.linalg, nthreads)
+                    w.ctypes.data, K1.dt, K1.n, *(t.ctypes.data for K in (K0, K1, K2) for t in (K.tab[0], K.tab[-1])),
+                    EIG_CUT, vo.ctypes.data, out.ctypes.data, rank.ctypes.data, dll.linalg, nthreads)
     if np.any(rank == -1):
         raise MemoryError("tiles_build")
     if np.any(rank < 0):
@@ -294,14 +307,15 @@ class _Tiles:
         return self
 
     def __call__(self, m):
-        m = np.ascontiguousarray(m)
-        y = np.zeros_like(m)
+        """Sum over tiles of V^T V m for the map m, which is overwritten if in single precision."""
+        m = np.require(m, np.float32, ["C", "W"])
         dll = _clib.tiles()
         if dll is not None:
             if dll.tiles_apply(self.n, self.po.ctypes.data, self.ptr.ctypes.data, self.so.ctypes.data, self.scale.ctypes.data,
-                               self.pix.ctypes.data, self.npol, self.npix, m.ctypes.data, y.ctypes.data, self.nt):
+                               self.pix.ctypes.data, self.npol, self.npix, m.ctypes.data, self.nt):
                 raise MemoryError("tiles_apply")
-            return y
+            return m
+        y = np.zeros_like(m)
         for i, V in enumerate(self._V):
             p = self.pix[self.po[i]:self.po[i + 1]]
             V = V * self.scale[self.so[i]:self.so[i + 1], None]
@@ -326,8 +340,9 @@ class _Level:
         self.g = _Grid(ns, spin, self.nc, self.lmax, nthreads)
         self.w = np.asarray(w, float)
         geom, wo = (self.g.hb.sht_info(), self.w) if data is None else data
-        self.obs = _Rings(geom, spin, self.nc, self.lmax, nthreads, wo)
-        self.wo = wo[self.obs.sel]
+        # (double precision for T, for its S/N at low l)
+        self.obs = _Rings(geom, spin, self.nc, self.lmax, nthreads, wo, single=spin == 2)
+        self.wo = wo[self.obs.sel].astype(np.float32)
         self.l = _alm_l(self.lmax)
         self.s = s
         self.sl = s[:, self.l]
@@ -337,13 +352,14 @@ class _Level:
             self._factor_dense()
             return
         self.F = 1 / (1 + s ** 2 * self.w0)
-        self.Fl = self.F[:, self.l]
+        self.Fl = self.F.astype(np.float32)[:, self.l]
         nlo = self.g.ns
         while nlo > 8 and nlo >= self.lmax:
             nlo //= 2
         self.lo = self.g if nlo == self.g.ns else _Grid(nlo, spin, self.nc, self.lmax, nthreads)
         self._make_tiles()
         self._make_child()
+        self.w = self.points = None
 
     def A(self, x):
         m = self.obs.synth(self.sl * x)
@@ -438,12 +454,12 @@ class _Level:
         chi *= np.repeat(ducc0.misc.GL_weights(lmax + 1, nph), nph)
         geom = dict(theta=th, nphi=np.full(lmax + 1, nph, np.uint64), phi0=np.zeros(lmax + 1),
                     ringstart=np.arange(lmax + 1, dtype=np.uint64) * np.uint64(nph))
-        self.inn = _Rings(geom, self.spin, self.nc, lmax, self.nt, chi)
-        self.chi = chi[self.inn.sel]
+        self.inn = _Rings(geom, self.spin, self.nc, lmax, self.nt, chi, single=True)
+        self.chi = chi[self.inn.sel].astype(np.float32)
         hp = 1 - np.exp(-(np.arange(lmax + 1) / (HIGHPASS * lmax)) ** 2)
         sr = np.sqrt(self.s ** 2 + 1 / self.w0)
-        self.ja = (t * hp / sr)[:, self.l]
-        self.jb = ((sr * hp / (SOFT[self.spin // 2] + hp ** 2)) ** 2)[:, self.l]
+        self.ja = (t * hp / sr).astype(np.float32)[:, self.l]
+        self.jb = ((sr * hp / (SOFT[self.spin // 2] + hp ** 2)) ** 2).astype(np.float32)[:, self.l]
 
     def _make_tiles(self):
         g, lmax, w0 = self.lo, self.lmax, self.w0
@@ -451,7 +467,7 @@ class _Level:
         w = _rebin(self.w, self.g.ns, g.ns)
         G = self.s ** 2
         t = self._edge_taper()
-        self.h = (self.s * self.F * t)[:, self.l]
+        self.h = (self.s * self.F * t).astype(np.float32)[:, self.l]
         self.tiles, self.chi = None, None
         d = np.where(w < SHALLOW * wp, wp - w, 0.0)
         if not np.any(d):
@@ -531,14 +547,18 @@ class _Level:
         if tiles.n:
             self.tiles = tiles.finish()
 
+    def _window(self, x):
+        m = self.inn.synth(x)
+        m *= self.chi
+        return self.inn.adj(m)
+
     def correct(self, q):
         """(T + interior) q."""
         out = np.zeros_like(q)
         if self.tiles is not None:
             out += self.h * self.lo.adj(self.tiles(self.lo.synth(self.h * q)))
         if self.chi is not None:
-            x = self.inn.adj(self.chi * self.inn.synth(self.ja * q))
-            out += self.ja * self.inn.adj(self.chi * self.inn.synth(self.jb * x))
+            out += self.ja * self._window(self.jb * self._window(self.ja * q))
         return out
 
     # ---- the next level and the sweep ---------------------------------------------------------------------------

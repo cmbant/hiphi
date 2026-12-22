@@ -178,34 +178,32 @@ remove. After 11 iterations the correlation with the input at L = 200-600 is wit
 one, although phi still differs from the maximum by 6-14% and 7-21% (rising with L); fewer iterations are therefore enough if the
 simulations that calibrate the estimate use the same number.
 
-## 0e. Tiles on the sphere: prototype
+## 0e. Tiles on the sphere (`iterative/curvedtiles.py`)
 
-`dev/proto_curved_tiles.py`: `T`, `phi = 0`, HEALPix, observed fraction 0.66; C/N at the cut 17 to 27, as in practice.
+**Why.** With ring blocks alone irregular masks fail. `T`, nside 128, lmax 250, 10 muK-arcmin, 90' beam: a straight cut
+|b| > 20 deg takes 5 iterations, the same cut with a wavy edge does not converge in 600, and at a lensed `phi` it fails too,
+since the perturbation solver needs an accurate `phi = 0` solution. The residual is misleading there (7e-5 with an error of 0.2).
 
-**The package fails on irregular masks.** `T`, nside 128, lmax 250, 10 muK-arcmin, 90' beam: a straight cut |b| > 20 deg takes 5
-iterations, but the same cut with a wavy edge, or a Planck-like outline with patches at high latitude, does not converge in 600. At a lensed
-`phi` the wavy cut also fails (100 iterations): without an accurate `phi = 0` solution the perturbation solver is not used.
-`EB` converges, slowly: 282 and 189 iterations against 3 (5 muK-arcmin, 5' beam). There the lensed solve
-of the Planck-like mask takes as many outer iterations as the straight cut (6) but 9 s instead of 1 s, all in the inner solves.
+**What did not work.**
+- Ring blocks swept around tiles (the flat-sky scheme): the count grows with resolution (8e-5 after 60 iterations at
+  nside 64, 4e-2 at nside 128). A diagonal smoother with coarse levels does not.
+- The flat-sky tile inverse 1 - U^T F U: it assumes an exact quadrature and fails at nside 128. Z^T A Z, with the observed
+  pixels around the tile summed explicitly, has no cancellation.
+- Restricting the kernels to l >= 2 (long-range tails; eigenvalues of 1e6). l = 0, 1 are given the variance of l = 2 and
+  projected out exactly with four extra vectors.
+- Coarse levels on a grid just fine enough for their band: the quadrature of the mask edge gives eigenvalues of 60; twice
+  the resolution gives 4.
+- Interior term localized in the whitened field: leaks signal into the data (1e4). Localized in the signal and
+  high-passed it does not.
+- Resampling the map to the grid of the tiles: 219 iterations instead of 55 for `TEB` on a Gauss-Legendre map. The operator
+  uses the map itself, and the tile matrices its own points when it is that sparse (123).
+- Large tiles: with cells of 5 pi / lmax instead of 3.5 (rounded up to powers of two) the memory at nside 2048 is about ten
+  times larger for about the same iterations.
 
-**Ring blocks (peak weight per ring), tiles, ring blocks**, as on the flat sky. A tile is the four (or three) HEALPix
-base cells around a vertex of a coarse grid, so every pixel is in exactly four. Error of the Wiener-filtered map:
+**S/N at the cut.** The sharp end of the band gives the tiles side lobes that couple distant ones in proportion to the
+S/N at lmax. `T` with 3000 holes, iterations to 1e-6: 29 at S/N 30, 70 at 300; above that the tile functions are
+tapered from 0.8 lmax, and it converges slowly (error 2e-2 after 70 iterations at 3e3). Realistic cuts have less than 100.
 
-| case | rings alone, 600 iterations | rings + tiles |
-|---|---|---|
-| nside 64, lmax 125, wavy | 0.3 | 4e-3 after 60, 3e-6 after 120 |
-| nside 64, lmax 125, Planck-like | 0.3 | 8e-5 after 60 |
-| nside 128, lmax 250, Planck-like | 0.2 | 7e-3 after 80, 3e-4 after 120 |
-
-- The residual is misleading without tiles (7e-5 with an error of 0.2).
-- The flat-sky tile inverse 1 - U^T F U assumes an exact quadrature. On HEALPix it takes a fifth more iterations at nside 64
-  and fails at nside 128. The Galerkin form Z^T A Z, with Z = F U and the observed pixels around the tile summed explicitly,
-  has no cancellation and works in both.
-- With a sharp cut at C/N of 5e5 neither converges in 120 iterations.
-
-Open: the count grows with resolution (8e-5 after 60 iterations at nside 64, 4e-2 at nside 128); memory (634 MB at nside 128
-with no sharing or merging of tiles) and set-up (110 s in Python). Fully masked tiles can share factors: in the equatorial belt of HEALPix
-(|b| < 42 deg in the map's coordinates) a shift by whole pixels in longitude is a rotation. Then `E`, `B`, and the lensed covariance.
 
 ## 1. Where the two skies stand
 

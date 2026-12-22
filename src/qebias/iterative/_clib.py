@@ -96,7 +96,7 @@ def _setup_tiles(dll):
     dll.tiles_build.restype = None
     dll.tiles_build.argtypes = [i, n, p, p, p, p, p, p, d, n, p, p, p, p, p, p, d, p, p, p, p, i]
     dll.linalg = _linalg_pointers()
-    dll.tiles_apply.restype, dll.tiles_apply.argtypes = i, [n, p, p, p, p, p, i, n, p, p, i]
+    dll.tiles_apply.restype, dll.tiles_apply.argtypes = i, [n, p, p, p, p, p, i, n, p, i]
 
 
 def lib():

@@ -335,8 +335,17 @@ for high-S/N `T`/`TEB`), and 2-6 separate roughly circular patches use a block-J
 and zero beam below multipole 2, at lensed `phi`, `"dual_fcg"` solves for the perturbation about the `phi = 0` solution by restarted flexible GMRES, with the `phi = 0`
 solution cached per data map (seeded by `qe_start`) and, for polarization, a delensing correction to the preconditioner.
 At `phi = 0`, Monte Carlo mean-field simulations (`mf="hybrid"`/`"mc0"`) are batched through the shared ring-block
-operator. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown; other footprints may
-converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`.
+operator. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown. The solver warns when the Wiener
+filter does not reach `cg_tol`.
+
+Masks of any other shape (survey footprints with irregular edges, Galactic masks that follow the emission) use the
+multilevel tile preconditioner of `iterative/curvedtiles.py`. Overlapping tiles a few wavelengths `2 pi / lmax` across,
+along the mask edges and over the holes, solve for the signal that the data leave undetermined there, from the
+correlation functions of the signal; a smooth projection does the same deep inside the mask, and larger scales are left to
+the same problem at half the resolution, down to a dense matrix at `l <= 48`. `prec="multigrid"`, which `"auto"` selects at
+high S/N, takes it when the mask differs by more than 10% in area from a product of axisymmetric cuts; `prec="tiles"`
+always uses it and `prec="ring"` never. It needs beams and spectra without zeros between `l = 2` and the cap. The set-up
+time and memory grow with the length of the edges in units of the smallest wavelength.
 
 On the flat sky `"dual_fcg"` handles any footprint, holes, apodization and depth map with two kinds of block
 (`iterative/flatstrip.py`), chosen automatically. *Strip blocks* are the counterpart of the ring blocks: for a weight

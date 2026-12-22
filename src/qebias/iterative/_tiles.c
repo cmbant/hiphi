@@ -171,7 +171,8 @@ end:
  * out + vo[t] with room for (npol np)^2 elements; rank[t] is the return value of tile_build. */
 void tiles_build(int spin, long nt, const int64_t *ao, const double *a, const double *d, const int64_t *bo, const double *b,
                  const double *w, double dt, long ntab, const double *k0p, const double *k0m, const double *k1p,
-                 const double *k1m, const double *k2p, const double *k2m, double cut, const int64_t *vo, float *out, int32_t *rank, void **fn, int nthreads) {
+                 const double *k1m, const double *k2p, const double *k2m, double cut, const int64_t *vo,
+                 float *out, int32_t *rank, void **fn, int nthreads) {
     const long nc = spin ? 9 : 3;
 #pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads)
     for (long t = 0; t < nt; t++)
@@ -179,11 +180,12 @@ void tiles_build(int spin, long nt, const int64_t *ao, const double *a, const do
                                       w + bo[t], dt, ntab, k0p, k0m, k1p, k1m, k2p, k2m, cut, out + vo[t], fn);
 }
 
-/* y += sum over tiles of V^T V x on their pixels.  Tile t: pixels pix[po[t]:po[t+1]], factor of rank[t] rows of npol times
- * the number of pixels: row r is scale[so[t] + r] times the integers at V[t].  x, y: (npol, npix); nb x and y fields in succession.  Returns 1 if out of memory. */
-int tiles_apply(long ntile, const int64_t *po, const int16_t *const *V, const int64_t *so, const float *scale, const int64_t *pix,
-                int npol, long npix, const double *x, double *y, int nthreads) {
-    double *buf = malloc((size_t)(po[ntile] * npol + 1) * sizeof(double));
+/* x = sum over tiles of V^T V x on their pixels, in place.  Tile t: pixels pix[po[t]:po[t+1]], factor of rank[t] rows of
+ * npol times the number of pixels: row r is scale[so[t] + r] times the integers at V[t].  x: (npol, npix).  Returns 1 if
+ * out of memory. */
+int tiles_apply(long ntile, const int64_t *po, const int16_t *const *V, const int64_t *so, const float *scale,
+                const int64_t *pix, int npol, long npix, float *x, int nthreads) {
+    float *buf = malloc((size_t)(po[ntile] * npol + 1) * sizeof(float));
     int fail = !buf;
     if (fail) return 1;
 #pragma omp parallel num_threads(nthreads)
@@ -205,11 +207,11 @@ int tiles_apply(long ntile, const int64_t *po, const int16_t *const *V, const in
                 const long n = po[t + 1] - po[t], m = n * npol;
                 const int64_t *restrict p = pix + po[t];
                 /* scaled to keep the single precision range */
-                double s = 0;
-                for (int c = 0; c < npol; c++) for (long i = 0; i < n; i++) s = fmax(s, fabs(x[c * npix + p[i]]));
-                double *restrict o = buf + po[t] * npol;
-                if (!(s > 0)) { memset(o, 0, (size_t)m * sizeof(double)); continue; }
-                for (int c = 0; c < npol; c++) for (long i = 0; i < n; i++) f[c * n + i] = (float)(x[c * npix + p[i]] / s);
+                float s = 0;
+                for (int c = 0; c < npol; c++) for (long i = 0; i < n; i++) s = fmaxf(s, fabsf(x[c * npix + p[i]]));
+                float *restrict o = buf + po[t] * npol;
+                if (!(s > 0)) { memset(o, 0, (size_t)m * sizeof(float)); continue; }
+                for (int c = 0; c < npol; c++) for (long i = 0; i < n; i++) f[c * n + i] = x[c * npix + p[i]] / s;
                 memset(g, 0, (size_t)m * sizeof(float));
                 for (long r = 0; r < so[t + 1] - so[t]; r++) {
                     const int16_t *restrict v = V[t] + r * m;
@@ -225,14 +227,17 @@ int tiles_apply(long ntile, const int64_t *po, const int16_t *const *V, const in
         }
         free(f);
     }
-    if (!fail)
-        for (long t = 0; t < ntile; t++) {
-            const long n = po[t + 1] - po[t];
-            for (int c = 0; c < npol; c++) {
-                const double *o = buf + (po[t] * npol + c * n);
-                for (long i = 0; i < n; i++) y[c * npix + pix[po[t] + i]] += o[i];
+    if (!fail) {
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+        for (int c = 0; c < npol; c++) {
+            memset(x + c * npix, 0, (size_t)npix * sizeof(float));
+            for (long t = 0; t < ntile; t++) {
+                const long n = po[t + 1] - po[t];
+                const float *o = buf + (po[t] * npol + c * n);
+                for (long i = 0; i < n; i++) x[c * npix + pix[po[t] + i]] += o[i];
             }
         }
+    }
     free(buf);
     return fail;
 }
