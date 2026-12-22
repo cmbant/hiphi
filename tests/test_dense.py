@@ -481,7 +481,7 @@ def test_dense(tol=1e-8):
 
 if __name__ == "__main__":
     # usage: python test_dense.py [lmax=5] [extra=3]   (L'max = lmax + extra; about 2.5 minutes at lmax 5)
-    # python dense_ref.py 3 3 has separations that coincide with grid rings (y = n' exactly on the grid).
+    # python test_dense.py 3 3 has separations that coincide with grid rings (y = n' exactly on the grid).
     lm = int(sys.argv[1]) if len(sys.argv) > 1 else 5
     ex = int(sys.argv[2]) if len(sys.argv) > 2 else 3
     run(lm, ex)

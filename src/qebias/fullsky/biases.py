@@ -261,7 +261,15 @@ class FullSkyBiases:
             # L = 1 by the exact harmonic sum: the quadrature leaves roundoff of ~1e-7 of the L = 2 response there,
             # which matters where the dipole response is small or zero (lensing TB; curl T, E-E, B-B, for which a
             # curl dipole is a rigid rotation; for polarization a curl dipole also rotates the polarization)
-            R[1] = self._response_L1(est, curl)
+            # That roundoff is made at separations far below 1 / L, where d^L_{SS'} -> delta_{SS'}: it is proportional
+            # to L (L + 1), 2e-3 of the response at L = 2 for l = 300-4500, and is removed with its value at L = 1.
+            R1 = self._response_L1(est, curl)
+            if all(abs(t.S) == 1 for t in est.terms):
+                h = np.array([_h(t, self.Lmax + 1) for t in est.terms])
+                on = np.any(h != 0, axis=0)                  # (h_L may be cut to a range of L)
+                if on[1] and np.allclose((h * aL[1])[:, on], (h[:, 1:2] * aL)[:, on], rtol=1e-12, atol=0):
+                    R += np.where(on, (R1 - R[1]) * (aL / aL[1]) ** 2, 0)
+            R[1] = R1
         R[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
         return R
 
@@ -409,11 +417,26 @@ class FullSkyBiases:
         R[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
         return R
 
-    def _xi(self, estA, A, estC, C, th):
+    def _xi_spec(self, estA, A, estC, C):
         cA, cC = estA.cW(A), estC.cW(C)
-        spec = sum((va * self.Ct[:, COMPS.index(b), COMPS.index(c)] * np.conj(vc)
-                    for b, va in cA.items() for c, vc in cC.items()), np.zeros(self.lmax + 1, complex))
-        return wigner.wig(spec, th, A.s, C.s)
+        return sum((va * self.Ct[:, COMPS.index(b), COMPS.index(c)] * np.conj(vc)
+                   for b, va in cA.items() for c, vc in cC.items()), np.zeros(self.lmax + 1, complex))
+
+    def _xi(self, estA, A, estC, C, th):
+        return wigner.wig(self._xi_spec(estA, A, estC, C), th, A.s, C.s)
+
+    def _n0_L1(self, t, u):
+        """The integral over cos(beta) of N0u at L = 1 for the terms t of x and u of y, by the exact sum over l1 and
+        l2 = l1 - 1, l1, l1 + 1: int d^l1_{s1 s1'} d^l2_{s2 s2'} d^L_{S S'} is a product of two 3j symbols."""
+        lmax, out = self.lmax, 0.0j
+        l = np.arange(lmax + 1)
+        for C, D in ((u.A, u.B), (u.B, u.A)):
+            a, b = self._xi_spec(self.x, t.A, self.y, C), self._xi_spec(self.x, t.B, self.y, D)
+            for d in (-1, 0, 1):
+                l1 = l[max(0, -d):lmax + 1 - max(0, d)]
+                w3 = _w3j_1(-t.S, t.A.s, d, lmax)[l1] * _w3j_1(-u.S, C.s, d, lmax)[l1]
+                out += np.sum((2 * l1 + 1) * (2 * (l1 + d) + 1) * w3 * a[l1] * b[l1 + d])
+        return 2 * (-1.0) ** (t.S - u.S) * out / (4 * np.pi) ** 2
 
     def N0u(self):
         """Unnormalized Gaussian power <xbar_LM conj(ybar_LM)>."""
@@ -424,8 +447,10 @@ class FullSkyBiases:
             for u in y.terms:
                 Xi = (self._xi(x, t.A, y, u.A, th) * self._xi(x, t.B, y, u.B, th)
                       + self._xi(x, t.A, y, u.B, th) * self._xi(x, t.B, y, u.A, th))
-                out += (_h(t, self.Lmax + 1) * np.conj(_h(u, self.Lmax + 1)) * 2 * np.pi
-                        * wigner.wigc(w * Xi, th, t.S, u.S, self.Lmax))
+                I = wigner.wigc(w * Xi, th, t.S, u.S, self.Lmax).astype(complex)
+                if t.S == u.S and abs(t.S) == 1 and self.Lmax >= 1:
+                    I[1:] += self._n0_L1(t, u) - I[1]       # roundoff at small separations, as in `response`
+                out += _h(t, self.Lmax + 1) * np.conj(_h(u, self.Lmax + 1)) * 2 * np.pi * I
         out[min(getattr(e, "sky_top", 2 * e.lmax) for e in (x, y)) + 1:] = 0
         return out
 
