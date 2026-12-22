@@ -134,7 +134,11 @@ spectra lensed by any residual lensing spectrum, `spectra(clpp_res)` (lensed, le
 spectra from CAMB with that C^phiphi; `pp` stays the full spectrum, `pp_res` is the residual).
 `qb.IterativeLensing(exp, fields, n_iter=4)` iterates the usual analytic model of iterative (MAP) lensing
 reconstruction: each step rebuilds the estimator, filter and true response from the CMB lensed only by the residual
-C^phiphi (1 - W), W = C^phiphi / (C^phiphi + N0) of the previous step. It keeps every step (`it.steps`, each a
+C^phiphi (1 - W), W = C^phiphi / (C^phiphi + N0) of the previous step, plus the lensing B modes from E modes that the
+survey does not measure, which cannot be removed (`unresolved_E=False` leaves them out: N0 is then 12-17% too low for EB
+at 1.4 muK-arcmin and lmax 1000, 2% at lmax 2000). In MAP simulations C^pp / (C^pp + N0 + N1) predicts rho^2 within about
+1% at L < 700 for that lmax 1000 case and within 1-4% at L = 30-1000 for a LiteBIRD-like survey with a 13' beam; at
+lmax 500 it is too optimistic above L of about 200. It keeps every step (`it.steps`, each a
 `Reconstruction`, to `Lmax_delens`), their N0 (`it.N0s`), the Wiener filters `it.Ws` (`it.W` the last), the
 residual spectrum `it.clpp_res` and the partially delensed spectra `it.spec` (e.g. `it.spec["len_BB"]`, the
 residual lensing B modes). `it.N1()` is the N1 of the iterative estimator: the quadratic-estimator N1 with the
@@ -156,7 +160,7 @@ N0_qe, N0_it = it.N0s[0], it.N0s[-1]
 N1_qe, N1_it = it.N1(flat=True, step=0), it.N1(flat=True)   # L = 0..Lmax
 ```
 
-With the same (lensed rather than lensed-gradient) spectra in the response, the iterated N0 agrees with plancklens
+With the same (lensed rather than lensed-gradient) spectra in the response and `unresolved_E=False`, the iterated N0 agrees with plancklens
 (`n0s.get_N0_iter`) to 1e-4 for temperature and polarization (1 muK-arcmin, 1 arcmin, lmax 3000); the
 lensed-gradient response used here changes the quadratic-estimator N0 by up to 3% for temperature and 1% for polarization. Four steps at lmax 3000
 take a few seconds.
@@ -374,7 +378,7 @@ aniso = 0.6 + 0.8 * (0.5 * (1.0 + np.sin(th) * np.cos(ph)))               # anis
 ninv_T = mask * aniso * (4.0 * np.pi / hb.npix()) / (10.0 * qb.spectra.ARCMIN) ** 2
 noise = CurvedPixelNoise.healpix(nside, lmax, ninv_T=ninv_T, beam_T=gaussian_beam(30.0, lmax), fields="T")
 
-mp = MAPLensing(spec=qb.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl=lmax + 30, noise=noise)
+mp = MAPLensing(spec=qb.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl=lmax + 30, noise=noise)  # +30: T at low lmax
 (T_obs, _, _), phi_in = mp.simulate(rng=1)                               # beam, pixels and noise of `noise`
 
 res = mp.run(t=T_obs, n_iter=6, mf_sims=12, mf_seed=7)   # auto: dual_fcg + ring-block prec, mf="hybrid"
@@ -390,13 +394,18 @@ lmax 1500), where apparent 0.01–0.02 departures at L < 100 in 3- or 5-seed ave
 C^phiphi ~ L^-4 weighting leaves few effective modes in the lowest bands) and vanish in larger QE ensembles (30 flat
 seeds: 0.954 ± 0.005 vs 0.955 at 30–100; 9 full-sky seeds: 0.785 ± 0.005 vs 0.784). The response of the MAP estimate,
 `<phi_MAP phi_in> / <phi_in phi_in>`, is within 3% of `IterativeLensing.W` (or its errors; 5% in the last band, L = 1500-2000, at lmax 2000) for lmax 2000-3000 (EB at 1.4 and 7,
-TEB at 1.4 muK-arcmin), but not at lower lmax: for EB at lmax 1000 it is 16% higher at L = 500-700 and 45% higher at
-L = 700-1000 (at lmax 500 the forecast is up to a factor of 2-3 off), where W must come from simulations. The unlensed band
-`lmax_unl` must exceed the data band to model the power lensed into it (essential for temperature); unused fields are
+TEB at 1.4 muK-arcmin), but not at lower lmax: for EB at 1.4 muK-arcmin and lmax 1000 it is about 25% higher at L = 500-700
+and 60% higher at L = 700-1000 (up to a factor of 2-3 at lmax 500), although the forecast rho^2 is right, so there W must come from simulations. The unlensed band
+`lmax_unl` must exceed the data band to model the power lensed into it (default lmax + 500; with
+`lmax_unl = lmax` the EB power at lmax 1000 is 1.4 times too large at L > 500), and `Lmax` the lenses that matter (default lmax;
+for lmax of 1000 or less take about 2000, since lenses left out bias the rest by 5% at L = 200-400), and on the flat sky
+the grid must reach `lmax_unl`; unused fields are
 ignored and may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`), and `cg_maxiter` adjusts the CG iteration
 limit of `run()`; by default `cg_tol_adapt=True` uses an Eisenstat–Walker adaptive Wiener-filter tolerance (loose early,
 tightening monotonically to `cg_tol` as the gradient drops, cutting CG iterations by ~1.5–1.7× while matching the
-fixed-tolerance final `phi` to ~1e-5–1e-4); `mp.run(t, e, b, n_iter=4, init=res.phi[-1])` continues an earlier run (with
+fixed-tolerance final `phi` to ~1e-5–1e-4); `run()` iterates until the gradient is `grad_tol` (1e-3) of that at
+`phi = 0` (`res.converged`), at most `n_iter` (60) times: 3-10 for most data, 20-40 for polarization at 1 muK-arcmin and
+lmax 1000; `mp.run(t, e, b, n_iter=4, init=res)` continues an earlier run (with
 fresh L-BFGS memory), and `callback=f` calls `f(phi, info)` after each iteration (e.g. to checkpoint a long run; return
 `True` to stop).
 

@@ -343,7 +343,7 @@ def test_analytic_map_response_wiener_includes_internal_delensing(cmb):
 
     # With it=None (un-delensed lensed covariance), R is much smaller than with it=it on deep EB
     R_qe = mp.map_response()
-    assert np.all(R_map[50:600] > 1.5 * R_qe[50:600])
+    assert np.all(R_map[50:600] > 1.3 * R_qe[50:600])
     # Unlensed filter (1/N_P) has much larger R than the effective delensed filter R_map
     R_unl = mp.map_response(it=it, unl_filter=True)
     assert np.all(R_unl[50:600] > 1.5 * R_map[50:600])
