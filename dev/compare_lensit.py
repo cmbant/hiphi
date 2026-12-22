@@ -6,7 +6,8 @@ needs pyfftw and finufft.  One simulation, on the same modes and with the same s
 potential of the simulation:
  1. the lensing operator and its adjoint;
  2. the Wiener filter of masked data: each code converged to a small residual, compared mode by mode; then the time
-    each needs for a given error against that solution;
+    each needs for a given error against that solution (without a mask, `full`, also by LensIt's solver for uniform
+    noise, which inverts the lensed data covariance in harmonic space);
  3. the likelihood gradient with respect to phi;
  4. (map=1) the maximum of the posterior without mean field, by LensIt's iterator and by MAPLensing.run.
 
@@ -50,7 +51,7 @@ def patch(mod, *subs):
 
 with contextlib.redirect_stdout(io.StringIO()):
     import finufft                                                                                 # noqa: E402
-    from lensit.ffs_covs import ell_mat                                                            # noqa: E402
+    from lensit.ffs_covs import ell_mat, ffs_cov                                                        # noqa: E402
     from lensit.ffs_deflect import ffs_deflect                                                     # noqa: E402
     from lensit.ffs_iterators.ffs_iterator_nufft import ffs_iterator_cstMF                         # noqa: E402
     from lensit.ffs_qlms import qlms as ql                                                         # noqa: E402
@@ -294,6 +295,55 @@ for name, kw in runs:
         if opt["debug"]:
             raise
         print(f"   LensIt {name}: failed ({type(ex).__name__}: {ex})", flush=True)
+
+
+class LenCov(ffs_cov.ffs_lencov_alm):
+    """LensIt's solver for uniform noise, with the exact adjoint of the NUFFT lensing."""
+
+    def adj(self, alms):
+        """(C D^T b y in T, Q, U on the sky)"""
+        t = [self.f.lens_alm_adjoint(self.lib_skyalm, self._upg(self.lib_datalm.almxfl(a, self.cl_transf))) for a in alms]
+        return np.array([sum(ffs_cov.pmat.get_unlPmat_ij(TYP, self.lib_skyalm, self.cls_unl, i, j) * t[j]
+                             for j in range(len(TYP))) for i in range(len(TYP))])
+
+    def _apply_signal(self, typ, alms, use_Pool=0):
+        return np.array([self.lib_datalm.almxfl(self._deg(self.f.lens_alm(self.lib_skyalm, a)), self.cl_transf)
+                         for a in self.adj(alms)])
+
+
+def lensit_cov(budget, cond):
+    """(b D C D^T b + N)^-1 of the data in harmonic space, for uniform noise: history as lensit_wf."""
+    from lensit.ffs_covs import ffs_specmat
+    from lensit.qcinv import cd_monitors, cd_solve
+    nl = {k: np.full(lu + 1, (opt["depth"] * am) ** 2 * (1 if k == "t" else 2)) for k in "tqu"}
+    k = dict(tt=(0, 0), ee=(1, 1), bb=(2, 2), te=(0, 1))
+    cl = {a: np.pad(mp._Clen_dat[:, i, j], (0, lu - ld)) for a, (i, j) in k.items()}
+    hist, lost = [], [0.0]
+    with contextlib.suppress(Stop), quiet():
+        c = LenCov(os.path.join(tmp, "lencov"), dat, sky, cls, cl, bl, nl, f, f)
+        y0 = np.array([dat.map2alm(m) for m in maps])
+        dot = ExactDot(dat)
+        d0, t1 = dot(y0, y0), time.time()
+
+        def crit(it, y, r):
+            t = time.time()
+            x = ffs_specmat.TQU2TEBlms(TYP, sky, c.adj(y))[: len(ref)]
+            hist.append((it, t - t1 - lost[0], np.sqrt(dot(r, r) / d0), rel(x, ref)))
+            lost[0] += time.time() - t
+            return t - t1 - lost[0] > budget or hist[-1][2] < 1e-10
+
+        cd_solve.cd_solve(np.zeros_like(y0), y0, lambda a: c.apply(TYP, a), [lambda a: c.apply_conddiagcl(
+            TYP, a, use_cls_len=cond == "lensed")], dot, crit, cd_solve.tr_cg)
+    return hist
+
+
+if CASE == "full":
+    for cond in ("lensed", "unlensed"):
+        h = lensit_cov(opt["budget"], cond)
+        e = lambda x: next((f"{q[1]:.1f} s ({q[0]})" for q in h if q[3] < x), "-")                  # noqa: E731
+        print(f"   LensIt uniform-noise solver (data covariance), {cond} spectra: error < 1e-1, 1e-2, 1e-3, 1e-4 after "
+              f"{e(1e-1)}, {e(1e-2)}, {e(1e-3)}, {e(1e-4)}; last: {h[-1][0]} iterations, {h[-1][1]:.0f} s, "
+              f"|r|/|b| {h[-1][2]:.0e}, error {h[-1][3]:.0e}", flush=True)
 out = []
 for tol in (1e-2, 1e-3, 1e-4, 1e-5):
     mp.wf._phi0_pert_cache.clear()
