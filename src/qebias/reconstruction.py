@@ -425,23 +425,25 @@ class Reconstruction:
             f = np.where(R2 > 0, field_norm(L, norm, self.field) ** 2 / R2, 0.0)
         return np.real_if_close(n1 * f), np.real_if_close(mat * f[:, None])
 
-    def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), f2=None, **kw):
+    def N2(self, Ls, norm="kappa", dl=None, nq=(32, 16), f2=None, clpp=None, **kw):
         """Second-order pair bias N^(2)_P (flat sky, FlatN2) at the multipoles Ls, normalized with the flat-sky
         response at the same multipoles (equal to the full-sky one to about 1e-4 above L ~ 100); see N2_M for the
         second-order mean-squared bias N^(2)_M.  For any field (the lensing bias of the other estimators); it is
         the second-order part of the Monte Carlo N1 of maps.mc_n1, whose skies share lenses but not the CMB.  The response spectra must extend to about lmax + 2000 (spec_lmax).  f2: the second-order
         response, "exact" (CAMB's lensed gradient-gradient spectra, spec["gradgrad"]; the default when present) or
-        "grad" (the lensed gradient spectra in its place).  kw: FlatN2 (shift, qmax, nthreads, partition) or
-        FlatN2.N2u (qmin, quadrant, verbose) arguments.  The flat sky misses the curvature of the sky at low L (at
+        "grad" (the lensed gradient spectra in its place).  clpp: lens spectrum (default the model's, self.clpp; for an
+        iterative estimator see IterativeLensing.N2).  dl: lattice spacing (default lmax / 100, at most 30).  kw: FlatN2 (shift,
+        qmax, nthreads, partition) or FlatN2.N2u (qmin, quadrant, verbose, batch) arguments.  The flat sky misses the curvature of the sky at low L (at
         L = 1 the flat-sky response is 1.7 (T) to 35 (EB) times the full-sky one for lmax = 150, which is why the
         normalization is flat sky too), so N2 at L below about 10 is only indicative."""
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
-        ukw = {k: kw.pop(k) for k in ("quadrant", "verbose") if k in kw}
+        field_norm(Ls, norm, self.field)                      # (checks norm before the long calculation)
+        ukw = {k: kw.pop(k) for k in ("quadrant", "verbose", "batch") if k in kw}
         resp = self._n2_resp(kw.get("qmax"))
         gg = self._n2_gradgrad(f2, len(resp) - 1)
-        m = FlatN2(self.est, self.est, resp, self.clpp, dl=dl, gradgrad=gg, **kw)
+        m = FlatN2(self.est, self.est, resp, self.clpp if clpp is None else clpp, dl=dl, gradgrad=gg, **kw)
         R = self._n2_response(Ls, m.shift)
         return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), R, R, Ls, norm,
                                self.field, self.field, self._response()[Ls])
@@ -613,16 +615,17 @@ class CrossReconstruction:
         f, n1 = self._normalize(res[0], L, norm)
         return n1, np.real_if_close(res[1] * f[:, None])
 
-    def N2(self, Ls, norm="kappa", dl=30.0, nq=(32, 16), f2=None, **kw):
+    def N2(self, Ls, norm="kappa", dl=None, nq=(32, 16), f2=None, clpp=None, **kw):
         """N2 (pair bias N^(2)_P) of the cross-spectrum (flat sky, FlatN2) at the multipoles Ls; arguments as
         Reconstruction.N2 (see N2_M for the mean-squared bias)."""
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
-        ukw = {k: kw.pop(k) for k in ("quadrant", "verbose") if k in kw}
+        field_norm(Ls, norm, self.a.field)
+        ukw = {k: kw.pop(k) for k in ("quadrant", "verbose", "batch") if k in kw}
         resp = self._m._n2_resp(kw.get("qmax"))
         gg = self._m._n2_gradgrad(f2, len(resp) - 1)
-        m = FlatN2(self.ea, self.eb, resp, self.a.clpp, dl=dl, gradgrad=gg, **kw)
+        m = FlatN2(self.ea, self.eb, resp, self.a.clpp if clpp is None else clpp, dl=dl, gradgrad=gg, **kw)
         return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.a._n2_response(Ls, m.shift),
                                self.b._n2_response(Ls, m.shift), Ls, norm,
                                self.a.field, self.b.field, self.a._response()[Ls] * self.b._response()[Ls])
@@ -749,6 +752,27 @@ class IterativeLensing:
         with np.errstate(divide="ignore", invalid="ignore"):
             f = np.where(self.clpp > 0, cl / self.clpp, 1.0)[:mat.shape[1]]
         return n1, mat * f[None, :]
+
+    def N2(self, Ls, norm="kappa", lenses="residual", f2=None, step=-1, **kw):
+        """Second-order pair bias N^(2)_P of step `step` (default the last) at the multipoles Ls (<= Lmax): that
+        step's partially delensed spectra in the filter, weights and responses and, with lenses="residual" (default),
+        its residual lensing spectrum; lenses and step as in N1.  f2: "exact" (the gradient-gradient spectra lensed by the
+        residual lenses, computed here with CAMB; the default when it provides them) or "grad"; kw:
+        Reconstruction.N2 arguments."""
+        if lenses not in ("residual", "full"):
+            raise ValueError(f"lenses must be 'residual' or 'full', not {lenses!r}")
+        Ls = _check_Ls(Ls)
+        if np.any(Ls > self.Lmax):
+            raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
+        rec, cl = self.steps[step], self._clpp_res(step)
+        if f2 != "grad" and "gradgrad" not in rec.spec:
+            if np.any(self.Ws[step]):
+                s = self.camb.spectra(clpp_res=cl[:self.Lmax_delens + 1])
+            else:
+                s = self.camb.spectra()
+            if "gradgrad" in s:
+                rec.spec = {**rec.spec, "gradgrad": s["gradgrad"]}
+        return rec.N2(Ls, norm=norm, f2=f2, clpp=cl if lenses == "residual" else self.clpp, **kw)
 
 
 def iterative_N0(exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, **rec_kw):

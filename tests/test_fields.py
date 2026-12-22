@@ -90,7 +90,7 @@ def test_pairs_and_api(cmb):
     assert np.allclose(amp.response("tau")[2:], -amp.response()[2:], rtol=1e-12)   # tau = -amplitude
     assert np.allclose(N0[2:], 1 / np.abs(R[2:]), rtol=1e-10)   # lensed-spectra weights are optimal
     assert np.all(rec.primary_lensing()[2:] >= 0)
-    n2 = rec.N2([100, 400])                                # N2 (pair) for any field: finite, small for T at 6 muK
+    n2 = rec.N2([100, 400], dl=30.0)                                # N2 (pair) for any field: finite, small for T at 6 muK
     assert np.all(np.isfinite(n2)) and np.all(np.abs(n2) < 0.01 * N0[[100, 400]])
     lens = Reconstruction(exp, field="lens", pairs="EB", spec=cmb, Lmax=800)
     assert lens.lmax == 1000 and not np.any(lens.est.F[:, 0, 1])          # separately filtered
@@ -132,7 +132,7 @@ def test_bb_pair_warning(cmb):
     # the term is the second-order pair bias N2, which works for any field: much larger than N1 for the BB pair
     bb, eeeb = (Reconstruction(low, pairs=p, field="amp", **kw) for p in ("BB", "EE,EB"))
     for r, big in ((bb, True), (eeeb, False)):
-        n2, n1, n0 = r.N2([10, 20]), r.N1()[[10, 20]], r.N0()[[10, 20]]
+        n2, n1, n0 = r.N2([10, 20], dl=30.0), r.N1()[[10, 20]], r.N0()[[10, 20]]
         assert np.all(n2 > 0.01 * n0) and np.all(n2 > 10 * np.abs(n1)) if big else np.all(np.abs(n2) < 1e-3 * n0)
     import warnings
     with warnings.catch_warnings():
@@ -151,6 +151,6 @@ def test_n2_default_spectra_and_L0_for_non_lensing_fields():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = Reconstruction(exp, "EB", field="amp")
-        n2, n2m = r.N2([0, 1]), r.N2_M([0, 1])
+        n2, n2m = r.N2([0, 1], dl=30.0), r.N2_M([0, 1])
     assert np.all(n2 > 0) and np.all(n2m > 0)
     assert abs(n2m[0] / n2m[1] - 1) < 0.05 and abs(n2[0] / n2[1] - 1) < 0.05

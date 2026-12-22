@@ -58,3 +58,12 @@ def test_iterative_N1():
     L = np.arange(30, 1001)
     assert np.allclose(mat @ it.clpp[:mat.shape[1]], n1, rtol=1e-10, atol=1e-12 * np.abs(n1).max())
     assert np.all(n1[L].real < full[L]) and np.all(n1[L].real < qe[L])
+    # N2: step 0 is the quadratic estimator's; the last step has the residual lenses in every spectrum and in the ring
+    kw = dict(dl=25.0, nq=(16, 8))
+    rec = qb.Reconstruction(exp, "EB", spec=c.spectra(), Lmax=1000)
+    assert np.allclose(it.N2([100, 500], step=0, **kw), rec.N2([100, 500], **kw), rtol=1e-8)
+    a, b = it.N2([100, 500], **kw), it.N2([100, 500], lenses="full", **kw)
+    assert np.allclose(a, it.rec.N2([100, 500], clpp=it.clpp_res, **kw), rtol=1e-12)
+    assert np.all(np.abs(a) < 0.5 * np.abs(b)) and "gradgrad" in it.rec.spec
+    with pytest.raises(ValueError, match="norm"):
+        it.N2([100], norm="Kappa")

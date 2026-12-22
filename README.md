@@ -45,7 +45,7 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 
 `Lmax` (the largest reconstruction multipole) defaults to 2 lmax. With lmax = 3000 the full-sky N1 at all L <= 3000
 takes about 0.5, 2 and 4 minutes for T, polarization and GMV on three threads (Table II of the note), and N2 at two
-multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
+multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30 at this lmax). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
 and N2_M and plots them, and runs map-level quadratic and MAP reconstructions and the Monte Carlo RDN0 and N1 on
 simulations.
 
@@ -141,10 +141,12 @@ residual lensing B modes). `it.N1()` is the N1 of the iterative estimator: the q
 partially delensed spectra in the filter, weights and response and the residual lensing spectrum in the trispectrum
 (as in Legrand & Carron 2022; `lenses="full"` for the full C^phiphi), with `matrix=True` the derivative with respect
 to the full C^phiphi at fixed W; `it.N1(step=k)`, `it.N0(step=k)` those of step k (0: the quadratic estimator).
+`it.N2(Ls)` is its N2 in the same sense. (`it.rec.N1()` and `it.rec.N2(Ls)` of the bare last step would instead use the full
+C^phiphi, which is too large by up to an order of magnitude for deep polarization.)
 The reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)), so a small output `Lmax`
 does not cut the delensing short; `camb=` (a `CambLensing`), `camb_pars=` or CAMB keywords choose the model.
-`qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` takes `clpp=` (the lensing spectrum
-in the trispectrum) and `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L <= 30 come
+`qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` or `N2` takes `clpp=` (the lensing spectrum
+in the trispectrum), and `N1` takes `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L <= 30 come
 from the exact full-sky rows, as the unnormalized flat-sky N1 — or N1u_flat normalized by the full-sky response — is
 24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10):
 

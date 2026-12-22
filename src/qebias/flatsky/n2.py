@@ -36,10 +36,12 @@ The integrand is symmetric in the two lens modes q and d - q, so the kernel is w
 a = |d - q| (partition=4): the lattice then carries mainly the larger lens mode, where C^pp varies slowly, and the
 quadrature in q the smaller one.  This leaves the integral unchanged and makes the q quadrature converge much
 faster.  Convergence (T, lmax 600, 5 muK-arcmin, L = 300 and 800): nq = (32, 16) agrees with (64, 16) and
-(32, 32) to 1e-4; the lattice spacing dl = 30 is within 0.2% of dl = 10 (0.5% at dl = 40).  Every subset term
+(32, 32) to 1e-4.  The lattice must resolve the structure of the weights, so its spacing scales with lmax (default
+lmax / 100, at most 30; dl = 30 would be 4-7% off at lmax 500 and 20% at lmax 100).  Every subset term
 stays linear in (d - q) with the exact tensor, so the method is the same.
 """
 import copy
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import ducc0
@@ -116,7 +118,8 @@ class FlatN2:
     """N2 pair bias of estimators x, y on the flat sky.
 
     Cresp: (lr + 1, 3, 3) TEB response spectra to any lr >= lmax (the intermediate momenta of f2 exceed the CMB
-    multipoles; zero beyond lr); clpp: C^phiphi_L.  dl: lattice spacing; shift: a full-sky multipole l is the
+    multipoles; zero beyond lr); clpp: C^phiphi_L.  dl: lattice spacing (default
+    lmax / 100, at most 30); shift: a full-sky multipole l is the
     flat-sky wavenumber |l| = l + shift (as FlatSkyBiases); qmax: largest lens mode (default lmax + 2000;
     clpp must reach it) and qmin: smallest (both applied to both lens modes; N2u can override qmin).
     Accuracy of the defaults with nq = (32, 16) (temperature, 6 muK-arcmin, L = 100 to 2000, against qmax = 8900 and
@@ -126,10 +129,13 @@ class FlatN2:
     gradgrad: CAMB's flat-sky lensed gradient-gradient spectra ((lr' + 1, 12), raw C_l, lr' >= lmax) for the exact
     second-order response; None uses the response spectra Cresp in its place (gradient-spectrum approximation)."""
 
-    def __init__(self, x, y, Cresp, clpp, dl=30.0, shift=0.5, qmax=None, nthreads=None, partition=4, qmin=2.0,
+    def __init__(self, x, y, Cresp, clpp, dl=None, shift=0.5, qmax=None, nthreads=None, partition=4, qmin=2.0,
                  gradgrad=None):
         self.x, self.y = x, y
         self.lmax = x.lmax
+        dl = min(30.0, self.lmax / 100) if dl is None else float(dl)
+        if not dl > 0:
+            raise ValueError("dl must be positive")
         Cresp = np.asarray(Cresp)
         if len(Cresp) < self.lmax + 1:
             raise ValueError(f"Cresp ends at {len(Cresp) - 1} < lmax = {self.lmax}")
@@ -870,22 +876,28 @@ class FlatN2:
             tot += np.einsum("ij,ckn,icn,jkn,n->", gx[:, :, i], gy, fa, fb, c)
         return complex(tot)
 
-    def N2u(self, Ls, nq=(32, 16), qmin=None, quadrant=None, verbose=False):
+    def N2u(self, Ls, nq=(32, 16), qmin=None, quadrant=None, verbose=False, batch=8):
         """Unnormalized N2 at the integer multipoles Ls (complex array).  nq: (radial Gauss-Legendre nodes in sqrt(q),
         angular nodes over the full circle, a multiple of 4); qmin: lower cut of both lens modes (default the
         instance's; with qmax the upper).  The symmetrized weights make the integrand even in q, so only the half circle is evaluated.
         quadrant: integrate one quadrant using also the reflection q_y -> -q_y, which holds for parity-even or
         parity-odd pairs of estimators of the same kind (e.g. lensing x lensing, curl x curl); None checks it at
-        one q per L."""
+        one q per L.  batch: number of L done together, which share the lens-mode kernels but are all held in memory
+        (at lmax 3000 about 10 MB each for T and 50 MB for TEB).  The lens modes are distributed over the threads."""
         Ls = _check_Ls(Ls)
         if qmin is not None and float(qmin) != self.qmin:
             if not 0 <= float(qmin) < self.qmax:
                 raise ValueError(f"need 0 <= qmin < qmax, not qmin = {qmin}, qmax = {self.qmax}")
             m = copy.copy(self)                    # this instance keeps its qmin
             m.qmin = float(qmin)
-            return m.N2u(Ls, nq, None, quadrant, verbose)
+            return m.N2u(Ls, nq, None, quadrant, verbose, batch)
         if len(Ls) == 0 or not self.act:
             return np.zeros(len(Ls), complex)
+        if int(batch) < 1:
+            raise ValueError("batch must be at least 1")
+        if len(Ls) > batch:
+            return np.concatenate([self.N2u(Ls[i:i + int(batch)], nq, None, quadrant, verbose, batch)
+                                   for i in range(0, len(Ls), int(batch))])
         qmin = self.qmin
         nr, nphi = nq
         if nphi % 4:
@@ -905,22 +917,27 @@ class FlatN2:
                 quad[L] = abs(v[1] - v[0]) <= 1e-8 * abs(v[0])        # (also when the integrand vanishes)
             else:
                 quad[L] = bool(quadrant)
-        out = np.zeros(len(Ls), complex)
-        half_phis = phis[phis < np.pi]
-        for ir, (r, w) in enumerate(zip(rq, wr)):
-            cq = self._pp(r)
-            if cq == 0:
-                continue
-            for ph in half_phis:
-                inq = ph < np.pi / 2
-                if not inq and all(quad.values()):
-                    continue
-                qv = r * np.array([np.cos(ph), np.sin(ph)])
-                Wh = self.kernels(qv)
-                for iL, L in enumerate(Ls):
-                    if quad[L] and not inq:
-                        continue
-                    out[iL] += (4 if quad[L] else 2) * w * (2 * np.pi / nphi) * cq * self.ring(L, qv, preps[L], Wh)
-            if verbose:
-                print(f"  q = {r:.0f} done", flush=True)
+        modes = [(r, w * self._pp(r), ph) for r, w in zip(rq, wr) for ph in phis[phis < np.pi]
+                 if self._pp(r) != 0 and (ph < np.pi / 2 or not all(quad.values()))]
+        if verbose:
+            print(f"N2u: L = {Ls[0]}..{Ls[-1]}, {len(modes)} lens modes", flush=True)
+
+        def ring(m, mode):
+            r, w, ph = mode
+            qv = r * np.array([np.cos(ph), np.sin(ph)])
+            Wh = m.kernels(qv)
+            return [0.0 if quad[L] and ph > np.pi / 2 else
+                    (4 if quad[L] else 2) * w * (2 * np.pi / nphi) * m.ring(L, qv, preps[L], Wh) for L in Ls]
+
+        def work(modes_):
+            m = copy.copy(self)                        # its own work buffers; the rest is only read
+            m._buf_c, m._buf_r, m._nt = {}, {}, 1
+            return [ring(m, mode) for mode in modes_]
+        nt = min(self.nt, len(modes))
+        if nt > 1:
+            with ThreadPoolExecutor(nt) as pool:
+                parts = list(pool.map(work, [modes[i::nt] for i in range(nt)]))
+        else:
+            parts = [[ring(self, mode) for mode in modes]]
+        out = np.sum([v for part in parts for v in part] or [[0.0] * len(Ls)], axis=0).astype(complex)
         return out * (self.dl ** 2 / (2 * np.pi) ** 2) ** 2 / (2 * np.pi) ** 2
