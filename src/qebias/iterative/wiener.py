@@ -45,6 +45,7 @@ import ducc0
 
 from ..flatsky.maps import _interp
 from ..maps import GLGrid, packed_index
+from ..wigner import gl_nodes, gl_unit
 from .operators import _alm_l, _cut
 
 FIELDS = {"T": (0,), "EB": (1, 2), "TEB": (0, 1, 2)}
@@ -560,13 +561,39 @@ class _MultigridPrecond:
         return xc_big + xf2
 
 
+class _MaskShape:
+    """The weights of a HEALPix noise model at nside 256, for finding the shape of the mask."""
+
+    def __init__(self, noise, nside=256):
+        from .curvedtiles import _rebin
+        hb = ducc0.healpix.Healpix_Base(nside, "RING")
+        self.nside, self.npix, self.geom = nside, hb.npix(), hb.sht_info()
+        self.wpix = np.full(self.npix, 4 * np.pi / self.npix)
+        self.lmax_dat, self.nthreads = noise.lmax_dat, noise.nthreads
+        self.ninv_T = None if noise.ninv_T is None else _rebin(noise.ninv_T, noise.nside, nside)
+        self.ninv_P = None
+        if noise.ninv_P is not None:
+            w = _rebin(0.5 * (noise.ninv_P[0] + noise.ninv_P[2]), noise.nside, nside)
+            self.ninv_P = (w, None, w)
+
+
+def _mask_shape(noise):
+    """noise itself, or its weights on a coarser grid: the shape of the mask does not need small pixels, for which the
+    searches below would take tens of GB."""
+    if noise.nside is None or noise.nside <= 256 or noise.nside & (noise.nside - 1):
+        return noise
+    if "_mask_shape_cache" not in noise.__dict__:
+        noise._mask_shape_cache = _MaskShape(noise)
+    return noise._mask_shape_cache
+
+
 def _find_mask_axis(noise):
     """Find best symmetry axis (Euler angles (psi, theta, phi) for ducc0.sht.rotate_alm and unit vector)
     for a curved-sky pixel inverse-noise map.  Returns None if the native z-axis is already best.  Cached on the
     noise object (it allocates several (npix, 3) arrays, ~GB at nside 2048, and is needed by each preconditioner)."""
     if "_mask_axis_cache" in noise.__dict__:
         return noise._mask_axis_cache
-    noise._mask_axis_cache = _find_mask_axis_uncached(noise)
+    noise._mask_axis_cache = _find_mask_axis_uncached(_mask_shape(noise))
     return noise._mask_axis_cache
 
 
@@ -638,7 +665,7 @@ def _detect_mask_axes(noise, max_axes=3):
     Cached on `noise`."""
     cache = noise.__dict__.setdefault("_mask_axes_cache", {})
     if max_axes not in cache:
-        cache[max_axes] = _detect_mask_axes_uncached(noise, max_axes=max_axes)
+        cache[max_axes] = _detect_mask_axes_uncached(_mask_shape(noise), max_axes=max_axes)
     return cache[max_axes]
 
 
@@ -776,7 +803,10 @@ def _detect_disjoint_caps(noise):
     (component_bool_mask, centroid_axis) or None.  Cached on `noise`."""
     if "_disjoint_caps_cache" in noise.__dict__:
         return noise._disjoint_caps_cache
-    res = _detect_disjoint_caps_uncached(noise)
+    shape = _mask_shape(noise)
+    res = _detect_disjoint_caps_uncached(shape)
+    if res is not None and shape is not noise:
+        res = _detect_disjoint_caps_uncached(noise)
     noise._disjoint_caps_cache = res
     return res
 
@@ -866,7 +896,7 @@ def _detect_disjoint_caps_uncached(noise):
 def _cap_slepian_modes_z(lmax, R_rad, thresh=0.30):
     """Exact spherical-cap Slepian functions (concentrated in theta <= R_rad around +z) via per-m GL quadrature."""
     n_gl = int(lmax) + 10
-    xg, wg = np.polynomial.legendre.leggauss(n_gl)
+    xg, wg = gl_unit(n_gl)
     cR = np.cos(R_rad)
     mu = 0.5 * (1.0 - cR) * xg + 0.5 * (1.0 + cR)
     w_mu = 0.5 * (1.0 - cR) * wg * (2.0 * np.pi)
@@ -1867,9 +1897,8 @@ class _RingBlockPrecond:
         else:
             # 1D Gauss-Legendre quadrature rings (2*lmb + 4 points, ~50 KB instead of a full 2D GLGrid)
             nring = 2 * lmb + 4
-            xg, wg = np.polynomial.legendre.leggauss(nring)
-            theta = np.arccos(np.clip(xg[::-1], -1.0, 1.0))
-            gl_ring_w = 2.0 * np.pi * wg[::-1]
+            theta, wg = gl_nodes(nring)
+            gl_ring_w = 2.0 * np.pi * wg
             th_p = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
             ph_p = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
                                    for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
@@ -3464,9 +3493,8 @@ class _MultiAxisRingPrecond:
         interior = w_ref > 0.4 * float(np.median(w_pos)) if len(w_pos) else np.zeros(noise.npix, dtype=bool)
 
         nring_gl = 2 * lmb + 4
-        xg_gl, wg_gl = np.polynomial.legendre.leggauss(nring_gl)
-        theta_gl = np.arccos(np.clip(xg_gl[::-1], -1.0, 1.0))
-        gl_ring_w = 2.0 * np.pi * wg_gl[::-1]
+        theta_gl, wg_gl = gl_nodes(nring_gl)
+        gl_ring_w = 2.0 * np.pi * wg_gl
 
         nbin_m = min(128, max(32, 2 * (noise.nside or 64)))
         edges_m = np.linspace(0.0, np.pi, nbin_m + 1)
@@ -4114,17 +4142,63 @@ class _CongruenceRingPrecond:
         return out
 
 
-def _make_curved_ring_precond(op, noise, C, fields, M_iso=None, l_mb_max=None):
-    """Select the appropriate curved-sky ring-block preconditioner for `noise`:
+def _tile_class():
+    from .curvedtiles import TilePrecond
+    return TilePrecond
+
+
+def _curved_preconds():
+    return _RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond, _tile_class()
+
+
+def _mask_misfit(noise, axes):
+    """How far the mask is from a product of cuts about the given axes: the area where they differ over the observed or
+    the masked area, whichever is smaller.  Evaluated on 1 degree pixels, so small holes do not count, and with depth
+    variations above about a tenth of the typical depth compressed."""
+    from .curvedtiles import _healpix_weights
+    ns = 64 if noise.nside is None else min(64, int(noise.nside))
+    w = _healpix_weights(noise, 0 if noise.ninv_T is not None else 2, ns)
+    if not np.any(w > 0):
+        return 0.0
+    x = 1.1 * w / (w + 0.1 * np.percentile(w[w > 0], 90))
+    a = ducc0.healpix.Healpix_Base(ns, "RING").pix2ang(np.arange(len(w)))
+    v = np.stack([np.sin(a[:, 0]) * np.cos(a[:, 1]), np.sin(a[:, 0]) * np.sin(a[:, 1]), np.cos(a[:, 0])], 1)
+    nb = 2 * ns
+    model = np.full(len(x), np.inf)
+    for ax in axes:
+        k = np.clip(((v @ np.asarray(ax) + 1) * nb / 2).astype(int), 0, nb - 1)
+        if len(axes) == 1:
+            f = np.bincount(k, x, nb) / np.maximum(np.bincount(k, minlength=nb), 1)
+        else:
+            f = np.array([np.percentile(x[k == i], 98) if np.any(k == i) else 0.0 for i in range(nb)])
+        model = np.minimum(model, f[k])
+    area = min(np.sum(x), np.sum(1 - np.minimum(x, 1)))
+    return float(np.sum(np.abs(x - model)) / area) if area > 1e-3 * len(x) else 0.0
+
+
+def _make_curved_ring_precond(op, noise, C, fields, M_iso=None, l_mb_max=None, kind="auto"):
+    """Select the curved-sky preconditioner for `noise`:
     - _DisjointCapPrecond for 2..6 disconnected axisymmetric survey caps;
     - _MultiAxisRingPrecond for non-axisymmetric intersections (e.g. Galactic cut + declination band);
+    - TilePrecond (curvedtiles.py) for masks that differ from these shapes, or with kind="tiles" (never with kind="ring");
     - _RingBlockPrecond for axisymmetric masks (including tilted cuts and point-source holes)."""
     if getattr(noise, "is_uniform", False):
         return _RingBlockPrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
+    from .curvedtiles import TilePrecond
+    tiles = kind != "ring" and TilePrecond.supported(noise, C, fields, l_mb_max)
+    if kind == "tiles":
+        if not tiles:
+            raise ValueError("prec='tiles' needs beams and spectra without zeros at l >= 2 up to the highest multipole "
+                             "with C_l/N_l > 2, and no T-B or E-B correlation; use prec='ring'")
+        return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
     comps = _detect_disjoint_caps(noise)
     if comps is not None:
         return _DisjointCapPrecond(op, noise, C, fields, M_iso, comps=comps, l_mb_max=l_mb_max)
     axes = _detect_mask_axes(noise)
+    if tiles:
+        axis = _find_mask_axis(noise)
+        if _mask_misfit(noise, axes if len(axes) >= 2 else [(0.0, 0.0, 1.0) if axis is None else axis[1]]) > 0.1:
+            return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
     if len(axes) >= 2:
         return _MultiAxisRingPrecond(op, noise, C, fields, M_iso, axes=axes, l_mb_max=l_mb_max)
     return _RingBlockPrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
@@ -4879,8 +4953,9 @@ class WienerFilter:
     prec: preconditioner mode, "iso" (sky-averaged isotropic harmonic diagonal / single-level dual Woodbury),
     "twolevel" (exact coarse-grid Cholesky on l <= l_c plus isotropic diagonal above, or symmetric two-level dual
     Woodbury), "multigrid" / "ring" (on curved pixel noise: strictly linear SPD per-m ring-block Cholesky with
-    automatic SO(3) axis alignment and low-rank hole Woodbury; on flat pixel noise: Smith-Zahn-Dore block-LDU V-cycle
-    harmonic multigrid), or "auto" (default: "iso" for isotropic noise or a uniform depth on an exact quadrature (Gauss-Legendre, not
+    automatic SO(3) axis alignment and low-rank hole Woodbury, where "multigrid" changes to "tiles" for masks far from
+    any product of axisymmetric cuts; on flat pixel noise: Smith-Zahn-Dore block-LDU V-cycle harmonic multigrid),
+    "tiles" (curved only: the multilevel tile preconditioner of curvedtiles.py, for masks of any shape), or "auto" (default: "iso" for isotropic noise or a uniform depth on an exact quadrature (Gauss-Legendre, not
     HEALPix), "twolevel" for masked or anisotropic pixel noise; MAPLensing picks the ring-block one for curved
     T / TEB at high S/N).  On flat pixel noise method="dual_fcg" uses the strip-block and tile preconditioners
     of flatstrip.py unless prec="iso".
@@ -4926,19 +5001,23 @@ class WienerFilter:
         Ninv_mean = noise.mean_Ninv_spec("full")
         self.M_iso = self.S.one_plus_inv(PerMode(op, Ninv_mean, "unl", fields))
         self._M_iso_len, self._N_unl_arg = None, N_unl
-        if prec not in ("auto", "iso", "twolevel", "multigrid", "ring"):
-            raise ValueError("prec must be 'auto', 'iso', 'twolevel', 'multigrid' or 'ring'")
+        if prec not in ("auto", "iso", "twolevel", "multigrid", "ring", "tiles"):
+            raise ValueError("prec must be 'auto', 'iso', 'twolevel', 'multigrid', 'ring' or 'tiles'")
         curved = np.issubdtype(op.ells("dat").dtype, np.integer)
-        if prec in ("multigrid", "ring") and not noise.is_isotropic and not getattr(noise, "is_uniform", False):
-            self.prec_mode = "ring" if (prec == "ring" and curved) else "multigrid"
+        if prec == "tiles" and not curved:
+            raise ValueError("prec='tiles' is for the curved sky; the flat-sky solver chooses its tiles automatically")
+        self._ring_kind = prec if prec in ("ring", "tiles") else "auto"
+        if prec in ("multigrid", "ring", "tiles") and not noise.is_isotropic and not getattr(noise, "is_uniform", False):
+            self.prec_mode = prec if (prec in ("ring", "tiles") and curved) else "multigrid"
             if _shared_M is not None:
                 self.M = _shared_M
             elif curved:
-                self.M = _make_curved_ring_precond(op, noise, C_arr, fields, self.M_iso, l_mb_max=self._ring_lmax)
+                self.M = _make_curved_ring_precond(op, noise, C_arr, fields, self.M_iso, l_mb_max=self._ring_lmax,
+                                                   kind=self._ring_kind)
             else:
                 self.M = _MultigridPrecond(op, noise, C_arr, fields, self.M_iso, chol_max=chol_max)
         else:
-            use_2lvl = (prec in ("twolevel", "multigrid", "ring") and not noise.is_isotropic) or (
+            use_2lvl = (prec in ("twolevel", "multigrid", "ring", "tiles") and not noise.is_isotropic) or (
                 prec == "auto" and not noise.is_isotropic and not getattr(noise, "is_uniform", False)
             )
             self.prec_mode = "twolevel" if use_2lvl else "iso"
@@ -5019,7 +5098,7 @@ class WienerFilter:
         # Low-l Woodbury helps wherever there is a strong low-l SNR peak (curved skies, or flat T/TEB);
         # on flat pure EB (blue C_EE, no l <= 20 reionization bump), splitting at lc ~ 300 hurts conditioning.
         curved = np.issubdtype(op.ells("dat").dtype, np.integer)
-        use_2lvl = (self.prec_mode in ("twolevel", "multigrid", "ring")) and (curved or ("T" in fields))
+        use_2lvl = (self.prec_mode in ("twolevel", "multigrid", "ring", "tiles")) and (curved or ("T" in fields))
         M_low_len = _DualLowLSqrt(op, noise, C_len_dat, fields, chol_max=self._chol_max) if use_2lvl else None
         if self._Clen_arr is None:
             M_low_unl = M_low_len
@@ -5045,11 +5124,11 @@ class WienerFilter:
         return self._dual_cache
 
     def _get_ring_unl(self):
-        if isinstance(self.M, (_RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond)):
+        if isinstance(self.M, _curved_preconds()):
             return self.M
         if self._ring_unl_cache is None:
             self._ring_unl_cache = _make_curved_ring_precond(self.op, self.noise, self._C_arr, self.fields, self.M_iso,
-                                                             l_mb_max=self._ring_lmax)
+                                                             l_mb_max=self._ring_lmax, kind=self._ring_kind)
         return self._ring_unl_cache
 
     def _get_flat_strip(self, which):
@@ -5118,11 +5197,12 @@ class WienerFilter:
             M_ring_len = M_unl
         elif isinstance(M_unl, _DisjointCapPrecond):
             M_ring_len = M_unl
-        elif isinstance(M_unl, (_RingBlockPrecond, _MultiAxisRingPrecond)) and snr_B_len <= 30.0:
+        elif isinstance(M_unl, (_RingBlockPrecond, _MultiAxisRingPrecond, _tile_class())) and snr_B_len <= 30.0:
             # reuse the unlensed ring-block factorization through the per-ell congruence (no extra memory or set-up)
             M_ring_len = _CongruenceRingPrecond(M_unl, op_d, noise, self._C_arr[:ld + 1], C_len_dat, fields)
         else:
-            M_ring_len = _make_curved_ring_precond(op_d, noise, C_len_dat, fields, l_mb_max=self._ring_lmax)
+            M_ring_len = _make_curved_ring_precond(op_d, noise, C_len_dat, fields, l_mb_max=self._ring_lmax,
+                                                   kind=self._ring_kind)
 
         S_len = PerMode(op_d, C_len_dat, "dat", fields).sqrt()
         # Choose inner PCG tolerance so inner Woodbury error e^T A0 e <= 1e-6 * r^T (I + K K^T)^{-1} r
@@ -5326,6 +5406,7 @@ class WienerFilter:
                 def A0_wh_d(u_v):
                     return u_v + S_d(noise.apply_Ninv(S_d(u_v)))
 
+                b = None
                 b_wh_d = S_d(noise.data_to_harm(d))
                 u0_wh_d = None
                 if u0 is not None:
@@ -5346,8 +5427,10 @@ class WienerFilter:
                     xwf = np.zeros_like(u_wh)
                     xwf[:, keep_ld] = xwf_d
                 sig = noise.signal_to_data(xwf_d)
-                res_pix = tuple(di - si for di, si in zip(d, sig))
-                y = noise.apply_ninv_sqrt_pix(res_pix)
+                for di, si in zip(d, sig):                            # in place: these are large at high resolution
+                    np.subtract(di, si, out=si)
+                y = noise.apply_ninv_sqrt_pix(sig)
+                del sig, si
                 xbar = noise.adj_beam(noise.apply_ninv_sqrt_pix(y))
                 r_ninv_r = noise.pix_dot(y, y)
                 u = _DualTagged(u_wh, dual_y=y, dual_b_sig=b_sig)
@@ -5843,7 +5926,7 @@ class WienerFilter:
         # uncoupled, where |M r| hides the error of a warm start: it needs |r| / |u| as well
         use_energy = method == "whitened" and (extended or not noise.is_isotropic and (
             "T" in fields
-            or isinstance(M, (_RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond))))
+            or isinstance(M, _curved_preconds())))
         if use_energy:
             u, it, res, r = _solve_harm_pcg_energy(op, A, M, b, u0=u0, tol=tol, maxiter=maxiter, return_residual=True)
         else:

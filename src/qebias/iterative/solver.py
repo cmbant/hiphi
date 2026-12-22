@@ -203,7 +203,7 @@ class MAPLensing:
     band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax, which keeps the remapped field
       free of aliasing to first order in the deflection: see CurvedLensingOp);
     cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
-    prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid" or "ring"; pixel noise only) and
+    prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid", "ring" or "tiles"; pixel noise only) and
     coarse low-l block cap (WienerFilter); ring_lmax: highest multipole of the curved-sky ring-block factorizations
     (WienerFilter; default all multipoles with peak C_l/N_l > 2);
     curl: if True, jointly reconstruct the gradient and curl potentials (phi, Omega);
@@ -667,7 +667,7 @@ class MAPLensing:
             shared_M = None
             if (self.sky == "full" and not self.noise.is_isotropic
                     and not getattr(self.noise, "is_uniform", False)
-                    and self.prec in ("multigrid", "ring")
+                    and self.prec in ("multigrid", "ring", "tiles")
                     and not getattr(self.wf.M, "is_disjoint", False)):
                 # share only the congruence wrapper, which maps vectors at lmax_unl to its lmax_dat factorization
                 M_len = self.wf._get_ring_len()[1]
