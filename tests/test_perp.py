@@ -1,17 +1,11 @@
 """Perpendicular gradient spectra in the lens response: the full-sky kernels (C_par +/- i C_perp on the lowering and
 raising kernels) against the flat-sky response vectors l C_par + l_perp C_perp at high L, for the response to phi and
-to the curl, and N1; and the flat-sky correction against lensing_bispectrum/code/qe.py (whose convention is checked
-against lensed maps) when that code is present."""
-import os
-import sys
-
+to the curl, and N1; and the full-sky response and N1 against direct sums over Wigner 3j symbols."""
 import numpy as np
 import pytest
 
 from conftest import setup
 from qebias import FlatSkyBiases, FullSkyBiases, spectra
-
-QE_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "lensing_bispectrum", "code")
 
 
 @pytest.fixture(scope="module")
@@ -58,39 +52,8 @@ def test_n1_lowL_vs_exact_perp(cmb, lmax=10):
     assert np.abs(v[1:7] - ref[1:7]).max() < 1e-10 * np.abs(ref[1:7]).max()
 
 
-@pytest.mark.skipif(not os.path.exists(os.path.join(QE_DIR, "qe.py")), reason="lensing_bispectrum/code not present")
-@pytest.mark.parametrize("fields,joint,use_eb,use_tb", [
-    ("EB", False, True, False),
-    ("TEB", True, True, True),
-    ("TEB", True, False, True),
-])
-def test_flat_vs_qe(cmb, fields, joint, use_eb, use_tb):
-    sys.path.insert(0, QE_DIR)
-    from qe import QE, cross  # noqa: F401
-    from spectra import Experiment as PExp
-    lmax = 800
-    NT, NP = spectra.white_noise(3.0, 3.0, lmax), spectra.white_noise(3.0 * np.sqrt(2), 3.0, lmax)
-    Ctot, Cg, Cp = spectra.matrices(cmb, lmax, NT, NP, perp=True)
-    if not use_eb:
-        Cp[:, 1, 2] = Cp[:, 2, 1] = 0
-    if not use_tb:
-        Cp[:, 0, 2] = Cp[:, 2, 0] = 0
-    q = QE(PExp("toy", 3.0, 3.0, lmin=30, lmax_T=lmax, lmax_P=lmax), fields=fields, nr=400, nphi=384,
-           spec={k: np.asarray(v) for k, v in cmb.items()}, f2="grad")
-    q._perp = dict(PP_perp=(2 * np.asarray(cmb["perp_EB"]) if use_eb else np.zeros_like(cmb["perp_EB"])),
-                   TP_perp=(np.asarray(cmb["perp_TB"]) if use_tb else np.zeros_like(cmb["perp_TB"])))
-    from qebias import inverse_filter, lensing
-    e = lensing(lmax, Cg, inverse_filter(Ctot, 30, lmax, lmax, joint=joint), fields)
-    L = 300
-    Lv, l = np.array([float(L), 0.0]), q.lv
-    g = q.g(l, Lv)
-    ref = q._int(np.einsum("nij,nij->n", g, q.f_perp(l, Lv - l))) / q._int(np.einsum("nij,nij->n", g, q.f(l, Lv - l)))
-    d = (FlatSkyBiases(e, e, Ctot, Cg, Cperp=Cp).response([L]) / FlatSkyBiases(e, e, Ctot, Cg).response([L]) - 1).real
-    assert abs(d[0] - ref) < 0.02 * abs(ref)
-
-
 def _c_mp_x(s, t, Cg, Cp, l):
-    """(C^-(s,t), C^+(s,t)) in qebias's _sX convention from full_sky_lensed_gradient_spectra.tex Eqs. (14)-(15)."""
+    """(C^-(s,t), C^+(s,t)) in qebias's _sX convention from the full-sky lensed gradient spectra (C_par +- C_perp)."""
     tt, ee, bb, te = Cg[l, 0, 0], Cg[l, 1, 1], Cg[l, 2, 2], Cg[l, 0, 1]
     eb_p, tb_p = Cp[l, 1, 2], Cp[l, 0, 2]
     if (s, t) == (0, 0):
@@ -111,7 +74,7 @@ def _c_mp_x(s, t, Cg, Cp, l):
 
 def test_fullsky_response_perp_vs_3j(cmb, lmax=8):
     """Independent harmonic Wigner-3j check of FullSkyBiases.response with Cperp (both perp_EB and perp_TB,
-    lensing and curl) directly from full_sky_lensed_gradient_spectra.tex Eqs. (9)-(15)."""
+    lensing and curl) ."""
     from sympy.physics.wigner import wigner_3j
     cache = {}
 

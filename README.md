@@ -239,7 +239,7 @@ stops earlier (pass a smaller `qmax` to truncate deliberately).
 `k.vectors(L1, L2, L3)` constructs wavevectors `(v1, v2, v3)` of lengths `L_i + shift`
 summing to zero (`v1` along `+x`, `v2` in the upper half-plane, `v1 x v2 >= 0`): for parity-odd combinations (e.g. one
 or three curl/rotation legs) an odd permutation of `(L1, L2, L3)` reverses the triangle orientation and flips the sign
-of the kernel, and the curl potential is minus that of `lensing_bispectrum/code/qe.py`. By default `R`, `S`, `T0`,
+of the kernel, and the curl potential is minus that of Robertson & Lewis (2023). By default `R`, `S`, `T0`,
 `pair_kernels`, `T2` and `N2_M`
 normalize with the grid response (`resp=` accepts a single 1D response array or `(R_x, R_y, R_z)` with optional `None`
 entries; vanishing responses, such as the full-sky temperature curl at `L = 1`, give `0.0`).
@@ -527,6 +527,5 @@ compares the full-sky normalizations and cross-responses of Hu-Okamoto lensing, 
 estimators with tempura (pytempura) when it is installed (about 1e-5; not a requirement); `tests/test_falafel.py` compares the map-level estimators (`maps.qe_alm`: lensing, curl, amplitude, source and EB rotation) with falafel when it and pixell are installed (agreement to round-off); `tests/test_qescov.py` compares temperature N1 with qescov when it is installed;
 `tests/test_flat_twocentre.py` compares the flat-sky N1 at all L with the per-multipole calculation;
 `tests/test_lensitbiases.py` compares the flat-sky response and N1 with lensitbiases, only when `LENSITBIASES`
-points to a checkout (it is not a requirement); `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the flat
-sky against the independent, simulation-checked code of `lensing_bispectrum/code/qe.py`, and the full-sky response
-and N1 against a direct Wigner-3j evaluation).
+points to a checkout (it is not a requirement); `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the full-sky
+response and N1 against a direct Wigner-3j evaluation).

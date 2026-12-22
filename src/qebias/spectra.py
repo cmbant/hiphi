@@ -11,7 +11,7 @@ perpendicular to l for polarization (LCH App. C); with the convention
 
 the TEB matrix C_perp has only the elements EB = BE = -C^{PP perp}/2 and TB = BT = -C^{TP perp} relative to the
 LCH App. C / CAMB >= 2.0.6 definitions (keys perp_EB, perp_TB; CAMB <= 2.0.5 returned the opposite sign), the signs
-checked against lensed flat-sky maps (lensing_bispectrum/camb_perp_signs.md).
+checked against lensed flat-sky maps.
 """
 import hashlib
 import os

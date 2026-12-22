@@ -79,7 +79,7 @@ class LensingBiases:
         lmax, and the angles needed scale roughly as 1/lmax (at lmax = 150, beta_hi = 8 deg is 5% wrong at L = 30).
         A sharp cut of the filtered weights where the signal to noise is still high (at lmin, or at lmax) makes the
         kernels ring, which needs the wide run at low L (Lswitch = 2 is only safe for weights that go smoothly to
-        zero at both ends; see fullsky_biases.tex, Sec. IV.B)."""
+        zero at both ends)."""
         Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
         Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
         clpp = np.asarray(clpp, dtype=float)

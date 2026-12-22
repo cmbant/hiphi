@@ -20,8 +20,8 @@ l_perp = (-l_y, l_x))
                     + (Q.l2_perp) Cp^{b,-b'}(l2) e12^{-b},          Q = l1 + l2
 
 (for a mode of the curl potential Q is replaced by (-Q_y, Q_x), as FlatSkyBiases.response: the curl potential of
-this package is minus that of Robertson & Lewis 2023 and lensing_bispectrum/code/qe.py), and the second-order
-response f2 of flatsky.n2 (sum over the subsets of the two lens modes; exact with CAMB's gradient-gradient spectra).
+this package is minus that of Robertson & Lewis 2023), and the second-order response f2 of flatsky.n2 (sum over the
+subsets of the two lens modes; exact with CAMB's gradient-gradient spectra).
 The other fields respond linearly (FlatSkyBiases._response_linear).
 
 Kernels (unnormalized; divide by the responses R_L of the estimators, e.g. FlatSkyBiases.response, for normalized
@@ -34,8 +34,7 @@ estimators, and multiply by L(L+1)/2 per lensing leg for the convergence):
   T0u(L1, L2)      triple cumulant <xbar(L1) ybar(L2) zbar(L3)> of an isotropic Gaussian CMB, L3 = -L1 - L2:
                    8 int_l G_x(l, L1 - l) G_y(-l, L2 + l) G_z(-L2 - l, l - L1) C(l) C(L2 + l) C(L1 - l)
 
-as in lensing_bispectrum/code/qe.py (R2, N1resp, T0, there for normalized lensing estimators).  The integrals use a
-polar grid in l (Gauss-Legendre in |l|, uniform in angle) by default, or a Cartesian grid (`grid="cart"`).
+The integrals use a polar grid in l (Gauss-Legendre in |l|, uniform in angle) by default, or a Cartesian grid (`grid="cart"`).
 
 The normalized kernels on a triangle of multipoles (L1, L2, L3) (wavevectors of lengths L_i + shift summing to zero
 with v1 along +x and v2 in the upper half-plane, `vectors`), with n(L) = L(L+1)/2 for a lensing or curl field in the
@@ -48,10 +47,9 @@ normalization "kappa" (sqrt(L(L+1)) for "deflection", 1 for "phi" and for other 
   pair_kernels(L1, L2, L3, clpp)  normalized (qv, wq, K, Q) from pair_loops  N^(2)_P = Q C^{kappa a}_{L3}
   N2_M(Ls, clpp)                  second-order mean-squared power bias       (1/2) int_q R2_x conj(R2_y) C^pp C^pp
 
-(qe.kappa_R, kappa_S, kappa_T0 for kappa estimators; there shift = 0 and n = L^2/2).  For parity-odd combinations
-(e.g. one or three curl/rotation legs), an odd permutation of (L1, L2, L3) reverses the orientation of `vectors` and
-negates the kernel.  Validated against qe.py at lmax = 1000 for T, EB and TEB: 0.1-0.3% (both f2 forms), except
-about 2% at strongly squeezed triangles, where the quadrature of both codes converges slowly.
+For parity-odd combinations (e.g. one or three curl/rotation legs), an odd permutation of (L1, L2, L3) reverses the
+orientation of `vectors` and negates the kernel.  Validated against an independent flat-sky code at lmax = 1000 for T,
+EB and TEB: 0.1-0.3% (both f2 forms), except about 2% at strongly squeezed triangles, where the quadrature of both codes converges slowly.
 
 Band edges: a leg weight cut to l = i0..i1 covers [i0 - 1/2, i1 + 1/2] in |l| - shift (the full-sky sum, as
 FlatSkyBiases), with the edges smoothed over `edge` multipoles.  The default polar grid (nr = 384, nphi = 256) puts
@@ -171,8 +169,8 @@ class FlatKernels:
     first-order f and the responses include Cperp when given.  An estimator without a field (field=None) is
     normalized by its lensing response and not rescaled by norm.
     resp: optional responses (R_x, R_y, R_z) (or one array for all three) indexed by multipole (None entries: this
-    grid's response) used by the normalized kernels R, S and T0; by default they use the response on this grid, like
-    qe.py, which cancels most of the quadrature error."""
+    grid's response) used by the normalized kernels R, S and T0; by default they use the response on this grid,
+    which cancels most of the quadrature error."""
 
     # Real TEB-basis kernels (_bispec.c *_real_c) are used automatically when the spectra are parity even and every
     # estimator folds into real TEB weights (all the package's estimators); otherwise, or with real_fast = False (on
@@ -1276,7 +1274,7 @@ class FlatKernels:
     def pair_loops(self, L1, L2, clpp, nq=(32, 24), qmin=2.0, chunk=200000, kinds=("lens", "lens"), q=None,
                    qmax=None):
         """Terms of the pair cumulant <xbar(L1) ybar(L2)>_CMB,c with no isotropic link, to third order in the lenses
-        (unnormalized; L1, L2 wavevectors, L3 = -L1 - L2; qe.pair_loops for x = y = phi):
+        (unnormalized; L1, L2 wavevectors, L3 = -L1 - L2):
 
           2 Tr[G_x D1 G_y D1] = int_q Ku(q) phi(q) phi(L1 + L2 - q)             (the kernel of N1 off the diagonal),
           4 Tr[G_x D1 G_y D2] -> S3u phi(-L3), the lens of D1 contracted with one lens of D2:
@@ -1393,7 +1391,7 @@ class FlatKernels:
 
     def T2loop(self, L1, L2, clpp, nq=(80, 32), qmin=2.0, chunk=400000, q=None, qmax=None):
         """Coupled first-order (N1-type) term of the triple cumulant <xbar(L1) ybar(L2) zbar(L3)>, L3 = -L1 - L2
-        (unnormalized; qe.T2loop): rings of the three estimators with one isotropic link and two first-order links
+        (unnormalized): rings of the three estimators with one isotropic link and two first-order links
         whose lens modes are contracted with C^phiphi, summed over the estimator with the two lens links.  Divide by
         R_x(L1) R_y(L2) R_z(L3) and multiply by field_norm per lensing/curl leg to normalize.  Lens modes as
         pair_loops (qgrid(nq, qmin, qmax), default qmax 2 lmax, or q).  chunk: retained for API compatibility (unused
@@ -1443,7 +1441,7 @@ class FlatKernels:
     def R(self, L1, L2, L3, norm="kappa", kinds=("lens", "lens")):
         """Second-order mean-response kernel of x at L1 for the lens fields kinds = (a, b) at L2, L3 (dimensionless
         for lensing/curl estimators in the same normalization): N^(2)_{xhat a' b'} = R C^{a a'}_{L2} C^{b b'}_{L3}
-        (qe.kappa_R; fields in the normalization norm, "kappa" for lensing and curl).  L1 is a scalar multipole; L2
+        (fields in the normalization norm, "kappa" for lensing and curl).  L1 is a scalar multipole; L2
         and L3 may be scalars (returning a scalar) or 1D arrays of equal length (evaluated in a single batched C
         call via R2u, returning a 1D array).  Returns 0.0 (or zeros) if the normalizing response at L1 vanishes;
         parity-odd combinations flip sign under L2 <-> L3 (orientation of `vectors`)."""
@@ -1479,7 +1477,7 @@ class FlatKernels:
         return _real(val) if scalar else _real_arr(val)
 
     def S(self, L1, L2, L3, norm="kappa", field="lens"):
-        """First-order kernel of the pair cumulant: N^(1)_{xhat yhat a} = S C^{field, a}_{L3} (qe.kappa_S).  Returns
+        """First-order kernel of the pair cumulant: N^(1)_{xhat yhat a} = S C^{field, a}_{L3}.  Returns
         0.0 if a normalizing response vanishes; parity-odd combinations flip sign under odd permutations of
         (L1, L2, L3) (orientation of `vectors`)."""
         self._check_L((L1, L2, L3), (self.x, self.y, None))
@@ -1492,7 +1490,7 @@ class FlatKernels:
         return _real(n * su / denom)
 
     def T0(self, L1, L2, L3, norm="kappa"):
-        """Gaussian (N^(0)) bispectrum of the normalized estimators x, y, z at L1, L2, L3 (qe.kappa_T0).  Returns 0.0
+        """Gaussian (N^(0)) bispectrum of the normalized estimators x, y, z at L1, L2, L3.  Returns 0.0
         if a normalizing response vanishes; parity-odd combinations flip sign under odd permutations of (L1, L2, L3)
         (orientation of `vectors`)."""
         self._check_L((L1, L2, L3), (self.x, self.y, self.z))
@@ -1549,7 +1547,7 @@ class FlatKernels:
     # ---- second-order mean-squared power-spectrum bias N^(2)_M ----------------------------------------------------
     def N2_Mu(self, Ls, clpp, nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """Unnormalized second-order mean-squared power-spectrum bias of estimators x and y at the multipoles Ls
-        (flat sky; the counterpart of FlatN2.N2u, lensing_bispectrum.tex eq:rotMM):
+        (flat sky; the counterpart of the pair bias FlatN2.N2u):
 
           N^(2)u_{M,xy}(L) = (1/2) int_q R2u_x(L; q, L - q) conj(R2u_y(L; q, L - q)) C^phiphi_q C^phiphi_|L - q|.
 
