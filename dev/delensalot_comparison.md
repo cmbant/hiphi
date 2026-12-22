@@ -66,10 +66,27 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
   of the linear response up to lmax 2000 (0.1 at lmax 3000, where R^MF is small). Adding only the lensed power from
   lmax < l <= lmax_unl to the noise gives most of the effect; the rest is that the B data also measure those E modes.
   Derivation in `meanfield.py` and `lensing_bispectrum/fullsky_biases.tex`.
-- **Correlation with the input** (16 simulations, 8 iterations): unlensed- minus lensed-filter +0.0015 to +0.0051
-  above L = 10 (2.5 sigma at L = 10-29, 6-17 sigma above); lensed-filter minus none +0.0007 to +0.0022. An earlier
-  version of this note took this to mean that the unlensed filters are the better mean field. It does not follow:
-  the correlation can gain from extra shrinkage or from convergence speed. Runs to convergence are in progress.
+- **Masked skies** (`mf="hybrid"`): the term added to the Monte Carlo g_MF(0) now uses the same functional, at the mean
+  depth of the observed area and with the power of phi per observed area. It used the phi = 0 response at the
+  full-sky-averaged depth, i.e. times fsky, although a MAP phi is already confined to the observed area. Simulated /
+  model at two masked MAP estimates (flat sky, fsky 0.47, EB, 1.5 muK-arcmin, lmax 500), L = 100-500: 0.90-1.01 now,
+  0.67-0.91 before (first estimate only). Below L = 100 the simulations are too noisy to tell.
+- **Effect on the estimate** (EB, lmax 500, 4 simulations, 30 iterations; correlation with the input, and in brackets
+  W = <phi_MAP phi_in> / <phi_in phi_in>):
+
+  | Mean field | L = 100-199 | 200-299 | 300-399 | 400-500 |
+  |---|---|---|---|---|
+  | none | 0.840 (0.76) | 0.718 (0.67) | 0.528 (0.47) | 0.328 (0.20) |
+  | lensed filters | 0.842 (0.76) | 0.722 (0.64) | 0.533 (0.43) | 0.333 (0.20) |
+  | unlensed filters, "linear" | 0.846 (0.72) | 0.729 (0.49) | 0.544 (0.28) | 0.339 (0.14) |
+  | response calibrated on simulations at the MAP | 0.845 (0.77) | 0.728 (0.61) | 0.540 (0.38) | 0.338 (0.17) |
+  | finite-phi, "analytic" | 0.845 (0.77) | 0.728 (0.61) | 0.541 (0.37) | 0.339 (0.16) |
+
+  "analytic" reproduces the calibrated response. "linear" correlates better with the input by 0.001-0.002 (2-11 sigma)
+  at L = 60-400: shrinking more than the posterior does helps the correlation slightly, so correlation does not show
+  which mean field is right. The gain of "analytic" is the correct posterior and W, not a better map. Correlations above
+  L = 30 are highest near iteration 8 and fall by up to 0.005 by iteration 30, while W still rises below L = 300: W
+  depends on the number of iterations as well.
 
 ## 4. Effective normalization W of the MAP depends on the mean-field treatment
 

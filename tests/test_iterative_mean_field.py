@@ -167,3 +167,36 @@ def test_modes_linear_option_and_different_priors(cmb):
         om = np.where(extra, 1e-4, 0).astype(complex)
         a, b = (mp._mf_finite(0 * om, om) for _ in range(2))
         assert np.all(a[2][extra] != 0) and a[0] == b[0]
+
+
+def test_masked_hybrid_response(cmb):
+    """mf="hybrid": the finite-phi term against simulated g_MF(phi) - g_MF(0) under a mask, for a phi confined to the
+    observed area as a MAP estimate is; for uniform depth it is the term of mf="analytic"."""
+    ld, lu, n, box = 400, 600, 128, np.radians(24.0)
+    dx = box / n
+    x = (np.arange(n) + 0.5) / n
+    prof = 0.5 - 0.5 * np.cos(np.pi * np.clip(np.minimum(x - 0.12, 0.88 - x) / 0.05, 0, 1))
+    beam = qb.iterative.gaussian_beam(1.0, ld, lmin=2)
+    kw = dict(spec=cmb, Lmax=ld, lmax_unl=lu, nthreads=4)
+    for mask in (np.outer(prof, prof), np.ones((n, n))):
+        ninv = mask * dx ** 2 / (1.0 * spectra.ARCMIN) ** 2
+        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=ninv, beam_P=beam, fields="EB")
+        mp = MAPLensing(noise=noise, mf="hybrid", **kw)
+        if mask.min() == 1:
+            exp = qb.Experiment(delta_T=1 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=ld, lmax_P=ld)
+            iso = MAPLensing(exp, "EB", sky="flat", n=n, box=box, **kw)
+            assert np.allclose(mp.Rmf, iso.Rmf, rtol=1e-6)
+            assert np.allclose(mp._mf_finite(phi)[1], iso._mf_finite(phi)[1], rtol=1e-6)
+            break
+        _, phi = mp.simulate(np.random.default_rng(8))
+        # apodized window on the potential, keeping only L > 60 to limit the edge gradients
+        real = np.fft.ifft2(np.where(mp.op.t > 60, phi, 0)) * mask
+        phi = np.where(mp.keep, np.fft.fft2(real), 0)
+        st = mp.op.deflection(phi)
+        mc = MCMeanField(mp.op, mp.wf, ld, n_sims=6, seed=9)
+        g = mc.evaluate(st, cg_tol=1e-4)[0] - mc.evaluate(None, cg_tol=1e-4)[0]
+        y = np.where(mp.keep & (mp.op.t >= 150), phi, 0)
+        model = mp.dot(mp.Rmf * phi + mp._mf_finite(phi)[1], y)
+        ratio = mp.dot(g, y) / model
+        assert mp.dot(g, y) < 0.7 * mp.dot(mp.Rmf * phi, y)
+    assert abs(ratio - 1) < 0.12

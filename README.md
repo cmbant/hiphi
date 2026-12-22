@@ -355,7 +355,7 @@ as on the sphere (a 4-iteration `TEB` run on the apodized patch above: 105 s).
 
 The solver subtracts the masked QE mean field at the starting point. By default (`mf="hybrid"`) it combines a one-time
 signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations)
-with the sky-averaged analytic linear response; `mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common
+with the finite-`phi` analytic response at the mean depth of the observed area; `mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common
 random numbers at every iteration:
 
 ```python
