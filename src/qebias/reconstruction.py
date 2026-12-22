@@ -451,7 +451,7 @@ class Reconstruction:
     def N2_M(self, Ls, norm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
         """Second-order mean-squared power-spectrum bias N^(2)_M (flat sky, FlatKernels.N2_M) at the multipoles Ls:
         (1/2) int_q |R2(L; q, L - q)|^2 C^phiphi_q C^phiphi_|L - q| (the counterpart of the pair bias N2 = N^(2)_P,
-        lensing_bispectrum.tex Eq. (B6)).  Normalized with the kernel-grid response (cancelling quadrature error)
+        lensing_bispectrum.tex eq:rotMM).  Normalized with the kernel-grid response (cancelling quadrature error)
         and zeroed where the full-sky response vanishes.  The response spectra must extend to about lmax + 2000
         (spec_lmax) and the lens modes run to qmax (default max(2 lmax, lmax + 2000), at least that of N2; C^phiphi must reach
         it).  f2: "exact" (spec["gradgrad"], default when present) or "grad"; nq: (radial, angular) points of the

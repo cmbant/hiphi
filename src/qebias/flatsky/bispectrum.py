@@ -59,7 +59,9 @@ the edges of the legs at l on panel boundaries, but those of the legs at L - l c
 are accurate to about 1% (0.3% at 768 x 512); grid="cart" (cells of side dl, edges smoothed over a cell) converges
 smoothly as dl^2: about 1% at dl = 2 and 0.3% at dl = 1 for lmax = 500.
 """
+import copy
 import ctypes
+import warnings
 
 import numpy as np
 
@@ -69,6 +71,7 @@ from ._clib import EstDataC, EstDataRealC, SpecDataC, SpecDataRealC, call as _bi
 from .n2 import gradgrad_frame
 
 NEG = [0, 2, 1]          # index of the component -b
+LOOP_GRID = (128, 96)    # default (nr, nphi) of the normalized loop kernels, whose integrands are averaged over lens modes
 N2M_QMAX_MARGIN = 2000   # N2_M: default lens modes to max(2 lmax, lmax + this), response spectra to lmax + this
 _B = np.array(COMPS)
 _FIELD_CODE = {"lens": 0, "curl": 1, "amp": 2, "tau": 3, "rot": 4, "src": 5}
@@ -161,7 +164,9 @@ class FlatKernels:
     gradgrad: CAMB's flat-sky gradient-gradient spectra for the exact f2 (default: the response spectra, the
     gradient-spectrum approximation).  shift: |l| = l + shift; grid: "polar" (nr radial Gauss-Legendre points in
     panels, nphi angles) or "cart" (cells of side dl, default lmax / 250); edge: smoothing width of the band edges
-    (default 1 for polar, dl for cart); nthreads: OpenMP threads (default config.NTHREADS).
+    (default 1 for polar, dl for cart).  By default nr = 384, nphi = 256 for R, S, T0 and the unnormalized kernels, and
+    the coarser LOOP_GRID = (128, 96) for the normalized loop kernels pair_kernels, T2 and N2_M, 5-10 times faster and
+    within about 0.5% (1% for T2 on squeezed triangles); nr or nphi given are used for everything.  nthreads: OpenMP threads (default config.NTHREADS).
     The second-order response f2 has no perpendicular-gradient term in the gradient form (gradgrad=None), while the
     first-order f and the responses include Cperp when given.  An estimator without a field (field=None) is
     normalized by its lensing response and not rescaled by norm.
@@ -174,8 +179,8 @@ class FlatKernels:
     # the class or an instance, e.g. for validation), the general complex spin-basis kernels.  Both agree to round-off.
     real_fast = True
 
-    def __init__(self, x, y=None, z=None, *, Ctot, Cresp, Cperp=None, Clen=None, gradgrad=None, shift=0.5, nr=384,
-                 nphi=256, resp=None, grid="polar", dl=None, edge=None, nthreads=None):
+    def __init__(self, x, y=None, z=None, *, Ctot, Cresp, Cperp=None, Clen=None, gradgrad=None, shift=0.5, nr=None,
+                 nphi=None, resp=None, grid="polar", dl=None, edge=None, nthreads=None):
         self.x, self.y, self.z = x, y or x, z or y or x
         self.resp = _parse_resp(resp)
         self._Rc = {}
@@ -187,7 +192,8 @@ class FlatKernels:
         self._act_cache = {}
         self._spec_real_cache = {}
         self._est_real_cache = {}
-        if (edge is not None and not edge > 0) or (dl is not None and not dl > 0) or not (nr > 0 and nphi > 0):
+        if (edge is not None and not edge > 0) or (dl is not None and not dl > 0) or not all(
+                n is None or n > 0 for n in (nr, nphi)):
             raise ValueError("edge, dl, nr and nphi must be positive")
         lm = {e.lmax for e in (self.x, self.y, self.z)}
         if len(lm) != 1:
@@ -210,14 +216,12 @@ class FlatKernels:
         # the l grid.  polar: Gauss-Legendre panels in |l| split at the smoothed band edges of the leg weights,
         # uniform in angle; cart: square cells of side dl.  The band edges are smoothed over `edge` multipoles.
         self.grid = grid
+        self._loop_grid = None
         if grid == "polar":
             self.edge = 1.0 if edge is None else float(edge)
-            r, wr = self._radial(int(nr))
-            th = (np.arange(int(nphi)) + 0.5) * 2 * np.pi / int(nphi)
-            R, TH = np.meshgrid(r, th, indexing="ij")
-            self.lv = np.ascontiguousarray(np.stack([R * np.cos(TH), R * np.sin(TH)], -1).reshape(-1, 2), float)
-            self.w = np.ascontiguousarray(
-                (np.outer(wr * r, np.full(int(nphi), 2 * np.pi / int(nphi))) / (2 * np.pi) ** 2).ravel(), float)
+            self.lv, self.w = self._polar(int(nr or 384), int(nphi or 256))
+            if nr is None and nphi is None:
+                self._loop_grid = self._polar(*LOOP_GRID), {}
         elif grid == "cart":
             dl = float(dl if dl is not None else max(1.0, lmax / 250))
             self.edge = dl if edge is None else float(edge)
@@ -229,6 +233,23 @@ class FlatKernels:
             self.w = np.ascontiguousarray(np.full(len(self.lv), dl ** 2 / (2 * np.pi) ** 2), float)
         else:
             raise ValueError(f"grid must be 'polar' or 'cart', not {grid!r}")
+
+    def _polar(self, nr, nphi):
+        r, wr = self._radial(nr)
+        th = (np.arange(nphi) + 0.5) * 2 * np.pi / nphi
+        R, TH = np.meshgrid(r, th, indexing="ij")
+        return (np.ascontiguousarray(np.stack([R * np.cos(TH), R * np.sin(TH)], -1).reshape(-1, 2), float),
+                np.ascontiguousarray((np.outer(wr * r, np.full(nphi, 2 * np.pi / nphi)) / (2 * np.pi) ** 2).ravel(), float))
+
+    def _loops(self):
+        """These kernels on the grid of the normalized loop kernels (self unless the grid is the default one): the
+        response that normalizes them is on the same grid, which cancels most of the quadrature error."""
+        if self._loop_grid is None:
+            return self
+        k = copy.copy(self)                                  # (shares the spectra and estimator caches)
+        (k.lv, k.w), k._Rc = self._loop_grid
+        k._loop_grid = None
+        return k
 
     @property
     def nt(self):
@@ -1266,12 +1287,23 @@ class FlatKernels:
         R_y(L2) (and apply field_norm per lensing/curl leg: n_x(L1) n_y(L2) for Ku, n_x(L1) n_y(L2) / n_lens(L3) for
         S3u) to normalize.  kinds: the fields of the two first-order links of Ku ("lens", "curl", ...; S3u is always
         for lensing).  chunk: retained for API compatibility (unused by the C/OpenMP kernel).  At L2 = -L1, int_q Ku
-        C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra should reach lmax + max|q| + |L3| for
-        S3u (zero beyond)."""
+        C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra should reach
+        lmax + min(|L3|, max(|L1|, |L2|)) for S3u (at most 2 lmax for |L1|, |L2| <= lmax; zero beyond, with a warning when
+        the band reaches further)."""
         _check_kinds(kinds, tuple(_FIELD_CODE))
         k0, k1 = self._field_code(kinds[0]), self._field_code(kinds[1])
         L1, L2 = self._vec(L1), self._vec(L2)
         qv, wq = self._lens_modes(clpp, nq, qmin, qmax, q)
+        # f2 has the CMB at l + L3 and l + q = -(L3 + L2 - l'), with l and L1 - l, and l' and L2 - l', in the band
+        need = 0
+        for Li in (L1, L2):
+            in_band = np.hypot(*(Li - self.lv).T) <= self._rmax()
+            if np.any(in_band):
+                need = max(need, int(np.hypot(*(self.lv[in_band] - L1 - L2).T).max() - self.shift))
+        have = min(len(self.Cg), len(self.Ht) if self.Ht is not None else len(self.Cg)) - 1
+        if have < need:
+            warnings.warn(f"the response spectra end at {have} < {need}: S3u (Q of pair_kernels) lacks the CMB modes beyond; "
+                          "pass a larger spec_lmax (the kernel K is not affected)", UserWarning, stacklevel=2)
         qv_c = np.ascontiguousarray(qv, dtype=np.float64)
         nq_ = len(qv_c)
         act = self._active(self.x, self.y)
@@ -1359,7 +1391,7 @@ class FlatKernels:
             ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
         return complex(re.value, im.value)
 
-    def T2loop(self, L1, L2, clpp, nq=(40, 32), qmin=2.0, chunk=400000, q=None, qmax=None):
+    def T2loop(self, L1, L2, clpp, nq=(80, 32), qmin=2.0, chunk=400000, q=None, qmax=None):
         """Coupled first-order (N1-type) term of the triple cumulant <xbar(L1) ybar(L2) zbar(L3)>, L3 = -L1 - L2
         (unnormalized; qe.T2loop): rings of the three estimators with one isotropic link and two first-order links
         whose lens modes are contracted with C^phiphi, summed over the estimator with the two lens links.  Divide by
@@ -1488,6 +1520,7 @@ class FlatKernels:
         self._check_L((L1, L2, L3), (self.x, self.y, None))
         _check_kinds(kinds, tuple(_FIELD_CODE))
         v1, v2, v3 = self.vectors(L1, L2, L3)
+        self = self._loops()
         denom = self._norm(0, self.x, L1) * self._norm(1, self.y, L2)
         if denom == 0:
             qv, wq = self._lens_modes(clpp, nq, qmin, qmax, q)
@@ -1498,12 +1531,14 @@ class FlatKernels:
         Q = _real(nxy / _fnorm(L3, norm, "lens") * S3u / denom)
         return qv, wq, K, Q
 
-    def T2(self, L1, L2, L3, clpp, norm="kappa", nq=(40, 32), qmin=2.0, q=None, qmax=None):
+    def T2(self, L1, L2, L3, clpp, norm="kappa", nq=(80, 32), qmin=2.0, q=None, qmax=None):
         """Normalized coupled first-order (N1-type) triple cumulant N^(1)_T of estimators x, y, z on the triangle
-        (L1, L2, L3) (wrapper around T2loop, parallel to T0).  Returns 0.0 if a normalizing response vanishes;
+        (L1, L2, L3) (wrapper around T2loop, parallel to T0).  For squeezed triangles the three rings nearly cancel
+        and need the 80 radial lens modes of the default nq (40 are up to 40% off).  Returns 0.0 if a normalizing response vanishes;
         parity-odd combinations flip sign under odd permutations of (L1, L2, L3)."""
         self._check_L((L1, L2, L3), (self.x, self.y, self.z))
         v1, v2, v3 = self.vectors(L1, L2, L3)
+        self = self._loops()
         denom = self._norm(0, self.x, L1) * self._norm(1, self.y, L2) * self._norm(2, self.z, L3)
         if denom == 0:
             return 0.0
@@ -1514,7 +1549,7 @@ class FlatKernels:
     # ---- second-order mean-squared power-spectrum bias N^(2)_M ----------------------------------------------------
     def N2_Mu(self, Ls, clpp, nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """Unnormalized second-order mean-squared power-spectrum bias of estimators x and y at the multipoles Ls
-        (flat sky; the counterpart of FlatN2.N2u, lensing_bispectrum.tex Eq. (B6)):
+        (flat sky; the counterpart of FlatN2.N2u, lensing_bispectrum.tex eq:rotMM):
 
           N^(2)u_{M,xy}(L) = (1/2) int_q R2u_x(L; q, L - q) conj(R2u_y(L; q, L - q)) C^phiphi_q C^phiphi_|L - q|.
 
@@ -1599,7 +1634,8 @@ class FlatKernels:
         """Normalized second-order mean-squared power-spectrum bias N^(2)_M of estimators x and y at the multipoles
         Ls (flat sky; returns 0 for lens/curl at L < 1 and where a normalizing response vanishes: the grid response
         does not vanish where the full-sky one does, e.g. temperature curl at L = 1, so pass resp= or use
-        Reconstruction.N2_M)."""
+        Reconstruction.N2_M).  Close to L = 2 lmax the default nq is not enough (15% low at 1.93 lmax for lmax 3000; within
+        1% for L <= 1.7 lmax)."""
         Ls = np.atleast_1d(np.asarray(Ls, float))
         if Ls.ndim != 1:
             raise ValueError("Ls must be a 1D sequence of multipoles")
@@ -1613,6 +1649,7 @@ class FlatKernels:
         out = np.zeros(len(Ls), complex)
         if not np.any(pos):
             return out.real
+        self = self._loops()
         Lp = Ls[pos]
         nu = self.N2_Mu(Lp, clpp, nq=nq, qmin=qmin, qmax=qmax, mirror=mirror)
         den = np.array([self._norm(0, self.x, L) * np.conj(self._norm(1, self.y, L)) for L in Lp])

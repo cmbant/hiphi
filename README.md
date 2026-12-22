@@ -239,8 +239,8 @@ normalize with the grid response (`resp=` accepts a single 1D response array or 
 entries; vanishing responses, such as the full-sky temperature curl at `L = 1`, give `0.0`).
 The unnormalized wavevector counterparts `k.pair_loops(v1, v2, rec.clpp)` (returning `(qv, wq, Ku, S3u)`),
 `k.T2loop(v1, v2, rec.clpp)` and `k.N2_Mu(Ls, rec.clpp)` are also exposed; divide by the responses `R_x(L1) R_y(L2)`
-(times `R_z(L3)` for `T2loop`, using `R_x(L) conj(R_y(L))` for `N2_Mu`) and apply `qb.field_norm` per leg to normalize. The default polar grid
-gives about 1%; `grid="cart", dl=...` converges smoothly as `dl^2`. All kernels use an OpenMP C backend.
+(times `R_z(L3)` for `T2loop`, using `R_x(L) conj(R_y(L))` for `N2_Mu`) and apply `qb.field_norm` per leg to normalize. The default polar grids
+give about 1% (`pair_kernels`, `T2` and `N2_M` use a coarser one than `R`, `S`, `T0`; set `nr`, `nphi` to choose), worse as a multipole approaches 2 lmax; `grid="cart", dl=...` converges smoothly as `dl^2`. All kernels use an OpenMP C backend.
 
 ```python
 k = rec.bispectrum()                    # exact second-order response when the spectra have gradgrad
