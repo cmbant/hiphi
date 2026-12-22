@@ -37,8 +37,8 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
 
   (errors below 0.5% of each value). So the unlensed-filter response is the right derivative at phi = 0, and the
   code is confirmed there, but at the true phi it is 4-5 times too large. The lensed-filter response is 1.8-2.9
-  times too small at the true phi, so it is the closer of the two. It is the qebias mean field
-  up to this change, now `mf="linear"`.
+  times too small at the true phi, so it is the closer of the two. The unlensed-filter
+  response was the qebias default and is now `mf="linear"`.
 - **Both the size and the phi dependence come from the unobserved modes lmax < l <= lmax_unl** (flat-sky simulations,
   same method, EB, 1.5 muK-arcmin, 1 arcmin; binned ratios from low to high L >= 200). CMB lensed into the data band
   from above the cut is extra variance that phi does not let the filter remove. It enters as phi^2, so the response
@@ -62,7 +62,8 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
   them, unlensed filters none). The average of (1/2) ln det Cov over lenses is a functional of the phi power spectrum,
   from two coupled equations with no fitted parameter; its gradient at the power of phi itself is the mean field.
   Simulated / predicted response at L >= 100: 1.00 (0.1 and 0.5 phi_true), 0.98-1.005 (phi_true), 0.96-1.04 (two MAP
-  estimates), and it reproduces the flat-sky table above from lmax 500 to 3000. Adding only the lensed power from
+  estimates), and it reproduces the flat-sky table above to 0.05
+  of the linear response up to lmax 2000 (0.1 at lmax 3000, where R^MF is small). Adding only the lensed power from
   lmax < l <= lmax_unl to the noise gives most of the effect; the rest is that the B data also measure those E modes.
   Derivation in `meanfield.py` and `lensing_bispectrum/fullsky_biases.tex`.
 - **Correlation with the input** (16 simulations, 8 iterations): unlensed- minus lensed-filter +0.0015 to +0.0051
