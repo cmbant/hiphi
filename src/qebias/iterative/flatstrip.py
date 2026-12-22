@@ -207,7 +207,7 @@ class _TileSchwarz:
     Only pixels whose weight (for Q and U the smaller eigenvalue of the 2 x 2 weight) is below `depth_ratio` of the
     peak enter the tiles; the others are treated as having the peak weight.  This changes A by a factor between
     depth_ratio and 1 at most, and the number of different tiles then grows with the length of the edges instead of
-    the area.  sizes: (core, overlap) in pixels per channel group, T then (Q, U).  A tile inverse is stored as
+    the area, unless a large area is shallower than that (with a deep centre most tiles need their own factor).  sizes: (core, overlap) in pixels per channel group, T then (Q, U).  A tile inverse is stored as
     1 + V V^T, without the terms below `drop`; all fully masked tiles share one."""
 
     is_multi_axis = True
@@ -242,8 +242,10 @@ class _TileSchwarz:
         if "E" in fields:
             qq, qu, uu = noise.ninv_P
             low = 0.5 * (qq + uu - np.hypot(qq - uu, 0.0 if qu is None else 2.0 * qu)) < depth_ratio * wP
-            self._dP = _sqrt_ninv_P((np.where(low, wP - qq, 0.0), None if qu is None else np.where(low, -qu, 0.0),
-                                     np.where(low, wP - uu, 0.0)))
+            # (clipped: wP can be a rounding error below the largest weight)
+            self._dP = _sqrt_ninv_P((np.where(low, np.maximum(wP - qq, 0.0), 0.0),
+                                     None if qu is None else np.where(low, -qu, 0.0),
+                                     np.where(low, np.maximum(wP - uu, 0.0), 0.0)))
             groups.append([k, k + 1])
             masked.append((low if wP > 0 else np.zeros_like(low), (qq == 0) & (uu == 0)))
         nc = self.nc = groups[-1][-1] + 1
@@ -305,7 +307,8 @@ class _TileSchwarz:
                         jobs.append((g, p[miss[I, J].ravel()], est, omega))
         with _blas_single_thread():
             todo = [(g, ps[0], est) for g, est, _, ps in full.values()] + [job[:3] for job in jobs]
-            Vs = list(_get_ring_pool(nt).map(factor, todo)) if nt > 1 else [factor(t) for t in todo]
+            # (at most 8 at a time: a T or P tile takes up to about 0.25 GB while it is factorized)
+            Vs = list(_get_ring_pool(min(nt, 8)).map(factor, todo)) if nt > 1 else [factor(t) for t in todo]
 
         # work items (flat indices (t, m) of t tiles sharing V, V, omega), split into chunks of similar cost
         def flat(g, p):

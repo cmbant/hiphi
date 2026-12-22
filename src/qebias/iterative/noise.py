@@ -901,6 +901,10 @@ class FlatPixelNoise:
     is_isotropic = False
     sky = "flat"
 
+    def __getstate__(self):
+        """Without the preconditioners that Wiener filters keep here (wiener._get_flat_strip)."""
+        return {k: v for k, v in self.__dict__.items() if k != "_flat_strip_shared"}
+
     def __init__(self, n, box, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB",
                  shift=0.5, nthreads=None):
         if fields not in FIELDS:

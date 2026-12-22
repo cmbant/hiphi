@@ -6,13 +6,17 @@
 - overlapping tiles give a small condition number on a disc and on an irregular footprint (unequal Q and U noise with a
   QU term, a field without data), alone and inside the sweep;
 - WienerFilter "dual_fcg" on a masked flat box agrees with the "data" solver at phi = 0 and at a lensed phi."""
+import gc
+import pickle
+import weakref
+
 import numpy as np
 import pytest
 
 from qebias import estimators as es
 from qebias.iterative import FlatLensingOp, FlatPixelNoise, WienerFilter, gaussian_beam
 from qebias.iterative.flatstrip import _StripBlockPrecond, _StripSweepPrecond, make_flat_strip_precond, strip_axes
-from qebias.iterative.wiener import FIELDS, PerMode, _dot, _solve_harm_pcg_energy
+from qebias.iterative.wiener import FIELDS, PerMode, _dot, _solve_harm_pcg_energy, _solve_harm_pcg_energy_batch
 
 
 def _spec(lmax, snr=1.0, cbb=0.2):
@@ -278,3 +282,42 @@ def test_whitened_extended_preconditioner():
     assert i1["converged"] and i2["converged"] and i1["iters"] < 0.6 * i3["iters"], (i1["iters"], i3["iters"])
     for x in (x1, x2):
         assert np.max(np.abs(x - x0)) < 1e-4 * np.max(np.abs(x0))
+
+
+def test_unequal_qu_weights_and_shared_preconditioner():
+    """Unequal Q and U weights on a disc (the peak weight times dx^2 / dx^2 can be a rounding error below the weight
+    itself, which gave NaN and a zero solution reported as converged); the preconditioner kept with the noise model is
+    shared between filters, not pickled, and freed with the model."""
+    rng = np.random.default_rng(8)
+    n, ld = 32, 250
+    x = np.arange(n) / n - 0.5
+    C = _spec(ld, cbb=0.0)
+    disc = np.hypot(x[:, None], x[None, :]) < 0.35
+    d = tuple(rng.standard_normal((n, n)) for _ in range(3))
+    op, _, _, _ = _setup(n, "EB", disc * 1.0, ld=ld)
+    dx2 = (op.box / n) ** 2
+    top = 300.0 * dx2 / C[ld, 1, 1]
+    top = next(v for v in top * (1.0 + 1e-3 * np.arange(1000)) if v / dx2 * dx2 < v)
+    noise = FlatPixelNoise(n, op.box, ld, ninv_P=(0.2 * top * disc, top * disc), beam_P=gaussian_beam(8.0, ld, lmin=2),
+                           fields="EB", nthreads=1)
+    wf = WienerFilter(op, C, noise=noise)
+    x1, _, _, i1 = wf.solve(None, d, tol=1e-8, maxiter=300, method="dual_fcg")
+    x2, _, _, i2 = wf.solve(None, d, tol=1e-8, maxiter=2000, method="data")
+    assert i1["converged"] and i2["converged"] and np.max(np.abs(x1 - x2)) < 1e-5 * np.max(np.abs(x2))
+    assert WienerFilter(op, C, noise=noise)._get_flat_strip("unl")[1] is wf._get_flat_strip("unl")[1]
+    assert not hasattr(pickle.loads(pickle.dumps(noise)), "_flat_strip_shared")
+    ref = weakref.ref(noise)
+    gc.disable()
+    try:
+        del wf, noise
+        assert ref() is None
+    finally:
+        gc.enable()
+
+
+def test_nan_preconditioner_is_not_converged():
+    op, noise, S, _ = _setup(16, "T", np.ones((16, 16)))
+    b = _rand(op, np.random.default_rng(1), 1)
+    nan = lambda x: x * np.nan                                    # noqa: E731
+    assert _solve_harm_pcg_energy(op, lambda x: x, nan, b)[2][-1] == np.inf
+    assert _solve_harm_pcg_energy_batch(op, lambda x: x, nan, b[None])[2][0][-1] == np.inf

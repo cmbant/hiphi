@@ -31,6 +31,7 @@ Spectra are (lmax + 1, 3, 3) TEB matrices (estimators.teb_matrix); harmonic vect
 fields ("T", "EB" or "TEB") in the coefficient layout of the operator (packed coefficients, or n x n Fourier grids).
 """
 import contextlib
+import copy
 import ctypes
 import hashlib
 import os
@@ -4613,7 +4614,7 @@ def _solve_dual_pcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200):
         rz = noise.pix_dot(r, z)
     if noise.pix_dot(b, b) == 0.0:
         return tuple(np.zeros_like(x) for x in b), tuple(np.zeros_like(x) for x in b), 0, [0.0]
-    if bMb <= 0.0 or rz < 0.0:
+    if not (np.isfinite(bMb) and bMb > 0.0 and rz >= 0.0):
         return y, r, 0, [np.inf]                      # indefinite preconditioner: report breakdown, not convergence
     res = [np.sqrt(rz) / bnorm]
     it = 0
@@ -4730,7 +4731,7 @@ def _solve_harm_pcg_energy_impl(op, A, M, b, u0=None, tol=1e-6, maxiter=100, bot
         r = b - A(u)
         z = M(r)
         rz = _dot(op, r, z)
-    if bMb <= 0.0 or rz < 0.0:
+    if not (np.isfinite(bMb) and bMb > 0.0 and rz >= 0.0):      # (also not converged with NaN)
         return (u, 0, [np.inf], r) if return_residual else (u, 0, [np.inf])
 
     def _err(u_v, r_v, z_v, rz_v):
@@ -4812,7 +4813,7 @@ def _solve_harm_pcg_energy_batch(op, A_batch, M_batch, b_batch, tol=1e-6, maxite
         for k in range(K):
             if bb[k] == 0.0:
                 res_hist.append([0.0])
-            elif bMb[k] <= 0.0:
+            elif not (np.isfinite(bMb[k]) and bMb[k] > 0.0):
                 res_hist.append([np.inf])
             else:
                 e0 = np.sqrt(rz[k]) / en_b[k] if en_b[k] > 0.0 else 0.0
@@ -5042,7 +5043,8 @@ class WienerFilter:
         root of the unlensed (which="unl": self.C restricted to the data band, the covariance of D(0) C D(0)^T) or
         lensed ("len") covariance, M the preconditioner of flatstrip.py (strip blocks, tiles or both), or the
         isotropic one when neither is needed.  M is kept with the noise model, so that filters with the same
-        covariance (the quadratic-estimator and MAP filters of MAPLensing) share it."""
+        covariance (the quadratic-estimator and MAP filters of MAPLensing) share it (the weights of a noise model must
+        not be changed after its first use)."""
         cache = self.__dict__.setdefault("_flat_strip_cache", {})
         if which not in cache:
             from .flatstrip import make_flat_strip_precond
@@ -5055,7 +5057,9 @@ class WienerFilter:
             M = next((m for tab, m in shared if tab.shape == S.table.shape
                       and np.allclose(tab, S.table, rtol=1e-10, atol=1e-14 * np.max(np.abs(tab)))), None)
             if M is None:
-                M = make_flat_strip_precond(op, noise, S, fields)
+                noise._ensure_sqrt_cache()
+                own = copy.copy(noise)                       # without the list, so that M does not refer to itself
+                M = make_flat_strip_precond(op, own, S, fields)
                 if M is None:
                     M = S.one_plus_inv(PerMode(op, noise.mean_Ninv_spec("full"), "dat", fields))
                 shared.append((S.table, M))
