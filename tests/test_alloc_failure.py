@@ -1,8 +1,9 @@
 """Heap-allocation failures in the C kernels are reported to Python as MemoryError (the kernels return nonzero)
-instead of dereferencing NULL. The failure is forced by asking a kernel for per-thread scratch of about a terabyte
-under a 16 GB address-space limit in a subprocess; the degenerate sizes (N = 0, no pairs) keep every loop empty, so
-nothing else is touched."""
+instead of dereferencing NULL. The failure is forced by asking a kernel for much more scratch than a 16 GB address-space
+limit in a subprocess allows (about a terabyte per thread in s_maps_cart, with degenerate sizes that keep every loop
+empty; 137 GB in r2u_real_c, which returns before it reads its arrays)."""
 import ctypes
+import os
 import subprocess
 import sys
 import textwrap
@@ -29,6 +30,27 @@ _SCRIPT = textwrap.dedent("""
 """)
 
 
+_SCRIPT_BISPEC = textwrap.dedent("""
+    import ctypes, resource
+    from qebias.flatsky import _clib
+    _clib.lib()
+    resource.setrlimit(resource.RLIMIT_AS, (16 << 30, 16 << 30))
+    S, null, i, d = _clib.SpecDataRealC(na=1), ctypes.c_void_p(0), ctypes.c_int, ctypes.c_double
+    try:
+        _clib.call("r2u_real_c", i(2**31 - 1), null, null, d(1.0), d(0.0), i(1), null, null, i(0), i(0),
+                   ctypes.byref(S), null, i(1))
+    except MemoryError as e:
+        print("MemoryError", e)
+""")
+
+
+def _run(script):
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300,
+                         env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert out.returncode == 0, out.stderr
+    return out.stdout
+
+
 def test_check_alloc():
     check_alloc(0, "s_maps_cart")
     with pytest.raises(MemoryError, match="allocation failed in s_maps_cart"):
@@ -39,8 +61,10 @@ def test_check_alloc():
 def test_kernel_reports_failed_allocation():
     from qebias.fullsky._clib import lib
     assert lib().s_maps_cart.restype is ctypes.c_int
-    out = subprocess.run([sys.executable, "-c", _SCRIPT], capture_output=True, text=True, timeout=300,
-                         env={**__import__("os").environ, "OMP_NUM_THREADS": "1"})
-    assert out.returncode == 0, out.stderr
-    assert "rc 1" in out.stdout, out.stdout + out.stderr
-    assert "MemoryError C kernel allocation failed in s_maps_cart" in out.stdout
+    out = _run(_SCRIPT)
+    assert "rc 1" in out and "MemoryError C kernel allocation failed in s_maps_cart" in out
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="relies on RLIMIT_AS limiting malloc (Linux)")
+def test_bispectrum_kernel_reports_failed_allocation():
+    assert "MemoryError C kernel allocation failed in r2u_real_c" in _run(_SCRIPT_BISPEC)
