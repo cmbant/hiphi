@@ -100,18 +100,20 @@ over 200 s), also when the band limit is moved out to where S/N < 1. Compressing
 instead gives small ranks (about 100) but the smallest eigenvalue of the preconditioned matrix is about 1e-5: the
 halves nearly cancel at high S/N, so each would be needed to a relative accuracy of about N/S.
 
-**Recommended order**
-1. Move tiles + strips into `flatstrip.py` and use them whenever the footprint guard now refuses. Then remove the
-   guard and the earlier flat pixel-dual fallback. For rectangles, use tiles only if they save time, not just
-   iterations. Batch over simulations as for the strips.
-2. `"whitened"`: extend the inverse noise of `M_iso` to lmax_unl (`_extrapolate_noise` exists): 213 to 25 iterations at
-   lmax 2000 (`delensalot_comparison.md`, Sec. 5). Small, both skies; `"delens"` stays the default.
-3. Outer iteration: the analytic mean-field response is 4 to 5 times too large at the true phi for deep EB
-   (same note, Sec. 3). This is an error in the answer, not a matter of convergence, and tighter Wiener filters do not
-   help; the mean field at finite phi and its curvature in H0 should be settled before tuning `cg_tol`.
-4. Sphere: the same algebra holds on HEALPix with the ring sweep as the global part and K from Legendre sums. It would
-   replace the separate hole, corner and block-Jacobi terms, but tile inverses are not shared between pixels at
-   different latitudes, so memory at high nside has to be checked first. Untested.
+**Plan** (the mean field at finite phi and the scaling of H0, listed here before, are now in the package:
+`delensalot_comparison.md`, Secs. 3 and 5)
+1. Tiles + strips in `flatstrip.py`, used by flat `"dual_fcg"` for every footprint the guard now refuses. The tiles take
+   over from the guard; the earlier flat pixel-dual solver stays only for `prec="iso"`. Batched applications, for
+   `solve_zero_batch`. For footprints the guard accepts, tiles are added only where they save time.
+2. Cost: the lensed solve needs 8 to 14 outer iterations whatever the footprint, so the time is in the inner solves
+   (tile products and threading, FFT count per application, one set-up for the unlensed and lensed covariances if the
+   tiles of one can serve the other).
+3. `"whitened"`: extend the inverse noise of `M_iso` to lmax_unl for lensed solves (213 to 25 iterations at lmax 2000).
+   It must stay the exact inverse at `phi = 0`, where the modes above lmax_dat have no data.
+4. Tests: exact K entries against a dense build, symmetry and positivity, a disc, holes, depth and apodization for `T`,
+   `EB`, `TEB` at `phi = 0` and lensed against an independent solution, batching, and a masked MAP run.
+5. Sphere: the same algebra with the ring sweep as the global part and K from Legendre sums. Separate later work: tile
+   inverses are not shared between latitudes, so memory at high nside has to be checked first. Untested.
 
 ## 1. Where the two skies stand
 
