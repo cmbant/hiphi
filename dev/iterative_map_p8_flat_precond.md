@@ -202,8 +202,32 @@ since the perturbation solver needs an accurate `phi = 0` solution. The residual
 
 **S/N at the cut.** The sharp end of the band gives the tiles side lobes that couple distant ones in proportion to the
 S/N at lmax. `T` with 3000 holes, iterations to 1e-6: 29 at S/N 30, 70 at 300; above that the tile functions are
-tapered from 0.8 lmax, and it converges slowly (error 2e-2 after 70 iterations at 3e3). Realistic cuts have less than 100.
+tapered from 0.8 lmax, and it converges slowly (error 2e-2 after 70 iterations at 3e3). The S/N at a cut of 3000 is about 5 for
+6 muK-arcmin and 1.4'.
 
+**Against ring blocks.** `T`, nside 64, lmax 120, irregular mask, iterations (error) for tiles and for ring blocks: 360 (2e-4) and 360
+(0.2) at 10 muK-arcmin, 66 and 360 (2e-3) at 100, 17 and 119 at 1000, 10 and 26 at 5000. A lensed `T` solve takes 2 outer
+iterations and 4 s; with ring blocks it is not converged after 30 and 60 s.
+
+**Realistic sizes.** SO-like mask (irregular edge, `fsky` 0.44, 3000 holes), 4 cores, 15 GB, tolerance 1e-5:
+
+| nside, lmax, muK-arcmin, beam | fields | S/N of `T` at lmax | set-up | iterations | s/iteration | peak memory |
+|---|---|---|---|---|---|---|
+| 2048, 3000, 6, 1.4' | T | 5 | 120 s | 53 | 8.7 | 6.0 GB |
+| 2048, 3000, 6, 1.4' | EB | | 112 s | 12 | 9.0 | 8.7 GB |
+| 2048, 3000, 6, 1.4' | TEB | 5 | 257 s | 50 | 19 | 13.4 GB |
+| 1024, 2000, 6, 1.4' | TEB | 105 | 146 s | 73 | 8.5 | 6.1 GB |
+| 2048, 1000, 10, 3' | TEB | 680 | 86 s | >120 (2e-5) | 5.1 | 8.3 GB |
+| 256, 500, 40, 12' | TEB | | | 60 | 0.33 | 1.7 GB |
+| 1024, 500, 40, 12' | TEB | | 26 s | 60 | 0.83 | 2.6 GB |
+
+The last two lines show that pixels much smaller than the band needs do not change the count. MAP reconstruction from `EB`, nside
+512, lmax 1000, 3 muK-arcmin, 3' beam: 21 minutes for 3 iterations with 4 mean-field simulations, 4-7 outer iterations per lensed solve;
+the correlation with the input rises from 0.832 (QE) to 0.869 at L = 30-150 and from 0.740 to 0.787 at L = 150-400.
+
+**Precision.** The maps of the tiles and of the interior term, and all maps of polarization, are in single precision without a
+change in the count. The operator of the finest `T` level is not: single precision costs 10% more iterations at 40
+muK-arcmin and stalls at an S/N of 1e4 at the cut.
 
 ## 1. Where the two skies stand
 

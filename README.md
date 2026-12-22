@@ -345,7 +345,16 @@ correlation functions of the signal; a smooth projection does the same deep insi
 the same problem at half the resolution, down to a dense matrix at `l <= 48`. `prec="multigrid"`, which `"auto"` selects at
 high S/N, takes it when the mask differs by more than 10% in area from a product of axisymmetric cuts; `prec="tiles"`
 always uses it and `prec="ring"` never. It needs beams and spectra without zeros between `l = 2` and the cap. The set-up
-time and memory grow with the length of the edges in units of the smallest wavelength.
+time and memory grow with the length of the edges in units of the smallest wavelength.  On 4 cores, for a footprint
+with an irregular edge (`fsky` 0.44) and 3000 holes at nside 2048, 6 muK-arcmin in `T` and a 1.4' beam, to a tolerance of 1e-5:
+
+| `phi = 0` solve, `lmax_dat=3000` | set-up | iterations | solve | peak memory |
+|---|---|---|---|---|
+| `T` | 2 min | 53 | 8 min | 6 GB |
+| `EB` | 2 min | 12 | 2 min | 9 GB |
+| `TEB` | 4 min | 50 | 16 min | 13 GB |
+
+The number of iterations grows with the S/N per mode of `T` at `lmax_dat`: about 50 at 5, 70 at 100, and more than 120 at 700.
 
 On the flat sky `"dual_fcg"` handles any footprint, holes, apodization and depth map with two kinds of block
 (`iterative/flatstrip.py`), chosen automatically. *Strip blocks* are the counterpart of the ring blocks: for a weight
