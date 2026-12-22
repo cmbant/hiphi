@@ -345,11 +345,6 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None, pairs=
     return quadratic(lmax, Cw, F, "curl" if curl else "lens", fields, pairs, Lmax, Cperp)
 
 
-def lensing_TT(lmax, cl_weight, F, Lmax=None):
-    """Temperature estimator of the lensing potential (F: (lmax + 1, 3, 3) filter)."""
-    return lensing(lmax, teb_matrix(lmax, TT=cl_weight), F, "T", Lmax)
-
-
 def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True, lmin_P=None):
     """Inverse-covariance filter (lmax + 1, 3, 3) with multipole cuts, T in lmin..lmax_T and E, B in lmin_P..lmax_P
     (lmin_P defaults to lmin; l < 2 is never used): joint=True inverts the TEB matrix (GMV) where T and E are both
@@ -382,8 +377,9 @@ def pad(est, lmax):
         return Leg(g.s, {c: np.pad(np.asarray(w)[:est.lmax + 1], (0, n)) for c, w in g.w.items()})
     F = np.concatenate([est.F, np.zeros((n, 3, 3))])
     out = Estimator([Term(leg(t.A), leg(t.B), t.h) for t in est.terms], F, est.field)
-    if getattr(est, "standard", False):
-        out.standard = True
+    for k in ("standard", "real_field"):
+        if getattr(est, k, False):
+            setattr(out, k, True)
     out.sky_top = getattr(est, "sky_top", 2 * est.lmax)
     return out
 
@@ -404,5 +400,7 @@ def harden(x, sources, coeffs):
             h = np.asarray(t.h)[:len(a)]
             terms.append(Term(t.A, t.B, -a[:len(h)] * h))
     out = Estimator(terms, x.F, x.field)
+    # real a_L: still an estimator of a real field, xbar_L-M = (-1)^M conj(xbar_LM) at every L
+    out.real_field = all(getattr(e, "standard", False) for e in [x] + sources) and all(np.isrealobj(a) for a in coeffs)
     out.sky_top = max(getattr(e, "sky_top", 2 * e.lmax) for e in [x] + sources)
     return out

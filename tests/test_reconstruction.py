@@ -430,3 +430,36 @@ def test_mc_n1(cmb):
     with pytest.raises(ValueError, match="group"):
         maps.mc_n1(rT, same, diff, group=0)
 
+
+
+def test_input_guards_and_hardened_rows(cmb):
+    """Mistakes that would silently give wrong numbers, and the exact rows of a hardened estimator."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=60, lmax_P=60)
+    for k in ("grad_TE", "grad_EE"):                       # a missing response spectrum is not zero
+        with pytest.raises(KeyError, match=k):
+            qb.Reconstruction(exp, "TEB", spec={a: v for a, v in cmb.items() if a != k})
+    with pytest.raises(ValueError, match="no multipoles"):
+        qb.Reconstruction(qb.Experiment(6.0, 1.4, lmin=300, lmax_T=100, lmax_P=100), "T", spec=cmb)
+    n = 1201                                               # D_l passed as C_l (power-law toy spectra)
+    l = np.arange(n) + 1.0
+    cl = 1e3 * l ** -2.5
+    toy = dict(len_TT=cl, len_EE=cl / 50, len_BB=cl / 5000, len_TE=0 * cl, grad_TT=cl, grad_EE=cl / 50, grad_TE=0 * cl)
+    e = qb.Experiment(6.0, 1.4, lmax_T=1000, lmax_P=1000)
+    with pytest.warns(UserWarning, match="must be C_l"):
+        qb.Reconstruction(e, "T", spec={k: v * l ** 2 for k, v in toy.items()}, Lmax=10)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        qb.Reconstruction(e, "T", spec=toy, Lmax=10)
+    rec = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=20)
+    h = rec.hardened(("src", "amp"))
+    with pytest.raises(ValueError, match="already hardened"):
+        h.hardened("rot")
+    for flat in (False, True):                             # also where the pass that takes the keywords is skipped
+        with pytest.raises(TypeError, match="beta_mx"):
+            rec.N1(Lmax=10, flat=flat, beta_mx=0.1)
+    assert h.est.real_field and not getattr(h.est, "standard", False)
+    cl = np.asarray(cmb["pp"], float)
+    a = h.full.N1u_lowL(cl, 12)                            # -M rows from +M
+    b = h.full.N1u_lowL(cl, 12, msym=False)
+    assert np.abs(a - b).max() < 1e-10 * np.abs(b).max()

@@ -563,7 +563,7 @@ class FullSkyBiases:
         flip = {(a, b): ("-+"[a == "-"], "-+"[b == "-"]) for a, b in dspin}
         lp = np.arange(Lp + 1.0)
         rows = np.zeros((Lmax_low + 1, Lp + 1), complex)
-        if msym is None and not (getattr(x, "standard", False) and getattr(y, "standard", False)):
+        if msym is None and not all(getattr(e, "standard", False) or getattr(e, "real_field", False) for e in (x, y)):
             msym = False    # general h_L: a symmetry seen in two rows need not hold in the others
         n_ok = 0
         auto = y is x

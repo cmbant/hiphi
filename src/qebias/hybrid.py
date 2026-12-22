@@ -17,6 +17,7 @@ the flat sky is not used for it.  In the plane (L, L') of estimator and lens mul
 The matrix comes from the same passes.  With low="wide" its elements for L' near twice the largest CMB multipole at
 low L are the least accurate (a few per cent of the largest element of the row, from the truncation of the separation).
 """
+import inspect
 import time
 import warnings
 
@@ -24,10 +25,17 @@ import numpy as np
 
 from .estimators import lens_lmax
 from .fullsky import FullSkyBiases
-from .flatsky import FlatSkyBiases
+from .flatsky import FlatSkyBiases, twocentre
 
 
 DEFAULT_BETA_HI, DEFAULT_RK_HI = np.radians(8.0), np.radians(6.0)
+
+
+def _check_keywords(kw, *funcs):
+    """Reject keywords that none of funcs takes (also where their pass is skipped and would not complain)."""
+    bad = sorted(set(kw).difference(*(inspect.signature(f).parameters for f in funcs)))
+    if bad:
+        raise TypeError(f"N1u got unexpected keyword arguments: {', '.join(bad)}")
 
 
 def l_nodes(L0, L1, ratio=1.08, step=60):
@@ -85,6 +93,7 @@ class LensingBiases:
             beta_hi = kw.pop("beta_max")
         if "rk" in kw:
             rk_hi = kw.pop("rk")
+        _check_keywords(kw, self.full.N1u)
         if low not in ("exact", "wide"):
             raise ValueError("low must be 'exact' or 'wide'")
         use_low = int(Lswitch) > 2
@@ -143,6 +152,7 @@ class LensingBiases:
         Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
         Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
         clpp = np.asarray(clpp, dtype=float)
+        _check_keywords(kw, self.flat.N1u, twocentre.n1u)
         sw = int(Lswitch)
         t0 = time.time()
         if sw > 2 and Lmax <= sw:
