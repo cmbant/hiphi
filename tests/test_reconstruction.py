@@ -259,8 +259,8 @@ def test_rdn0(cmb):
     assert np.max(np.abs(rd_eb1)) > 0 and np.allclose(rd_eb2, -2.0 * rd_eb1, rtol=1e-12)
     # Flat-sky RDN0u matches bilinearity and full-sky unnormalized RDN0
     Ls_f = np.array([60, 120])
-    assert np.allclose(rTEB.flat.RDN0u(Ls_f, rTEB.Ctot), rTEB.flat.N0u(Ls_f), rtol=1e-12)
-    assert np.allclose(rTEB.flat.RDN0u(Ls_f, 1.1 * rTEB.Ctot), 1.2 * rTEB.flat.N0u(Ls_f), rtol=1e-12)
+    assert np.allclose(rTEB.flat.RDN0u(Ls_f, rTEB.Ctot, dl=4.0), rTEB.flat.N0u(Ls_f), rtol=1e-12)
+    assert np.allclose(rTEB.flat.RDN0u(Ls_f, 1.1 * rTEB.Ctot, dl=4.0), 1.2 * rTEB.flat.N0u(Ls_f), rtol=1e-12)
     Cdat = rTEB.Ctot.copy()
     Cdat[:, 1, 1] *= 1.4
     Cdat[:, 2, 2] *= 1.4
@@ -288,10 +288,10 @@ def test_rdn0(cmb):
         short = {"TT": C2[:, 0, 0], "EE": C2[:151, 1, 1], "BB": C2[:151, 2, 2], "TE": C2[:151, 0, 1]}
         assert np.allclose(r2.RDN0(short)[L], r2.RDN0(C2)[L], rtol=1e-12)
         assert np.allclose(r2.RDN0(short, cl_model=short)[L], 1.44 * r2.N0()[L], rtol=1e-12)   # N0u[1.2 C]
-        with pytest.raises(ValueError, match="l = 153"):       # the flat-sky kernels smooth the cut over a cell
+        with pytest.raises(ValueError, match="l = 151"):       # the flat-sky band ends half a multipole above the cut
             r2.flat.RDN0u(Ls_f, short)
-        for dl in (2.0, 4.0, 7.0):
-            n = 151 + int(np.ceil(0.5 * dl)) + 1
+        for dl in (2.0, 7.0):
+            n = 152
             short1 = {"TT": C2[:, 0, 0], "EE": C2[:n, 1, 1], "BB": C2[:n, 2, 2], "TE": C2[:n, 0, 1]}
             assert np.allclose(r2.flat.RDN0u(Ls_f, short1, dl=dl), r2.flat.RDN0u(Ls_f, C2, dl=dl), rtol=1e-12)
         with pytest.raises(ValueError, match="l = 150"):

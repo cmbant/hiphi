@@ -4,7 +4,7 @@ field (L = 0), and the matrix."""
 import numpy as np
 import pytest
 
-from qebias import FlatSkyBiases, inverse_filter, spectra
+from qebias import FlatSkyBiases, FullSkyBiases, inverse_filter, spectra
 from qebias.estimators import quadratic
 
 LMAX = 500
@@ -102,3 +102,51 @@ def test_flat_twocentre_guards(cmb):
             assert fb._kernels is k0
         finally:
             config.set_nthreads(old_nt)
+
+
+def test_flat_response_N0_quadrature():
+    """The flat-sky response and N0 resolve the lowest CMB multipoles, which dominate the temperature amplitude
+    estimator, and the band edges (here different in T and P, and in the two estimators), at the default spacing."""
+    lmax = 600
+    l = np.arange(lmax + 1.0)
+    tt = 6000.0 / (l + 1) ** 2.2 * (1 + 0.3 * np.cos(l / 50))
+    C = np.zeros((lmax + 1, 3, 3))
+    C[:, 0, 0], C[:, 1, 1], C[:, 2, 2] = tt, 0.03 * tt, 1e-6
+    C[:, 0, 1] = C[:, 1, 0] = 0.05 * tt * np.sin(l / 50)
+    Ct = C + 1e-4 * np.exp((l / 500) ** 2)[:, None, None] * np.eye(3)
+
+    def filt(lT, lP):
+        F = inverse_filter(Ct, 2, lmax, lmax, joint=False).copy()
+        for (a, b), k in ((lT, 0), (lP, 1), (lP, 2)):
+            F[(l < a) | (l > b), k, k] = 0
+        return F
+    a, b = filt((2, 600), (2, 600)), filt((20, 400), (5, 600))
+    amp = quadratic(lmax, C, a, field="amp", fields="T")
+    te, ee = quadratic(lmax, C, b, pairs="TE"), quadratic(lmax, C, a, pairs="EE")
+    Ls = np.array([30, 100, 300, 600, 900])
+    for x, y in ((amp, amp), (te, ee)):
+        fb = FlatSkyBiases(x, y, Ct, C, Clen=C)
+        fu = FullSkyBiases(x, y, Ct, C, Clen=C)
+        R, N = fb.response(Ls), fb.N0u(Ls)
+        assert np.allclose(R, fb.response(Ls, dl=0.7), rtol=1e-4)
+        assert np.allclose(N, fb.N0u(Ls, dl=0.7), rtol=1e-4, atol=1e-6 * np.abs(N).max())
+        Rf = fu.response()[Ls]
+        assert np.allclose(R, Rf, rtol=0.02, atol=1e-4 * np.abs(Rf).max())
+
+
+def test_output_range_checks():
+    """Multipoles beyond the weights h_L, or an estimator of another lmax, are refused rather than zero or truncated."""
+    lmax = 60
+    C = np.zeros((lmax + 1, 3, 3))
+    C[:, 0, 0] = 1 / (np.arange(lmax + 1.0) + 1) ** 2
+    Ct = C + 1e-3 * np.eye(3)
+    F = inverse_filter(Ct, 2, lmax, lmax, joint=False)
+    x = quadratic(lmax, C, F, fields="T", Lmax=50)
+    fb = FlatSkyBiases(x, x, Ct, C)
+    assert fb.Lmax == 50 and FullSkyBiases(x, x, Ct, C).Lmax == 50
+    for f in (fb.response, fb.N0u):
+        with pytest.raises(ValueError, match="L = 50"):
+            f([20, 51])
+    big = quadratic(lmax + 5, np.pad(C, ((0, 5), (0, 0), (0, 0))), np.pad(F, ((0, 5), (0, 0), (0, 0))), fields="T")
+    with pytest.raises(ValueError, match="lmax = 65"):
+        fb.response([20], est=big)

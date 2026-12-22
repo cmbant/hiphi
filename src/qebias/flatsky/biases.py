@@ -5,8 +5,9 @@ multipoles where the sky curvature does not matter.
 Conventions: the flat-sky harmonic of spin s is  _sE_l(n) = i^{-s} exp(i s phi_l) exp(i l.n)  (the limit of sY_lm),
 sky components _bX(n) = int d^2l/(2pi)^2 X_b(l) _bE_l(n), <X_b(l) conj(X_c(l'))> = (2pi)^2 delta C^{bc}_l, and a
 full-sky multipole l is the wavenumber |l| = l + shift (shift = 1/2): spectra are interpolated linearly, and a
-spectrum that is cut covers [l_first, l_last + 1) in |l|, with the edges smoothed over one grid cell (the fraction of
-the cell, of width dl in |l|, inside the band) so that sums over the grid converge quickly.
+spectrum that is cut covers [l_first, l_last + 1) in |l|.  The response and N0 are integrated with panels that break at
+these edges (_direct); on the Cartesian grid of N1u_points the edges are smoothed over one grid cell (the fraction of the
+cell, of width dl in |l|, inside the band) so that the sums converge quickly.
 
 For the estimator multipole L (along x) the estimator is  xbar(L) = int d^2l1/(2pi)^2 G^{bb'}(l1) X_b(l1) X_b'(l2),
 l2 = L - l1,  G^{bb'} = sum_terms h(L) exp(i (s_A phi_1 + s_B phi_2)) W^b_A(l1) W^b'_B(l2).
@@ -20,6 +21,7 @@ FFTs for (0, 0): 6 real FFTs for T, 12 complex for EB, 6 real + 24 complex for T
 with a general fallback for estimators without spin-conjugation symmetry.
 """
 import ctypes
+import functools
 import time
 import warnings
 
@@ -29,10 +31,12 @@ from scipy.sparse.linalg import spsolve
 import ducc0
 
 from .. import config
-from ..estimators import COMPS, FIELDS, MODULATIONS, _data_cov, _required_spectra, cov_to_spin, lens_lmax
+from ..estimators import COMPS, FIELDS, MODULATIONS, _data_cov, _output_lmax, _required_spectra, cov_to_spin, lens_lmax
 from ..fullsky._clib import lib as _clib
 
 NEG = [0, 2, 1]          # index of the component -b
+
+_leggauss = functools.lru_cache(maxsize=None)(np.polynomial.legendre.leggauss)
 
 
 def _check_Ls(Ls):
@@ -80,7 +84,7 @@ def _spin_conj_sign(G, neg_act, tol=1e-11):
 class FlatSkyBiases:
     """x, y: estimators.Estimator; Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices, as FullSkyBiases; Cperp: optional TEB
     matrix of the perpendicular gradient spectra (spectra.matrices), used with Cresp in the lens response; Lmax: largest
-    multipole of N1u (default 2 lmax); Clen: TEB matrix of the lensed spectra, for the linear responses to the
+    multipole of N1u (default 2 lmax, or the end of the weights h_L); Clen: TEB matrix of the lensed spectra, for the linear responses to the
     modulation fields (response(field=...))."""
 
     def __init__(self, x, y, Ctot, Cresp, shift=0.5, nthreads=None, Cperp=None, Lmax=None, Clen=None):
@@ -88,7 +92,7 @@ class FlatSkyBiases:
         if x.lmax != y.lmax:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
         self.lmax = x.lmax
-        self.Lmax = 2 * self.lmax if Lmax is None else int(Lmax)
+        self.Lmax = _output_lmax(self.lmax, x, y) if Lmax is None else int(Lmax)
         self.info = {}
         self._kernels = None
         for name, arr in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
@@ -134,8 +138,11 @@ class FlatSkyBiases:
 
     @staticmethod
     def _cover(i0, i1, p):
-        """Fraction of the cell of width w about each point that lies in the band [i0 - 1/2, i1 + 1/2]."""
+        """Fraction of the cell of width w about each point that lies in the band [i0 - 1/2, i1 + 1/2] (w = 0: points
+        of a quadrature that has breaks at the band edges, inside or outside)."""
         t, w = p["t"], p["w"]
+        if w == 0:
+            return ((t > i0 - 0.5) & (t < i1 + 0.5)).astype(float)
         return np.clip(np.minimum(t + w / 2, i1 + 0.5) - np.maximum(t - w / 2, i0 - 0.5), 0, None) / w
 
     # ---- geometry for one L --------------------------------------------------------------------
@@ -274,18 +281,75 @@ class FlatSkyBiases:
         return out
 
     # ---- response and N0 -------------------------------------------------------------------------
-    def _direct(self, L, dl):
-        n = 2 * int((self.lmax + 2 + self.shift) / dl) + 2
-        return self._points(L, dl, n)
+    def _direct(self, L, dl, *ests):
+        """Quadrature points of int d^2l1 for the estimators ests, and their weights: (wt, p1, p2), the second half of
+        the points being the first with l1 and l2 exchanged.  The half plane |l1| < |l2| is integrated in polar
+        coordinates about l1 = 0, with Gauss-Legendre panels in |l1| and in the angle that break wherever |l1| or |l2|
+        crosses a band edge of a filter: the sharp cuts are exact and the lowest multipoles, which dominate some
+        responses (TT for amp and tau), are resolved.  dl: radial spacing (finer below |l1| = 32 dl)."""
+        Lf = L + self.shift
+        edges = set()
+        for est in ests:
+            for _, bA, bB in self._groups(est):
+                for i0, i1 in (*bA.values(), *bB.values()):
+                    edges.update((max(i0 - 0.5 + self.shift, 0.0), i1 + 0.5 + self.shift))
+        edges = np.array(sorted(edges))
+        none = dict(x=np.zeros(0), y=np.zeros(0), t=np.zeros(0), w=0, e=np.zeros(0, complex))
+        if len(edges) == 0 or edges[-1] <= max(edges[0], abs(Lf) / 2):
+            return np.zeros(0), none, none
+        r0, r1 = edges[0], edges[-1]
+        # radii where the angles of the breaks appear or disappear, the first multipoles (the spectra are steep, with
+        # kinks there) and then a geometric sequence for the resolution
+        br = np.concatenate([edges, np.abs(edges - Lf), [Lf / 2], np.arange(17) + self.shift,
+                             2.0 ** np.arange(5, np.log2(max(r1, 32)))])
+        br = np.unique(br[(br >= r0) & (br <= r1)])
+        br = br[np.concatenate([[True], np.diff(br) > 1e-9 * r1])]
+        rs, wr = [], []
+        for a, b in zip(br[:-1], br[1:]):
+            u, wu = _leggauss(4 + 4 * int(np.ceil(0.35 * (b - a) / min(dl, max(0.5, a / 32)))))
+            u, wu = (1 + u) / 2, wu / 2
+            rs.append(a + (b - a) * u ** 2 * (3 - 2 * u))      # the angles start as square roots at the breaks
+            wr.append(wu * (b - a) * 6 * u * (1 - u))
+        rs, wr = np.concatenate(rs), np.concatenate(wr)
+        # angles where |l2| = |l1| and where |l2| is at an edge; |l2| increases with the angle
+        c = (rs ** 2 + Lf ** 2 - np.maximum(edges[:, None], rs) ** 2) / np.maximum(2 * rs * Lf, 1e-300)
+        ph = np.arccos(np.clip(c, -1, 1))
+        ph = np.concatenate([np.arccos(np.clip(Lf / (2 * rs), -1, 1))[None], ph])     # (|l2| <= edges[-1]: the last)
+        x, y, w = [], [], []
+        for k in range(len(ph) - 1):
+            a, d = ph[k], ph[k + 1] - ph[k]
+            l2 = [np.sqrt(np.maximum(rs ** 2 + Lf ** 2 - 2 * rs * Lf * np.cos(q), 0)) for q in (ph[k], ph[k + 1])]
+            num = 8 + 8 * np.ceil((l2[1] - l2[0]) / (32 * dl)).astype(int)
+            for m in np.unique(num[d > 1e-12]):
+                i = np.flatnonzero((num == m) & (d > 1e-12))
+                u, wu = _leggauss(int(m))
+                q = a[i, None] + d[i, None] * (1 + u) / 2
+                x.append((rs[i, None] * np.cos(q)).ravel())
+                y.append((rs[i, None] * np.sin(q)).ravel())
+                w.append((d[i, None] * wu / 2 * (wr[i] * rs[i])[:, None]).ravel())
+        if not x:
+            return np.zeros(0), none, none
+        x, y, w = np.concatenate(x), np.concatenate(y), np.concatenate(w)
+        x, y, w = np.concatenate([x, x]), np.concatenate([y, -y]), np.concatenate([w, w])
+        res = []
+        for lx, ly in ((x, y), (Lf - x, -y)):
+            r = np.hypot(lx, ly)
+            res.append((lx, ly, r - self.shift, np.where(r > 0, (lx + 1j * ly) / np.where(r > 0, r, 1.0), 1.0)))
+        p1, p2 = (dict(zip("xyte", (np.concatenate([a, b]) for a, b in zip(res[i], res[1 - i]))), w=0)
+                  for i in (0, 1))
+        return np.concatenate([w, w]), p1, p2
 
     def response(self, Ls, est=None, curl=None, field=None, dl=4.0):
-        """Response of est (default x) at the integer multipoles Ls to phi (curl=False), to the curl potential
+        """Response of est (default x; the same lmax) at the integer multipoles Ls to phi (curl=False), to the curl potential
         (curl=True), or otherwise to `field` (estimators.FIELDS; default est.field), as FullSkyBiases.response:
         non-perturbative in the lenses with Cresp and Cperp; linear for the modulations delta _sX = m_s x _sX (with
         the lensed spectra Clen) and the source power (delta <T(n) T(n')> = S(n) delta(n, n')).  A field other than
-        the estimator's own gives the cross-response used for bias hardening."""
-        Ls = _check_Ls(Ls)
+        the estimator's own gives the cross-response used for bias hardening.  dl: spacing of the radial nodes; the
+        default is converged to better than 1e-4 (a few 1e-4 at L < 10)."""
         est = est or self.x
+        if est.lmax != self.lmax:
+            raise ValueError(f"est has lmax = {est.lmax}, not {self.lmax} (estimators.pad extends it with zeros)")
+        Ls = self._check_out(Ls, est)
         if curl is not None:
             if field is not None and field != ("curl" if curl else "lens"):
                 raise ValueError(f"curl={curl} with field={field!r}")
@@ -299,8 +363,8 @@ class FlatSkyBiases:
         act = self.act if est is self.x or est is self.y else self._active(est)
         out = np.zeros(len(Ls), complex)
         for k, L in enumerate(Ls):
-            idx, p1, p2 = self._direct(L, dl)
-            G = self._G(est, L, p1, p2, act=act)
+            wt, p1, p2 = self._direct(L, dl, est)
+            G = self._G(est, L, p1, p2, act=act) * wt
             e12 = p1["e"] * np.conj(p2["e"])                    # exp(i (phi_1 - phi_2))
             # Lhat.l for phi and Lhat_rot.l for the curl, Lhat_rot = (0, 1); the perpendicular spectra come with
             # Lhat.l_perp, l_perp = (-l_y, l_x)
@@ -319,7 +383,7 @@ class FlatSkyBiases:
                             r2 = r2 + u2 * self._at(c, p2, cut=False)
                     f = r1 * e12 ** COMPS[bp] + r2 * e12 ** (-COMPS[b])
                     tot += np.sum(G[ib, ibp] * f)
-            out[k] = (L + self.shift) * tot * dl ** 2 / (2 * np.pi) ** 2
+            out[k] = (L + self.shift) * tot / (2 * np.pi) ** 2
         return out
 
     def _response_linear(self, Ls, est, field, dl):
@@ -331,8 +395,8 @@ class FlatSkyBiases:
         act = self.act if est is self.x or est is self.y else self._active(est)
         out = np.zeros(len(Ls), complex)
         for k, L in enumerate(Ls):
-            idx, p1, p2 = self._direct(L, dl)
-            G = self._G(est, L, p1, p2, act=act)
+            wt, p1, p2 = self._direct(L, dl, est)
+            G = self._G(est, L, p1, p2, act=act) * wt
             tot = 0.0
             if field == "src":
                 if 0 in act:
@@ -349,12 +413,20 @@ class FlatSkyBiases:
                         f = (m[sbp] * self._at(c, p1, cut=False) * e12 ** sbp
                              + m[sb] * self._at(c, p2, cut=False) * e12 ** (-sb))
                         tot += np.sum(G[ib, ibp] * f)
-            out[k] = tot * dl ** 2 / (2 * np.pi) ** 2
+            out[k] = tot / (2 * np.pi) ** 2
         return out
 
-    def N0u(self, Ls, dl=4.0):
-        """Unnormalized Gaussian power of x and y."""
+    def _check_out(self, Ls, *ests):
+        """_check_Ls, refusing multipoles (up to 2 lmax) beyond the end of the weights h_L of an estimator."""
         Ls = _check_Ls(Ls)
+        end = _output_lmax(self.lmax, *ests)
+        if np.any((Ls > end) & (Ls <= 2 * self.lmax)):
+            raise ValueError(f"the estimator has weights only to L = {end}: build it with a larger Lmax")
+        return Ls
+
+    def N0u(self, Ls, dl=4.0):
+        """Unnormalized Gaussian power of x and y at the integer multipoles Ls (dl as in response)."""
+        Ls = self._check_out(Ls, self.x, self.y)
         out = np.zeros(len(Ls), complex)
         gx, gy = self._groups(self.x), self._groups(self.y)
         na = len(self.act)
@@ -372,17 +444,17 @@ class FlatSkyBiases:
             return K
 
         for k, L in enumerate(Ls):
-            idx, p1, p2 = self._direct(L, dl)
+            wt, p1, p2 = self._direct(L, dl, self.x, self.y)
             C1, C2 = self._C(self.Ct, p1), self._C(self.Ct, p2)
             tot = 0.0
             # G_x C C G_y^* pairs a leg of x with a leg of y at each point: the band-edge coverage is that of the
             # intersection of their bands, applied to the spectra (the weights are continued past the edges); terms
             # are grouped by the bands of their legs (one group per estimator for the usual filters)
             for tx, Ax, Bx in gx:
-                Gx = self._G(self.x, L, p1, p2, cut="cont", terms=tx)
+                Gx = self._G(self.x, L, p1, p2, cut="cont", terms=tx) * wt
                 for ty, Ay, By in gy:
                     Gy = self._G(self.y, L, p1, p2, cut="cont", terms=ty)
-                    Gys = self._G(self.y, L, p2, p1, cut="cont", terms=ty)   # G_y at -q: l1 <-> l2
+                    Gys = np.roll(Gy, len(wt) // 2, axis=-1)                  # G_y with l1 <-> l2
                     # sum G_x^{bb'} conj(G_y^{cc'}(q)) C^{bc}_1 C^{b'c'}_2: A_x meets A_y at l1, B_x meets B_y at l2
                     A = np.einsum("bcn,bdn->cdn", C1 * cover(p1, Ax, Ay), Gx)       # -> (c, b')
                     A = np.einsum("cdn,den->cen", A, C2 * cover(p2, Bx, By))        # -> (c, c')
@@ -391,18 +463,19 @@ class FlatSkyBiases:
                     B = np.einsum("ben,bdn->edn", C1 * cover(p1, Ax, By), Gx)       # (c', b')
                     B = np.einsum("edn,dcn->ecn", B, C2 * cover(p2, Bx, Ay))        # (c', c)
                     tot += np.sum(B * np.conj(np.swapaxes(Gys, 0, 1)))
-            out[k] = tot * dl ** 2 / (2 * np.pi) ** 2
+            out[k] = tot / (2 * np.pi) ** 2
         return out
 
-    def RDN0u(self, Ls, cl_data, dl=4.0, cl_model=None):
+    def RDN0u(self, Ls, cl_data, dl=1.0, cl_model=None):
         """Unnormalized flat-sky semi-analytic realization-dependent N0 at the multipoles Ls:
         N0u[Chat] - N0u[Chat - C] = N0u[Chat, C] + N0u[C, Chat] - N0u[C, C].  cl_data: measured data spectra
-        (an (lmax + 1, 3, 3) TEB matrix or a dict of TT, EE, BB, TE and optionally TB, EB, each to dl / 2 + 1
+        (an (lmax + 1, 3, 3) TEB matrix or a dict of TT, EE, BB, TE and optionally TB, EB, each to one multipole
         beyond the cut of its fields or to lmax); cl_model: model covariance (same formats; default this instance's
-        Ctot), as Reconstruction.RDN0."""
+        Ctot), as Reconstruction.RDN0.  dl: as in N0u, but unbinned measured spectra scatter between multipoles, which
+        needs dl <~ 1 (with 10% of the sky, dl = 4 misses up to 1% of N0; smooth or binned spectra allow 4)."""
         C0 = self._Ctot_teb
         ests = (self.x, self.y)
-        margin = int(np.ceil(0.5 * dl)) + 1           # the band edges are smoothed over one grid cell
+        margin = 1                                    # the bands end half a multipole above the cut
         C = C0 if cl_model is None else _data_cov(cl_model, self.lmax, name="cl_model", ests=ests, margin=margin,
                                                   required=_required_spectra(ests, C0))
         Ch = _data_cov(cl_data, self.lmax, required=_required_spectra(ests, C), ests=ests, margin=margin)
@@ -550,7 +623,10 @@ class FlatSkyBiases:
         L < Lswitch: N1u_points (grid spacing dl) at nodes (default 0, 1, 3, 8, 18) and the two-centre values
         at Lswitch, +5, +10, +15, joined by a cubic spline of N1u in units of sum_tu |h_t(L) h_u(L)| over the terms
         of x and y, which carries the steep dependence on L (L(L+1) for lensing; multipoles where it vanishes are
-        zero): <~1e-4 for the lensing N1 of temperature, polarization and GMV.  Lswitch <= 0: two-centre at all L.
+        zero): <~1e-4 for the lensing N1 of temperature, polarization and GMV.  Estimators that are not marked standard
+        (hardened or custom) have every L < Lswitch as a node, which is slower.  Lswitch <= 0: two-centre at all L.
+        Single matrix elements are unreliable towards L = 2 lmax (errors of several % of the row maximum at 1.7 lmax
+        for amp, tau and rot); their sum with a smooth clpp stays accurate.
         self.info holds the timings."""
         from . import twocentre
         Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
@@ -631,13 +707,15 @@ class FlatSkyBiases:
 
     def N1u_points(self, Ls, clpp, dl=5.0, Lpmax=None, matrix=False, Lp_dense=40, Lp_step=4, eps=1e-7):
         """Unnormalized N1 at the integer multipoles Ls (array), and with matrix=True also its derivative with
-        respect to C^phiphi_L' (array (len(Ls), Lpmax + 1), real for an auto spectrum, with N1 = matrix @ clpp).  dl: grid spacing.
+        respect to C^phiphi_L' (array (len(Ls), Lpmax + 1), real for an auto spectrum, with N1 = matrix @ clpp).
+        dl: grid spacing; the lowest multipoles are not resolved, which matters where they dominate (temperature amp
+        and tau with lmin = 2: 1% at L = 1000 with dl = 5).
 
         The response to a lens wavevector L' is a trigonometric polynomial in L' (the transform of a function
         on the real-space grid), so its average over the direction of L' at fixed |L'| = L' + shift is done
         exactly by a non-uniform FFT onto rings.  Rings are taken at every L' up to Lp_dense and every Lp_step
         above, with a cubic spline in between (the matrix rows are smooth in L')."""
-        Ls = _check_Ls(Ls)
+        Ls = self._check_out(Ls, self.x, self.y)
         Lp = lens_lmax(clpp, Lpmax, self.lmax)
         clpp = np.asarray(clpp, dtype=float)
         cl = clpp[:Lp + 1].copy()

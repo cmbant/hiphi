@@ -76,8 +76,8 @@ def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0):
     """(lmax + 1, 3, 3) TEB matrix of measured spectra: an array of that shape (or longer), or a dict with any of
     TT, EE, BB, TE, TB, EB (missing ones zero; if `required` is given, missing keys in `required` raise ValueError).
     A dict spectrum must reach lmax, or, when the estimators `ests` are given, the largest multipole at which they
-    use its fields plus `margin` (e.g. the polarization cut when it is below the temperature one; the flat-sky
-    kernels smooth band edges over a grid cell and need a margin); it is zero beyond its end."""
+    use its fields plus `margin` (e.g. the polarization cut when it is below the temperature one; the flat sky
+    interpolates to half a multipole above the cut and needs 1); it is zero beyond its end."""
     if isinstance(cl, dict):
         bad = set(cl) - {"TT", "EE", "BB", "TE", "TB", "EB"}
         if bad:
@@ -106,6 +106,12 @@ def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0):
     if M.ndim != 3 or M.shape[1:] != (3, 3) or len(M) < lmax + 1:
         raise ValueError(f"{name} must be a dict of spectra or an (lmax + 1, 3, 3) TEB matrix to lmax = {lmax}")
     return M[:lmax + 1]
+
+
+def _output_lmax(lmax, *ests):
+    """Default largest multipole of the results for estimators ests: 2 lmax, or the end of their weights h_L (beyond
+    which the results are zero) if that is lower."""
+    return min([max(len(np.atleast_1d(t.h)) for t in e.terms) - 1 for e in ests if e.terms] + [2 * lmax])
 
 
 @dataclass

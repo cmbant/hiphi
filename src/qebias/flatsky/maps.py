@@ -553,18 +553,17 @@ def _response_interpolant(Ln, Rn, shift, h=None):
     return PchipInterpolator(Ln, Rn, extrapolate=True)
 
 
-def flat_response(dl=2.0, dense=40, ratio=1.1, step=40):
+def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
     """A `response` callable for normalize_flat, mc_rdn0_flat and mc_n1_flat: the flat-sky (continuum) response of the
     reconstruction, FlatSkyBiases.response with the same shift, at |L| - shift.  It is evaluated at the `dense`
     multipoles from just below the smallest nonzero |L| of the lattice and then at multipoles spaced by about
     `ratio` (at most `step`, and closer towards 2 lmax) up to Lmax (or the largest |L| of the lattice), with
-    integration grid spacing dl (2
-    gives about 1e-4 at low L, 4 a few 1e-3).  Over the dense nodes it is interpolated to each |L| of the lattice
+    radial nodes spaced by dl (FlatSkyBiases.response).  Over the dense nodes it is interpolated to each |L| of the lattice
     with a monotone cubic in log(R / h) against log |L| (for each group of terms with the same h) (_response_interpolant; the spherical default interpolates R
     linearly between integer multipoles, which overestimates the steep low-L lensing response between them, by
     10% at |L| = 2 for shift = 1/2), and above them it is the spherical response times the interpolated
-    flat/spherical ratio, which is within a few 1e-4 of one except near 2 lmax (where the flat response itself
-    needs dl < 2: on the grid of spacing 2 it alternates by 1-3% between even and odd L).  The flat response differs from the spherical one of the same multipole at low L (for
+    flat/spherical ratio, which is within a few 1e-4 of one (about 1% where the lowest CMB multipoles dominate, as for
+    temperature amp and tau with lmin = 2).  The flat response differs from the spherical one of the same multipole at low L (for
     temperature at lmax = 3000 by a factor 2.3 at L = 1, 26% at L = 2, 1.2% at L = 10 and 0.14% at L = 30), which
     matters for boxes with lattice spacing 2 pi / box of a few multipoles.  Neither accounts for the discreteness
     of the lattice sums: for temperature at lmax = 3000 the response of the actual lattice differs from the

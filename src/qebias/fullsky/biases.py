@@ -22,7 +22,7 @@ import ducc0
 
 from .. import config
 from .. import wigner
-from ..estimators import COMPS, MODULATIONS, FIELDS, conj_leg, cov_to_spin, lens_lmax
+from ..estimators import COMPS, MODULATIONS, FIELDS, _output_lmax, conj_leg, cov_to_spin, lens_lmax
 from ._clib import check_alloc, lib as _clib
 
 _U = lambda a: np.asarray(a, dtype=np.uint64)  # noqa: E731
@@ -208,7 +208,7 @@ class FullSkyBiases:
         if x.lmax != y.lmax:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
         self.lmax = x.lmax
-        self.Lmax = 2 * self.lmax if Lmax is None else Lmax
+        self.Lmax = _output_lmax(self.lmax, x, y) if Lmax is None else Lmax
         for name, arr in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
             if arr is not None and len(arr) < self.lmax + 1:
                 raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")

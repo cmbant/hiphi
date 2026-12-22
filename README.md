@@ -182,7 +182,7 @@ replaces `rec.Ctot` as the simulation spectra); it equals `rec.N0()` for `Chat =
 and removes N0 to first order in the mismatch between the data and model spectra (also `CrossReconstruction.RDN0`,
 and `FlatSkyBiases.RDN0u(Ls, cl_data, cl_model=None)` on the flat sky; a spectrum the estimators use that is missing
 from either dict raises rather than counting as zero, and each need only reach the cut of its fields, e.g. `EE` to
-`lmax_P` when that is below `lmax_T`, plus a few multipoles on the flat sky).
+`lmax_P` when that is below `lmax_T`, plus one multipole on the flat sky).
 The Monte Carlo version, `4 <|x[d, S]|^2> - 2 <|x[S, S']|^2>` over simulations `S, S'`, uses `fields2`:
 `maps.mc_rdn0(rec, d, [(S1, S2), ...])` returns it and its error (also for `rec.cross(other)`; the filtered leg maps
 of the data and of each pair are kept over the three products, which is 1.3-2 times faster; `cache=False` uses
