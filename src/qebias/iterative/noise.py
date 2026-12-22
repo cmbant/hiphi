@@ -11,6 +11,8 @@ products `alm_dot` / `flat_dot`, P^T is ducc0 adjoint_synthesis (curved) or forw
 factor, so B^T P^T N_pix^-1 P B reduces identically to diag(B_l^2 / N_0) for uniform unmasked noise on a
 Gauss-Legendre grid (band >= 2 lmax_dat) or a flat periodic box.
 """
+import warnings
+
 import numpy as np
 import ducc0
 
@@ -49,6 +51,15 @@ def _check_some_data(ninv_T, ninv_P):
     some_P = ninv_P is not None and (np.any(ninv_P[0]) or np.any(ninv_P[2]))
     if not (some_T or some_P):
         raise ValueError("the pixel inverse-variance maps are zero everywhere: there are no data")
+
+
+OBSERVED = 1e-6     # pixels with at least this fraction of the largest inverse variance count as observed in fsky
+
+
+def _observed(w):
+    """Pixels that count as observed in the sky fraction and the mean depth: not those with only the round-off or
+    the far tail of a smoothed mask."""
+    return w > OBSERVED * np.max(w)
 
 
 def _parse_ninv_P(ninv_P, shape):
@@ -142,10 +153,10 @@ def _sim_noise_P(nP, rng):
     # Eigenvector for lam1: (cos a, sin a) where tan(2a) = 2 qu / (qq - uu)
     ang = 0.5 * np.arctan2(2.0 * qu, df)
     c, s = np.cos(ang), np.sin(ang)
-    floor = 0.0
+    floor = 1e-12 * lam1        # one measured polarization angle: the other combination has no information
     z1 = rng.standard_normal(qq.shape)
     z2 = rng.standard_normal(qq.shape)
-    a1 = np.where(lam1 > floor, z1 / np.sqrt(np.where(lam1 > floor, lam1, 1.0)), 0.0)
+    a1 = np.where(lam1 > 0, z1 / np.sqrt(np.where(lam1 > 0, lam1, 1.0)), 0.0)
     a2 = np.where(lam2 > floor, z2 / np.sqrt(np.where(lam2 > floor, lam2, 1.0)), 0.0)
     return c * a1 - s * a2, s * a1 + c * a2
 
@@ -184,6 +195,8 @@ def _parse_beam(beam, lmax, name):
         raise ValueError(f"{name} must be a 1D array of length >= lmax_dat + 1 = {lmax + 1}")
     if not np.all(np.isfinite(b[:lmax + 1])):
         raise ValueError(f"{name} must be finite")
+    if np.any(b[:lmax + 1] < 0) or not np.any(b[:lmax + 1]):
+        raise ValueError(f"{name} must be non-negative and not zero at every l <= lmax_dat")
     return np.ascontiguousarray(b[:lmax + 1], dtype=np.float64)
 
 
@@ -219,6 +232,10 @@ class IsotropicNoise:
         if np.issubdtype(self.op.ells("dat").dtype, np.integer):
             vals = [truncate_alm(np.asarray(maps_[i]), self.lmax_dat) for i in used]
         else:
+            for i in used:
+                if np.shape(maps_[i]) != self.op.band_dat.shape:
+                    raise ValueError(f"the {'TEB'[i]} data have shape {np.shape(maps_[i])}, expected "
+                                     f"{self.op.band_dat.shape} Fourier coefficients")
             vals = [np.where(self.op.band_dat, maps_[i], 0) for i in used]
         return np.stack([np.asarray(v, complex) for v in vals])
 
@@ -257,7 +274,10 @@ class CurvedPixelNoise:
     """Pixel-space inverse noise, mask and beam on a curved-sky ducc0 ring geometry (HEALPix RING, Gauss-Legendre
     or a custom ring geometry).
 
-    Data maps are 1D real pixel arrays of length npix: T and/or (Q, U) in CMB temperature units.
+    Data maps are 1D real pixel arrays of length npix: T and/or (Q, U) in CMB temperature units, with the HEALPix
+    (COSMO) sign of U: negate U of maps in the IAU convention.  wpix: solid angle of each pixel (not a window
+    function), or one value for equal-area pixels.  The beams must include the pixel window function of maps made by
+    averaging in pixels (e.g. healpy.pixwin).
     ninv_T: (npix,) inverse variance per pixel (zero in masked pixels);
     ninv_P: (npix,) for isotropic Q/U pixel noise, or (ninv_Q, ninv_U), or (ninv_QQ, ninv_QU, ninv_UU);
     beam_T, beam_P: 1D multipole transfer arrays of length >= lmax_dat + 1 (default 1 on l >= 2, 0 on l < 2)."""
@@ -281,13 +301,16 @@ class CurvedPixelNoise:
         )
         self.npix = int(np.sum(self.geom["nphi"]))
         if wpix is None:
-            self.wpix = np.full(self.npix, 4.0 * np.pi / self.npix, dtype=np.float64)
+            raise ValueError("wpix (the solid angle of each pixel, or one value for equal-area pixels) is needed for a "
+                             "custom geometry")
         elif np.ndim(wpix) == 0:
             self.wpix = np.full(self.npix, float(wpix), dtype=np.float64)
         else:
             self.wpix = np.ascontiguousarray(wpix, dtype=np.float64)
             if self.wpix.shape != (self.npix,):
                 raise ValueError(f"wpix has shape {self.wpix.shape}, expected ({self.npix},)")
+        if not np.all(np.isfinite(self.wpix)) or np.any(self.wpix <= 0):
+            raise ValueError("wpix must be positive")
         self._lidx = _alm_l(self.lmax_dat)
         self.ninv_T = _validate_ninv_T(ninv_T, (self.npix,)) if "T" in fields else None
         self.ninv_P = _parse_ninv_P(ninv_P, (self.npix,)) if "E" in fields else None
@@ -334,7 +357,7 @@ class CurvedPixelNoise:
         uniform = True
         if self.ninv_T is not None:
             dens = self.ninv_T / self.wpix
-            nz = self.ninv_T > 0
+            nz = _observed(self.ninv_T)
             if np.any(nz):
                 w_full = float(np.sum(self.ninv_T)) / (4.0 * np.pi)
                 w_obs = float(np.sum(self.ninv_T[nz])) / float(np.sum(self.wpix[nz]))
@@ -348,7 +371,7 @@ class CurvedPixelNoise:
             qq, qu, uu = self.ninv_P
             tr = 0.5 * (qq + uu)
             dens = tr / self.wpix
-            nz = tr > 0
+            nz = _observed(tr)
             if np.any(nz):
                 w_full = float(np.sum(tr)) / (4.0 * np.pi)
                 w_obs = float(np.sum(tr[nz])) / float(np.sum(self.wpix[nz]))
@@ -786,7 +809,7 @@ class CurvedPixelNoise:
             if mode == "full":
                 w = float(np.sum(self.ninv_T)) / (4.0 * np.pi)
             else:
-                nz = self.ninv_T > 0
+                nz = _observed(self.ninv_T)
                 w = float(np.sum(self.ninv_T[nz])) / float(np.sum(self.wpix[nz])) if np.any(nz) else 0.0
             Ninv[:, 0, 0] = self.beam_T ** 2 * w
         if self.ninv_P is not None:
@@ -794,7 +817,7 @@ class CurvedPixelNoise:
             if mode == "full":
                 w = float(np.sum(tr)) / (4.0 * np.pi)
             else:
-                nz = tr > 0
+                nz = _observed(tr)
                 w = float(np.sum(tr[nz])) / float(np.sum(self.wpix[nz])) if np.any(nz) else 0.0
             Ninv[:, 1, 1] = Ninv[:, 2, 2] = self.beam_P ** 2 * w
         return Ninv
@@ -865,7 +888,12 @@ class FlatPixelNoise:
     Data maps are real (n, n) pixel arrays: T and/or (Q, U) in CMB temperature units, with
     T = box^-2 sum_l T(l) exp(i l.x) and Q + iU = -box^-2 sum_l (E + iB)(l) exp(2 i phi_l) exp(i l.x) (phi_l the angle of
     l from the first array axis), the sign of Hu & Okamoto (2002), of the spin-2 components of flatsky.maps and of the
-    flat limit of the HEALPix convention used by CurvedPixelNoise.  ninv_T: (n, n) inverse variance per pixel (zero in
+    flat limit of the HEALPix convention used by CurvedPixelNoise.  For a small patch of a HEALPix map this means the
+    HEALPix Q and U unchanged, with the first array axis pointing east and the second north; Q and U referred to the
+    array axes themselves (Q > 0 along the first axis) have the opposite sign (which flips TE and TB, not EB), and
+    arrays ordered (north, east) must be transposed.  The window function of square pixels is not a function of |l|:
+    include its azimuthal average in the beams if the maps are averages in pixels, and keep lmax_dat well below the
+    Nyquist frequency.  ninv_T: (n, n) inverse variance per pixel (zero in
     masked pixels); ninv_P: (n, n),
     (ninv_Q, ninv_U) or (ninv_QQ, ninv_QU, ninv_UU); beam_T, beam_P: 1D multipole transfer arrays (length >=
     lmax_dat + 1; default 1 on l >= 2)."""
@@ -884,6 +912,9 @@ class FlatPixelNoise:
         self.shift = float(shift)
         self.nthreads = nthreads or config.NTHREADS
         self.dx2 = (self.box / self.n) ** 2
+        if self.lmax_dat > np.pi * self.n / self.box:
+            warnings.warn(f"lmax_dat = {self.lmax_dat} is beyond the Nyquist frequency {np.pi * self.n / self.box:.0f} of "
+                          f"the {self.n} x {self.n} grid (box is in radians)", stacklevel=2)
         shape = (self.n, self.n)
         self.ninv_T = _validate_ninv_T(ninv_T, shape) if "T" in fields else None
         self.ninv_P = _parse_ninv_P(ninv_P, shape) if "E" in fields else None
@@ -908,7 +939,7 @@ class FlatPixelNoise:
         fskys = []
         uniform = True
         if self.ninv_T is not None:
-            nz = self.ninv_T > 0
+            nz = _observed(self.ninv_T)
             if np.any(nz):
                 w_full = float(np.sum(self.ninv_T)) / self.box ** 2
                 w_obs = float(np.sum(self.ninv_T[nz])) / (self.dx2 * float(np.sum(nz)))
@@ -921,7 +952,7 @@ class FlatPixelNoise:
         if self.ninv_P is not None:
             qq, qu, uu = self.ninv_P
             tr = 0.5 * (qq + uu)
-            nz = tr > 0
+            nz = _observed(tr)
             if np.any(nz):
                 w_full = float(np.sum(tr)) / self.box ** 2
                 w_obs = float(np.sum(tr[nz])) / (self.dx2 * float(np.sum(nz)))
@@ -1143,7 +1174,7 @@ class FlatPixelNoise:
             if mode == "full":
                 w = float(np.sum(self.ninv_T)) / self.box ** 2
             else:
-                nz = self.ninv_T > 0
+                nz = _observed(self.ninv_T)
                 w = float(np.sum(self.ninv_T[nz])) / (self.dx2 * float(np.sum(nz))) if np.any(nz) else 0.0
             Ninv[:, 0, 0] = self.beam_T ** 2 * w
         if self.ninv_P is not None:
@@ -1151,7 +1182,7 @@ class FlatPixelNoise:
             if mode == "full":
                 w = float(np.sum(tr)) / self.box ** 2
             else:
-                nz = tr > 0
+                nz = _observed(tr)
                 w = float(np.sum(tr[nz])) / (self.dx2 * float(np.sum(nz))) if np.any(nz) else 0.0
             Ninv[:, 1, 1] = Ninv[:, 2, 2] = self.beam_P ** 2 * w
         return Ninv

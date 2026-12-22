@@ -2249,3 +2249,30 @@ def test_curved_deep_eb_multiaxis_auto(cmb):
     assert np.max(np.abs(xwl - xwr)) / np.max(np.abs(xwr)) < 2e-4
     assert np.max(np.abs(xbl - xbr)) / np.max(np.abs(xbr)) < 1e-4
 
+
+
+def test_noise_model_checks():
+    from qebias.iterative import CurvedPixelNoise, FlatPixelNoise
+    from qebias.iterative.noise import _sim_noise_P
+    ns, ld = 16, 24
+    npix = 12 * ns ** 2
+    th = np.linspace(0, np.pi, npix)
+    mask = (th < 2.0).astype(float)
+    a = CurvedPixelNoise.healpix(ns, ld, ninv_T=mask, fields="T")
+    b = CurvedPixelNoise.healpix(ns, ld, ninv_T=np.maximum(mask, 1e-12), fields="T")     # round-off in the mask
+    assert abs(a.fsky - mask.mean()) < 1e-12 and abs(b.fsky - a.fsky) < 1e-9
+    assert np.allclose(a.mean_Ninv_spec("obs"), b.mean_Ninv_spec("obs"), rtol=1e-9)
+    with pytest.raises(ValueError, match="wpix"):
+        CurvedPixelNoise(a.geom, ld, ninv_T=mask, fields="T")
+    with pytest.raises(ValueError, match="positive"):
+        CurvedPixelNoise(a.geom, ld, ninv_T=mask, fields="T", wpix=-1.0)
+    for beam in (np.zeros(ld + 1), -np.ones(ld + 1)):
+        with pytest.raises(ValueError, match="beam_T"):
+            CurvedPixelNoise.healpix(ns, ld, ninv_T=mask, beam_T=beam, fields="T")
+    with pytest.warns(UserWarning, match="Nyquist"):
+        FlatPixelNoise(32, 10.0, 500, ninv_T=np.ones((32, 32)), fields="T")              # box in degrees
+    # one measured polarization angle: noise along it only
+    ang = np.full(2000, 0.3)
+    c, s = np.cos(2 * ang), np.sin(2 * ang)
+    q, u = _sim_noise_P((c * c, c * s, s * s), np.random.default_rng(1))
+    assert abs(np.std(c * q + s * u) - 1) < 0.06 and np.max(np.abs(s * q - c * u)) < 1e-6

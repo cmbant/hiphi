@@ -13,7 +13,7 @@ ducc0.sht synthesis_general at the deflected points, projected with Gauss-Legend
 adjoint_synthesis_general).  Matches lenspyx (which uses the same ducc0 primitives) with single_prec=False.
 
 Flat sky: the conventions of flatsky.maps (box of side `box`, n x n Fourier coefficients X(l), X(n) = box^-2
-sum_l X(l) exp(i l.n), Q + iU = box^-2 sum_l (E + iB)(l) exp(2 i phi_l) exp(i l.n)), deflection alpha = grad phi +
+sum_l X(l) exp(i l.n), Q + iU = box^-2 sum_l (E + iB)(l) exp(2 i phi_l) exp(i l.n), up to an overall sign that cancels here), deflection alpha = grad phi +
 (-d_y, d_x) Omega; the lensed values at the deflected points of an m x m grid with ducc0.nufft (type 2), projected
 with an FFT (adjoint: inverse FFT and type 1).
 """

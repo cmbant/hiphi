@@ -96,8 +96,8 @@ class MAPResult:
         """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, e.g. IterativeLensing.W, or the
         IterativeLensing itself; zero where W = 0): an estimate with unit response, whose error power is the
         reconstruction noise.  IterativeLensing.W is within 3-5% of the response measured in simulations for
-        lmax >= 2000, but tens of per cent too low at high L for deep polarization with lmax <= 1000: measure W on
-        simulations there.  norm: "phi" (default), "kappa" (times L(L+1)/2, comparable to IterativeLensing.N0 / N1
+        lmax >= 2000, but tens of per cent too low at high L for deep polarization with lmax <= 1000 (where the noise
+        forecast itself is still good at lmax 1000): measure W on simulations there.  norm: "phi" (default), "kappa" (times L(L+1)/2, comparable to IterativeLensing.N0 / N1
         defaults) or "deflection" (times sqrt(L(L+1)))."""
         if field == "lens":
             arr = self.phi[step]

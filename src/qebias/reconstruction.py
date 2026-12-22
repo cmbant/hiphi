@@ -648,11 +648,54 @@ class CrossReconstruction:
         return np.where(np.abs(RR) > 0, out, 0.0)
 
 
+class _UnresolvedB:
+    """B modes (l <= lmax_P) lensed from the part of E that the Wiener filter of the data (the `used` fields within
+    the cuts of exp, unlensed spectra) does not recover, to first order in the lensing spectrum."""
+
+    MARGIN = 2500           # E modes to lmax_P + MARGIN
+
+    def __init__(self, exp, used, spec):
+        from .iterative.meanfield import _ScatterEB
+        lb = exp.lmax_P
+        n = min(len(spec["unl_EE"]), len(spec["pp"]), lb + self.MARGIN + 1) - 1
+        l = np.arange(n + 1)
+        TT, EE, TE = (np.asarray(spec["unl_" + k], float)[:n + 1] for k in ("TT", "EE", "TE"))
+        C = np.moveaxis(np.array([[TT, TE], [TE, EE]]), -1, 0)
+        Ni = np.zeros((n + 1, 2, 2))
+        for i, (f, N, lo, hi) in enumerate(zip("TE", exp.noise(exp.lmax, used), (exp.lmin, exp.lmin_pol),
+                                               (exp.lmax_T, exp.lmax_P))):
+            if f in used:
+                ok = (l >= max(lo, 2)) & (l <= hi)
+                Ni[ok, i, i] = 1 / np.maximum(np.asarray(N)[l[ok]], 1e-10 * C[ok, i, i])
+        # C - C (C + N)^-1 C = C (1 + N^-1 C)^-1, the covariance of the unlensed E given the data
+        self.E = np.linalg.solve(np.swapaxes(np.eye(2) + Ni @ C, 1, 2), np.swapaxes(C, 1, 2))[:, 1, 1]
+        self.E[:2] = 0
+        self.n, self.lb, self.K = n, lb, _ScatterEB(lb, n, n)
+
+    def add(self, BB, clpp):
+        """BB plus the B modes made from the unresolved E by lenses of spectrum clpp."""
+        out, c = np.array(BB, float), np.zeros(self.n + 1)
+        m = min(len(clpp), self.n + 1)
+        c[:m] = clpp[:m]
+        out[2:self.lb + 1] += self.K.forward(self.E, self.K.lenses(c))[2:]
+        return out
+
+
 class IterativeLensing:
     """Lensing reconstruction iterated on a partially delensed CMB, the usual analytic model of iterative (maximum a
     posteriori) lensing reconstruction: each step builds the estimator, its filter and response from the CMB spectra
     lensed only by the residual lenses, C^phiphi_L (1 - W_L), with W_L = C^phiphi_L / (C^phiphi_L + N0_L) the Wiener
     filter of the previous step's N0 (step 0 is the quadratic estimator).
+
+    Lensing B modes can only be removed if the E modes they come from are measured.  With unresolved_E (default) the B
+    modes that the reconstructed lenses W make from the part of E that a Wiener filter of the data does not recover
+    (all of it outside the cuts of the experiment) are added to the residual spec["len_BB"] of each step, to first
+    order in C^phiphi: a B-mode residual K[C^E, C^phiphi] - K[W^E C^E, W C^phiphi].  They matter for deep polarization
+    with a low lmax (they raise N0 by 12-17% for EB at 1.4 muK-arcmin and lmax 1000), and little when lmax reaches
+    the noise.  False: the residual lenses act alone, as in other codes.
+
+    N0 + N1 predicts the correlation of the MAP estimate with the lenses, rho^2 = C / (C + N0 + N1).  W is only an
+    approximation to the normalization of the MAP estimate, whose filter does not know about the residual lensing.
 
     exp, fields and the Reconstruction keywords (perp, weights, perp_weights, joint, pairs) as Reconstruction
     (lensing).  Lmax: largest multipole of the outputs (N0, N1, response; default 2 lmax); Lmax_delens: largest
@@ -666,7 +709,7 @@ class IterativeLensing:
     spec["pp_res"] the residual lensing spectrum, for n_iter > 0)."""
 
     def __init__(self, exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, camb_pars=None,
-                 Lmax_delens=None, **kw):
+                 Lmax_delens=None, unresolved_E=True, **kw):
         if n_iter < 0:
             raise ValueError(f"n_iter must be >= 0, not {n_iter}")
         if kw.get("curl") or (kw.get("field") or "lens") != "lens":
@@ -694,6 +737,7 @@ class IterativeLensing:
             raise ValueError(f"the CAMB spectra end at L = {len(clpp) - 1} < Lmax_delens = {Ld}")
         L = np.arange(Ld + 1)
         nf = norm_factor(L[:Lmax + 1], "kappa")
+        self._unres = _UnresolvedB(exp, used, spec) if unresolved_E and n_iter > 0 and "B" in used else None
         self.steps, self.N0s = [], []
         self.Ws = [np.zeros(Ld + 1)]
         for it in range(n_iter + 1):
@@ -708,6 +752,8 @@ class IterativeLensing:
             W[L < 2] = 0
             self.Ws.append(W)
             spec = camb.spectra(clpp_res=clpp[:Ld + 1] * (1 - W), gradgrad=False)
+            if self._unres is not None:
+                spec = {**spec, "len_BB": self._unres.add(spec["len_BB"], clpp[:Ld + 1] * W)}
         self.rec, self.spec, self.Lmax, self.Lmax_delens = self.steps[-1], spec, Lmax, Ld
         self.W = self.Ws[-1]
 
@@ -767,7 +813,7 @@ class IterativeLensing:
         rec, cl = self.steps[step], self._clpp_res(step)
         if f2 != "grad" and "gradgrad" not in rec.spec:
             if np.any(self.Ws[step]):
-                s = self.camb.spectra(clpp_res=cl[:self.Lmax_delens + 1])
+                s = self.camb.spectra(clpp_res=cl[:self.Lmax_delens + 1])      # only gradgrad is taken from it
             else:
                 s = self.camb.spectra()
             if "gradgrad" in s:
