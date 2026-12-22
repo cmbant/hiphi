@@ -151,7 +151,7 @@ The reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2
 does not cut the delensing short; `camb=` (a `CambLensing`), `camb_pars=` or CAMB keywords choose the model.
 `qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` or `N2` takes `clpp=` (the lensing spectrum
 in the trispectrum), and `N1` takes `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L <= 30 come
-from the exact full-sky rows, as the unnormalized flat-sky N1 — or N1u_flat normalized by the full-sky response — is
+from the exact full-sky rows, as the unnormalized flat-sky N1 (`FlatSkyBiases.N1u`), or that normalized by the full-sky response, is
 24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10):
 
 ```python
@@ -167,7 +167,7 @@ take a few seconds.
 
 **Simulations.** `maps.qe_alm(rec, tlm, elm, blm)` evaluates the (unnormalized) estimator on harmonic coefficients
 (ducc0/healpy layout; fields the estimator does not use may be None, a larger lmax is truncated) of the unfiltered
-fields, with the beam and pixel window divided out, in the units of the spectra (muK). `rec.normalize(xbar, "kappa")`
+fields, with the beam and pixel window divided out, in the units of the spectra (muK). `rec.normalize(xbar)`
 normalizes it, and `fields2=(tlm2, elm2, blm2)` gives the symmetrized estimator of two skies (realization-dependent
 N0, Monte Carlo N1). `maps.gaussian_alm(rec.Ctot)` makes Gaussian T, E, B coefficients, `maps.alm_power` power
 spectra of either layout. `flatsky.maps` has the same on a periodic box (`FlatGrid`, `qe_flat`, `gaussian_teb`,
@@ -281,7 +281,7 @@ mp = MAPLensing(exp, "TEB", sky="flat", n=n, box=box)                 # lmax_unl
 
 res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
 it = mp.forecast(n_iter=6)                # IterativeLensing(exp, "TEB", 6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
-kappa_hat = res.normalized(it.W, norm="kappa")   # approximate unit response using the forecast (about 3% at lmax >= 2000)
+kappa_hat = res.normalized(it.W, norm="kappa")   # (the default norm) approximate unit response using the forecast (about 3% at lmax >= 2000)
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 Lb, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   # rho^2 ~ C^pp / (C^pp + N0 + N1)
 ```
@@ -310,8 +310,10 @@ For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` 
 inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_beam`) to `MAPLensing` and pass real
 pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver chooses the Wiener-filter method:
 
-- shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
-- deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
+- flat-sky `"EB"` with every pixel observed to at least 1% of the peak weight (smooth depth variation, no cut):
+  `"whitened"`, 2 to 10 times faster there than the two dual methods;
+- other shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
+- other deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
 - high-S/N flat-sky `"T"`/`"TEB"`: `"dual_fcg"` with strip-block and tile preconditioners (below);
 - high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside`,
   `"whitened"` if `lmax_unl = lmax_dat` and otherwise `"delens"`) with a per-m ring-block preconditioner
@@ -472,6 +474,7 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
   mean fields (`res.omega`, `res.normalized(W_curl, field="curl")`).
 
 ```python
+# mp, res, t, e, b: from the flat-sky TEB example, not the masked one (forecast needs an Experiment)
 edges = np.array([60.0, 120.0, 200.0, 300.0, 450.0, 650.0, 900.0, 1200.0])
 it = mp.forecast()
 sims = [mp.simulate(rng=i, lmax_sim=mp.lmax + 1500, Lmax_sim=2 * mp.lmax) for i in range(40)]    # (data, phi_in)

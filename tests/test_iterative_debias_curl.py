@@ -307,7 +307,7 @@ def test_joint_curl_injection_and_delensed_curl(cmb, sky):
     om_norm = res_b.normalized(W_c, norm="kappa", field="curl")
     assert om_norm.shape == res_b.omega[-1].shape
     # Zero-cost delensed_curl on gradient-only run detects injected curl
-    dc = res_g.delensed_curl()
+    dc = res_g.delensed_curl(norm="phi")
     assert rho(dc, o_in) > 0.35
 
 

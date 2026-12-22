@@ -280,7 +280,8 @@ class CurvedPixelNoise:
     averaging in pixels (e.g. healpy.pixwin).
     ninv_T: (npix,) inverse variance per pixel (zero in masked pixels);
     ninv_P: (npix,) for isotropic Q/U pixel noise, or (ninv_Q, ninv_U), or (ninv_QQ, ninv_QU, ninv_UU);
-    beam_T, beam_P: 1D multipole transfer arrays of length >= lmax_dat + 1 (default 1 on l >= 2, 0 on l < 2)."""
+    beam_T, beam_P: 1D multipole transfer arrays of length >= lmax_dat + 1 (default 1 on l >= 2, 0 on l < 2).  Keep them
+    zero at l < 2, where the CMB spectra vanish: otherwise the fast solver of "dual_fcg" at a lensed phi is not used."""
 
     is_isotropic = False
     sky = "full"

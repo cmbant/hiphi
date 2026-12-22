@@ -690,10 +690,10 @@ def _check_lattice(rec, n, box, shift):
                       UserWarning, stacklevel=3)
 
 
-def normalize_flat(rec, xbar, box, norm="phi", shift=0.5, response=None):
+def normalize_flat(rec, xbar, box, norm="kappa", shift=0.5, response=None):
     """Normalized estimate on the (n, n) Fourier grid from the unnormalized xbar of qe_flat for the Reconstruction
     rec: xbar(L) / R at |L| - shift (the response rec.response(), interpolated), times L(L+1)/2 for norm="kappa"
-    (sqrt(L(L+1)) for "deflection") for lensing and curl; zero where the response vanishes or beyond rec.Lmax.  The default
+    (default; sqrt(L(L+1)) for "deflection", 1 for "phi") for lensing and curl; zero where the response vanishes or beyond rec.Lmax.  The default
     uses the spherical convention. Unit response on the box requires response(rec, n, box, shift) returning
     the response of the actual lattice as an (n, n) array; response="flat" (or flat_response()) uses the flat-sky
     response, which is close to it. A spherical noise curve is only an approximation."""

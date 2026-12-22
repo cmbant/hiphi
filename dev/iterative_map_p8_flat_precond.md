@@ -146,6 +146,38 @@ Open: real cos/sin strip blocks, per-field caps and HODLR for boxes with lmax * 
 0.7 GB at n = 512, lmax 3000, and would take 5 GB at twice the box); the same algebra on the sphere, with the ring sweep
 as the global part; stage 5.
 
+## 0d. `cg_method="auto"` for polarization alone, and the number of MAP iterations
+
+**Depth variation without a cut.** By (a) of Sec. 2 the isotropic preconditioner bounds the condition number by the ratio R of
+the largest to the smallest weight, at any S/N. Whole `EB` MAP runs of 8 iterations (1 thread, other jobs running;
+n = 160, 10 deg, 2' beam, lmax 1500, lmax_unl 2000 unless given; the final objective J agrees except in the 0.3
+muK-arcmin row, where neither method always converged):
+
+| R, noise in T | `"whitened"` | `"delens"` |
+|---|---|---|
+| 1, 1 muK-arcmin | 2.3 s | 5.4 s |
+| 10, 1 | 5.4 s | 20.5 s |
+| 100, 1 | 7.4 s | 18.4 s |
+| 1000, 1 | 13.9 s, 1 solve not converged | 23.9 s |
+| 30, 5 | 0.9 s | 1.9 s |
+| 1000, 5 | 1.3 s | 1.7 s |
+| 30, 0.3 | 19 s, 9 solves not converged | 115 s, 7 not converged |
+| 30, 1, lmax_unl = lmax | 1.7 s | 12.5 s |
+| 30, 1, lmax 2500, n = 256 | 10.4 s | 101.5 s |
+
+So "auto" takes `"whitened"` for R < 100. With a patch edge, holes or apodization (R infinite) it does not converge in 200
+iterations at 1 muK-arcmin, where `"delens"` takes 3 to 6 s a solve; `"dual_fcg"` needs a sixth of the iterations but 5 to 50 s.
+The S/N in the rule uses the typical peak weight, so that a few very deep pixels do not change the choice.
+
+**L-BFGS on deep polarization** (1.4 muK-arcmin polarization noise, 1' beam, lmax 1000) takes 24 (`EB`) and 32 (`TEB`)
+iterations to a gradient of 1e-3 of the first. What was tried changes this by little: 12 or 30 stored pairs instead of 6 (+1),
+the curvature of the iterated forecast in H0 (-2 to -4), and a scaling of H0 per band of L from the stored pairs (-1 to -2,
+none of it adopted). The rate, about 0.8 per iteration once started, is that expected of conjugate gradients on a Hessian whose
+off-diagonal part is a random matrix with about as many data modes as lensing modes, which no scaling in L can
+remove. After 11 iterations the correlation with the input at L = 200-600 is within 0.0014 (`EB`) and 0.004 (`TEB`) of the final
+one, although phi still differs from the maximum by 6-14% and 7-21% (rising with L); fewer iterations are therefore enough if the
+simulations that calibrate the estimate use the same number.
+
 ## 1. Where the two skies stand
 
 | | sphere | flat box |

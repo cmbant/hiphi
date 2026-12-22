@@ -147,9 +147,9 @@ def test_solver_edge_cases_and_helpers(cmb):
     W[2:] = 0.5
     from qebias.iterative.solver import MAPResult
     res_mock = MAPResult(phi=[np.ones((n, n), complex) * mp.keep], xwf=None, xbar=None, solver=mp)
-    norm_phi = res_mock.normalized(W)
+    norm_phi = res_mock.normalized(W, norm="phi")
     assert np.isclose(norm_phi[1, 0], 2.0) and np.allclose(norm_phi[top], 2.0)
-    norm_kap = res_mock.normalized(W, norm="kappa")
+    norm_kap = res_mock.normalized(W)
     assert np.isclose(norm_kap[1, 0], 2.0 * mp.op.t[1, 0] * (mp.op.t[1, 0] + 1) / 2)
 
     # 2. Minimal spec without grad_* works with init='qe', and already-converged QE / zero data emit no warning

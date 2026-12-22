@@ -247,7 +247,8 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
     not over-bandlimited $\ell_{\max}^{\rm dat} \le 2 N_{\rm side}$) when $C/N_{\rm cut} > 15$ or $C/N_{\max} > 10^4$,
     selects `"dual_fcg"` with `prec="multigrid"` (single-axis `_RingBlockPrecond`, two-axis `_MultiAxisRingPrecond` on
     intersecting cuts, or `_DisjointCapPrecond` on separate patches, paired with delensing-enhanced perturbation FGMRES);
-    on flat skies, keeps `"delens"` when $C/N_{\rm cut} > 15$ (falling back to `"whitened"` on HEALPix over-bandlimited
+    on flat skies, selects `"whitened"` if every pixel has at least 1% of the peak weight (see
+    `iterative_map_p8_flat_precond.md`, Sec. 0d), and otherwise keeps `"delens"` when $C/N_{\rm cut} > 15$ (falling back to `"whitened"` on HEALPix over-bandlimited
     $\ell_{\max}^{\rm dat} > 2 N_{\rm side}$ with $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$).
   - `T` or `TEB`: `"data"` when $C/N_{\rm cut} \le 15$ and $C/N_{\max} \le 10^4$, `"dual_fcg"` otherwise; on the
     **curved sky** with `prec="multigrid"` (`_RingBlockPrecond` + CG-Woodbury), also for beam-limited cuts

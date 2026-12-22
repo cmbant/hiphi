@@ -342,3 +342,33 @@ def test_tiles_hole_position_and_deep_pixel():
     w = 1.0 * (np.hypot(X - 32, Y - 32) < 23)
     w[30, 33] = 2000.0
     solve(w)
+
+
+def test_auto_method_depth_variation():
+    """cg_method="auto" for EB: "whitened" when the depth varies without a cut, also with one much deeper pixel, and a
+    dual method with unobserved pixels; the solutions agree at a lensed phi."""
+    from qebias.iterative import MAPLensing
+    n, box, ld = 64, np.radians(12.0), 700
+    l = np.arange(2601.0)
+    EE = np.where(l < 2, 0, 30.0 / (l + 10.0) ** 2)
+    spec = dict(len_TT=100 * EE, len_EE=EE, len_BB=0.01 * EE, len_TE=0 * EE, unl_TT=100 * EE, unl_EE=EE, unl_BB=0 * EE,
+                unl_TE=0 * EE, pp=np.where(l < 1, 0, 1e-7 / (l + 1.0) ** 4))
+    y = 2 * np.pi * np.arange(n) / n
+    w = 30.0 ** (-0.5 * (1 - np.sin(y)[:, None] * np.cos(y))) * (box / n) ** 2 * 100.0 / EE[ld]
+    deep, cut = w.copy(), w.copy()
+    deep[3, 4] *= 100.0
+    cut[:20] = 0.0
+
+    def solver(w, **kw):
+        noise = FlatPixelNoise(n, box, ld, ninv_P=w, fields="EB", nthreads=1)
+        return MAPLensing(noise=noise, fields="EB", spec=spec, mf="none", lmax_unl=ld + 200, Lmax=ld, nthreads=1, **kw)
+
+    mp = solver(w)
+    assert mp.cg_method == "whitened" and solver(deep).cg_method == "whitened"
+    assert solver(cut).cg_method == "delens"
+    X, phi = mp.simulate(1)
+    d, st = mp.data(q=X[1], u=X[2]), mp.op.deflection(phi)
+    x1, _, _, i1 = mp.wf.solve(st, d, tol=1e-8, maxiter=400, method="whitened")
+    x2, _, _, i2 = mp.wf.solve(st, d, tol=1e-8, maxiter=400, method="delens")
+    assert i1["converged"] and i2["converged"]
+    assert np.max(np.abs(x1 - x2)) < 1e-4 * np.max(np.abs(x2))

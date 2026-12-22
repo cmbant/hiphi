@@ -431,6 +431,19 @@ def _peak_weights(noise):
     return [noise.ninv_T, wP]
 
 
+def _depth_range(noise):
+    """(smallest weight / typical peak, typical peak / largest weight) of a FlatPixelNoise, the smaller over T and P
+    of each: the first is zero for a map with unobserved pixels, the second small if a few pixels are far deeper than
+    the rest."""
+    low, top = [], []
+    for w in _peak_weights(noise):
+        if w is not None and np.any(w > 0):
+            peak = _typical_peak(w)
+            low.append(float(np.min(w)) / peak)
+            top.append(peak / float(np.max(w)))
+    return (min(low), min(top)) if low else (0.0, 1.0)
+
+
 def _strip_choice(noise, flat_ratio=0.3, faint=1e-3):
     """Reference directions for a FlatPixelNoise: the pair of lattice directions, pixel axes (0, 1) or diagonals
     (2, 3), whose peak-weight profiles bound the footprint most tightly.  Returns (axes, missing, gap): `axes` lists

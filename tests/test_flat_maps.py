@@ -349,7 +349,7 @@ def test_flat_response_lattice(cmb):
     assert abs(np.real(R[0, 0]) / R0 - 1) < 1e-10
     # response="flat" in normalize_flat divides by the same response
     xbar = np.ones((n2, n2), complex)
-    out = normalize_flat(r, xbar, box2, response="flat")
+    out = normalize_flat(r, xbar, box2, norm="phi", response="flat")
     ok = out != 0
     assert np.allclose((out * flat_response()(r, n2, box2, 0.5))[ok], 1.0)
     with pytest.raises(ValueError, match="response must be"):

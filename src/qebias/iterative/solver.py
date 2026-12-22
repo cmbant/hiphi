@@ -42,6 +42,7 @@ from .operators import CurvedLensingOp, FlatLensingOp
 from .wiener import PerMode, WienerFilter, FIELDS
 from .meanfield import MCMeanField, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise
+from .flatstrip import _depth_range
 
 
 class _Tagged(np.ndarray):
@@ -92,13 +93,13 @@ class MAPResult:
     mf0_n: int = None
     converged: bool = None
 
-    def normalized(self, W, step=-1, norm="phi", field="lens"):
+    def normalized(self, W, step=-1, norm="kappa", field="lens"):
         """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, e.g. IterativeLensing.W, or the
         IterativeLensing itself; zero where W = 0): an estimate with unit response, whose error power is the
         reconstruction noise.  IterativeLensing.W is within 3-5% of the response measured in simulations for
         lmax >= 2000, but tens of per cent too low at high L for deep polarization with lmax <= 1000 (where the noise
-        forecast itself is still good at lmax 1000): measure W on simulations there.  norm: "phi" (default), "kappa" (times L(L+1)/2, comparable to IterativeLensing.N0 / N1
-        defaults) or "deflection" (times sqrt(L(L+1)))."""
+        forecast itself is still good at lmax 1000): measure W on simulations there.  norm: "kappa" (default: times L(L+1)/2, comparable to the defaults of
+        IterativeLensing.N0 / N1), "phi" or "deflection" (times sqrt(L(L+1)))."""
         if field == "lens":
             arr = self.phi[step]
         elif field == "curl":
@@ -124,7 +125,7 @@ class MAPResult:
         om = None if self.omega is None else self.omega[step]
         return mp.op.forward(mp.op.deflection(self.phi[step], om), None, e, None)[2]
 
-    def delensed_curl(self, step=-1, R_curl=None, norm="phi", it=None):
+    def delensed_curl(self, step=-1, R_curl=None, norm="kappa", it=None):
         """Single-step delensed curl estimate g^QD_Omega(phi[step]; xbar, xwf) / R_curl at the final step only, with no extra Wiener-filter
         cost (available for both curl=False and curl=True runs as a null test).  R_curl defaults to the analytic
         unlensed-filter curl response (note: at deep polarization, internal delensing suppresses the amplitude of
@@ -439,6 +440,10 @@ class MAPLensing:
                     snrs_max.append(float(np.max(s)))
             snr_cut = max(snrs_cut) if snrs_cut else 0.0
             snr_max = max(snrs_max) if snrs_max else 0.0
+            depth_low = 0.0
+            if sky == "flat":
+                depth_low, top = _depth_range(noise)
+                snr_cut, snr_max = snr_cut * top, snr_max * top      # not that of a few much deeper pixels
             shallow = snr_cut <= 15.0 and snr_max <= 1e4
             if cg_method == "auto":
                 healpix_over = getattr(noise, "nside", None) is not None and ld > 2 * int(noise.nside)
@@ -450,6 +455,11 @@ class MAPLensing:
                         cg_method = "dual_fcg"
                         if wf_prec == "auto":
                             wf_prec = "multigrid"
+                    elif depth_low >= 0.01:
+                        # every pixel observed, with depth varying by less than 100 in weight: the condition number
+                        # with the isotropic preconditioner is at most that ratio (at phi = 0), at any S/N; 2 to 10
+                        # times faster than "data" or "delens" in whole MAP runs
+                        cg_method = "whitened"
                     else:
                         cg_method = "data" if snr_cut <= 15.0 else "delens"
                 elif shallow:
@@ -1025,7 +1035,8 @@ class MAPLensing:
         """MAP estimate from the data (t, e, b) (isotropic harmonic) or (t, q, u) (pixel noise; unused fields may be
         None).  n_iter: largest number of L-BFGS iterations, which stop when the norm of the gradient is grad_tol times
         that at phi = 0 (MAPResult.converged).  The default is 60, with a warning when that is not enough: 3-10 suffice for
-        most data, but polarization at 1 muK-arcmin and lmax 1000 takes 20-40.  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
+        most data, but polarization at 1 muK-arcmin and lmax 1000 takes 20-40 (there the correlation with the input is
+        within 0.004 of its final value after 10-12, while phi itself is still 6-20% from the maximum).  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
         quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi (or `(phi, omega)` tuple when
         curl=True), e.g. res.phi[-1] of an earlier run, or that MAPResult itself (with its omega, mf0 and mf_qe), to
         continue it.  For Monte Carlo mean-field modes ("hybrid",
