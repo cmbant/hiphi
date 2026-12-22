@@ -107,7 +107,7 @@ assumes that the unobserved E modes above lmax are delensed too; the size of the
 measured. Any analytic or calibrated W must use the solver's own mean-field treatment (consistent with the
 xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibration, `iterative_map_p7_debias.md`).
 
-## 5. Solver: fix made, and why delensalot looks faster
+## 5. Solver: fixes made, and speed against delensalot
 
 - **Starting inverse Hessian:** L-BFGS started from H0 = (R^F + 1/C^phiphi)^-1 without the curvature R^MF of the
   analytic mean-field term. Where R^MF ~ R^F (deep EB at high L) nearly every full step overshot and was halved.
@@ -116,9 +116,12 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   the data term's curvature is 0.4-0.8 R^F for L > 100, so at L = 400-500 the total is 9.7e17, against 4.3e17 for the
   old H0 and 1.06e18 for the new one. At the QE start the data term is strongly concave above L = 300, so the first
   step can still overshoot.
-- **delensalot is 2.7x faster at lmax 2000** (513 s against 1381 s; no mean field 599 s against 1625 s). Our run used
-  about 440 lensing operator pairs ("delens" takes two per CG iteration) against 171. How much of this is solution
-  accuracy, line-search evaluations or the preconditioner is not yet separated.
+- **lmax 2000, 10 iterations** (4 threads, one job at a time, same mean field): qebias 542 s, delensalot 562 s, with the
+  same correlation with the input to 0.002 below L = 1500 and 0.270 against 0.266 at L = 1500-2000. The qebias run had
+  no rejected steps. Earlier versions took 1381 s against 513 s (2.7x slower): they had rejected steps and a fixed
+  Wiener-filter tolerance.
+- **Fixed iteration counts:** at lmax 3000 on the flat sky (1 muK-arcmin, two simulations each of EB and TEB), rho^2
+  after eight iterations rises by up to 0.005 (band mean) with the step scaling below, and by up to 0.003 more by 30.
 - **Missing piece in qebias "whitened":** delensalot runs the same diagonal-preconditioned CG, but its preconditioner
   (`MAP_opfilt_iso_p.pre_op_diag`) extrapolates the inverse noise from lmax to lmax_unl. In qebias `M_iso` it is zero
   there, so the modes lmax < l <= lmax_unl, which lensing couples to the data, are not preconditioned. Test at fixed
@@ -132,7 +135,7 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
 
   At lmax 2000: 25 iterations / 146 s with the extension (213 iterations without it) against 11 / 94 s for "delens",
   which is also more accurate. "delens" therefore stays the right default, and the missing extension does not explain
-  the speed difference between the codes. (Two jobs shared the CPU; rely on the iteration counts more than the times.)
+  the earlier speed difference between the codes. (Two jobs shared the CPU; rely on the iteration counts more than the times.)
 
   Not yet changed in the package. An earlier version of this note blamed delensalot's stopping rule; that was wrong.
 - **qebias methods at lmax 2000 (same phi, tolerance 1e-5):**
