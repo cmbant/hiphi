@@ -1091,7 +1091,8 @@ class MAPLensing:
                 # polarization, where full steps are rejected. Half of it at first, then the last measured curvature.
                 gamma = 0.5
                 if S:
-                    gamma = float(np.clip(self._vdot(S[-1], Y[-1]) / self._vdot(Y[-1], self._vprecond(Y[-1])), 0.1, 1.0))
+                    yhy = self._vdot(Y[-1], self._vprecond(Y[-1]))
+                    gamma = float(np.clip(self._vdot(S[-1], Y[-1]) / yhy, 0.1, 1.0))
                 r = self._vscale(r, gamma)
                 for a, rho, s, y in reversed(alphas):
                     bta = rho * self._vdot(y, r)

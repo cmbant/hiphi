@@ -144,7 +144,21 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   | "data" | 238 | 1185 s |
 
   "delens" is the best of the three.
-- Open: whether a looser qebias cg_tol (1e-4, 3e-4) keeps the MAP. Not yet run.
+- **Step length (fixed):** the isotropic H0^-1 is up to about twice too large for deep polarization, so the first step
+  was rejected and halved, and later ones overshot. `run` now scales H0^-1 by 1/2 for the first step and then by
+  s.y / (y.H0^-1.y) of the last L-BFGS pair, clipped to [0.1, 1]. Full sky, EB, 1.5 muK-arcmin, lmax 1000, 4 threads,
+  one job at a time, same mean field ("linear"); the last column is |phi - phi_ref| / |phi_ref| for L = 400-700, with
+  phi_ref from 40 qebias iterations (which still changed by 0.014 there over the last 10):
+
+  | After 10 iterations | CG iterations | Time | Distance |
+  |---|---|---|---|
+  | delensalot | 371 | 361 s | 0.093 |
+  | qebias, unscaled H0^-1 | 167 | 277 s | 0.099 |
+  | qebias, scaled | 94 | 174 s | 0.103 |
+
+  ("delens" CG iterations take two operator pairs each.) A cg_tol of 1e-4 instead of 1e-5 changed neither the distance
+  nor the time. On flat-sky T, EB and TEB cases (lmax 500-2000) the scaling is clearly faster for deep polarization and
+  about equal otherwise; for T it can cost one more iteration. Neither code has converged at high L after 10 iterations.
 
 ## 6. lenspyx
 
