@@ -738,7 +738,7 @@ class MAPLensing:
         )
         xwf, xbar, u_qe, qinfo = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
         _warn_cg("qe_start: the Wiener filter of the data", 0 if qinfo["converged"] else 1, 1)
-        if (self.sky == "full" and self.cg_method == "dual_fcg" and qe_method == "dual_fcg"
+        if (self.cg_method == "dual_fcg" and qe_method == "dual_fcg"
                 and qinfo["converged"] and cg_tol <= 1e-4 and self.wf._Clen_arr is not None
                 and wf_qe.noise is self.wf.noise):
             # wf_qe solves the same phi = 0 lensed-covariance system the perturbation FGMRES caches per data map

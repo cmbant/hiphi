@@ -49,14 +49,14 @@ Tried and not adopted (15 deg, n = 256, lmax 1500, `T`):
   pixels around the corners (observed or not) reduces 89 to 52 (324 columns) or 40 (1156), but costs 11 s and 27 s:
   not worth it. Corner pixels inside the patch only, or all modes below l = 150 or 300, do not help (72 to 80).
 - **Octagons and discs** with sweeps over all four directions: 150 to 300 iterations without convergence. Now
-  explained, and solved by tiles in a prototype: Sec. 0b.
+  explained, and solved with tiles: Secs. 0b and 0c.
 
 Open: footprints that are not rectangles or diamonds (Sec. 0b); real cos/sin blocks, per-field caps and HODLR for boxes where
 the dense complex blocks are too large; stage 5.
 
-## 0b. Reassessment: any footprint (prototype, not in the package)
+## 0b. Reassessment: any footprint (prototype; the package version is in Sec. 0c)
 
-`dev/proto_flat_tiles.py`; `T`, `EB`, `TEB`, 4' beam, lmax 1500, tolerance 1e-6, box 15 deg at n = 256.
+The prototype script has been replaced by `iterative/flatstrip.py`. `T`, `EB`, `TEB`, 4' beam, lmax 1500, tolerance 1e-6, box 15 deg at n = 256.
 
 **Why the strips work, and why the octagon did not.** The strip sweep is overlapping Schwarz on the *masked* region:
 each strip solves for part of it exactly, and the parts overlap at the corners. The octagon test failed because a
@@ -100,20 +100,39 @@ over 200 s), also when the band limit is moved out to where S/N < 1. Compressing
 instead gives small ranks (about 100) but the smallest eigenvalue of the preconditioned matrix is about 1e-5: the
 halves nearly cancel at high S/N, so each would be needed to a relative accuracy of about N/S.
 
-**Plan** (the mean field at finite phi and the scaling of H0, listed here before, are now in the package:
-`delensalot_comparison.md`, Secs. 3 and 5)
-1. Tiles + strips in `flatstrip.py`, used by flat `"dual_fcg"` for every footprint the guard now refuses. The tiles take
-   over from the guard; the earlier flat pixel-dual solver stays only for `prec="iso"`. Batched applications, for
-   `solve_zero_batch`. For footprints the guard accepts, tiles are added only where they save time.
-2. Cost: the lensed solve needs 8 to 14 outer iterations whatever the footprint, so the time is in the inner solves
-   (tile products and threading, FFT count per application, one set-up for the unlensed and lensed covariances if the
-   tiles of one can serve the other).
-3. `"whitened"`: extend the inverse noise of `M_iso` to lmax_unl for lensed solves (213 to 25 iterations at lmax 2000).
-   It must stay the exact inverse at `phi = 0`, where the modes above lmax_dat have no data.
-4. Tests: exact K entries against a dense build, symmetry and positivity, a disc, holes, depth and apodization for `T`,
-   `EB`, `TEB` at `phi = 0` and lensed against an independent solution, batching, and a masked MAP run.
-5. Sphere: the same algebra with the ring sweep as the global part and K from Legendre sums. Separate later work: tile
-   inverses are not shared between latitudes, so memory at high nside has to be checked first. Untested.
+## 0c. Implemented
+
+`_TileSchwarz` and `_StripSweepPrecond(tiles=...)` in `iterative/flatstrip.py`, for every footprint the strips alone do
+not describe; the footprint guard and the fallback to the pixel-dual solver are gone (except `prec="iso"`). An independent
+review of the plan (agy) contributed most of the differences from the prototype:
+
+| change from the prototype | effect |
+|---|---|
+| sweep x, y, tiles, y, x instead of (x, y, x), tiles, (x, y, x) | a third fewer strip applications, same iterations; SPD for any tile term |
+| tile sum damped by (core / width)^2 | 61 to 51 iterations (disc), 101 to 87 (irregular), 46 to 35 (`TEB` disc) |
+| only pixels below 0.3 of the peak weight enter tiles | tiles grow with the edges, not the area; condition number at most 1 / 0.3 worse |
+| tile inverses truncated at 0.3, from a randomized subspace | same iterations, 2 to 4 times faster set-up |
+| exact 2 x 2 missing weight and largest eigenvalue for Q, U | condition number 15 times smaller for unequal Q and U noise (also a fault of the strips alone) |
+| fully masked tiles applied together, precomputed indices | 3 to 5 times faster iterations |
+| tile size from pi / l_eff and from the width of the gap left by the strips | fixed pixel sizes failed for oversampled maps and at n = 512 |
+
+Dense check (n = 24, unpreconditioned condition number 3e4 to 5e4): 1.5 to 2.8 with strips and tiles. Timings are in
+the README. Also changed: a field without any data no longer fails in the strip set-up; the quadratic-estimator and MAP
+filters share their factorization and, on the flat sky too, the `phi = 0` solution of the data.
+
+Suggested by the review and not adopted: one factorization for the unlensed and lensed covariances through a per-mode
+congruence (saves a few seconds once per run, slower for deep B); averaged strips in one sweep (23% faster at n = 512
+only); a low-l Galerkin solve for a central hole (2.2 to 1.8 s).
+
+**`"whitened"` at a lensed phi** now continues the inverse noise to lmax_unl (`_get_M_iso_len`). At tolerance 1e-5, flat `EB`
+(lmax 1500, lmax_unl 2000) takes 33 iterations instead of 189, flat `TEB` 125 instead of over 300 (error 2e-2), full-sky
+`EB` (500, 800) 66 instead of over 300. The extended preconditioner hides the error of a warm start on modes that lensing
+leaves uncoupled, so these solves also stop on |r| / |u|. Close to phi = 0 a warm start is slower than before (`TEB`:
+84 iterations against 15 for a deflection 0.05 of the true one).
+
+Open: real cos/sin strip blocks, per-field caps and HODLR for boxes with lmax * box above about 1000 (`TEB` strips take
+0.7 GB at n = 512, lmax 3000, and would take 5 GB at twice the box); the same algebra on the sphere, with the ring sweep
+as the global part; stage 5.
 
 ## 1. Where the two skies stand
 

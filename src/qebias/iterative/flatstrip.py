@@ -1,13 +1,21 @@
-"""Flat-sky strip-block preconditioners for the Wiener filter under pixel noise: the counterpart of the per-m
-ring blocks of the sphere.
+"""Flat-sky preconditioners for the Wiener filter under pixel noise: strip blocks, the counterpart of the per-m ring
+blocks of the sphere, and overlapping pixel tiles for footprints that strips do not describe.
 
-For an inverse-noise weight that depends on one pixel axis only, w(x), the whitened operator
+Strips.  For an inverse-noise weight that depends on one lattice direction only (a pixel axis or a diagonal), the
+whitened operator
     A = I + S^1/2 B^T P^T w P B S^1/2
-couples Fourier modes of the same l_y only, through the circulant what(l_x - l_x') (the same for every l_y).  Each
-l_y block, over the l_x in the data band and over the fields (T, E and B together, so the TE correlation and the
-E-B coupling of the mask are kept), is inverted directly; the FFT quadrature is exact, so the blocks are the exact
-inverse for such a weight.  A patch bounded along both axes uses the two strips of its column-wise and row-wise
-peak weights in a symmetric multiplicative sweep."""
+couples Fourier modes along that direction only, through the circulant what(l - l').  Each block, over the modes it
+couples and over the fields (T, E and B together, so the TE correlation and the E-B coupling of the mask are kept), is
+inverted directly; the FFT quadrature is exact, so the blocks are the exact inverse for such a weight.  A patch
+bounded along both directions uses the two strips of its peak weights in a symmetric multiplicative sweep: this is
+overlapping Schwarz on the masked region, each strip solving for the part of it that it contains.
+
+Tiles.  With w_max the peak weight, A = A_full - U U^T, where A_full (uniform depth on the whole box) is diagonal in l
+and U = S^1/2 B^T P^T (w_max - w)^1/2 has a column for each pixel of missing weight.  Then
+    A^-1 = F + F U (1 - U^T F U)^-1 U^T F,    F = A_full^-1,
+with U^T F U a table look-up.  The inverse in the middle is replaced by the damped sum of its inverses on overlapping
+square tiles, which handles any outline, holes and apodization locally; the strips, applied before and after the
+tiles, carry the part that is global across the box."""
 
 import numpy as np
 
@@ -16,7 +24,7 @@ FIELDS = {"T": [0], "EB": [1, 2], "TEB": [0, 1, 2]}
 
 class _StripBlockPrecond:
     """Inverse of I + S^1/2 B^T P^T w_ref P B S^1/2 for reference weights w_T, w_P (inverse variance per pixel, as
-    ninv_T and the mean of ninv_QQ and ninv_UU) that vary along one lattice direction only: axis 0 or 1 (profiles
+    ninv_T and the larger eigenvalue of the 2 x 2 weight of Q and U) that vary along one lattice direction only: axis 0 or 1 (profiles
     over that pixel index), 2 (over (i + j) mod n) or 3 (over (i - j) mod n), the last two for the diagonal edges of
     an octagonal reference.  S: PerMode square root of the signal covariance on the data band.  Acts on stacked
     (nf, n, n) Hermitian Fourier grids; modes outside the blocks are unchanged.
@@ -83,45 +91,49 @@ class _StripBlockPrecond:
         with _blas_single_thread():
             out = list(_get_ring_pool(nt).map(build, js)) if nt > 1 else [build(j) for j in js]
         self.blocks = [o for o in out if o is not None]
+        # flat indices of each block into a raveled (nf, n, n) grid, and of its conjugate block
+        neg = (-np.arange(n)) % n
+        self._flat = []
+        for j, idx, act, Hinv in self.blocks:
+            cj = (j + sh * idx) % n
+            if self.axis == 1:
+                a, b, an, bn = cj, idx, neg[cj], neg[idx]
+            else:
+                a, b, an, bn = idx, cj, neg[idx], neg[cj]
+            f = act[:, None] * n * n
+            self._flat.append(((f + a * n + b).ravel(), (f + an * n + bn).ravel() if 0 < j < n - j else None, Hinv))
         # chunks of blocks of similar total size (cost of a block ~ its number of matrix entries), one per thread
         self._nt = nt
         cost = np.cumsum([b[3].size for b in self.blocks])
         cuts = np.searchsorted(cost, cost[-1] * np.arange(1, nt) / nt) if len(cost) else []
-        self._chunks = [c for c in np.split(np.arange(len(self.blocks)), cuts) if len(c)]
-        self._chunks = [[self.blocks[i] for i in c] for c in self._chunks]
-        self._neg = (-np.arange(n)) % n
+        self._chunks = [[self._flat[i] for i in c] for c in np.split(np.arange(len(self.blocks)), cuts) if len(c)]
+        self._nbytes = int(sum(b[3].nbytes for b in self.blocks))
 
     def factor_nbytes(self):
-        return int(sum(b[3].nbytes for b in self.blocks))
+        return self._nbytes
 
     def apply_dat_batch(self, R, M_iso_dat=None):
-        """Apply to a batch (K, nf, n, n) of Hermitian grids (blocks in parallel over the noise model's threads)."""
+        """Apply to a batch (K, nf, n, n) of Hermitian grids (blocks in parallel over the noise model's threads when
+        there is enough work)."""
         from .wiener import _blas_single_thread, _get_ring_pool
-        R = np.asarray(R)
-        X = R.transpose(0, 1, 3, 2) if self.axis == 1 else R
-        out = np.array(X, dtype=np.complex128)
-        n, K = self.n, X.shape[0]
-        neg = self._neg
-
-        sh = self.shear
+        X = np.ascontiguousarray(R, dtype=np.complex128)
+        K = X.shape[0]
+        out = X.copy()
+        x, o = X.reshape(K, -1), out.reshape(K, -1)
 
         def run(blocks):
-            for j, idx, act, Hinv in blocks:
-                nx, na = len(idx), len(act)
-                cj = (j + sh * idx) % n
-                v = X[:, act[:, None], idx[None, :], cj[None, :]].reshape(K, na * nx)
-                y = (v @ Hinv.T).reshape(K, na, nx)
-                out[:, act[:, None], idx[None, :], cj[None, :]] = y
-                if 0 < j < n - j:
-                    out[:, act[:, None], neg[idx][None, :], neg[cj][None, :]] = np.conj(y)
+            for idx, idx_neg, Hinv in blocks:
+                y = x[:, idx] @ Hinv.T
+                o[:, idx] = y
+                if idx_neg is not None:
+                    o[:, idx_neg] = np.conj(y)
 
-        nt = self._nt
-        if nt > 1 and len(self.blocks) >= 2 * nt:
+        if self._nt > 1 and K * self._nbytes > 16e6:
             with _blas_single_thread():
-                list(_get_ring_pool(nt).map(run, self._chunks))
+                list(_get_ring_pool(self._nt).map(run, self._chunks))
         else:
-            run(self.blocks)
-        return out.transpose(0, 1, 3, 2) if self.axis == 1 else out
+            run(self._flat)
+        return out
 
     def apply_dat(self, r, M_iso_dat=None):
         return self.apply_dat_batch(np.asarray(r)[None])[0]
@@ -133,32 +145,245 @@ class _StripBlockPrecond:
 
 
 class _StripSweepPrecond:
-    """Symmetric multiplicative sweep B_0 -> B_1 -> B_0 of two strip-block inverses for a patch bounded along both
-    axes.  With reference weights w_k >= w (the peak weight of each column or row) each B_k A has spectrum in
-    (0, 1], so the sweep is SPD without damping."""
+    """Symmetric multiplicative sweep of strip-block inverses, B_0 -> B_1 -> B_0, or with tiles T in the middle,
+    B_0 -> B_1 -> T -> B_1 -> B_0.  With reference weights w_k >= w (the peak weight along each line) every B_k A has
+    spectrum in (0, 1], so the sweep is SPD without damping.  With E = (1 - B_0 A)(1 - B_1 A), of norm < 1 in the
+    A-norm, the sweep with tiles is 1 - E E^T + E T A E^T: SPD for any T >= 0, whatever its norm (the order
+    T, B, T would need the norm of T A below 2)."""
 
     is_multi_axis = True
 
-    def __init__(self, A0, Bs, A0_batch=None):
-        self.A0, self.Bs = A0, list(Bs)
+    def __init__(self, A0, Bs, A0_batch=None, tiles=None):
+        self.A0, self.Bs, self.tiles = A0, list(Bs), tiles
         self.A0_batch = A0_batch if A0_batch is not None else (lambda X: np.stack([A0(x) for x in X]))
+        self._sweep = self.Bs + [tiles] + self.Bs[::-1] if tiles is not None else self.Bs + self.Bs[-2::-1]
 
     def factor_nbytes(self):
-        return sum(B.factor_nbytes() for B in self.Bs)
+        return sum(B.factor_nbytes() for B in self.Bs) + (0 if self.tiles is None else self.tiles.factor_nbytes())
 
     def apply_dat(self, r, M_iso_dat=None):
-        Bs = self.Bs
-        x = Bs[0](r)
-        for k in list(range(1, len(Bs))) + list(range(len(Bs) - 2, -1, -1)):
-            x = x + Bs[k](r - self.A0(x))
+        x = self._sweep[0](r)
+        for B in self._sweep[1:]:
+            x = x + B(r - self.A0(x))
         return x
 
     def apply_dat_batch(self, R, M_iso_dat=None):
-        Bs = self.Bs
-        X = Bs[0].apply_dat_batch(R)
-        for k in list(range(1, len(Bs))) + list(range(len(Bs) - 2, -1, -1)):
-            X = X + Bs[k].apply_dat_batch(R - self.A0_batch(X))
+        X = self._sweep[0].apply_dat_batch(R)
+        for B in self._sweep[1:]:
+            X = X + B.apply_dat_batch(R - self.A0_batch(X))
         return X
+
+    apply_batch = apply_dat_batch
+
+    def __call__(self, r):
+        return self.apply_dat(r)
+
+
+def _low_rank_tile(B, cut, p):
+    """V (float64) with (1 - B)^-1 ~ 1 + V V^T for symmetric 0 <= B < 1, from the eigenvalues of B above `cut`: from a
+    randomized subspace of dimension p when that is much smaller than B, from all eigenvectors otherwise.  The Ritz
+    values stay in [0, 1), so the result is SPD in either case."""
+    m = len(B)
+    if m > 384 and m > 2.2 * p:
+        rng = np.random.default_rng(0)
+        Q = np.linalg.qr(B @ rng.standard_normal((m, p)))[0]
+        Q = np.linalg.qr(B @ Q)[0]
+        C = Q.T @ (B @ Q)
+        ev, U = np.linalg.eigh(0.5 * (C + C.T))
+        if ev[0] < cut:                                      # else the subspace is too small: use all of B
+            keep = ev > cut
+            ev = np.minimum(ev[keep], 1.0 - 1e-14)
+            return (Q @ U[:, keep]) * np.sqrt(ev / (1.0 - ev))
+    ev, U = np.linalg.eigh(B)
+    keep = ev > cut
+    ev = np.minimum(ev[keep], 1.0 - 1e-14)
+    return U[:, keep] * np.sqrt(ev / (1.0 - ev))
+
+
+class _TileSchwarz:
+    """Overlapping Schwarz approximation of the inverse of A = I + S^1/2 B^T P^T w P B S^1/2 for any weight map w (see
+    the module docstring).
+
+    Only pixels whose weight (for Q and U the smaller eigenvalue of the 2 x 2 weight) is below `depth_ratio` of the
+    peak enter the tiles; the others are treated as having the peak weight.  This changes A by a factor between
+    depth_ratio and 1 at most, and the number of different tiles then grows with the length of the edges instead of
+    the area.  sizes: (core, overlap) in pixels per channel group, T then (Q, U).  A tile inverse is stored as
+    1 + V V^T, without the terms below `drop`; all fully masked tiles share one."""
+
+    is_multi_axis = True
+
+    def __init__(self, op, noise, S, fields, sizes, drop=0.3, depth_ratio=0.3):
+        from .noise import _sqrt_ninv_P
+        from .wiener import _blas_single_thread, _get_ring_pool
+        n = self.n = int(op.n)
+        self.noise, self.S, self.fields = noise, S, fields
+        self._nt = nt = max(1, int(getattr(noise, "nthreads", 1) or 1))
+        noise._ensure_sqrt_cache()
+        nf = len(FIELDS[fields])
+        wT, wP = noise._wmax_T, noise._wmax_P                # peak weights per steradian
+        tab = np.zeros((n * n, nf, nf))
+        k = 0
+        if "T" in fields:
+            tab[:, 0, 0] = noise._bT.ravel() ** 2 * wT
+            k = 1
+        if "E" in fields:
+            tab[:, k, k] = tab[:, k + 1, k + 1] = noise._bP.ravel() ** 2 * wP
+        self.F = S.one_plus_inv(S._new(tab))
+
+        # square root of the missing weight per pixel, zero outside the pixels the tiles act on
+        wT, wP = wT * noise.dx2, wP * noise.dx2
+        self._dT = self._dP = None
+        groups, masked, snr2 = [], [], 0.0
+        if "T" in fields:
+            w = noise.ninv_T
+            self._dT = np.sqrt(np.where(w < depth_ratio * wT, wT - w, 0.0))
+            groups.append([0])
+            masked.append((self._dT > 0, w == 0))
+        if "E" in fields:
+            qq, qu, uu = noise.ninv_P
+            low = 0.5 * (qq + uu - np.hypot(qq - uu, 0.0 if qu is None else 2.0 * qu)) < depth_ratio * wP
+            self._dP = _sqrt_ninv_P((np.where(low, wP - qq, 0.0), None if qu is None else np.where(low, -qu, 0.0),
+                                     np.where(low, wP - uu, 0.0)))
+            groups.append([k, k + 1])
+            masked.append((low if wP > 0 else np.zeros_like(low), (qq == 0) & (uu == 0)))
+        nc = self.nc = groups[-1][-1] + 1
+        # (without weight in a group there is nothing missing either: the reference is the identity there)
+
+        # pixel covariance of the reference, table[a, b, di, dj] for channels a, b at pixel offset (di, dj)
+        table = np.zeros((nc, nc, n, n))
+        for b in range(nc):
+            e = np.zeros((nc, n, n))
+            e[b, 0, 0] = 1.0
+            table[:, b] = self._syn(self.F(self._adj(e)))
+        snr2 = float(np.max(np.einsum("kij,kji->k", S.table, S.table) * np.max(tab, axis=(1, 2)), initial=0.0))
+        dtype = np.float32 if snr2 < 3e8 else np.float64     # rounding of the factors matters only at extreme S/N
+        cut = drop / (1.0 + drop)
+
+        def root(g, p):
+            """Square root of the missing weight of the pixels p, (len(p), nc_g, nc_g)."""
+            if len(g) == 1:
+                return self._dT.ravel()[p][:, None, None]
+            a, b, c = [None if x is None else x.ravel()[p] for x in self._dP]
+            b = np.zeros_like(a) if b is None else b
+            return np.stack([np.stack([a, b], -1), np.stack([b, c], -1)], -2)
+
+        def factor(job):
+            g, p, est = job
+            q, r = np.divmod(p, n)
+            off = ((q[:, None] - q) % n) * n + (r[:, None] - r) % n
+            m, D = len(p), root(g, p)
+            G = np.empty((len(g), m, len(g), m))
+            for a, ga in enumerate(g):
+                for b, gb in enumerate(g):
+                    G[a, :, b, :] = table[ga, gb].ravel()[off]
+            if len(g) == 1:
+                d = D[:, 0, 0]
+                B = d[:, None] * G[0, :, 0, :] * d
+            else:
+                B = np.einsum("iac,cidj->aidj", D, G, optimize=True)
+                B = np.einsum("aidj,jdb->aibj", B, D, optimize=True).reshape(2 * m, 2 * m)
+            return _low_rank_tile(0.5 * (B + B.T), cut, est).astype(dtype)
+
+        jobs, full = [], {}
+        nband = np.count_nonzero(noise.band_dat)
+        for (core, ov), g, (miss, zero) in zip(sizes, groups, masked):
+            core = min(int(core), max(n // 2, 1))
+            ov = min(int(ov), (n - core) // 2)
+            W = core + 2 * ov
+            est = int(1.25 * len(g) * nband * (W / n) ** 2) + 40           # modes of the band in a tile
+            omega = (core / W) ** 2                          # the inverse of the number of tiles over a pixel
+            for i in range(0, n, core):
+                for j in range(0, n, core):
+                    if not np.any(miss[i:i + core, j:j + core]):
+                        continue
+                    I = (np.arange(i - ov, i + core + ov) % n)[:, None]
+                    J = (np.arange(j - ov, j + core + ov) % n)[None, :]
+                    p = (I * n + J).ravel()
+                    if np.all(zero[I, J]):
+                        full.setdefault((g[0], W), (g, est, omega, []))[3].append(p)
+                    else:
+                        jobs.append((g, p[miss[I, J].ravel()], est, omega))
+        with _blas_single_thread():
+            todo = [(g, ps[0], est) for g, est, _, ps in full.values()] + [job[:3] for job in jobs]
+            Vs = list(_get_ring_pool(nt).map(factor, todo)) if nt > 1 else [factor(t) for t in todo]
+
+        # work items (flat indices (t, m) of t tiles sharing V, V, omega), split into chunks of similar cost
+        def flat(g, p):
+            return np.concatenate([c * n * n + p for c in g])
+        items = []
+        for (g, est, omega, ps), V in zip(full.values(), Vs):
+            for a in range(0, len(ps), 16):
+                items.append((np.stack([flat(g, p) for p in ps[a:a + 16]]), V, omega))
+        for (g, p, est, omega), V in zip(jobs, Vs[len(full):]):
+            items.append((flat(g, p)[None], V, omega))
+        items.sort(key=lambda t: -t[0].shape[0] * t[1].size)
+        self._chunks = [items[a::nt] for a in range(min(nt, len(items)))]
+        self._diag = np.zeros(nc * n * n)                    # the identity part of the tile inverses
+        for idx, _, omega in items:
+            self._diag += omega * np.bincount(idx.ravel(), minlength=len(self._diag))
+        self.n_tiles, self.n_factors = sum(len(t[0]) for t in items), len(Vs)
+        self.max_rank = max((V.shape[1] for V in Vs), default=0)
+        self._nbytes = int(sum(V.nbytes for V in Vs))
+        self._dtype = dtype
+
+    def factor_nbytes(self):
+        return self._nbytes
+
+    def _root_dw(self, m):
+        from .noise import _apply_ninv_P
+        out = []
+        if self._dT is not None:
+            out.append(self._dT * m[0])
+        if self._dP is not None:
+            out.extend(_apply_ninv_P(self._dP, m[-2], m[-1]))
+        return np.stack(out)
+
+    def _syn(self, v, nthreads=None):
+        return np.stack(self.noise.signal_to_data(self.S(v), nthreads))
+
+    def _adj(self, m, nthreads=None):
+        return self.S(self.noise.adj_beam(tuple(m), nthreads))
+
+    def apply_dat_batch(self, R, M_iso_dat=None):
+        from .wiener import _blas_single_thread, _get_ring_pool
+        K, npix = len(R), len(self._diag)
+        pool = _get_ring_pool(self._nt) if self._nt > 1 else None
+
+        def pmap(fn, xs):                                    # batches in parallel over vectors, else threaded FFTs
+            return list(pool.map(lambda x: fn(x, 1), xs)) if pool and K > 1 else [fn(x, None) for x in xs]
+
+        def pre(r, nth):
+            z = self.F(r)
+            return z, self._root_dw(self._syn(z, nth)).ravel()
+
+        Z, m = zip(*pmap(pre, R))
+        m = np.stack(m)
+        mf = m.astype(self._dtype, copy=False)
+
+        def run(items):
+            o = np.zeros((K, npix))
+            for idx, V, omega in items:
+                t, q = idx.shape
+                y = omega * ((mf[:, idx].reshape(K * t, q) @ V) @ V.T).reshape(K, t, q)
+                if t == 1:
+                    o[:, idx[0]] += y[:, 0]
+                else:
+                    for k in range(K):
+                        o[k] += np.bincount(idx.ravel(), weights=y[k].ravel(), minlength=npix)
+            return o
+
+        y = self._diag * m
+        with _blas_single_thread():
+            for o in (pool.map(run, self._chunks) if pool else map(run, self._chunks)):
+                y += o
+
+        def post(a, nth):
+            return a[0] + self.F(self._adj(self._root_dw(a[1].reshape(self.nc, self.n, self.n)), nth))
+
+        return np.stack(pmap(post, list(zip(Z, y))))
+
+    def apply_dat(self, r, M_iso_dat=None):
+        return self.apply_dat_batch(np.asarray(r)[None])[0]
 
     apply_batch = apply_dat_batch
 
@@ -176,33 +401,53 @@ def _profile(w, ax):
     return out, key
 
 
+def _peak_weights(noise):
+    """Weight maps bounding the inverse noise: T, and the larger eigenvalue of the 2 x 2 weight of (Q, U)."""
+    wP = None
+    if noise.ninv_P is not None:
+        qq, qu, uu = noise.ninv_P
+        wP = np.maximum(qq, uu) if qu is None else 0.5 * (qq + uu + np.hypot(qq - uu, 2.0 * qu))
+    return [noise.ninv_T, wP]
+
+
 def _strip_choice(noise, flat_ratio=0.3, faint=1e-3):
     """Reference directions for a FlatPixelNoise: the pair of lattice directions, pixel axes (0, 1) or diagonals
-    (2, 3), whose peak-weight profiles bound the footprint most tightly.  Returns (axes, missing): `axes` lists
+    (2, 3), whose peak-weight profiles bound the footprint most tightly.  Returns (axes, missing, gap): `axes` lists
     (axis, wT, wP) for the directions of the pair whose profile drops below `flat_ratio` of its maximum (a patch
     edge or deep apodization across it), `missing` is the largest fraction, over T and P, of the pixels inside the
-    bounding parallelogram that are unobserved or fainter than `faint` of the peak weight."""
+    bounding parallelogram that are unobserved or fainter than `faint` of the peak weight, and `gap` the largest
+    distance in pixels from such a pixel to an observed one or to the outside of the parallelogram."""
     cached = noise.__dict__.get("_strip_choice")
     if cached is not None:
         return cached
-    ws = [noise.ninv_T, None if noise.ninv_P is None else 0.5 * (noise.ninv_P[0] + noise.ninv_P[2])]
+    from scipy.ndimage import distance_transform_edt
+    ws = _peak_weights(noise)
     best = None
     for pair in ((0, 1), (2, 3)):
-        missing, profs = 0.0, {ax: [None, None] for ax in pair}
+        missing, holes, profs = 0.0, [], {ax: [None, None] for ax in pair}
         for k, w in enumerate(ws):
-            if w is None or not np.max(w) > 0:
+            if w is None:
                 continue
-            obs = w > faint * np.max(w)
+            peak = np.max(w)
+            obs = w > faint * peak
             inside = np.ones(w.shape, bool)
             for ax in pair:
                 prof, key = _profile(w, ax)
                 profs[ax][k] = prof
-                inside &= (prof > faint * np.max(w))[key]
-            missing = max(missing, np.count_nonzero(inside & ~obs) / max(np.count_nonzero(inside), 1))
+                inside &= (prof > faint * peak)[key]
+            if peak > 0:
+                missing = max(missing, np.count_nonzero(inside & ~obs) / max(np.count_nonzero(inside), 1))
+                holes.append(inside & ~obs)
         if best is None or missing < best[1] - 1e-12:
             axes = [(ax, wT, wP) for ax, (wT, wP) in profs.items()
                     if any(q is not None and np.max(q) > 0 and np.min(q) < flat_ratio * np.max(q) for q in (wT, wP))]
-            best = (axes, missing)
+            best = (axes, missing, holes)
+    n = noise.n
+    gap = 0.0
+    for h in best[2]:
+        if np.any(h):                                        # (periodic: distances on the 2n x 2n tiling)
+            gap = max(gap, float(np.max(distance_transform_edt(np.tile(h, (2, 2)))[n // 2:n // 2 + n, n // 2:n // 2 + n])))
+    best = (best[0], best[1], gap)
     noise.__dict__["_strip_choice"] = best
     return best
 
@@ -212,25 +457,55 @@ def strip_axes(noise):
     return _strip_choice(noise)[0]
 
 
-def strip_footprint_ok(noise, max_missing=0.05):
-    """Whether the strip references describe the footprint: at most `max_missing` of the pixels inside the
-    rectangle (or diamond) bounding the observed pixels may be unobserved.  Point-source holes pass; a disc or an
-    octagon does not (sweeps over two directions then converge no better than the isotropic preconditioner, and
-    sweeps over all four do not either)."""
-    return _strip_choice(noise)[1] <= max_missing
+def strip_footprint_ok(noise, max_missing=0.05, max_gap=None):
+    """Whether the strips alone describe the footprint: at most `max_missing` of the pixels inside the rectangle (or
+    diamond) bounding the observed pixels are unobserved, in regions of inscribed radius up to `max_gap` pixels.
+    Point-source holes pass; a disc, an octagon or a large hole does not, and gets tiles as well."""
+    _, missing, gap = _strip_choice(noise)
+    return missing <= max_missing and (max_gap is None or gap <= max_gap)
 
 
-def make_flat_strip_precond(op, noise, S, fields, axes=None):
-    """Strip-block preconditioner for the whitened flat-sky operator with signal square root S (PerMode on the data
-    band): one strip block when the weight is bounded along one axis, the two-strip sweep when along both, None when
-    neither profile has an edge (the isotropic preconditioner then has a condition number bounded by the depth
-    ratio)."""
+def _tile_sizes(op, noise, S, fields):
+    """((core, overlap) in pixels for T and for (Q, U), scale): scale = pi / l_eff in pixels, the smallest over the
+    groups, with l_eff the largest multipole in the band of signal-to-noise above 1.  The overlap has to span about
+    4 pi / l_eff, and grow with the width of the unobserved regions that the strips leave out."""
+    noise._ensure_sqrt_cache()
+    gap = _strip_choice(noise)[2]
+    l = 2.0 * np.pi * np.hypot(*np.meshgrid(*[np.fft.fftfreq(op.n, 1.0 / op.n)] * 2, indexing="ij")).ravel() / op.box
+    C = np.einsum("kij,kij->ki", S.table, S.table)
+    sizes, scales, k = [], [], 0
+    for on, b, w, nf, wide in (("T" in fields, noise._bT, noise._wmax_T, 1, 48),
+                               ("E" in fields, noise._bP, noise._wmax_P, 2, 40)):
+        if not on:
+            continue
+        seen = np.max(C[:, k:k + nf], axis=1) * b.ravel() ** 2 * w > 1.0
+        k += nf
+        leff = max(float(np.max(l[seen], initial=0.0)), min(256.0, float(op.lmax_dat)))
+        scale = np.pi / leff / (op.box / op.n)
+        ov = int(np.clip(np.ceil(max(3.8 * scale, 0.4 * gap)), 4, wide // 4))
+        sizes.append((2 * ov, ov))
+        scales.append(scale)
+    return sizes, min(scales)
+
+
+def make_flat_strip_precond(op, noise, S, fields, axes=None, tiles=None):
+    """Preconditioner for the whitened flat-sky operator with signal square root S (PerMode on the data band): the
+    strip block or two-strip sweep for a patch bounded along one or both directions, with overlapping tiles in the
+    middle when the strips leave out part of the unobserved area (tiles=None: decide from the footprint; True,
+    False).  None when there is neither an edge nor a need for tiles (the isotropic preconditioner then has a
+    condition number bounded by the depth ratio)."""
     axes = strip_axes(noise) if axes is None else axes
-    if not axes:
+    sizes, scale = _tile_sizes(op, noise, S, fields)
+    if tiles is None:
+        tiles = not strip_footprint_ok(noise, max_gap=2.0 * scale)
+    if not axes and not tiles:
         return None
+    T = _TileSchwarz(op, noise, S, fields, sizes) if tiles else None
     Bs = [_StripBlockPrecond(op, noise, S, fields, ax, wT, wP) for ax, wT, wP in axes]
-    if len(Bs) == 1:
+    if T is None and len(Bs) == 1:
         return Bs[0]
+    if not Bs:
+        return T
 
     def A0(u):
         return u + S(noise.apply_Ninv(S(u)))
@@ -245,4 +520,4 @@ def make_flat_strip_precond(op, noise, S, fields, axes=None):
             NS = [noise.apply_Ninv(S(x)) for x in X]
         return np.stack([x + S(ns) for x, ns in zip(X, NS)])
 
-    return _StripSweepPrecond(A0, Bs, A0_batch)
+    return _StripSweepPrecond(A0, Bs, A0_batch, tiles=T)

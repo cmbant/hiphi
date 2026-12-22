@@ -4881,8 +4881,8 @@ class WienerFilter:
     automatic SO(3) axis alignment and low-rank hole Woodbury; on flat pixel noise: Smith-Zahn-Dore block-LDU V-cycle
     harmonic multigrid), or "auto" (default: "iso" for isotropic noise or a uniform depth on an exact quadrature (Gauss-Legendre, not
     HEALPix), "twolevel" for masked or anisotropic pixel noise; MAPLensing picks the ring-block one for curved
-    T / TEB at high S/N).  On flat pixel noise method="dual_fcg" uses the strip-block preconditioners of
-    flatstrip.py unless prec="iso".
+    T / TEB at high S/N).  On flat pixel noise method="dual_fcg" uses the strip-block and tile preconditioners
+    of flatstrip.py unless prec="iso".
     chol_max: maximum real degrees of freedom in the coarse low-l block of prec="twolevel" (default 400).
     ring_lmax: highest multipole of the curved-sky ring-block factorizations (default None: all multipoles up to
     lmax_dat where the peak C_l/N_l exceeds 2; set it to bound set-up time and memory at high lmax)."""
@@ -4923,6 +4923,7 @@ class WienerFilter:
         self._zero_B = ("E" in fields) and not (np.any(C_arr[:lu + 1, :, 2]) or np.any(C_arr[:lu + 1, 2, :]))
         Ninv_mean = noise.mean_Ninv_spec("full")
         self.M_iso = self.S.one_plus_inv(PerMode(op, Ninv_mean, "unl", fields))
+        self._M_iso_len, self._N_unl_arg = None, N_unl
         if prec not in ("auto", "iso", "twolevel", "multigrid", "ring"):
             raise ValueError("prec must be 'auto', 'iso', 'twolevel', 'multigrid' or 'ring'")
         curved = np.issubdtype(op.ells("dat").dtype, np.integer)
@@ -4973,6 +4974,25 @@ class WienerFilter:
                 Cl = PerMode(op, Clen, "dat", fields).table * keep[:, :, None] * keep[:, None, :]
                 self.P = self.N._new(Cl + self.N.table).pinv()
 
+    def _get_M_iso_len(self):
+        """Isotropic preconditioner of "whitened" at a lensed phi: as M_iso, with the inverse noise of each field
+        continued from its last multipole to lmax_unl, since lensing couples those modes to the data (at phi = 0 they
+        have none, and M_iso is exact)."""
+        if self._M_iso_len is None:
+            lu, fields = int(self.op.lmax_unl), self.fields
+            Ninv = self.noise.mean_Ninv_spec("full")
+            N = _extrapolate_noise(Ninv, lu, fields)
+            if self._N_unl_arg is not None:
+                N = np.where(np.asarray(self._N_unl_arg, float)[:lu + 1] > 0, np.asarray(self._N_unl_arg, float)[:lu + 1], N)
+            out = np.zeros((lu + 1, 3, 3))
+            out[:len(Ninv)] = Ninv
+            for i in FIELDS[fields]:
+                nz = np.flatnonzero(Ninv[:, i, i] > 0)
+                if len(nz):
+                    out[nz[-1] + 1:, i, i] = 1.0 / N[nz[-1] + 1:, i, i]
+            self._M_iso_len = self.S.one_plus_inv(PerMode(self.op, out, "unl", fields))
+        return self._M_iso_len
+
     def _ensure_dual_cache(self):
         """Lazily construct pixel-space dual preconditioner components (only when a dual method is invoked)."""
         if self._dual_cache is not None:
@@ -5017,18 +5037,12 @@ class WienerFilter:
                                                              l_mb_max=self._ring_lmax)
         return self._ring_unl_cache
 
-    def _flat_strip_ok(self):
-        ok = self.__dict__.get("_flat_strip_ok_cache")
-        if ok is None:
-            from .flatstrip import strip_footprint_ok
-            ok = self._flat_strip_ok_cache = bool(strip_footprint_ok(self.noise))
-        return ok
-
     def _get_flat_strip(self, which):
         """(S, M) on the flat data band for the whitened phi = 0 operator I + S B^T P^T N^-1 P B S: S the square
         root of the unlensed (which="unl": self.C restricted to the data band, the covariance of D(0) C D(0)^T) or
-        lensed ("len") covariance, M the strip-block preconditioner (one strip, or the two-strip sweep), or the
-        isotropic one when neither weight profile has an edge."""
+        lensed ("len") covariance, M the preconditioner of flatstrip.py (strip blocks, tiles or both), or the
+        isotropic one when neither is needed.  M is kept with the noise model, so that filters with the same
+        covariance (the quadratic-estimator and MAP filters of MAPLensing) share it."""
         cache = self.__dict__.setdefault("_flat_strip_cache", {})
         if which not in cache:
             from .flatstrip import make_flat_strip_precond
@@ -5037,9 +5051,15 @@ class WienerFilter:
                 S = self.S._new(self.S.table * op.band_dat.ravel()[:, None, None])
             else:
                 S = PerMode(op, self._Clen_arr, "dat", fields).sqrt()
-            M = make_flat_strip_precond(op, noise, S, fields)
+            shared = noise.__dict__.setdefault("_flat_strip_shared", [])
+            M = next((m for tab, m in shared if tab.shape == S.table.shape
+                      and np.allclose(tab, S.table, rtol=1e-10, atol=1e-14 * np.max(np.abs(tab)))), None)
             if M is None:
-                M = S.one_plus_inv(PerMode(op, noise.mean_Ninv_spec("full"), "dat", fields))
+                M = make_flat_strip_precond(op, noise, S, fields)
+                if M is None:
+                    M = S.one_plus_inv(PerMode(op, noise.mean_Ninv_spec("full"), "dat", fields))
+                shared.append((S.table, M))
+                del shared[:-2]                              # (the unlensed and the lensed covariance)
             cache[which] = (S, M)
         return cache[which]
 
@@ -5105,9 +5125,12 @@ class WienerFilter:
     def _cache_phi0_pert(self, d, u0_len, xbar0):
         """Store a converged phi = 0 lensed-covariance solution (u0_len, xbar0) in the bounded LRU cache
         (e.g. from MAPLensing.qe_start so the first lensed solve avoids recomputing phi = 0)."""
-        ld_i = int(self.op.lmax_dat)
-        u0_d = np.stack([_cut(a, ld_i) for a in u0_len])
-        xb_d = np.stack([_cut(a, ld_i) for a in xbar0])
+        if np.issubdtype(self.op.ells("dat").dtype, np.integer):
+            ld_i = int(self.op.lmax_dat)
+            u0_d = np.stack([_cut(a, ld_i) for a in u0_len])
+            xb_d = np.stack([_cut(a, ld_i) for a in xbar0])
+        else:
+            u0_d, xb_d = np.asarray(u0_len) * self.op.band_dat, np.array(xbar0)
         d_sig = self._phi0_data_key(d)
         self._phi0_pert_cache.pop(d_sig, None)
         n_keep = int(max(1, min(32, 1e9 // max(u0_d.nbytes + xb_d.nbytes, 1))))
@@ -5131,7 +5154,7 @@ class WienerFilter:
             return False
         if not np.issubdtype(self.op.ells("dat").dtype, np.integer):
             # flat: batched strip-block (or isotropic) harmonic PCG, as solve() uses for "dual_fcg"
-            return method == "dual_fcg" and self.prec_mode != "iso" and self._flat_strip_ok()
+            return method == "dual_fcg" and self.prec_mode != "iso"
         if method is None:
             method = "whitened"
         if method not in ("dual_fcg", "whitened"):
@@ -5315,13 +5338,12 @@ class WienerFilter:
                 info = dict(iters=it, residuals=res, converged=res[-1] <= tol, seconds=time.time() - t0, r_ninv_r=r_ninv_r)
                 return xwf, xbar, u, info
 
-        # Flat dual_fcg: strip-block (or, without a patch edge, isotropic) harmonic preconditioner
+        # Flat dual_fcg: strip-block and tile (or, without a patch edge, isotropic) harmonic preconditioner
         use_flat_strip = (
             method == "dual_fcg"
             and not curved
             and not getattr(noise, "is_uniform", False)
             and self.prec_mode != "iso"
-            and self._flat_strip_ok()
         )
         if is_zero and use_flat_strip:
             S_d, M_d = self._get_flat_strip("unl")
@@ -5741,7 +5763,8 @@ class WienerFilter:
         """X_WF (unl space), Xbar (dat space), u and info for data d at deflection state st (pass st=None for
         phi = 0, skipping the lensing transforms).
 
-        tol: relative preconditioned residual (|M r| / |M b| for isotropic noise, and for pixel-noise whitened
+        tol: relative preconditioned residual (|M r| / |M b| for isotropic noise, except "whitened" at a lensed phi with
+        lmax_unl > lmax_dat, and for pixel-noise whitened
         with polarization alone unless the preconditioner is a ring-block one, where the relative error of Xbar is
         up to about 50 tol;
         M-energy residual sqrt(<r, M r> / <b, M b>) for all pixel dual solvers; for the other pixel-noise whitened
@@ -5784,6 +5807,10 @@ class WienerFilter:
         elif method == "whitened":
             S, M = self.S, self.M
             go = self._zero_B
+            extended = M is self.M_iso and int(op.lmax_unl) > int(op.lmax_dat) and not (
+                st is None or bool(st.get("is_zero", False)))
+            if extended:
+                M = self._get_M_iso_len()
 
             def A(u):
                 Dx = _apply_D(op, st, S(u), fields, grad_only_P=go)
@@ -5796,12 +5823,13 @@ class WienerFilter:
         # temperature (C/N of 1e6 and more) and with the ring-block preconditioners stop on the energy norm and the
         # xbar estimate as well.  Polarization alone with the other preconditioners (two-level, iso, multigrid)
         # keeps the plain criterion: the error of xbar is then at most about 50 tol, and the stricter one triples
-        # the iterations
-        use_energy = method == "whitened" and not noise.is_isotropic and (
+        # the iterations.  The extended isotropic preconditioner is small on modes above lmax_dat that lensing leaves
+        # uncoupled, where |M r| hides the error of a warm start: it needs |r| / |u| as well
+        use_energy = method == "whitened" and (extended or not noise.is_isotropic and (
             "T" in fields
-            or isinstance(M, (_RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond)))
+            or isinstance(M, (_RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond))))
         if use_energy:
-            u, it, res = _solve_harm_pcg_energy(op, A, M, b, u0=u0, tol=tol, maxiter=maxiter)
+            u, it, res, r = _solve_harm_pcg_energy(op, A, M, b, u0=u0, tol=tol, maxiter=maxiter, return_residual=True)
         else:
             Mb = M(b)
             bnorm = np.sqrt(_dot(op, Mb, Mb))

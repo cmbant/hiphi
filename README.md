@@ -334,32 +334,36 @@ and zero beam below multipole 2, at lensed `phi`, `"dual_fcg"` solves for the pe
 solution cached per data map (seeded by `qe_start`) and, for polarization, a delensing correction to the preconditioner.
 At `phi = 0`, Monte Carlo mean-field simulations (`mf="hybrid"`/`"mc0"`) are batched through the shared ring-block
 operator. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown; other footprints may
-converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`. On the flat sky `"dual_fcg"` uses the counterpart of the ring blocks, strip blocks
-(`iterative/flatstrip.py`): for a weight that depends on one pixel axis the Fourier modes of each l_y decouple, and
-each block (over l_x and over T, E and B together) is inverted exactly. A patch bounded along both axes uses the two
-strips of its column-wise and row-wise peak weights in a symmetric sweep; depth variation and point-source holes
-inside the patch are left to the conjugate gradients, which they slow little, and without a patch edge the isotropic
-preconditioner is used (its condition number is bounded by the depth ratio). At a lensed `phi` the solver is the
-perturbation FGMRES about `phi = 0` of the sphere. On a 15-degree box (n = 256, 4' beam, lmax 1500, tolerance
-1e-6, four cores):
+converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`.
 
-| footprint | fields, depth | `phi = 0` | lensed `phi` |
-|---|---|---|---|
-| sharp rectangular patch | `T`, 3 muK-arcmin | 39 iterations, 1.7 s | 8 outer, 4 s |
-| the same | `T`, 1 muK-arcmin | 89, 3.7 s | 8, 8 s |
-| the same | `TEB`, 3 muK-arcmin | 39, 5 s | 15, 26 s |
-| apodized patch, depth varying by 2.3, 30 holes | `TEB`, 3 muK-arcmin | 45, 6 s | 14, 27 s |
-| unmasked, depth varying by 2.3 | `T`, 3 muK-arcmin | 16, 0.1 s | 8, 0.4 s |
-| unmasked, 30 holes | `T`, 3 muK-arcmin | 20, 0.1 s | 8, 0.4 s |
+On the flat sky `"dual_fcg"` handles any footprint, holes, apodization and depth map with two kinds of block
+(`iterative/flatstrip.py`), chosen automatically. *Strip blocks* are the counterpart of the ring blocks: for a weight
+that depends on one pixel axis (or one diagonal) only modes along that axis couple, and each block, over T, E and B
+together, is inverted exactly; a patch bounded along both axes (a rectangle or a diamond) uses the two strips of its
+peak weights in a symmetric sweep. When the strips leave out part of the unobserved area (more than 5% of the bounding
+rectangle, or a hole much wider than the correlation length pi / lmax), overlapping square *tiles* of pixels around
+the edges and holes are added between the strips. Smaller holes and moderate depth variation are left to the conjugate
+gradients, which they slow little. At a lensed `phi` the solver is the perturbation FGMRES about `phi = 0` of the
+sphere. On a 15-degree box (n = 256, 4' beam, lmax 1500, tolerance 1e-6, four cores):
 
-(the pixel dual solver used before needed about 200 iterations at `phi = 0` for holes alone and 1000 to over 2000,
-or did not converge, for the others). The strip blocks are dense, 21 MB for `T` and up to 190 MB for `TEB` at this
-size, growing as the cube of `lmax * box`. A patch bounded by the two box diagonals (a diamond) uses the pair of
-diagonal strips instead. Footprints that do not fill their bounding rectangle or diamond to 95% (a disc, an octagon)
-keep the earlier flexible CG and remain slow at high S/N: sweeps over two or over all four directions do not help
-them (a disc at 3 muK-arcmin does not converge in 1000 iterations with either). Deep masked `"EB"` keeps `"delens"`,
-which is faster there at a lensed `phi`. At `phi = 0`, mean-field simulations are batched through the strip blocks
-as on the sphere (a 4-iteration `TEB` run on the apodized patch above: 105 s).
+| footprint | fields, depth | set-up | `phi = 0` | lensed `phi` |
+|---|---|---|---|---|
+| sharp rectangular patch | `T`, 3 muK-arcmin | 0.4 s | 39 iterations, 0.6 s | 8 outer, 2 s |
+| the same | `T`, 1 muK-arcmin | 0.5 s | 89, 1.6 s | 8, 3 s |
+| the same | `TEB`, 3 muK-arcmin | 2 s | 39, 3 s | 15, 16 s |
+| disc | `T`, 3 muK-arcmin | 4 s | 51, 2 s | 8, 6 s |
+| the same | `T`, 1 muK-arcmin | 4 s | 107, 5 s | 8, 12 s |
+| the same | `TEB`, 3 muK-arcmin | 17 s | 59, 10 s | 15, 52 s |
+| irregular outline and island, 30 holes, depth varying by 2.3 | `T`, 3 muK-arcmin | 9 s | 70, 4 s | 8, 8 s |
+| annulus | `T`, 3 muK-arcmin | 17 s | 67, 4 s | 8, 11 s |
+
+The set-up (for the unlensed and the lensed covariance) is done once per `MAPLensing`. The strip blocks are dense: 21 MB
+for `T` and up to 190 MB for `TEB` at this size, growing as the cube of `lmax * box`; the tiles take 30 to 160 MB,
+growing with the length of the edges. For `T` on a disc at n = 512 and lmax 3000 the solves take 60 iterations (12 s)
+and 20 outer iterations (56 s). `prec="iso"` selects the earlier pixel-dual solver, which does not converge on
+high-S/N patches. Deep masked `"EB"` keeps `"delens"`, which is faster there at a lensed `phi`. At `phi = 0`,
+mean-field simulations are batched as on the sphere. A masked MAP run for `T` on the disc, with its mean-field
+simulations, converges in 42 s.
 
 The solver subtracts the masked QE mean field at the starting point. By default (`mf="hybrid"`) it combines a one-time
 signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations)
