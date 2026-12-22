@@ -335,11 +335,13 @@ class MAPLensing:
             if fun.active:
                 self._mf_fun = fun
                 if sky == "flat":                                      # linear interpolation in t = |L| - shift
-                    tc = np.clip(self.op.t[keep], 0, Lmax)
+                    self._mf_band = self.op.band_phi(Lmax) & (self.op.t >= 0.5)
+                    tc = np.clip(self.op.t[self._mf_band], 0, Lmax)
                     i = np.minimum(np.floor(tc).astype(np.int64), max(Lmax - 1, 0))
                     self._mf_interp = (i, tc - i)
                 # response at the expected power W C^phiphi of the estimate, for the initial Hessian
-                x = clpp * np.maximum(mf_response_curved(self.C, self.F0, Lmax, fields)[2], 0)
+                rf = RF_full if sky == "full" else mf_response_curved(self.C, self.F0, Lmax, fields)[2]
+                x = clpp * np.maximum(rf, 0)
                 _, dR, Rh_c = fun(clpp * x / (1 + x), np.zeros(Lmax + 1) if curl else None)
                 Rh = self.Rmf + self._mf_modes(dR)
         # initial inverse Hessian: Fisher response, prior and the curvature R^MF of the analytic mean-field term (left
@@ -847,7 +849,7 @@ class MAPLensing:
         else:
             i, f = self._mf_interp
             out = np.zeros(self.keep.shape)
-            out[self.keep] = R[i] * (1 - f) + R[np.minimum(i + 1, self.Lmax)] * f
+            out[self._mf_band] = R[i] * (1 - f) + R[np.minimum(i + 1, self.Lmax)] * f
         return np.where(self.keep if keep is None else keep, out, 0.0)
 
     def _mf_power(self, a):
@@ -856,7 +858,7 @@ class MAPLensing:
         if self.sky == "full":
             return alm_power(a).real
         i, f = self._mf_interp
-        p = np.abs(a[self.keep]) ** 2 / self.op.box ** 2
+        p = np.abs(a[self._mf_band]) ** 2 / self.op.box ** 2
         S = np.bincount(i, (1 - f) * p, self.Lmax + 1) + np.bincount(np.minimum(i + 1, self.Lmax), f * p, self.Lmax + 1)
         return S * 4 * np.pi / self.op.box ** 2 / (2 * np.arange(self.Lmax + 1) + 1)
 

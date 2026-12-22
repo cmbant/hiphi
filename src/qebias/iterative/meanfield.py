@@ -33,7 +33,8 @@ K_ll' (E at l' scattered into B at l by the lenses, linear in C^pp):
     C^res = [C^-1 + N^-1 + s]^-1                      (T, E given all the data; N^-1 = 0 beyond lmax),
 
 stationary in b and s, so that dPhi_B/dC^pp is the explicit derivative through K alone.  E -> E and T -> T scattering
-is unitary (it moves modes without adding information) and is left at quadratic order, as is an unlensed B spectrum.
+is unitary (it moves modes without adding information) and is left at quadratic order, as is the lensing of an
+unlensed B spectrum, which only adds to N^B here.
 """
 import numpy as np
 import ducc0
@@ -189,13 +190,12 @@ class MeanFieldFunctional:
             return
         if np.any(C[:, :2, 2]) or np.any(Ninv[:, :2, 2]):
             raise ValueError("the finite-phi mean field needs a parity-invariant model (TB = EB = 0)")
-        self.nb = Ninv[:, 2, 2].copy()
+        self.nb = Ninv[:, 2, 2] / (1 + C[:ld + 1, 2, 2] * Ninv[:, 2, 2])  # an unlensed B spectrum adds to the noise
         self.C2 = C[:, :2, :2]
         self.te = np.zeros((lu + 1, 2, 2))
         self.te[:ld + 1] = Ninv[:, :2, :2]
         self.wd, self.wu = 2 * np.arange(ld + 1.0) + 1, 2 * np.arange(lu + 1.0) + 1
         self.K = _ScatterEB(ld, lu, Lmax)
-        self.s = np.zeros(lu + 1)
         self._R0 = {}
         self._ld0 = self._logdet(np.zeros(lu + 1))
         self._res0 = self._cres(np.zeros(lu + 1))
@@ -226,17 +226,16 @@ class MeanFieldFunctional:
         if not self.active:
             return 0.0, zero, None if cloo is None else zero.copy()
         self.K.set_lenses(clpp, cloo)
-        s, nb = self.s, self.nb                                      # warm start at the last solution
+        s, nb = np.zeros(len(self.C2)), self.nb
         for _ in range(int(maxiter)):
             b = np.maximum(self.K.forward(self._cres(s)), 0)
             new = np.maximum(self.K.adjoint(nb / (1 + nb * b)), 0)
             err = np.max(np.abs(new - s) * self.C2[:, 1, 1] / (1 + new * self.C2[:, 1, 1]))
-            s = new                                                  # an increasing map of s: converges monotonically
+            s = new                                                  # an increasing map: monotonic convergence from s = 0
             if err < tol:
                 break
         else:
             raise RuntimeError("the finite-phi mean-field equations did not converge")
-        self.s = s
         cres = self._cres(s)
         b = np.maximum(self.K.forward(cres), 0)
         inv_r = nb / (1 + nb * b)

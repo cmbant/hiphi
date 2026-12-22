@@ -112,3 +112,58 @@ def test_against_simulated_mean_field(cmb):
     assert sim < 0.6 * linear
     assert np.isclose(sim, full, rtol=0.06)
     assert maps.alm_power(phi).size == ld + 1
+
+
+def test_deterministic_equivalent_random_matrix():
+    """The coupled equations against (1/2) ln det of dense random matrices, for a made-up variance profile."""
+    rng = np.random.default_rng(6)
+    ld, lu = 13, 17
+    C = np.zeros((lu + 1, 3, 3))
+    C[8:, 1, 1] = np.linspace(3.0, 1.0, lu - 7)
+    Ninv = np.zeros((ld + 1, 3, 3))
+    Ninv[8:, 1, 1], Ninv[8:, 2, 2] = 2.0, np.linspace(5.0, 20.0, ld - 7)
+    C[8:, 2, 2] = 0.03                                               # adds to the noise of B
+    V = np.zeros((ld + 1, lu + 1))                                    # variance of each element of M
+    V[8:, 8:] = 0.01 * (1 + rng.random((ld - 7, lu - 7)))
+    wd, wu = 2 * np.arange(ld + 1) + 1, 2 * np.arange(lu + 1) + 1
+
+    class Kernel:
+        set_lenses = staticmethod(lambda *a: None)
+        forward = staticmethod(lambda c: V @ (wu * c))
+        adjoint = staticmethod(lambda f: V.T @ (wd * f))
+
+    fun = MeanFieldFunctional(C, Ninv, 5, "EB")
+    fun.K = Kernel
+    fun._response = lambda *a: np.zeros(6)
+    P = fun(np.zeros(6))[0]
+    ie, ib = np.repeat(np.arange(lu + 1), wu), np.repeat(np.arange(ld + 1), wd)
+    ie, ib = ie[ie >= 8], ib[ib >= 8]
+    te = np.where(ie <= ld, 2.0, 0.0)
+    c, nb = C[ie, 1, 1], 1 / (1 / Ninv[ib, 2, 2] + 0.03)
+    out = []
+    for _ in range(12):
+        M = rng.standard_normal((len(ib), len(ie))) * np.sqrt(V[np.ix_(ib, ie)] * c * nb[:, None])
+        out.append(0.5 * (np.linalg.slogdet(np.eye(len(ie)) + np.diag(c * te) + M.T @ M)[1] - np.sum(np.log1p(c * te))))
+    assert np.mean(out) > 20
+    assert abs(np.mean(out) - P) < 5e-3 * P
+
+
+def test_modes_linear_option_and_different_priors(cmb):
+    ld, lu = 40, 50
+    exp = qb.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=ld, lmax_P=ld)
+    kw = dict(spec=cmb, Lmax=ld, lmax_unl=lu, nthreads=2)
+    lin = MAPLensing(exp, "EB", mf="linear", **kw)
+    assert lin._mf_fun is None and np.any(lin.Rmf)
+    noise = qb.iterative.CurvedPixelNoise.gl(2 * ld, ld, ninv_P=np.ones(maps.GLGrid(2 * ld, ld).wpix.size), fields="EB")
+    with pytest.raises(ValueError, match="isotropic"):
+        MAPLensing(noise=noise, mf="analytic", **kw)
+    # curl modes where the prior of phi vanishes still have a mean field, on both skies
+    spec = dict(cmb)
+    spec["pp"] = np.where(np.arange(len(cmb["pp"])) < 20, 0, cmb["pp"])
+    for sky in (dict(), dict(sky="flat", n=32, box=2 * np.pi / 6)):
+        mp = MAPLensing(exp, "EB", curl=True, cloo=np.array(cmb["pp"]) * 100, **{**kw, "spec": spec, **sky})
+        extra = mp.keep_curl & ~mp.keep
+        assert np.any(extra)
+        om = np.where(extra, 1e-4, 0).astype(complex)
+        a, b = (mp._mf_finite(0 * om, om) for _ in range(2))
+        assert np.all(a[2][extra] != 0) and a[0] == b[0]

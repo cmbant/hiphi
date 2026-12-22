@@ -12,7 +12,7 @@ Not a pytest test (minutes of run time and delensalot + plancklens, installed fr
 
 mf "none" compares the posteriors with zero mean field (delensalot iterator_cstmf, mf0 = 0); "pert" uses the
 isotropic linear mean-field response in both (delensalot iterator_pertmf with plancklens get_mf_resp, qebias
-mf="analytic"; with the same unlensed-CMB filters the two responses agree to round-off, while delensalot's own
+mf="linear"; with the same unlensed-CMB filters the two responses agree to round-off, while delensalot's own
 pipeline uses lensed-CMB filters, --dl-mf-len, which make it about ten times smaller at L > 100 for deep EB).
 """
 import argparse
@@ -36,8 +36,8 @@ parser.add_argument("--n-iter", type=int, default=8)
 parser.add_argument("--cg-tol", type=float, default=1e-5, help="qebias Wiener-filter tolerance (|M r| / |M b|)")
 parser.add_argument("--dl-cg-tol", type=float, default=1e-5,
                     help="delensalot tolerance (unpreconditioned |r| / |r_0|; x0.1 after it 1)")
-parser.add_argument("--mf", choices=["none", "pert", "mc"], default="none",
-                    help="mc: qebias exact phi-dependent Monte Carlo mean field (delensalot then uses pert)")
+parser.add_argument("--mf", choices=["none", "pert", "finite", "mc"], default="none",
+                    help="finite: qebias finite-phi mean field; mc: qebias exact phi-dependent Monte Carlo mean field (delensalot then uses pert)")
 parser.add_argument("--mf-sims", type=int, default=10)
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--nthreads", type=int, default=os.cpu_count())
@@ -156,7 +156,7 @@ bins = " ".join(f"{lo:>5d}-" for lo in edges[:-1])
 print(f"lmax={ld} lmax_unl={lu} Lmax={Lmax} nlev_P={args.nlev} beam={args.beam} mf={args.mf} threads={nth}")
 # the two codes do not run identical algorithms: label what each uses (this is a workflow comparison at the same
 # number of iterations, not one at matched convergence)
-q_mf = {"none": "zero", "pert": "analytic linear response (unlensed-CMB filters)",
+q_mf = {"none": "zero", "pert": "analytic linear response (unlensed-CMB filters)", "finite": "finite-phi analytic",
         "mc": f"phi-dependent Monte Carlo ({args.mf_sims} sims)"}[args.mf]
 d_mf = ("zero (iterator_cstmf)" if args.mf == "none" else
         f"linear response, {'lensed' if args.dl_mf_len else 'unlensed'}-CMB filters (iterator_pertmf)")
@@ -173,7 +173,7 @@ results = {}
 if "q" not in args.skip:
     exp = qb.Experiment(delta_T=args.nlev / np.sqrt(2), fwhm=args.beam, lmin=2, lmax_T=ld, lmax_P=ld)
     t0 = time.time()
-    mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, mf={"none": "none", "pert": "analytic", "mc": "mc"}[args.mf],
+    mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, mf={"none": "none", "pert": "linear", "mc": "mc", "finite": "analytic"}[args.mf],
                     nthreads=nth)
     if args.q_mf_len:
         import lenspyx.wigners.wigners as _lw0
