@@ -1,6 +1,5 @@
 """Flat-sky bispectrum kernels (flatsky.bispectrum): symmetries, the minimum-variance identity T0 = N0_{L3} S, the
-grid response against FlatSkyBiases, and triangles with an L = 1 side.  (Validated against the paper code
-lensing_bispectrum/code/qe.py to 0.1-0.3%, not repeated here.)"""
+grid response against FlatSkyBiases, and triangles with an L = 1 side."""
 import numpy as np
 import pytest
 

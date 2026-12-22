@@ -18,7 +18,7 @@ The full-sky N1 at all L costs about as much as a flat-sky calculation: the two 
 their separation, the lens position over the sphere (truncated where that is harmless), with exact rows from
 one-dimensional Wigner transforms at low L. The flat-sky N1 at all L (`FlatSkyBiases.N1u`, same interface and
 output as `LensingBiases.N1u`) uses the same method in the plane, with fast Fourier and Hankel transforms in place of
-spherical transforms (about three times as fast), and the per-multipole flat-sky calculation at a few low L. The method and its accuracy are described in the note
+spherical transforms (more than twice as fast), and the per-multipole flat-sky calculation at a few low L. The method and its accuracy are described in the note
 `lensing_bispectrum/fullsky_biases.tex` of the repository this package lives in.
 
 ## Install
@@ -44,7 +44,7 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 ```
 
 `Lmax` (the largest reconstruction multipole) defaults to 2 lmax. With lmax = 3000 the full-sky N1 at all L <= 3000
-takes about 0.5, 2 and 4 minutes for T, polarization and GMV on three threads (Table II of the note), and N2 at two
+takes about 0.7, 1.6 and 3 minutes for T, polarization and GMV on three threads (Table II of the note), and N2 at two
 multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30 at this lmax). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
 and N2_M and plots them, and runs map-level quadratic and MAP reconstructions and the Monte Carlo RDN0 and N1 on
 simulations.
@@ -150,7 +150,7 @@ C^phiphi, which is too large by up to an order of magnitude for deep polarizatio
 The reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)), so a small output `Lmax`
 does not cut the delensing short; `camb=` (a `CambLensing`), `camb_pars=` or CAMB keywords choose the model.
 `qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` or `N2` takes `clpp=` (the lensing spectrum
-in the trispectrum), and `N1` takes `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L <= 30 come
+in the trispectrum), and `N1` takes `flat=True` (the flat-sky N1 at all L, same output, more than twice as fast; L <= 30 come
 from the exact full-sky rows, as the unnormalized flat-sky N1 (`FlatSkyBiases.N1u`), or that normalized by the full-sky response, is
 24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10):
 
@@ -239,7 +239,7 @@ stops earlier (pass a smaller `qmax` to truncate deliberately).
 `k.vectors(L1, L2, L3)` constructs wavevectors `(v1, v2, v3)` of lengths `L_i + shift`
 summing to zero (`v1` along `+x`, `v2` in the upper half-plane, `v1 x v2 >= 0`): for parity-odd combinations (e.g. one
 or three curl/rotation legs) an odd permutation of `(L1, L2, L3)` reverses the triangle orientation and flips the sign
-of the kernel, and the curl potential is minus that of `lensing_bispectrum/code/qe.py`. By default `R`, `S`, `T0`,
+of the kernel, and the curl potential is minus that of Robertson & Lewis (2023). By default `R`, `S`, `T0`,
 `pair_kernels`, `T2` and `N2_M`
 normalize with the grid response (`resp=` accepts a single 1D response array or `(R_x, R_y, R_z)` with optional `None`
 entries; vanishing responses, such as the full-sky temperature curl at `L = 1`, give `0.0`).
@@ -551,6 +551,5 @@ compares the full-sky normalizations and cross-responses of Hu-Okamoto lensing, 
 estimators with tempura (pytempura) when it is installed (about 1e-5; not a requirement); `tests/test_falafel.py` compares the map-level estimators (`maps.qe_alm`: lensing, curl, amplitude, source and EB rotation) with falafel when it and pixell are installed (agreement to round-off); `tests/test_qescov.py` compares temperature N1 with qescov when it is installed;
 `tests/test_flat_twocentre.py` compares the flat-sky N1 at all L with the per-multipole calculation;
 `tests/test_lensitbiases.py` compares the flat-sky response and N1 with lensitbiases, only when `LENSITBIASES`
-points to a checkout (it is not a requirement); `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the flat
-sky against the independent, simulation-checked code of `lensing_bispectrum/code/qe.py`, and the full-sky response
-and N1 against a direct Wigner-3j evaluation).
+points to a checkout (it is not a requirement); `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the full-sky
+response and N1 against a direct Wigner-3j evaluation).

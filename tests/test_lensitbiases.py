@@ -1,4 +1,4 @@
-"""Flat-sky response and N1 against lensitbiases (github.com/carronj/lensitbiases).  Optional and off by default:
+"""Flat-sky response and N1 against lensitbiases (github.com/NextGenCMB/lensitbiases).  Optional and off by default:
 runs only when LENSITBIASES is set to a lensitbiases checkout (lensitbiases is not a requirement of qebias).  Both with |l| = l (shift 0) and lensed-gradient weights; temperature and GMV."""
 import os
 import sys

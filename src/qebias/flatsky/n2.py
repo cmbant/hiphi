@@ -14,12 +14,12 @@ component, with the response spectra C, e.g. lensed gradient spectra):
   <X_b(l1) conj(X_c(l3))> contains (1/2) int_q f2^{bc}(l1, l3; q, l1 - l3 - q) phi(q) phi(l1 - l3 - q),
   f2^{bc}(l, l'; q1, q2) = sum_{S subset of {1, 2}} (-1)^|S| (q1.p_S)(q2.p_S) u_b(l) conj(u_b(p_S)) C^{bc}(p_S) u_c(p_S)
                            conj(u_c(l')),          p_S = l - sum_{k in S} q_k,
-which is the spin-basis form of the TEB response of qe.QE.fn (Lewis, Challinor & Hanson 2011 for the gradient
+which is the spin-basis form of the second-order TEB response (Lewis, Challinor & Hanson 2011 for the gradient
 spectra).  With the gradient-gradient spectra (gradgrad: CAMB's get_lensed_gradient_gradient_cls, flat sky) the
 exact second-order response replaces (q1.p_S)(q2.p_S) C(p_S) by q1_a q2_b H_ab(p_S), with H_ab the lens-averaged
-second-derivative tensor of the correlations (gradgrad_frame; p_a p_b C(p) without lensing), as qe.QE(f2="exact").
+second-derivative tensor of the correlations (gradgrad_frame; p_a p_b C(p) without lensing).
 
-Method (as the TEB code of lensing_bispectrum/code/n2p.py, N2PMat).  With l1 = L/2 + s, l3 = L/2 + t on a lattice of
+Method.  With l1 = L/2 + s, l3 = L/2 + t on a lattice of
 spacing dl, the second lens mode of both links is +-(d - q), d = s - t, and every subset term of f2 is (d - q)_beta
 times a product of a function of s and one of t.  At fixed q the (s, t) sum is then a sum of lattice correlations
 sum_{s,t} X(s) Y(t) W_{beta delta}(s - t) with kernels W_{beta delta}(d) = (d - q)_beta (d - q)_delta C^pp_{|d - q|},

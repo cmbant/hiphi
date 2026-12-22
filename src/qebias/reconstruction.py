@@ -414,8 +414,8 @@ class Reconstruction:
         """N1 bias (full sky, LensingBiases.N1u), L = 0..Lmax; matrix=True also returns dN1_L / dC^phiphi_L'
         (in the same normalization for N1, per unit C^phiphi_L').  clpp: the lensing spectrum in the trispectrum
         (default the model's, self.clpp; e.g. a residual spectrum after delensing); flat=True: the flat-sky
-        two-centre N1 with exact full-sky rows for L <= Lswitch = 30 (LensingBiases.N1u_flat, same output, about three
-        times faster).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax.
+        two-centre N1 with exact full-sky rows for L <= Lswitch = 30 (LensingBiases.N1u_flat, same output, more
+        than twice as fast).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax.
 
         N1 is the bias of first order in C^phiphi (with the non-perturbative response spectra); the terms of second
         order are N2 (pair) and N2_M (mean).  For an amplitude estimator ("amp", "tau") with BB pairs N2 is
@@ -460,8 +460,8 @@ class Reconstruction:
 
     def N2_M(self, Ls, norm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
         """Second-order mean-squared power-spectrum bias N^(2)_M (flat sky, FlatKernels.N2_M) at the multipoles Ls:
-        (1/2) int_q |R2(L; q, L - q)|^2 C^phiphi_q C^phiphi_|L - q| (the counterpart of the pair bias N2 = N^(2)_P,
-        lensing_bispectrum.tex eq:n2m).  Normalized with the kernel-grid response (cancelling quadrature error)
+        (1/2) int_q |R2(L; q, L - q)|^2 C^phiphi_q C^phiphi_|L - q| (the counterpart of the pair bias N2 = N^(2)_P).
+        Normalized with the kernel-grid response (cancelling quadrature error)
         and zeroed where the full-sky response vanishes.  The response spectra must extend to about lmax + 2000
         (spec_lmax) and the lens modes run to qmax (default max(2 lmax, lmax + 2000), at least that of N2; C^phiphi must reach
         it).  f2: "exact" (spec["gradgrad"], default when present) or "grad"; nq: (radial, angular) points of the
