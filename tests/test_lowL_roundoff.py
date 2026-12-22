@@ -21,6 +21,9 @@ def test_low_L_against_3j(fields):
         e = lensing(lmax, Cg, F, fields, Lmax=lmax, curl=curl)
         b = FullSkyBiases(e, e, Ct, Cg)
         R, N = b.response(curl=curl).real[:Lmax + 1], b.N0u().real[:Lmax + 1]
+        short = lensing(lmax, Cg, F, fields, Lmax=Lmax, curl=curl)             # estimator output cut below that of b
+        np.testing.assert_allclose(FullSkyBiases(short, short, Ct, Cg, Lmax=2 * Lmax).response(curl=curl).real,
+                                   np.r_[R, np.zeros(Lmax)], rtol=1e-6)
         # optimal weights: N0u = R, here with independent evaluations at L = 1
         np.testing.assert_allclose(N[2:], R[2:], rtol=1e-6)
         assert abs(N[1] - R[1]) < 1e-6 * R[2]

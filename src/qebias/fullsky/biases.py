@@ -265,9 +265,10 @@ class FullSkyBiases:
             # to L (L + 1), 2e-3 of the response at L = 2 for l = 300-4500, and is removed with its value at L = 1.
             R1 = self._response_L1(est, curl)
             if all(abs(t.S) == 1 for t in est.terms):
-                hs = [_h(t, self.Lmax + 1) for t in est.terms]
-                if all(np.allclose(h * aL[1], h[1] * aL, rtol=1e-12, atol=0) for h in hs):
-                    R += (R1 - R[1]) * (aL / aL[1]) ** 2
+                h = np.array([_h(t, self.Lmax + 1) for t in est.terms])
+                on = np.any(h != 0, axis=0)                  # (h_L may be cut to a range of L)
+                if on[1] and np.allclose((h * aL[1])[:, on], (h[:, 1:2] * aL)[:, on], rtol=1e-12, atol=0):
+                    R += np.where(on, (R1 - R[1]) * (aL / aL[1]) ** 2, 0)
             R[1] = R1
         R[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
         return R
