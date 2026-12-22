@@ -805,7 +805,7 @@ class FullSkyBiases:
         for T, s_c, s_y in zip(tabs, psc, psy):
             T[neg] *= (-1) ** (s_c - s_y)
             T[over] *= (-1) ** (s_c + s_y)
-        tab = np.ascontiguousarray(tabs)
+        tab = np.ascontiguousarray(np.asarray(tabs).T)          # (ngrid, nprof), see s_maps_r
         iarr = lambda a: np.ascontiguousarray(a, dtype=np.int32)  # noqa: E731
         psc, psy, ofs, comp = iarr(psc), iarr(psy), iarr(ofs), iarr(comp)
         if np.abs(psc).max() > 4 or np.abs(psy).max() > 6:
@@ -868,6 +868,9 @@ class FullSkyBiases:
                 ent.append(upair_idx[pk])
             t_terms.append((it, (-1.0) ** t.S, ent[0], ent[1]))
         npair = len(plist)
+        ui1, ui2, uodd, usig = (iarr([p[k] for p in unique_pairs]) for k in range(4))
+        ut1, ut2 = (np.array([t[k] for t in t_terms]) for k in (2, 3))
+        tsign = np.array([t[1] for t in t_terms])
         Xi = np.zeros((len(tpairs), len(bth)) + ((Lp + 1,) if matrix else ()))
         tk = ts = tc_ = 0.0
         for Ls, Lfirst, rcap, bwt in passes:
@@ -903,45 +906,36 @@ class FullSkyBiases:
                     else:
                         wr *= th[:nr] <= tcap
                 check_alloc(lib.s_maps_r(ctypes.c_int(nr), P(th), P(wr), ctypes.c_int(nphi), ctypes.c_double(beta / 2),
-                             ctypes.c_int(len(tab)), ctypes.c_long(ngrid), ctypes.c_double(dx), ctypes.c_int(pad),
-                             P(tab), P(psc, ip_), P(psy, ip_), P(ofs, ip_), P(comp, ip_), ctypes.c_int(npair),
+                             ctypes.c_int(tab.shape[1]), ctypes.c_long(ngrid), ctypes.c_double(dx), ctypes.c_int(pad),
+                             P(tab), P(psc, ip_), P(ofs, ip_), P(comp, ip_), ctypes.c_int(npair),
                              P(pa, ip_), P(pcc, ip_), P(F), ctypes.c_int(config.NTHREADS)), "s_maps_r")
                 t1 = time.time()
                 geom = dict(theta=th[:nr], nphi=_U(np.full(nr, nphi)), phi0=np.zeros(nr),
                             ringstart=_U(np.arange(nr) * nphi))
                 na = len(_slice_m(Ls, mmax))
-                wg, wo, lo = wgt[:na], wodd[:na], lof[:na]
+                wg, wo = wgt[:na], wodd[:na]
                 A = ducc0.sht.adjoint_synthesis(map=F.reshape(npair, 1, -1), spin=0, lmax=Ls, mmax=mmax,
                                                 nthreads=config.NTHREADS, **geom)[:, 0, :]
                 del F
                 t2 = time.time()
                 bw_ib = bwt[ib]
-                wc = {}
-                w_arr = (wg, wo)
+                A = np.ascontiguousarray(A)
+                w_arr = np.ascontiguousarray([wg, wo])
                 if not matrix:
-                    # Re sum a w (s1 = 1) or Re sum conj(a) w as sums of products of the real and imaginary parts,
-                    # not np.dot / np.vdot: the BLAS thread pool competes with the OpenMP and ducc0 threads around
-                    # it, which costs more than the products themselves
+                    # in C, not np.dot: the BLAS thread pool competes with the OpenMP and ducc0 threads around it
                     xv = np.empty(len(unique_pairs))
-                    Av = A.view(float)
-                    for iu, (i1, i2, odd, s1) in enumerate(unique_pairs):
-                        wk = (i2, odd)
-                        if wk not in wc:
-                            w_ = A[i2] * w_arr[odd]
-                            wc[wk] = (w_.view(float), np.conj(w_).view(float))
-                        xv[iu] = np.einsum("i,i->", Av[i1], wc[wk][1 if s1 == 1 else 0])
-                    for it, sS, u1, u2 in t_terms:
-                        Xi[it, ib] += bw_ib * sS * (xv[u1] + xv[u2])
+                    check_alloc(lib.contract_s(ctypes.c_long(na), P(A.view(float)), P(w_arr),
+                                               ctypes.c_int(len(unique_pairs)), P(ui1, ip_), P(ui2, ip_),
+                                               P(uodd, ip_), P(usig, ip_), P(xv),
+                                               ctypes.c_int(config.NTHREADS)), "contract_s")
+                    Xi[:, ib] += bw_ib * tsign * (xv[ut1] + xv[ut2])
                 else:
-                    xv = [None] * len(unique_pairs)
-                    for iu, (i1, i2, odd, s1) in enumerate(unique_pairs):
-                        wk = (i2, odd)
-                        if wk not in wc:
-                            wc[wk] = A[i2] * w_arr[odd]
-                        prod = (A[i1] * wc[wk]).real if s1 == 1 else (A[i1].real * wc[wk].real + A[i1].imag * wc[wk].imag)
-                        xv[iu] = np.bincount(lo, prod, Ls + 1)
-                    for it, sS, u1, u2 in t_terms:
-                        Xi[it, ib, :Ls + 1] += (bw_ib * sS) * (xv[u1] + xv[u2])
+                    xv = np.empty((len(unique_pairs), Ls + 1))
+                    check_alloc(lib.contract_l(ctypes.c_int(Ls), ctypes.c_int(mmax), ctypes.c_long(na),
+                                               P(A.view(float)), P(w_arr), ctypes.c_int(len(unique_pairs)),
+                                               P(ui1, ip_), P(ui2, ip_), P(uodd, ip_), P(usig, ip_), P(xv),
+                                               ctypes.c_int(config.NTHREADS)), "contract_l")
+                    Xi[:, ib, :Ls + 1] += (bw_ib * tsign)[:, None] * (xv[ut1] + xv[ut2])
                 del A
                 tk += t1 - t0
                 ts += t2 - t1
