@@ -37,11 +37,57 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
 
   (errors below 0.5% of each value). So the unlensed-filter response is the right derivative at phi = 0, and the
   code is confirmed there, but at the true phi it is 4-5 times too large. The lensed-filter response is 1.8-2.9
-  times too small at the true phi, so it is the closer of the two. qebias `mf="analytic"` over-shrinks for deep EB.
-- **Correlation with the input** (16 simulations, 8 iterations): unlensed- minus lensed-filter +0.0015 to +0.0051
-  above L = 10 (2.5 sigma at L = 10-29, 6-17 sigma above); lensed-filter minus none +0.0007 to +0.0022. An earlier
-  version of this note took this to mean that the unlensed filters are the better mean field. It does not follow:
-  the correlation can gain from extra shrinkage or from convergence speed. Runs to convergence are in progress.
+  times too small at the true phi, so it is the closer of the two. The unlensed-filter
+  response was the qebias default and is now `mf="linear"`.
+- **Both the size and the phi dependence come from the unobserved modes lmax < l <= lmax_unl** (flat-sky simulations,
+  same method, EB, 1.5 muK-arcmin, 1 arcmin; binned ratios from low to high L >= 200). CMB lensed into the data band
+  from above the cut is extra variance that phi does not let the filter remove. It enters as phi^2, so the response
+  falls about as 1 / (1 + 5 t^2) in the table above, t = phi / phi_true. With no such modes (lmax_unl = lmax) the
+  linear response holds at phi_true and is negligible. The last column is the finite-phi result described next:
+
+  | lmax, lmax_unl | R^MF / R^F | simulated / linear response at phi_true | predicted |
+  |---|---|---|---|
+  | 500, 800 | 0.6 to 4.6 | 0.19 to 0.25 | 0.18 to 0.27 |
+  | 500, 500 | -0.002 | 1.00 to 1.04 | 1.00 |
+  | 1000, 1500 | 0.18 to 1.8 | 0.23 to 0.39 | 0.23 to 0.40 |
+  | 1000, 1000 | -0.003 to -0.001 | 0.99 to 1.01 | 1.00 |
+  | 1500, 2000 | 0.05 to 0.74 | 0.40 to 0.58 | 0.45 to 0.60 |
+  | 2000, 2500 | 0.006 to 0.21 | 0.71 to 0.82 (0.46 in the L = 200-400 bin, where R^MF is near zero) | 0.62 (lowest bin), 0.77 to 0.84 |
+  | 3000, 3500 | -0.024 to -0.011 | 0.92 to 1.01 | 1.01 to 1.05 |
+
+  So the 4-5 times excess is specific to data cut where the signal is still strong. For lmax = 3000 the linear mean
+  field is accurate enough, and at most about 2.5% of R^F. Studies at lmax 500 should not be extrapolated to such cases.
+- **Replaced by a finite-phi result** (`MeanFieldFunctional`, default `mf="analytic"`): Cov(phi) is the covariance at
+  known phi, so only B modes that cannot be predicted from the measured E count as noise (lensed filters count all of
+  them, unlensed filters none). The average of (1/2) ln det Cov over lenses is a functional of the phi power spectrum,
+  from two coupled equations with no fitted parameter; its gradient at the power of phi itself is the mean field.
+  Simulated / predicted response at L >= 100: 1.00 (0.1 and 0.5 phi_true), 0.98-1.005 (phi_true), 0.96-1.04 (two MAP
+  estimates), and it reproduces the flat-sky table above to 0.05
+  of the linear response up to lmax 2000 (0.1 at lmax 3000, where R^MF is small). Adding only the lensed power from
+  lmax < l <= lmax_unl to the noise gives most of the effect; the rest is that the B data also measure those E modes.
+  Derivation in `meanfield.py` and `lensing_bispectrum/fullsky_biases.tex`.
+- **Masked skies** (`mf="hybrid"`): the term added to the Monte Carlo g_MF(0) now uses the same functional, at the mean
+  depth of the observed area and with the power of phi per observed area. It used the phi = 0 response at the
+  full-sky-averaged depth, i.e. times fsky, although a MAP phi is already confined to the observed area. Simulated /
+  model at the MAP estimates of three simulations (flat sky, fsky 0.47, EB, 1.5 muK-arcmin, lmax 500), L = 100-500:
+  0.91-1.02. For the former term (first simulation) it was 0.67-0.91, two errors partly cancelling. Below L = 100 the
+  simulations are too noisy to tell.
+- **Effect on the estimate** (EB, lmax 500, 4 simulations, 30 iterations; correlation with the input, and in brackets
+  W = <phi_MAP phi_in> / <phi_in phi_in>):
+
+  | Mean field | L = 100-199 | 200-299 | 300-399 | 400-500 |
+  |---|---|---|---|---|
+  | none | 0.840 (0.76) | 0.718 (0.67) | 0.528 (0.47) | 0.328 (0.20) |
+  | lensed filters | 0.842 (0.76) | 0.722 (0.64) | 0.533 (0.43) | 0.333 (0.20) |
+  | unlensed filters, "linear" | 0.846 (0.72) | 0.729 (0.49) | 0.544 (0.28) | 0.339 (0.14) |
+  | response calibrated on simulations at the MAP | 0.845 (0.77) | 0.728 (0.61) | 0.540 (0.38) | 0.338 (0.17) |
+  | finite-phi, "analytic" | 0.845 (0.77) | 0.728 (0.61) | 0.541 (0.37) | 0.339 (0.16) |
+
+  "analytic" reproduces the calibrated response. "linear" correlates better with the input by 0.001-0.002 (2-11 sigma)
+  at L = 60-400: shrinking more than the posterior does helps the correlation slightly, so correlation does not show
+  which mean field is right. The gain of "analytic" is the correct posterior and W, not a better map. Correlations above
+  L = 30 are highest near iteration 8 and fall by up to 0.005 by iteration 30, while W still rises below L = 300: W
+  depends on the number of iterations as well.
 
 ## 4. Effective normalization W of the MAP depends on the mean-field treatment
 
@@ -56,10 +102,22 @@ Measured W_L = <phi_MAP phi_in> / <phi_in phi_in> (16 seeds, lmax 500, 8 iterati
 | no mean field | 0.505 | 0.706 | 0.731 | 0.718 | 0.676 | 0.594 | 0.428 | 0.190 |
 
 The forecast is off by up to 30% at low L and about 2x where N0 > C^phiphi, and the MAP response changes with the
-mean-field model. Any analytic or calibrated W must use the solver's own mean-field treatment (consistent with the
+mean-field model. These numbers are also for lmax 500, where R^MF is up to 5 R^F, and the forecast additionally
+assumes that the unobserved E modes above lmax are delensed too.
+
+**The mismatch is a low-lmax problem.** Converged flat-sky EB runs (12 simulations each, 1.4 muK-arcmin polarization
+noise, 1' beam, `mf="analytic"`), measured W / forecast W:
+
+| lmax | 100-200 | 200-300 | 300-500 | 500-700 | 700-1000 | 1000-1500 | 1500-2000 |
+|---|---|---|---|---|---|---|---|
+| 1000 | 1.02 | 1.02 | 1.07 | 1.16 | 1.45 | | |
+| 2000 | 0.99 | 1.00 | 1.00 | 1.00 | 1.00 | 1.01 | 1.05 |
+| 3000 | 1.01 | 1.00 | 1.00 | 0.99 | 0.97 | 0.97 | 0.98 |
+
+(standard errors about 0.01, 0.02 at lmax 1000, L = 700-1000). TEB at lmax 3000 is the same to 0.01. Any analytic or calibrated W must use the solver's own mean-field treatment (consistent with the
 xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibration, `iterative_map_p7_debias.md`).
 
-## 5. Solver: fix made, and why delensalot looks faster
+## 5. Solver: fixes made, and speed against delensalot
 
 - **Starting inverse Hessian:** L-BFGS started from H0 = (R^F + 1/C^phiphi)^-1 without the curvature R^MF of the
   analytic mean-field term. Where R^MF ~ R^F (deep EB at high L) nearly every full step overshot and was halved.
@@ -68,9 +126,12 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   the data term's curvature is 0.4-0.8 R^F for L > 100, so at L = 400-500 the total is 9.7e17, against 4.3e17 for the
   old H0 and 1.06e18 for the new one. At the QE start the data term is strongly concave above L = 300, so the first
   step can still overshoot.
-- **delensalot is 2.7x faster at lmax 2000** (513 s against 1381 s; no mean field 599 s against 1625 s). Our run used
-  about 440 lensing operator pairs ("delens" takes two per CG iteration) against 171. How much of this is solution
-  accuracy, line-search evaluations or the preconditioner is not yet separated.
+- **lmax 2000, 10 iterations** (4 threads, one job at a time, same mean field): qebias 542 s, delensalot 562 s, with the
+  same correlation with the input to 0.002 below L = 1500 and 0.270 against 0.266 at L = 1500-2000. The qebias run had
+  no rejected steps. Earlier versions took 1381 s against 513 s (2.7x slower): they had rejected steps and a fixed
+  Wiener-filter tolerance.
+- **Fixed iteration counts:** at lmax 3000 on the flat sky (1 muK-arcmin, two simulations each of EB and TEB), rho^2
+  after eight iterations rises by up to 0.005 (band mean) with the step scaling below, and by up to 0.003 more by 30.
 - **Missing piece in qebias "whitened":** delensalot runs the same diagonal-preconditioned CG, but its preconditioner
   (`MAP_opfilt_iso_p.pre_op_diag`) extrapolates the inverse noise from lmax to lmax_unl. In qebias `M_iso` it is zero
   there, so the modes lmax < l <= lmax_unl, which lensing couples to the data, are not preconditioned. Test at fixed
@@ -84,7 +145,7 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
 
   At lmax 2000: 25 iterations / 146 s with the extension (213 iterations without it) against 11 / 94 s for "delens",
   which is also more accurate. "delens" therefore stays the right default, and the missing extension does not explain
-  the speed difference between the codes. (Two jobs shared the CPU; rely on the iteration counts more than the times.)
+  the earlier speed difference between the codes. (Two jobs shared the CPU; rely on the iteration counts more than the times.)
 
   Not yet changed in the package. An earlier version of this note blamed delensalot's stopping rule; that was wrong.
 - **qebias methods at lmax 2000 (same phi, tolerance 1e-5):**
@@ -96,7 +157,21 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   | "data" | 238 | 1185 s |
 
   "delens" is the best of the three.
-- Open: whether a looser qebias cg_tol (1e-4, 3e-4) keeps the MAP. Not yet run.
+- **Step length (fixed):** the isotropic H0^-1 is up to about twice too large for deep polarization, so the first step
+  was rejected and halved, and later ones overshot. `run` now scales H0^-1 by 1/2 for the first step and then by
+  s.y / (y.H0^-1.y) of the last L-BFGS pair, clipped to [0.1, 1]. Full sky, EB, 1.5 muK-arcmin, lmax 1000, 4 threads,
+  one job at a time, same mean field ("linear"); the last column is |phi - phi_ref| / |phi_ref| for L = 400-700, with
+  phi_ref from 40 qebias iterations (which still changed by 0.014 there over the last 10):
+
+  | After 10 iterations | CG iterations | Time | Distance |
+  |---|---|---|---|
+  | delensalot | 371 | 361 s | 0.093 |
+  | qebias, unscaled H0^-1 | 167 | 277 s | 0.099 |
+  | qebias, scaled | 94 | 174 s | 0.103 |
+
+  ("delens" CG iterations take two operator pairs each.) A cg_tol of 1e-4 instead of 1e-5 changed neither the distance
+  nor the time. On flat-sky T, EB and TEB cases (lmax 500-2000) the scaling is clearly faster for deep polarization and
+  about equal otherwise; for T it can cost one more iteration. Neither code has converged at high L after 10 iterations.
 
 ## 6. lenspyx
 

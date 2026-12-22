@@ -72,12 +72,34 @@ def _required_spectra(ests, C):
     return req
 
 
+def _check_fields(ests, sky, names):
+    """Raise when a field of the sky (T, E, B) that the estimators use is None, rather than counting it as zero."""
+    if any(a is None for a in sky):
+        for a, u, n in zip(sky, _used_fields(ests), names):
+            if a is None and np.any(u):
+                raise ValueError(f"the estimator uses the field {n}, which is None (pass zeros for a vanishing field)")
+
+
+def _psd_sqrt(M):
+    """Symmetric square roots of a stack of covariance matrices, non-negative definite to round-off (_check_psd)."""
+    w, v = np.linalg.eigh(M)
+    return np.einsum("...ab,...b,...cb->...ac", v, np.sqrt(np.clip(w, 0, None)), v)
+
+
+def _check_psd(C):
+    """Raise unless the covariance matrices are non-negative definite, to round-off of their correlation matrices."""
+    d = np.sqrt(np.abs(np.einsum("...ii->...i", C)))
+    d = np.where(d > 0, d, 1.0)
+    if C.size and np.linalg.eigvalsh(C / d[..., :, None] / d[..., None, :]).min() < -1e-6:
+        raise ValueError("the covariance matrices are not non-negative definite (e.g. TE^2 > TT EE)")
+
+
 def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0):
     """(lmax + 1, 3, 3) TEB matrix of measured spectra: an array of that shape (or longer), or a dict with any of
     TT, EE, BB, TE, TB, EB (missing ones zero; if `required` is given, missing keys in `required` raise ValueError).
     A dict spectrum must reach lmax, or, when the estimators `ests` are given, the largest multipole at which they
-    use its fields plus `margin` (e.g. the polarization cut when it is below the temperature one; the flat-sky
-    kernels smooth band edges over a grid cell and need a margin); it is zero beyond its end."""
+    use its fields plus `margin` (e.g. the polarization cut when it is below the temperature one; the flat sky
+    interpolates to half a multipole above the cut and needs 1); it is zero beyond its end."""
     if isinstance(cl, dict):
         bad = set(cl) - {"TT", "EE", "BB", "TE", "TB", "EB"}
         if bad:
@@ -106,6 +128,12 @@ def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0):
     if M.ndim != 3 or M.shape[1:] != (3, 3) or len(M) < lmax + 1:
         raise ValueError(f"{name} must be a dict of spectra or an (lmax + 1, 3, 3) TEB matrix to lmax = {lmax}")
     return M[:lmax + 1]
+
+
+def _output_lmax(lmax, *ests):
+    """Default largest multipole of the results for estimators ests: 2 lmax, or the end of their weights h_L (beyond
+    which the results are zero) if that is lower."""
+    return min([max(len(np.atleast_1d(t.h)) for t in e.terms) - 1 for e in ests if e.terms] + [2 * lmax])
 
 
 @dataclass
@@ -345,11 +373,6 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None, pairs=
     return quadratic(lmax, Cw, F, "curl" if curl else "lens", fields, pairs, Lmax, Cperp)
 
 
-def lensing_TT(lmax, cl_weight, F, Lmax=None):
-    """Temperature estimator of the lensing potential (F: (lmax + 1, 3, 3) filter)."""
-    return lensing(lmax, teb_matrix(lmax, TT=cl_weight), F, "T", Lmax)
-
-
 def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True, lmin_P=None):
     """Inverse-covariance filter (lmax + 1, 3, 3) with multipole cuts, T in lmin..lmax_T and E, B in lmin_P..lmax_P
     (lmin_P defaults to lmin; l < 2 is never used): joint=True inverts the TEB matrix (GMV) where T and E are both
@@ -382,8 +405,9 @@ def pad(est, lmax):
         return Leg(g.s, {c: np.pad(np.asarray(w)[:est.lmax + 1], (0, n)) for c, w in g.w.items()})
     F = np.concatenate([est.F, np.zeros((n, 3, 3))])
     out = Estimator([Term(leg(t.A), leg(t.B), t.h) for t in est.terms], F, est.field)
-    if getattr(est, "standard", False):
-        out.standard = True
+    for k in ("standard", "real_field"):
+        if getattr(est, k, False):
+            setattr(out, k, True)
     out.sky_top = getattr(est, "sky_top", 2 * est.lmax)
     return out
 
@@ -404,5 +428,7 @@ def harden(x, sources, coeffs):
             h = np.asarray(t.h)[:len(a)]
             terms.append(Term(t.A, t.B, -a[:len(h)] * h))
     out = Estimator(terms, x.F, x.field)
+    # real a_L: still an estimator of a real field, xbar_L-M = (-1)^M conj(xbar_LM) at every L
+    out.real_field = all(getattr(e, "standard", False) for e in [x] + sources) and all(np.isrealobj(a) for a in coeffs)
     out.sky_top = max(getattr(e, "sky_top", 2 * e.lmax) for e in [x] + sources)
     return out

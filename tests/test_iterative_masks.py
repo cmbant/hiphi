@@ -177,7 +177,8 @@ def test_exact_isotropic_regression(cmb, sky, fields):
         d_iso = mp_iso.data(t_h, e_h, b_h)
         pix_d = noise.signal_to_data(d_iso)
         # Pixel data maps correspond to beam-convolved harmonic data d_iso
-        res_iso = mp_iso.run(t_h, e_h, b_h, n_iter=3, init="zero", cg_tol=1e-10)
+        # (tight tolerance: solver errors of 1e-10 change phi, small here, by 1e-5)
+        res_iso = mp_iso.run(t_h, e_h, b_h, n_iter=3, init="zero", cg_tol=1e-12)
         kw = {}
         k = 0
         if "T" in fields:
@@ -185,7 +186,7 @@ def test_exact_isotropic_regression(cmb, sky, fields):
         if "E" in fields:
             kw["q"], kw["u"] = pix_d[k], pix_d[k + 1]
         # With uniform unmasked noise, sig_cv mf0 is identically zero (up to CG tol)
-        res_pix = mp_pix.run(**kw, n_iter=3, init="zero", cg_tol=1e-10, mf_sims=2, mf_seed=0)
+        res_pix = mp_pix.run(**kw, n_iter=3, init="zero", cg_tol=1e-12, mf_sims=2, mf_seed=0)
         mf0_gn = np.sqrt(mp_pix.dot(res_pix.mf0, mp_pix.H0inv * res_pix.mf0))
         assert mf0_gn < 1e-8 * res_iso.info[0]["gnorm"]
         assert np.max(np.abs(res_pix.phi[-1] - res_iso.phi[-1])) < 1e-6 * max(np.max(np.abs(res_iso.phi[-1])), 1e-30)

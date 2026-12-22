@@ -12,7 +12,7 @@ Not a pytest test (minutes of run time and delensalot + plancklens, installed fr
 
 mf "none" compares the posteriors with zero mean field (delensalot iterator_cstmf, mf0 = 0); "pert" uses the
 isotropic linear mean-field response in both (delensalot iterator_pertmf with plancklens get_mf_resp, qebias
-mf="analytic"; with the same unlensed-CMB filters the two responses agree to round-off, while delensalot's own
+mf="linear"; with the same unlensed-CMB filters the two responses agree to round-off, while delensalot's own
 pipeline uses lensed-CMB filters, --dl-mf-len, which make it about ten times smaller at L > 100 for deep EB).
 """
 import argparse
@@ -36,13 +36,14 @@ parser.add_argument("--n-iter", type=int, default=8)
 parser.add_argument("--cg-tol", type=float, default=1e-5, help="qebias Wiener-filter tolerance (|M r| / |M b|)")
 parser.add_argument("--dl-cg-tol", type=float, default=1e-5,
                     help="delensalot tolerance (unpreconditioned |r| / |r_0|; x0.1 after it 1)")
-parser.add_argument("--mf", choices=["none", "pert", "mc"], default="none",
-                    help="mc: qebias exact phi-dependent Monte Carlo mean field (delensalot then uses pert)")
+parser.add_argument("--mf", choices=["none", "pert", "finite", "mc"], default="none",
+                    help="finite: qebias finite-phi mean field; mc: qebias exact phi-dependent Monte Carlo mean field (delensalot then uses pert)")
 parser.add_argument("--mf-sims", type=int, default=10)
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--nthreads", type=int, default=os.cpu_count())
 parser.add_argument("--skip", default="", help="'q' to skip qebias, 'd' to skip delensalot")
 parser.add_argument("--h0-nomf", action="store_true", help="qebias: leave R^MF out of the initial inverse Hessian")
+parser.add_argument("--h0-damp", type=float, default=1.0, help="qebias: factor on the initial inverse Hessian")
 parser.add_argument("--dl-mf-len", action="store_true",
                     help="delensalot mean-field response from lensed-CMB filters, as its pipeline (default: unlensed, "
                          "the phi = 0 covariance of its posterior, as qebias)")
@@ -156,7 +157,7 @@ bins = " ".join(f"{lo:>5d}-" for lo in edges[:-1])
 print(f"lmax={ld} lmax_unl={lu} Lmax={Lmax} nlev_P={args.nlev} beam={args.beam} mf={args.mf} threads={nth}")
 # the two codes do not run identical algorithms: label what each uses (this is a workflow comparison at the same
 # number of iterations, not one at matched convergence)
-q_mf = {"none": "zero", "pert": "analytic linear response (unlensed-CMB filters)",
+q_mf = {"none": "zero", "pert": "analytic linear response (unlensed-CMB filters)", "finite": "finite-phi analytic",
         "mc": f"phi-dependent Monte Carlo ({args.mf_sims} sims)"}[args.mf]
 d_mf = ("zero (iterator_cstmf)" if args.mf == "none" else
         f"linear response, {'lensed' if args.dl_mf_len else 'unlensed'}-CMB filters (iterator_pertmf)")
@@ -173,7 +174,7 @@ results = {}
 if "q" not in args.skip:
     exp = qb.Experiment(delta_T=args.nlev / np.sqrt(2), fwhm=args.beam, lmin=2, lmax_T=ld, lmax_P=ld)
     t0 = time.time()
-    mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, mf={"none": "none", "pert": "analytic", "mc": "mc"}[args.mf],
+    mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, mf={"none": "none", "pert": "linear", "mc": "mc", "finite": "analytic"}[args.mf],
                     nthreads=nth)
     if args.q_mf_len:
         import lenspyx.wigners.wigners as _lw0
@@ -187,6 +188,7 @@ if "q" not in args.skip:
         mp.H0inv = np.where(mp.keep, 1.0 / (np.maximum(H0 + mp.Rmf, 0.5 * H0) + ~mp.keep), 0.0)
     if args.h0_nomf:
         mp.H0inv = np.where(mp.keep, 1.0 / (mp.RF + mp.prior + ~mp.keep), 0.0)
+    mp.H0inv = mp.H0inv * args.h0_damp
     t_setup = time.time() - t0
     e_d, b_d = (to_packed(almxfl(a, np.where(transf > 0, 1 / np.where(transf > 0, transf, 1), 0), ld, False))
                 for a in eblm_dat)
@@ -330,4 +332,9 @@ if len(results) == 2:
           + " ".join(f"{r:6.3f}" for r in binned_rho(results["qebias"][-1], results["delensalot"][-1])))
 if args.save:
     sel = (lambda v: [v[0], v[-1]]) if args.save_last else (lambda v: v)
-    np.savez(args.save, plm_in=plm_in, **{k: np.array(sel(v)) for k, v in results.items()})
+    sec = {}
+    if "qebias" in results:
+        sec.update(qebias_rows=np.array(rows))                        # evals, cg, step, seconds, J, |g|
+    if "delensalot" in results:
+        sec.update(delensalot_rows=np.array(d_rows))                  # cg, seconds
+    np.savez(args.save, plm_in=plm_in, **sec, **{k: np.array(sel(v)) for k, v in results.items()})

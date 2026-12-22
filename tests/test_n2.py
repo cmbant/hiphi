@@ -183,3 +183,17 @@ def test_gradgrad_ring_vs_direct(exact_models, cmb, fields, curl):
              (ss_ * T_ref[0] + 2 * cs_ * T_ref[1] + cc_ * T_ref[2]) * ph_)
     for got, ref in zip(m._Htab(p)[1:], ref_L):
         assert np.allclose(got, ref, rtol=0, atol=1e-13 * max(np.abs(ref).max(), 1e-30))
+
+
+def test_n2_batches_threads_dl(ests, cmb):
+    """N2u does not depend on the batches of L or the number of threads; the default dl scales with lmax."""
+    E, Cg_ext, clpp = ests
+    m = FlatN2(E["EB"], E["EB"], Cg_ext, clpp, dl=40.0, qmax=900.0, nthreads=1)
+    Ls = [5, 60, 200, 350]
+    v = m.N2u(Ls, nq=(6, 8))
+    m3 = FlatN2(E["EB"], E["EB"], Cg_ext, clpp, dl=40.0, qmax=900.0, nthreads=3)
+    assert np.allclose(m3.N2u(Ls, nq=(6, 8), batch=3), v, rtol=1e-12)
+    assert np.allclose(m.N2u(Ls, nq=(6, 8), batch=1), v, rtol=1e-12)
+    assert FlatN2(E["EB"], E["EB"], Cg_ext, clpp, qmax=900.0).dl == E["EB"].lmax / 100
+    with pytest.raises(ValueError, match="batch"):
+        m.N2u(Ls, batch=0)

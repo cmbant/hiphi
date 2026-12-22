@@ -10,16 +10,19 @@ jointly optimizes the lensing gradient and curl potentials (phi, Omega) with an 
 (1/2) Omega^T Coo^-1 Omega and curl mean field.
 
 Mean-field options for g^MF(phi) = grad (1/2) ln det Cov(phi):
-  * "analytic" (default for isotropic noise): linear isotropic response R^MF phi (surrogate objective exact);
+  * "analytic" (default for isotropic noise): gradient of the average of (1/2) ln det Cov(phi) over lenses with the
+    power spectrum of phi (meanfield.MeanFieldFunctional), which is R_L[C^phiphi of phi] phi_LM: exact to linear
+    order in phi, and good to a few per cent of simulations at the phi of a MAP estimate;
+  * "linear": R^MF phi with the phi = 0 response, several times too large at the true phi for deep polarization data;
   * "hybrid" (default for pixel noise): Monte Carlo g^MF(0) computed once at phi = 0 (signal-only with isotropic
-    control variate) plus the sky-averaged analytic linear response R^MF_full phi;
+    control variate) plus the "analytic" finite-phi term for the mean depth of the observed area and the power of phi
+    per observed area;
   * "mc0": constant Monte Carlo g^MF(0) alone;
   * "mc": exact phi-dependent Monte Carlo mean field at every iteration with common random numbers;
   * "none": zero mean field.
 
 Minimized by L-BFGS with a diagonal initial metric using R^F + Cpp^-1 + R^MF, floored at half
-of R^F + Cpp^-1. Pixel noise uses the observed-sky Fisher response and the full-sky mean-field
-curvature. The solver uses backtracking line search, and optional Eisenstat-Walker adaptive Wiener-filter tolerance
+of R^F + Cpp^-1. Pixel noise uses the observed-sky Fisher and mean-field responses. The solver uses backtracking line search, and optional Eisenstat-Walker adaptive Wiener-filter tolerance
 (loose early, tightened to cg_tol as the gradient norm drops); each evaluation is a warm-started Wiener filter
 (wiener.py) and one quadratic gradient (operators.grad_qd).
 """
@@ -37,7 +40,7 @@ from ..maps import alm_power, gaussian_alm, packed_index
 from ..reconstruction import norm_factor
 from .operators import CurvedLensingOp, FlatLensingOp
 from .wiener import WienerFilter, FIELDS
-from .meanfield import MCMeanField, mc_mean_field, mf_response_curved, mf_response_flat
+from .meanfield import MCMeanField, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise
 
 
@@ -90,7 +93,9 @@ class MAPResult:
     def normalized(self, W, step=-1, norm="phi", field="lens"):
         """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, e.g. IterativeLensing.W, or the
         IterativeLensing itself; zero where W = 0): an estimate with unit response, whose error power is the
-        reconstruction noise.  norm: "phi" (default), "kappa" (times L(L+1)/2, comparable to IterativeLensing.N0 / N1
+        reconstruction noise.  IterativeLensing.W is within 3-5% of the response measured in simulations for
+        lmax >= 2000, but tens of per cent too low at high L for deep polarization with lmax <= 1000: measure W on
+        simulations there.  norm: "phi" (default), "kappa" (times L(L+1)/2, comparable to IterativeLensing.N0 / N1
         defaults) or "deflection" (times sqrt(L(L+1)))."""
         if field == "lens":
             arr = self.phi[step]
@@ -185,8 +190,9 @@ class MAPLensing:
     lmax_unl: band of the unlensed CMB (default lmax + 500, within the spectra);
     sky: "full" (default when noise is omitted), or "flat" with n (pixels per side) and box (side in radians);
       inferred from `noise` when a pixel noise model is given;
-    mf: mean-field mode: "auto" (default: "analytic" for isotropic noise, "hybrid" for pixel noise), "analytic",
-      "hybrid" (MC g^MF(0) + analytic R^MF_full phi), "mc0" (constant MC g^MF(0)), "mc" (phi-dependent MC with common
+    mf: mean-field mode: "auto" (default: "analytic" for isotropic noise, "hybrid" for pixel noise), "analytic"
+      (isotropic noise; finite-phi response), "linear" (phi = 0 response),
+      "hybrid" (MC g^MF(0) + the finite-phi analytic term), "mc0" (constant MC g^MF(0)), "mc" (phi-dependent MC with common
       random numbers) or "none";
     band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax, which keeps the remapped field
       free of aliasing to first order in the deflection: see CurvedLensingOp);
@@ -210,8 +216,8 @@ class MAPLensing:
             fields = "TEB"
         if fields not in FIELDS:
             raise ValueError(f"fields must be one of {list(FIELDS)}")
-        if mf not in ("auto", "analytic", "hybrid", "mc0", "mc", "none"):
-            raise ValueError("mf must be 'auto', 'analytic', 'hybrid', 'mc0', 'mc' or 'none'")
+        if mf not in ("auto", "analytic", "linear", "hybrid", "mc0", "mc", "none"):
+            raise ValueError("mf must be 'auto', 'analytic', 'linear', 'hybrid', 'mc0', 'mc' or 'none'")
         if noise is None and exp is None:
             raise ValueError("need either exp or a pixel noise model")
         if isinstance(noise, IsotropicNoise):
@@ -292,6 +298,8 @@ class MAPLensing:
         self.noise = noise
         if mf == "auto":
             mf = "analytic" if noise.is_isotropic else "hybrid"
+        if mf == "analytic" and not noise.is_isotropic:
+            raise ValueError("mf='analytic' needs isotropic noise; use 'hybrid', 'mc' or 'linear'")
         self.mf = mf
 
         Ninv_full = noise.mean_Ninv_spec("full")
@@ -299,9 +307,20 @@ class MAPLensing:
         self.Ninv = Ninv_full
         self.F0 = _iso_inv_cov(self.C, Ninv_full, fields)
         F0_obs = self.F0 if noise.is_isotropic else _iso_inv_cov(self.C, Ninv_obs, fields)
+        # mean-field response of a potential confined to the observed area: the depth of that area, and the power of
+        # phi per observed area (fsky_eff; a phi spread over the masked sky would respond as fsky_eff times this)
+        if mf == "hybrid":
+            from .debias import _eff_ninv_and_fsky
+            Ninv_mf, self._mf_fsky = _eff_ninv_and_fsky(noise)
+            pol = Ninv_mf[:, 2, 2] > 0
+            if np.any(pol):                                            # the finite-phi term is of the B data alone
+                self._mf_fsky = float(np.max(Ninv_full[pol, 2, 2] / Ninv_mf[pol, 2, 2]))
+        else:
+            Ninv_mf, self._mf_fsky = Ninv_full, 1.0
+        F0_mf = self.F0 if noise.is_isotropic else _iso_inv_cov(self.C, Ninv_mf, fields)
 
         if sky == "full":
-            Rmf, _, RF_full = mf_response_curved(self.C, self.F0, Lmax, fields)
+            Rmf, _, RF_full = mf_response_curved(self.C, F0_mf, Lmax, fields)
             RF = RF_full if noise.is_isotropic else mf_response_curved(self.C, F0_obs, Lmax, fields)[2]
             lidx = packed_index(Lmax)[0]
             keep = (lidx >= 1) & (clpp[lidx] > 0)
@@ -309,7 +328,7 @@ class MAPLensing:
             self.dot = lambda a, b: self.op.dot(a, b)                      # noqa: E731
             self._lidx = lidx
         else:
-            Rmf, _, RF_full = mf_response_flat(self.op, self.C, self.F0, fields, Ninv=Ninv_full)
+            Rmf, _, RF_full = mf_response_flat(self.op, self.C, F0_mf, fields, Ninv=Ninv_mf)
             RF = RF_full if noise.is_isotropic else mf_response_flat(self.op, self.C, F0_obs, fields, Ninv=Ninv_obs)[2]
             t = self.op.t
             cpp_t = _interp(clpp, t, band=True)
@@ -321,12 +340,28 @@ class MAPLensing:
         cpp_mode = per(clpp) if sky == "full" else np.where(keep, clpp_mode, 0.0)
         self.prior = np.where(keep, 1.0 / np.where(keep, cpp_mode, 1.0), 0.0)
         self.RF = per(RF)
-        self.Rmf = per(Rmf) if mf in ("analytic", "hybrid") else np.zeros_like(self.prior)
+        self.Rmf = per(Rmf) if mf in ("analytic", "linear", "hybrid") else np.zeros_like(self.prior)
+        # finite-phi correction to R^MF (a functional of the power spectra of phi and Omega)
+        self._mf_fun, Rh, Rh_c = None, self.Rmf, None
+        if mf in ("analytic", "hybrid"):
+            fun = MeanFieldFunctional(self.C, Ninv_mf, Lmax, fields)
+            if fun.active:
+                self._mf_fun = fun
+                if sky == "flat":                                      # linear interpolation in t = |L| - shift
+                    self._mf_band = self.op.band_phi(Lmax) & (self.op.t >= 0.5)
+                    tc = np.clip(self.op.t[self._mf_band], 0, Lmax)
+                    i = np.minimum(np.floor(tc).astype(np.int64), max(Lmax - 1, 0))
+                    self._mf_interp = (i, tc - i)
+                # response at the expected power W C^phiphi of the estimate, for the initial Hessian
+                rf = RF_full if sky == "full" else mf_response_curved(self.C, F0_mf, Lmax, fields)[2]
+                x = clpp * np.maximum(rf, 0)
+                _, dR, Rh_c = fun(clpp * x / (1 + x), np.zeros(Lmax + 1) if curl else None)
+                Rh = self.Rmf + self._mf_modes(dR)
         # initial inverse Hessian: Fisher response, prior and the curvature R^MF of the analytic mean-field term (left
         # out, full L-BFGS steps overshoot where R^MF is comparable to R^F, e.g. deep polarization at high L), floored
         # at half the Fisher-plus-prior curvature where R^MF < 0
         H0 = self.RF + self.prior
-        self.H0inv = np.where(keep, 1.0 / (np.maximum(H0 + self.Rmf, 0.5 * H0) + ~keep), 0.0)
+        self.H0inv = np.where(keep, 1.0 / (np.maximum(H0 + Rh, 0.5 * H0) + ~keep), 0.0)
 
         # Optional joint curl block (Phase P6 item 2)
         if self.curl:
@@ -349,14 +384,14 @@ class MAPLensing:
             cloo_arr[0] = 0.0
             self.cloo = cloo_arr
             if sky == "full":
-                Rmf_c, _, RF_c_full = mf_response_curved(self.C, self.F0, Lmax, fields, curl=True)
+                Rmf_c, _, RF_c_full = mf_response_curved(self.C, F0_mf, Lmax, fields, curl=True)
                 RF_c = RF_c_full if noise.is_isotropic else mf_response_curved(self.C, F0_obs, Lmax, fields, curl=True)[2]
                 RF_c_mode = np.asarray(RF_c)[lidx]
                 keep_c = (lidx >= 1) & (cloo_arr[lidx] > 0) & (RF_c_mode > 0)
                 per_c = lambda a: np.where(keep_c, np.asarray(a)[lidx], 0.0)  # noqa: E731
                 coo_mode = per_c(cloo_arr)
             else:
-                Rmf_c, _, RF_c_full = mf_response_flat(self.op, self.C, self.F0, fields, Ninv=Ninv_full, curl=True)
+                Rmf_c, _, RF_c_full = mf_response_flat(self.op, self.C, F0_mf, fields, Ninv=Ninv_mf, curl=True)
                 RF_c = RF_c_full if noise.is_isotropic else mf_response_flat(
                     self.op, self.C, F0_obs, fields, Ninv=Ninv_obs, curl=True)[2]
                 coo_t = _interp(cloo_arr, self.op.t, band=True)
@@ -366,9 +401,10 @@ class MAPLensing:
             self.keep_curl = keep_c
             self.prior_curl = np.where(keep_c, 1.0 / np.where(keep_c, coo_mode, 1.0), 0.0)
             self.RF_curl = per_c(RF_c)
-            self.Rmf_curl = per_c(Rmf_c) if mf in ("analytic", "hybrid") else np.zeros_like(self.prior_curl)
+            self.Rmf_curl = per_c(Rmf_c) if mf in ("analytic", "linear", "hybrid") else np.zeros_like(self.prior_curl)
             H0c = self.RF_curl + self.prior_curl
-            self.H0inv_curl = np.where(keep_c, 1.0 / (np.maximum(H0c + self.Rmf_curl, 0.5 * H0c) + ~keep_c), 0.0)
+            Rh_c = self.Rmf_curl + (0 if Rh_c is None else self._mf_modes(Rh_c, keep_c))
+            self.H0inv_curl = np.where(keep_c, 1.0 / (np.maximum(H0c + Rh_c, 0.5 * H0c) + ~keep_c), 0.0)
         else:
             self.cloo = None
             self.keep_curl = self.prior_curl = self.RF_curl = self.Rmf_curl = self.H0inv_curl = None
@@ -538,10 +574,13 @@ class MAPLensing:
             return (a[0] - b[0], a[1] - b[1])
         return a - b
 
-    def _vneg(self, a):
+    def _vscale(self, a, scale):
         if self.curl:
-            return (-a[0], -a[1])
-        return -a
+            return (scale * a[0], scale * a[1])
+        return scale * a
+
+    def _vneg(self, a):
+        return self._vscale(a, -1)
 
     def _vcopy(self, a):
         if self.curl:
@@ -819,6 +858,36 @@ class MAPLensing:
             out[i] = sig[k] + nz[k]
         return tuple(out), phi
 
+    def _mf_modes(self, R, keep=None):
+        """A response R_L, L = 0..Lmax, on the modes of phi (or Omega, given its own keep)."""
+        if self.sky == "full":
+            out = np.asarray(R)[self._lidx]
+        else:
+            i, f = self._mf_interp
+            out = np.zeros(self.keep.shape)
+            out[self._mf_band] = R[i] * (1 - f) + R[np.minimum(i + 1, self.Lmax)] * f
+        return np.where(self.keep if keep is None else keep, out, 0.0)
+
+    def _mf_power(self, a):
+        """Power spectrum of a potential, with sum_L (2L+1) R_L C_L (times box^2 / 4 pi on the flat sky) =
+        dot(a, R a) for the interpolation of _mf_modes, so that the mean-field gradient is exact."""
+        if self.sky == "full":
+            return alm_power(a).real
+        i, f = self._mf_interp
+        p = np.abs(a[self._mf_band]) ** 2 / self.op.box ** 2
+        S = np.bincount(i, (1 - f) * p, self.Lmax + 1) + np.bincount(np.minimum(i + 1, self.Lmax), f * p, self.Lmax + 1)
+        return S * 4 * np.pi / self.op.box ** 2 / (2 * np.arange(self.Lmax + 1) + 1)
+
+    def _mf_finite(self, phi, om=None):
+        """Objective and gradients of the finite-phi correction to the mean field (zero for the other modes than "analytic"
+        and "hybrid")."""
+        if self._mf_fun is None:
+            return 0.0, 0.0, 0.0
+        fs = self._mf_fsky
+        P, dR, dRc = self._mf_fun(self._mf_power(phi) / fs, None if om is None else self._mf_power(om) / fs)
+        f = fs if self.sky == "full" else fs * self.op.box ** 2 / (4 * np.pi)
+        return f * P, self._mf_modes(dR) * phi, 0.0 if om is None else self._mf_modes(dRc, self.keep_curl) * om
+
     def evaluate(self, phi, d, u0=None, cg_tol=1e-6, cg_maxiter=200, mf0=None, mc_mf=None, maxiter=None, omega=None):
         """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi, for data d = self.data(...);
         u0: warm start of the Wiener filter (aux["u"] of an earlier call); cg_tol, cg_maxiter: as run() (maxiter is
@@ -875,23 +944,27 @@ class MAPLensing:
             A = self.prior * phi
             J = J_data + 0.5 * self.dot(phi, A)
             return J, A + g_mf - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info, mf=mf_info)
+        # mean field: linear and finite-phi terms, and the value at phi = 0 where there is one
+        Pf, gf, gf_c = self._mf_finite(phi, om)
+        aux = dict(xwf=xwf, xbar=xbar, u=u, cg=info)
+        with_mf0 = mf0 is not None and self.mf in ("hybrid", "mc0")
         A = (self.Rmf + self.prior) * phi
-        if self.curl:
-            Ac = (self.Rmf_curl + self.prior_curl) * om
-            if mf0 is not None and self.mf in ("hybrid", "mc0"):
-                g_mf0_p = np.where(self.keep, mf0[0], 0)
-                g_mf0_c = np.where(self.keep_curl, mf0[1], 0)
-                J = (J_data + self.dot(g_mf0_p, phi) + 0.5 * self.dot(phi, A)
-                     + self.dot(g_mf0_c, om) + 0.5 * self.dot(om, Ac))
-                return J, (A + g_mf0_p - gqd, Ac + g_mf0_c - gqd_c), dict(xwf=xwf, xbar=xbar, u=u, cg=info)
-            J = J_data + 0.5 * self.dot(phi, A) + 0.5 * self.dot(om, Ac)
-            return J, (A - gqd, Ac - gqd_c), dict(xwf=xwf, xbar=xbar, u=u, cg=info)
-        if mf0 is not None and self.mf in ("hybrid", "mc0"):
-            g_mf0 = np.where(self.keep, mf0, 0)
-            J = J_data + self.dot(g_mf0, phi) + 0.5 * self.dot(phi, A)
-            return J, A + g_mf0 - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info)
-        J = J_data + 0.5 * self.dot(phi, A)
-        return J, A - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info)
+        J = J_data + 0.5 * self.dot(phi, A) + Pf
+        G = A + gf - gqd
+        if with_mf0:
+            g0 = np.where(self.keep, mf0[0] if self.curl else mf0, 0)
+            J += self.dot(g0, phi)
+            G = G + g0
+        if not self.curl:
+            return J, G, aux
+        Ac = (self.Rmf_curl + self.prior_curl) * om
+        J += 0.5 * self.dot(om, Ac)
+        Gc = Ac + gf_c - gqd_c
+        if with_mf0:
+            g0 = np.where(self.keep_curl, mf0[1], 0)
+            J += self.dot(g0, om)
+            Gc = Gc + g0
+        return J, (G, Gc), aux
 
     def run(self, t=None, e=None, b=None, n_iter=10, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
             grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=20, mf_seed=0,
@@ -1016,6 +1089,13 @@ class MAPLensing:
                     q_vec = self._vadd(q_vec, y, -a)
                     alphas.append((a, rho, s, y))
                 r = self._vprecond(q_vec)
+                # Scale the initial inverse Hessian: the isotropic one is up to about twice too large for deep
+                # polarization, where full steps are rejected. Half of it at first, then the last measured curvature.
+                gamma = 0.5
+                if S:
+                    yhy = self._vdot(Y[-1], self._vprecond(Y[-1]))
+                    gamma = float(np.clip(self._vdot(S[-1], Y[-1]) / yhy, 0.1, 1.0))
+                r = self._vscale(r, gamma)
                 for a, rho, s, y in reversed(alphas):
                     bta = rho * self._vdot(y, r)
                     r = self._vadd(r, s, a - bta)
@@ -1023,7 +1103,7 @@ class MAPLensing:
                 slope = self._vdot(G, p)
                 if slope >= 0:
                     S, Y = [], []
-                    p = self._vneg(self._vprecond(G))
+                    p = self._vscale(self._vprecond(G), -0.5)
                     slope = self._vdot(G, p)
                 accepted = False
                 for attempt in range(2):
@@ -1053,11 +1133,11 @@ class MAPLensing:
                                         cg=info[-1]["cg"] + aux["cg"]["iters"],
                                         cg_converged=aux["cg"]["converged"], seconds=time.time() - t0)
                         S, Y = [], []
-                        p = self._vneg(self._vprecond(G))
+                        p = self._vscale(self._vprecond(G), -0.5)
                         slope = self._vdot(G, p)
                     elif S:
                         S, Y = [], []
-                        p = self._vneg(self._vprecond(G))
+                        p = self._vscale(self._vprecond(G), -0.5)
                         slope = self._vdot(G, p)
                     else:
                         break

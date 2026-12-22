@@ -1,0 +1,257 @@
+"""Finite-phi analytic mean field (meanfield.MeanFieldFunctional): derivative, small-phi limit, simulations, solver."""
+import numpy as np
+import pytest
+
+import qebias as qb
+from qebias import maps, spectra
+from qebias.iterative import MAPLensing, MeanFieldFunctional, mf_response_curved
+from qebias.iterative.meanfield import MCMeanField, _ScatterEB
+
+
+@pytest.fixture(scope="module")
+def cmb():
+    pytest.importorskip("camb")
+    return spectra.camb_spectra(1500)
+
+
+def _model(cmb, ld, lu, noise):
+    C = spectra.teb_matrix(lu, cmb["unl_TT"][:lu + 1], cmb["unl_EE"][:lu + 1], np.zeros(lu + 1), cmb["unl_TE"][:lu + 1])
+    Ninv = np.zeros((ld + 1, 3, 3))
+    for i in range(3):
+        Ninv[2:, i, i] = 1 / (noise * spectra.ARCMIN) ** 2
+    cpp = np.array(cmb["pp"][:ld + 1])
+    cpp[0] = 0
+    return C, Ninv, cpp
+
+
+def test_scatter_kernel(cmb):
+    """E -> B scattering: exact adjoint, and the lensing B modes of CAMB to first order."""
+    ld, lu = 300, 1480
+    C, _, cpp = _model(cmb, ld, lu, 1.0)
+    cpp = np.array(cmb["pp"][:lu + 1])
+    K = _ScatterEB(ld, lu, lu)
+    K.set_lenses(cpp, 0.3 * cpp)
+    rng = np.random.default_rng(1)
+    f = rng.random(ld + 1)
+    x, y = K.forward(C[:, 1, 1]), K.adjoint(f)
+    w = lambda n: 2 * np.arange(n + 1) + 1                                                            # noqa: E731
+    assert np.isclose(np.sum(w(ld) * f * x), np.sum(w(lu) * y * C[:, 1, 1]), rtol=1e-11)
+    K.set_lenses(cpp)
+    l = np.array([50, 150, 300])
+    assert np.allclose(K.forward(C[:, 1, 1])[l], np.asarray(cmb["len_BB"])[l], rtol=0.06)
+
+
+@pytest.mark.parametrize("fields", ["EB", "TEB"])
+def test_functional_derivative_and_limit(cmb, fields):
+    ld, lu = 150, 200
+    C, Ninv, cpp = _model(cmb, ld, lu, 0.5)
+    cpp = 10 * cpp
+    fun = MeanFieldFunctional(C, Ninv, ld, fields)
+    w = np.arange(ld + 1) + 0.5
+    v = cpp * np.random.default_rng(2).random(ld + 1)
+    P, dR, dRc = fun(cpp, 0.1 * cpp)
+    e = 1e-2
+    for k, R in enumerate((dR, dRc)):
+        a = [fun(cpp + s * e * v * (k == 0), 0.1 * cpp + s * e * v * (k == 1))[0] for s in (1, -1)]
+        assert np.isclose((a[0] - a[1]) / (2 * e), np.sum(w * R * v), rtol=1e-4)
+    P, dR, _ = fun(1e-6 * cpp)
+    F = Ninv @ np.linalg.inv(np.eye(3) + C[:ld + 1] @ Ninv)
+    assert np.max(np.abs(dR[2:] / mf_response_curved(C, F, ld, fields)[0][2:])) < 1e-2
+
+
+def test_inactive_without_eb(cmb):
+    C, Ninv, cpp = _model(cmb, 60, 80, 1.0)
+    fun = MeanFieldFunctional(C, Ninv, 60, "T")
+    P, dR, dRc = fun(cpp, cpp)
+    assert not fun.active and P == 0 and not np.any(dR) and not np.any(dRc)
+
+
+@pytest.mark.parametrize("curl", [False, True])
+@pytest.mark.parametrize("sky", ["full", "flat"])
+def test_solver_gradient(cmb, sky, curl):
+    """The gradient of MAPLensing(mf="analytic") is that of its objective, with lenses strong enough that the
+    finite-phi correction matters."""
+    ld, lu = 60, 80
+    exp = qb.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=ld, lmax_P=ld)
+    spec = dict(cmb)
+    spec["pp"] = 100 * np.asarray(cmb["pp"])
+    kw = dict(sky="flat", n=48, box=2 * np.pi / 6) if sky == "flat" else {}
+    mp = MAPLensing(exp, "EB", spec=spec, Lmax=ld, lmax_unl=lu, epsilon=1e-11, nthreads=2, curl=curl, **kw)
+    assert mp.mf == "analytic" and mp._mf_fun is not None
+    rng = np.random.default_rng(3)
+    data, phi = mp.simulate(rng)
+    _, v = mp.simulate(rng)
+    d = mp.data(*data)
+    ev = lambda p, o: mp.evaluate((p, o) if curl else p, d, cg_tol=1e-12, cg_maxiter=1000)          # noqa: E731
+    zero = np.zeros_like(phi)
+    for part in range(2 if curl else 1):
+        dp, do = (v, zero) if part == 0 else (zero, v)
+        h, om = 1e-3, 0.3 * v
+        g = ev(phi, om)[1]
+        g = g[part] if curl else g
+        Jp, Jm = (ev(phi + s * h * dp, om + s * h * do)[0] for s in (1, -1))
+        assert np.isclose((Jp - Jm) / (2 * h), mp.dot(g, v), rtol=1e-4)
+        P, gf, gfc = mp._mf_finite(phi, om if curl else None)
+        assert abs(mp.dot(gfc if part else gf, v)) > 1e-3 * abs(mp.dot(g, v))                          # it matters
+
+
+def test_against_simulated_mean_field(cmb):
+    """Response <g_MF phi> / <phi phi> of simulated mean fields at the true phi: the phi = 0 response is far too large,
+    the finite-phi one good to a few per cent."""
+    ld, lu = 300, 500
+    exp = qb.Experiment(delta_T=0.5, fwhm=1.0, lmin=2, lmax_T=ld, lmax_P=ld)
+    mp = MAPLensing(exp, "EB", spec=cmb, Lmax=ld, lmax_unl=lu, nthreads=4)
+    _, phi = mp.simulate(np.random.default_rng(4))
+    phi = np.where(mp.keep, phi, 0)
+    g = MCMeanField(mp.op, mp.wf, ld, n_sims=4, seed=5).evaluate(mp.op.deflection(phi), cg_tol=1e-5,
+                                                                 cg_method="delens")[0]
+    x = np.where(mp._lidx >= 100, phi, 0)
+    linear = mp.dot(mp.Rmf * phi, x)
+    full = linear + mp.dot(mp._mf_finite(phi)[1], x)
+    sim = mp.dot(g, x)
+    assert sim < 0.6 * linear
+    assert np.isclose(sim, full, rtol=0.06)
+    assert maps.alm_power(phi).size == ld + 1
+
+
+def test_deterministic_equivalent_random_matrix():
+    """The coupled equations against (1/2) ln det of dense random matrices, for a made-up variance profile."""
+    rng = np.random.default_rng(6)
+    ld, lu = 13, 17
+    C = np.zeros((lu + 1, 3, 3))
+    C[8:, 1, 1] = np.linspace(3.0, 1.0, lu - 7)
+    Ninv = np.zeros((ld + 1, 3, 3))
+    Ninv[8:, 1, 1], Ninv[8:, 2, 2] = 2.0, np.linspace(5.0, 20.0, ld - 7)
+    C[8:, 2, 2] = 0.03                                               # adds to the noise of B
+    V = np.zeros((ld + 1, lu + 1))                                    # variance of each element of M
+    V[8:, 8:] = 0.01 * (1 + rng.random((ld - 7, lu - 7)))
+    wd, wu = 2 * np.arange(ld + 1) + 1, 2 * np.arange(lu + 1) + 1
+
+    class Kernel:
+        set_lenses = staticmethod(lambda *a: None)
+        forward = staticmethod(lambda c: V @ (wu * c))
+        adjoint = staticmethod(lambda f: V.T @ (wd * f))
+
+    fun = MeanFieldFunctional(C, Ninv, 5, "EB")
+    fun.K = Kernel
+    fun._response = lambda *a: np.zeros(6)
+    P = fun(np.zeros(6))[0]
+    ie, ib = np.repeat(np.arange(lu + 1), wu), np.repeat(np.arange(ld + 1), wd)
+    ie, ib = ie[ie >= 8], ib[ib >= 8]
+    te = np.where(ie <= ld, 2.0, 0.0)
+    c, nb = C[ie, 1, 1], 1 / (1 / Ninv[ib, 2, 2] + 0.03)
+    out = []
+    for _ in range(12):
+        M = rng.standard_normal((len(ib), len(ie))) * np.sqrt(V[np.ix_(ib, ie)] * c * nb[:, None])
+        out.append(0.5 * (np.linalg.slogdet(np.eye(len(ie)) + np.diag(c * te) + M.T @ M)[1] - np.sum(np.log1p(c * te))))
+    assert np.mean(out) > 20
+    assert abs(np.mean(out) - P) < 5e-3 * P
+
+
+def test_modes_linear_option_and_different_priors(cmb):
+    ld, lu = 40, 50
+    exp = qb.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=ld, lmax_P=ld)
+    kw = dict(spec=cmb, Lmax=ld, lmax_unl=lu, nthreads=2)
+    lin = MAPLensing(exp, "EB", mf="linear", **kw)
+    assert lin._mf_fun is None and np.any(lin.Rmf)
+    noise = qb.iterative.CurvedPixelNoise.gl(2 * ld, ld, ninv_P=np.ones(maps.GLGrid(2 * ld, ld).wpix.size), fields="EB")
+    with pytest.raises(ValueError, match="isotropic"):
+        MAPLensing(noise=noise, mf="analytic", **kw)
+    # curl modes where the prior of phi vanishes still have a mean field, on both skies
+    spec = dict(cmb)
+    spec["pp"] = np.where(np.arange(len(cmb["pp"])) < 20, 0, cmb["pp"])
+    for sky in (dict(), dict(sky="flat", n=32, box=2 * np.pi / 6)):
+        mp = MAPLensing(exp, "EB", curl=True, cloo=np.array(cmb["pp"]) * 100, **{**kw, "spec": spec, **sky})
+        extra = mp.keep_curl & ~mp.keep
+        assert np.any(extra)
+        om = np.where(extra, 1e-4, 0).astype(complex)
+        a, b = (mp._mf_finite(0 * om, om) for _ in range(2))
+        assert np.all(a[2][extra] != 0) and a[0] == b[0]
+
+
+def test_masked_hybrid_response(cmb):
+    """mf="hybrid": the finite-phi term against simulated g_MF(phi) - g_MF(0) under a mask, for a phi confined to the
+    observed area as a MAP estimate is; for uniform depth it is the term of mf="analytic"."""
+    ld, lu, n, box = 400, 600, 128, np.radians(24.0)
+    dx = box / n
+    x = (np.arange(n) + 0.5) / n
+    prof = 0.5 - 0.5 * np.cos(np.pi * np.clip(np.minimum(x - 0.12, 0.88 - x) / 0.05, 0, 1))
+    beam = qb.iterative.gaussian_beam(1.0, ld, lmin=2)
+    kw = dict(spec=cmb, Lmax=ld, lmax_unl=lu, nthreads=4)
+    for mask in (np.outer(prof, prof), np.ones((n, n))):
+        ninv = mask * dx ** 2 / (1.0 * spectra.ARCMIN) ** 2
+        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=ninv, beam_P=beam, fields="EB")
+        mp = MAPLensing(noise=noise, mf="hybrid", **kw)
+        if mask.min() == 1:
+            exp = qb.Experiment(delta_T=1 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=ld, lmax_P=ld)
+            iso = MAPLensing(exp, "EB", sky="flat", n=n, box=box, **kw)
+            assert np.allclose(mp.Rmf, iso.Rmf, rtol=1e-6)
+            assert np.allclose(mp._mf_finite(phi)[1], iso._mf_finite(phi)[1], rtol=1e-6)
+            break
+        _, phi = mp.simulate(np.random.default_rng(8))
+        # apodized window on the potential, keeping only L > 60 to limit the edge gradients
+        real = np.fft.ifft2(np.where(mp.op.t > 60, phi, 0)) * mask
+        phi = np.where(mp.keep, np.fft.fft2(real), 0)
+        st = mp.op.deflection(phi)
+        mc = MCMeanField(mp.op, mp.wf, ld, n_sims=6, seed=9)
+        g = mc.evaluate(st, cg_tol=1e-4)[0] - mc.evaluate(None, cg_tol=1e-4)[0]
+        y = np.where(mp.keep & (mp.op.t >= 150), phi, 0)
+        model = mp.dot(mp.Rmf * phi + mp._mf_finite(phi)[1], y)
+        ratio = mp.dot(g, y) / model
+        assert mp.dot(g, y) < 0.7 * mp.dot(mp.Rmf * phi, y)
+    assert abs(ratio - 1) < 0.12
+
+
+@pytest.mark.parametrize("curl", [False, True])
+@pytest.mark.parametrize("sky", ["full", "flat"])
+def test_masked_solver_gradient(cmb, sky, curl):
+    """The objective that run() minimizes under a mask (with the phi = 0 mean field) contains the finite-phi term, and
+    its gradient is that of the objective."""
+    ld, lu = 40, 60
+    beam = qb.iterative.gaussian_beam(10.0, ld, lmin=2)
+    nv = (1.0 * spectra.ARCMIN) ** 2
+    if sky == "flat":
+        n, box = 40, 2 * np.pi / 6
+        mask = np.where(np.arange(n) < 25, 1.0, 0.0)[:, None] * np.ones(n)
+        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=mask * (box / n) ** 2 / nv, beam_P=beam, fields="EB")
+    else:
+        gl = maps.GLGrid(2 * ld, ld, nthreads=1)
+        mask = np.arange(gl.wpix.size) < 0.6 * gl.wpix.size
+        noise = qb.iterative.CurvedPixelNoise.gl(2 * ld, ld, ninv_P=mask * gl.wpix / nv, beam_P=beam, fields="EB")
+    spec = dict(cmb)
+    spec["pp"] = 100 * np.asarray(cmb["pp"])
+    mp = MAPLensing(noise=noise, spec=spec, Lmax=ld, lmax_unl=lu, epsilon=1e-11, nthreads=2, curl=curl)
+    assert mp.mf == "hybrid" and mp._mf_fsky < 0.8
+    rng = np.random.default_rng(3)
+    data, phi = mp.simulate(rng)
+    _, v = mp.simulate(rng)
+    d = mp.data(*data)
+    om, m0 = 0.3 * v, 1e-3 * mp.RF * v
+    x = (phi, om) if curl else phi
+    mf0 = (m0, m0) if curl else m0
+    ev = lambda y, m=mf0: mp.evaluate(y, d, cg_tol=1e-12, cg_maxiter=3000, mf0=m)                    # noqa: E731
+    G, G0 = ev(x)[1], ev(x, None)[1]
+    gf = mp._mf_finite(phi, om if curl else None)[1:]
+    for part in range(2 if curl else 1):
+        h = 1e-3
+        step = lambda s: ((phi + s * h * v * (part == 0), om + s * h * v * (part == 1)) if curl       # noqa: E731
+                          else phi + s * h * v)
+        g, g0 = (G[part], G0[part]) if curl else (G, G0)
+        keep = mp.keep_curl if part else mp.keep
+        assert np.allclose(g - g0, np.where(keep, m0, 0), atol=1e-6 * np.max(np.abs(g)))
+        assert np.isclose((ev(step(1))[0] - ev(step(-1))[0]) / (2 * h), mp.dot(g, v), rtol=1e-4)
+        assert abs(mp.dot(gf[part], v)) > 1e-3 * abs(mp.dot(g, v))
+
+
+def test_run_deep_polarization_steps(cmb):
+    """Deep polarization: the scaled initial inverse Hessian gives accepted full steps and a steadily decreasing
+    objective (unscaled it is about twice too large, and steps are rejected)."""
+    exp = qb.Experiment(delta_T=1.5 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=500, lmax_P=500)
+    n = 64
+    mp = MAPLensing(exp, "EB", spec=cmb, Lmax=500, lmax_unl=800, sky="flat", n=n, box=2 * np.pi * n / 1350, nthreads=2)
+    data, _ = mp.simulate(np.random.default_rng(1))
+    info = mp.run(*data, n_iter=8, cg_tol=1e-5).info
+    J = np.array([i["J"] for i in info[1:]])
+    assert np.all(np.diff(J) < 0)
+    assert all(i["step"] == 1 for i in info[2:])
+    assert info[-1]["gnorm"] < 0.15 * info[1]["gnorm"]

@@ -259,8 +259,8 @@ def test_rdn0(cmb):
     assert np.max(np.abs(rd_eb1)) > 0 and np.allclose(rd_eb2, -2.0 * rd_eb1, rtol=1e-12)
     # Flat-sky RDN0u matches bilinearity and full-sky unnormalized RDN0
     Ls_f = np.array([60, 120])
-    assert np.allclose(rTEB.flat.RDN0u(Ls_f, rTEB.Ctot), rTEB.flat.N0u(Ls_f), rtol=1e-12)
-    assert np.allclose(rTEB.flat.RDN0u(Ls_f, 1.1 * rTEB.Ctot), 1.2 * rTEB.flat.N0u(Ls_f), rtol=1e-12)
+    assert np.allclose(rTEB.flat.RDN0u(Ls_f, rTEB.Ctot, dl=4.0), rTEB.flat.N0u(Ls_f), rtol=1e-12)
+    assert np.allclose(rTEB.flat.RDN0u(Ls_f, 1.1 * rTEB.Ctot, dl=4.0), 1.2 * rTEB.flat.N0u(Ls_f), rtol=1e-12)
     Cdat = rTEB.Ctot.copy()
     Cdat[:, 1, 1] *= 1.4
     Cdat[:, 2, 2] *= 1.4
@@ -288,10 +288,10 @@ def test_rdn0(cmb):
         short = {"TT": C2[:, 0, 0], "EE": C2[:151, 1, 1], "BB": C2[:151, 2, 2], "TE": C2[:151, 0, 1]}
         assert np.allclose(r2.RDN0(short)[L], r2.RDN0(C2)[L], rtol=1e-12)
         assert np.allclose(r2.RDN0(short, cl_model=short)[L], 1.44 * r2.N0()[L], rtol=1e-12)   # N0u[1.2 C]
-        with pytest.raises(ValueError, match="l = 153"):       # the flat-sky kernels smooth the cut over a cell
+        with pytest.raises(ValueError, match="l = 151"):       # the flat-sky band ends half a multipole above the cut
             r2.flat.RDN0u(Ls_f, short)
-        for dl in (2.0, 4.0, 7.0):
-            n = 151 + int(np.ceil(0.5 * dl)) + 1
+        for dl in (2.0, 7.0):
+            n = 152
             short1 = {"TT": C2[:, 0, 0], "EE": C2[:n, 1, 1], "BB": C2[:n, 2, 2], "TE": C2[:n, 0, 1]}
             assert np.allclose(r2.flat.RDN0u(Ls_f, short1, dl=dl), r2.flat.RDN0u(Ls_f, C2, dl=dl), rtol=1e-12)
         with pytest.raises(ValueError, match="l = 150"):
@@ -430,3 +430,36 @@ def test_mc_n1(cmb):
     with pytest.raises(ValueError, match="group"):
         maps.mc_n1(rT, same, diff, group=0)
 
+
+
+def test_input_guards_and_hardened_rows(cmb):
+    """Mistakes that would silently give wrong numbers, and the exact rows of a hardened estimator."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=60, lmax_P=60)
+    for k in ("grad_TE", "grad_EE"):                       # a missing response spectrum is not zero
+        with pytest.raises(KeyError, match=k):
+            qb.Reconstruction(exp, "TEB", spec={a: v for a, v in cmb.items() if a != k})
+    with pytest.raises(ValueError, match="no multipoles"):
+        qb.Reconstruction(qb.Experiment(6.0, 1.4, lmin=300, lmax_T=100, lmax_P=100), "T", spec=cmb)
+    n = 1201                                               # D_l passed as C_l (power-law toy spectra)
+    l = np.arange(n) + 1.0
+    cl = 1e3 * l ** -2.5
+    toy = dict(len_TT=cl, len_EE=cl / 50, len_BB=cl / 5000, len_TE=0 * cl, grad_TT=cl, grad_EE=cl / 50, grad_TE=0 * cl)
+    e = qb.Experiment(6.0, 1.4, lmax_T=1000, lmax_P=1000)
+    with pytest.warns(UserWarning, match="must be C_l"):
+        qb.Reconstruction(e, "T", spec={k: v * l ** 2 for k, v in toy.items()}, Lmax=10)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        qb.Reconstruction(e, "T", spec=toy, Lmax=10)
+    rec = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=20)
+    h = rec.hardened(("src", "amp"))
+    with pytest.raises(ValueError, match="already hardened"):
+        h.hardened("rot")
+    for flat in (False, True):                             # also where the pass that takes the keywords is skipped
+        with pytest.raises(TypeError, match="beta_mx"):
+            rec.N1(Lmax=10, flat=flat, beta_mx=0.1)
+    assert h.est.real_field and not getattr(h.est, "standard", False)
+    cl = np.asarray(cmb["pp"], float)
+    a = h.full.N1u_lowL(cl, 12)                            # -M rows from +M
+    b = h.full.N1u_lowL(cl, 12, msym=False)
+    assert np.abs(a - b).max() < 1e-10 * np.abs(b).max()

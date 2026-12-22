@@ -16,6 +16,25 @@ C^pp_L (unlensed multipoles to lmax_unl):
 
 in spin components (s = 0, +-2; u_s(l) = sqrt((l - s)(l + s + 1)), v_s(l) = -sqrt((l + s)(l - s + 1)) the eth and
 ethbar factors, a11, a1-1 the deflection correlation functions of a unit C^pp_L), evaluated as one Wigner transform.
+
+This is the mean field near phi = 0 only.  The best linear approximation of g^MF in the mean square over an ensemble
+of phi is R_L = <g_L phi_L^*> / <|phi_L|^2>; for Gaussian phi (Stein's lemma) it is the ensemble mean of the Hessian of
+(1/2) ln det Cov(phi), or R_L = 2/(2L+1) dPhi/dC^pp_L with Phi[C^pp] = <(1/2) ln det Cov(phi)>.  Conversely, the
+gradient of Phi evaluated at the power spectrum of phi itself is R_L phi_LM, so Phi is a rotationally invariant
+objective that needs no assumed amplitude of phi (MeanFieldFunctional).
+
+Cov(phi) is the covariance at KNOWN phi: lensing B modes predictable from the measured E are not noise.  For E -> B
+the average is the deterministic equivalent of ln det(N + M C M^T) for a known random matrix M of variance profile
+K_ll' (E at l' scattered into B at l by the lenses, linear in C^pp):
+
+    Phi_B = (1/2) sum_l' (2l'+1) ln det[1 + C (N^-1 + s)]_l' + (1/2) sum_l (2l+1) [ln(1 + b_l/N^B_l) - b_l/(N^B_l + b_l)],
+    b_l   = sum_l' K_ll' C^res_l'                     (lensing B modes not predictable from the data),
+    s_l'  = sum_l (2l+1)/(2l'+1) K_ll' / (N^B_l + b_l)     (information on E in the B data),
+    C^res = [C^-1 + N^-1 + s]^-1                      (T, E given all the data; N^-1 = 0 beyond lmax),
+
+stationary in b and s, so that dPhi_B/dC^pp is the explicit derivative through K alone.  E -> E and T -> T scattering
+is unitary (it moves modes without adding information) and is left at quadratic order, as is the lensing of an
+unlensed B spectrum, which only adds to N^B here.
 """
 import numpy as np
 import ducc0
@@ -114,6 +133,122 @@ def mf_response_curved(C, F, Lmax, fields="TEB", ntheta=None, curl=False):
         field="curl" if curl else "lens")))[:Lmax + 1]
     RF[:len(r)] = r
     return T2 - RF, T2, RF
+
+
+class _ScatterEB:
+    """First-order lensing scattering of E at l' <= lu into B at l <= ld by lenses of spectrum clpp (and curl cloo):
+    forward(C)_l = sum_l' K_ll' C_l' and its transpose adjoint(f)_l' = sum_l (2l+1)/(2l'+1) K_ll' f_l, as Wigner
+    transforms (transposes of each other to round-off)."""
+
+    def __init__(self, ld, lu, Lmax):
+        self.ld, self.lu, self.Lmax = int(ld), int(lu), int(Lmax)
+        mu, self.w = wigner.gl_unit((self.lu + self.ld + self.Lmax) // 2 + 2)
+        self.th = np.arccos(mu)
+        l = np.arange(self.lu + 1.0)
+        self.terms = []                      # projection spin, spins of C, deflection component and sign, l factor
+        for sp, sg in ((2, 1.0), (-2, -1.0)):                        # C^BB = (C^{2,2} - C^{2,-2}) / 2 for E alone
+            u, v, up, vp = _eth(l, 2), _ethbar(l, 2), _eth(l, sp), _ethbar(l, sp)
+            self.terms += [(sp, (3, sp + 1), 0, sg, u * up), (sp, (1, sp - 1), 0, sg, v * vp),
+                           (sp, (3, sp - 1), 1, -sg, u * vp), (sp, (1, sp + 1), 1, -sg, v * up)]
+        self.set_lenses(np.zeros(self.Lmax + 1))
+
+    def set_lenses(self, clpp, cloo=None):
+        L = np.arange(self.Lmax + 1.0)
+        f = L * (L + 1)
+        c = [np.asarray(clpp, float), 0.0 if cloo is None else np.asarray(cloo, float)]
+        self.a = (wigner.wig(f * (c[0] + c[1]), self.th, 1, 1), wigner.wig(f * (c[0] - c[1]), self.th, 1, -1))
+
+    def forward(self, C):
+        out = 0.0
+        for sp in (2, -2):
+            x = sum(g * self.a[k] * wigner.wig(f * C, self.th, *s) for p, s, k, g, f in self.terms if p == sp)
+            out = out + wigner.wigc(self.w * x, self.th, 2, sp, self.ld)
+        return np.pi / 4 * out
+
+    def adjoint(self, F):
+        x = {sp: self.w * wigner.wig(np.asarray(F, float), self.th, 2, sp) for sp in (2, -2)}
+        return np.pi / 4 * sum(f * wigner.wigc(g * self.a[k] * x[sp], self.th, *s, self.lu)
+                               for sp, s, k, g, f in self.terms)
+
+
+class MeanFieldFunctional:
+    """Phi_B[C^pp] (module docstring) beyond quadratic order in phi: the correction to (1/2) phi^T R^MF phi, with
+    R^MF the phi = 0 response of mf_response_curved, for lenses of finite amplitude.
+
+    C: unlensed covariance ((lmax_unl + 1, 3, 3) TEB); Ninv: inverse noise ((lmax_dat + 1, 3, 3)); Lmax: band of the
+    lenses.  Calling it with the power spectra C^pp (and C^oo of a curl potential) returns (dPhi, dR, dR_curl):
+    dPhi = Phi_B[C^pp] - Phi_B[0] - (1/2) sum_L (2L+1) R_B[0]_L C^pp_L and dR_L = R_B[C^pp]_L - R_B[0]_L =
+    (2/(2L+1)) d dPhi / dC^pp_L (dR_curl the same for C^oo, None without it).  active is False, and the correction
+    zero, unless both E and B are observed."""
+
+    def __init__(self, C, Ninv, Lmax, fields="TEB"):
+        idx = list(FIELDS[fields])
+        C, Ninv = _restrict(np.asarray(C, float), idx), _restrict(np.asarray(Ninv, float), idx)
+        self.Lmax, lu, ld = int(Lmax), len(C) - 1, len(Ninv) - 1
+        self.active = "E" in fields and "B" in fields and bool(np.any(Ninv[:, 2, 2] > 0))
+        if not self.active:
+            return
+        if np.any(C[:, :2, 2]) or np.any(Ninv[:, :2, 2]):
+            raise ValueError("the finite-phi mean field needs a parity-invariant model (TB = EB = 0)")
+        self.nb = Ninv[:, 2, 2] / (1 + C[:ld + 1, 2, 2] * Ninv[:, 2, 2])  # an unlensed B spectrum adds to the noise
+        self.C2 = C[:, :2, :2]
+        self.te = np.zeros((lu + 1, 2, 2))
+        self.te[:ld + 1] = Ninv[:, :2, :2]
+        self.wd, self.wu = 2 * np.arange(ld + 1.0) + 1, 2 * np.arange(lu + 1.0) + 1
+        self.K = _ScatterEB(ld, lu, Lmax)
+        self._R0 = {}
+        self._ld0 = self._logdet(np.zeros(lu + 1))
+        self._res0 = self._cres(np.zeros(lu + 1))
+
+    def _m(self, s):
+        A = self.te.copy()
+        A[:, 1, 1] += s
+        return np.eye(2) + A @ self.C2
+
+    def _cres(self, s):
+        return (self.C2 @ np.linalg.inv(self._m(s)))[:, 1, 1]
+
+    def _logdet(self, s):
+        return np.linalg.slogdet(self._m(s))[1]
+
+    def _response(self, cres, inv_r, curl):
+        C, F = np.zeros((len(cres), 3, 3)), np.zeros((len(inv_r), 3, 3))
+        C[:, 1, 1], F[:, 2, 2] = cres, inv_r
+        return T2_curved(C, F, self.Lmax, "EB", curl=curl)
+
+    def _response0(self, curl):
+        if curl not in self._R0:
+            self._R0[curl] = self._response(self._res0, self.nb, curl)
+        return self._R0[curl]
+
+    def __call__(self, clpp, cloo=None, tol=1e-9, maxiter=500):
+        zero = np.zeros(self.Lmax + 1)
+        if not self.active:
+            return 0.0, zero, None if cloo is None else zero.copy()
+        self.K.set_lenses(clpp, cloo)
+        s, nb = np.zeros(len(self.C2)), self.nb
+        for _ in range(int(maxiter)):
+            b = np.maximum(self.K.forward(self._cres(s)), 0)
+            new = np.maximum(self.K.adjoint(nb / (1 + nb * b)), 0)
+            err = np.max(np.abs(new - s) * self.C2[:, 1, 1] / (1 + new * self.C2[:, 1, 1]))
+            s = new                                                  # an increasing map: monotonic convergence from s = 0
+            if err < tol:
+                break
+        else:
+            raise RuntimeError("the finite-phi mean-field equations did not converge")
+        cres = self._cres(s)
+        b = np.maximum(self.K.forward(cres), 0)
+        inv_r = nb / (1 + nb * b)
+        phi = 0.5 * np.sum(self.wu * (self._logdet(s) - self._ld0)) + 0.5 * np.sum(
+            self.wd * (np.log1p(nb * b) - inv_r * b))
+        w = 0.5 * (2 * np.arange(self.Lmax + 1.0) + 1)
+        R0 = self._response0(False)
+        dR = self._response(cres, inv_r, False) - R0
+        phi -= np.sum(w * R0 * clpp)
+        if cloo is None:
+            return phi, dR, None
+        R0c = self._response0(True)
+        return phi - np.sum(w * R0c * cloo), dR, self._response(cres, inv_r, True) - R0c
 
 
 # ---- flat sky: exact lattice sums by FFT correlations ----------------------------------------------------------

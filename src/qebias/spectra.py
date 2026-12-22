@@ -122,8 +122,9 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
         return a[:lmax + 1]
     NT, NP = _noise(NT, "NT"), _noise(NP, "NP")
     Ctot = teb_matrix(lmax, k("len_TT") + NT, k("len_EE") + NP, k("len_BB") + NP, k("len_TE"))
-    if f"{response}_TT" not in spec:
-        raise KeyError(f"the spectra have no {response}_TT (needed for response={response!r})")
+    missing = [f"{response}_{n}" for n in ("TT", "EE", "TE") if f"{response}_{n}" not in spec]
+    if missing:          # must not silently count as zero (BB may be absent: none for the unlensed CMB)
+        raise KeyError(f"the spectra have no {', '.join(missing)} (needed for response={response!r})")
     r = lambda n: k(f"{response}_{n}") if f"{response}_{n}" in spec else np.zeros(lmax + 1)  # noqa: E731
     Cresp = teb_matrix(lmax, r("TT"), r("EE"), r("BB"), r("TE"))
     if not perp:

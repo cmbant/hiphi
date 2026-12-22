@@ -45,7 +45,7 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 
 `Lmax` (the largest reconstruction multipole) defaults to 2 lmax. With lmax = 3000 the full-sky N1 at all L <= 3000
 takes about 0.5, 2 and 4 minutes for T, polarization and GMV on three threads (Table II of the note), and N2 at two
-multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
+multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30 at this lmax). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
 and N2_M and plots them, and runs map-level quadratic and MAP reconstructions and the Monte Carlo RDN0 and N1 on
 simulations.
 
@@ -141,10 +141,12 @@ residual lensing B modes). `it.N1()` is the N1 of the iterative estimator: the q
 partially delensed spectra in the filter, weights and response and the residual lensing spectrum in the trispectrum
 (as in Legrand & Carron 2022; `lenses="full"` for the full C^phiphi), with `matrix=True` the derivative with respect
 to the full C^phiphi at fixed W; `it.N1(step=k)`, `it.N0(step=k)` those of step k (0: the quadratic estimator).
+`it.N2(Ls)` is its N2 in the same sense. (`it.rec.N1()` and `it.rec.N2(Ls)` of the bare last step would instead use the full
+C^phiphi, which is too large by up to an order of magnitude for deep polarization.)
 The reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)), so a small output `Lmax`
 does not cut the delensing short; `camb=` (a `CambLensing`), `camb_pars=` or CAMB keywords choose the model.
-`qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` takes `clpp=` (the lensing spectrum
-in the trispectrum) and `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L <= 30 come
+`qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` or `N2` takes `clpp=` (the lensing spectrum
+in the trispectrum), and `N1` takes `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L <= 30 come
 from the exact full-sky rows, as the unnormalized flat-sky N1 — or N1u_flat normalized by the full-sky response — is
 24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10):
 
@@ -160,7 +162,8 @@ lensed-gradient response used here changes the quadratic-estimator N0 by up to 3
 take a few seconds.
 
 **Simulations.** `maps.qe_alm(rec, tlm, elm, blm)` evaluates the (unnormalized) estimator on harmonic coefficients
-(ducc0/healpy layout; unused fields may be None, a larger lmax is truncated), `rec.normalize(xbar, "kappa")`
+(ducc0/healpy layout; fields the estimator does not use may be None, a larger lmax is truncated) of the unfiltered
+fields, with the beam and pixel window divided out, in the units of the spectra (muK). `rec.normalize(xbar, "kappa")`
 normalizes it, and `fields2=(tlm2, elm2, blm2)` gives the symmetrized estimator of two skies (realization-dependent
 N0, Monte Carlo N1). `maps.gaussian_alm(rec.Ctot)` makes Gaussian T, E, B coefficients, `maps.alm_power` power
 spectra of either layout. `flatsky.maps` has the same on a periodic box (`FlatGrid`, `qe_flat`, `gaussian_teb`,
@@ -182,7 +185,7 @@ replaces `rec.Ctot` as the simulation spectra); it equals `rec.N0()` for `Chat =
 and removes N0 to first order in the mismatch between the data and model spectra (also `CrossReconstruction.RDN0`,
 and `FlatSkyBiases.RDN0u(Ls, cl_data, cl_model=None)` on the flat sky; a spectrum the estimators use that is missing
 from either dict raises rather than counting as zero, and each need only reach the cut of its fields, e.g. `EE` to
-`lmax_P` when that is below `lmax_T`, plus a few multipoles on the flat sky).
+`lmax_P` when that is below `lmax_T`, plus one multipole on the flat sky).
 The Monte Carlo version, `4 <|x[d, S]|^2> - 2 <|x[S, S']|^2>` over simulations `S, S'`, uses `fields2`:
 `maps.mc_rdn0(rec, d, [(S1, S2), ...])` returns it and its error (also for `rec.cross(other)`; the filtered leg maps
 of the data and of each pair are kept over the three products, which is 1.3-2 times faster; `cache=False` uses
@@ -191,7 +194,8 @@ of the data and of each pair are kept over the three products, which is 1.3-2 ti
 uses the spherical response by default. `response="flat"` (or `flatsky.flat_response()`) uses the flat-sky
 response instead, which differs from the spherical one at L of a few (large boxes); for a unit-response box
 estimate at the per-mille level supply a lattice calibration from simulations via `response(rec, n, box, shift)` to
-the flat normalization and MC helpers. Spherical noise curves can differ substantially at low L. Keep all annuli within the output band and below the axis Nyquist frequency.
+the flat normalization and MC helpers. Spherical noise curves can differ substantially at low L. The lattice must reach the estimator's lmax
+(`normalize_flat` warns otherwise) and the annuli must stay within the output band.
 `maps.mc_n1(rec, same, diff)` (`flatsky.mc_n1_flat` on a box) is the Monte Carlo N1, `2 <|x[S_phi, S'_phi]|^2> -
 2 <|x[S, S']|^2>`, from pairs of simulations with independent CMB and noise that share the lenses (`same`) or do not
 (`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and
@@ -237,8 +241,8 @@ normalize with the grid response (`resp=` accepts a single 1D response array or 
 entries; vanishing responses, such as the full-sky temperature curl at `L = 1`, give `0.0`).
 The unnormalized wavevector counterparts `k.pair_loops(v1, v2, rec.clpp)` (returning `(qv, wq, Ku, S3u)`),
 `k.T2loop(v1, v2, rec.clpp)` and `k.N2_Mu(Ls, rec.clpp)` are also exposed; divide by the responses `R_x(L1) R_y(L2)`
-(times `R_z(L3)` for `T2loop`, using `R_x(L) conj(R_y(L))` for `N2_Mu`) and apply `qb.field_norm` per leg to normalize. The default polar grid
-gives about 1%; `grid="cart", dl=...` converges smoothly as `dl^2`. All kernels use an OpenMP C backend.
+(times `R_z(L3)` for `T2loop`, using `R_x(L) conj(R_y(L))` for `N2_Mu`) and apply `qb.field_norm` per leg to normalize. The default polar grids
+give about 1% (`pair_kernels`, `T2` and `N2_M` use a coarser one than `R`, `S`, `T0`; set `nr`, `nphi` to choose), worse as a multipole approaches 2 lmax; `grid="cart", dl=...` converges smoothly as `dl^2`. All kernels use an OpenMP C backend.
 
 ```python
 k = rec.bispectrum()                    # exact second-order response when the spectra have gradgrad
@@ -255,8 +259,11 @@ sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradien
 largest C_lensed / N at the cut of the used T or E data exceeds 30, the Jacobian-weighted delensing preconditioner
 `"delens"` in data space if polarization is used, or `"data"` with isotropic `(C_lensed + N)^-1` for T alone;
 otherwise `"whitened"` in the unlensed frame), the
-gradient includes the geodesic correction on the sphere. It differentiates the discretized objective with an isotropic
-linear response (`mf="analytic"`, or `"none"`). It starts from the Wiener-filtered quadratic estimate (`init="qe"`,
+gradient includes the geodesic correction on the sphere. For isotropic noise the mean field (`mf="analytic"`, the
+default) is the gradient of the average of `(1/2) ln det Cov(phi)` over lenses with the power spectrum of `phi`; it is
+exact near `phi = 0` and within about 5% of simulations at `L >= 100` for the `phi` of a MAP estimate. `mf="linear"` is the `phi = 0`
+response alone, 4-5 times too large at the true `phi` for deep `E`, `B` data cut at `lmax = 500` but
+indistinguishable at `lmax = 3000`; `mf="none"` leaves the mean field out. It starts from the Wiener-filtered quadratic estimate (`init="qe"`,
 or `"newton"` / `"zero"`) and minimizes with L-BFGS:
 
 ```python
@@ -270,7 +277,7 @@ mp = MAPLensing(exp, "TEB", sky="flat", n=n, box=box)                 # lmax_unl
 
 res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
 it = mp.forecast(n_iter=6)                # IterativeLensing(exp, "TEB", 6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
-kappa_hat = res.normalized(it.W, norm="kappa")   # approximate unit response using the forecast
+kappa_hat = res.normalized(it.W, norm="kappa")   # approximate unit response using the forecast (about 3% at lmax >= 2000)
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 Lb, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   # rho^2 ~ C^pp / (C^pp + N0 + N1)
 ```
@@ -352,7 +359,7 @@ as on the sphere (a 4-iteration `TEB` run on the apodized patch above: 105 s).
 
 The solver subtracts the masked QE mean field at the starting point. By default (`mf="hybrid"`) it combines a one-time
 signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations)
-with the sky-averaged analytic linear response; `mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common
+with the finite-`phi` analytic response at the mean depth of the observed area; `mf="mc"` evaluates a `phi`-dependent Monte Carlo mean field with common
 random numbers at every iteration:
 
 ```python
@@ -381,7 +388,10 @@ transforms stall both, so prefer `einsum` to `np.vdot` in code that surrounds th
 without it the prediction is 3–4% high at L > 700 for polarization); the same holds on the full sky (5 muK-arcmin,
 lmax 1500), where apparent 0.01–0.02 departures at L < 100 in 3- or 5-seed averages are sample variance (the
 C^phiphi ~ L^-4 weighting leaves few effective modes in the lowest bands) and vanish in larger QE ensembles (30 flat
-seeds: 0.954 ± 0.005 vs 0.955 at 30–100; 9 full-sky seeds: 0.785 ± 0.005 vs 0.784). The unlensed band
+seeds: 0.954 ± 0.005 vs 0.955 at 30–100; 9 full-sky seeds: 0.785 ± 0.005 vs 0.784). The response of the MAP estimate,
+`<phi_MAP phi_in> / <phi_in phi_in>`, is within 3% of `IterativeLensing.W` (or its errors; 5% in the last band, L = 1500-2000, at lmax 2000) for lmax 2000-3000 (EB at 1.4 and 7,
+TEB at 1.4 muK-arcmin), but not at lower lmax: for EB at lmax 1000 it is 16% higher at L = 500-700 and 45% higher at
+L = 700-1000 (at lmax 500 the forecast is up to a factor of 2-3 off), where W must come from simulations. The unlensed band
 `lmax_unl` must exceed the data band to model the power lensed into it (essential for temperature); unused fields are
 ignored and may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`), and `cg_maxiter` adjusts the CG iteration
 limit of `run()`; by default `cg_tol_adapt=True` uses an Eisenstat–Walker adaptive Wiener-filter tolerance (loose early,

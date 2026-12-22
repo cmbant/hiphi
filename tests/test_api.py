@@ -17,6 +17,8 @@ def _toy(lmax, field="lens", fields="TEB"):
                        TE=10 / (l + 15) ** 1.3)
     F = np.linalg.inv(Cw[2:] + 0.1 * np.eye(3) * Cw[2:, :1, :1])
     F = np.concatenate([np.zeros((2, 3, 3)), F])
+    if fields == "T":
+        F = F * np.eye(3)                       # (the joint filter would bring E into the temperature legs)
     return Cw, es.quadratic(lmax, Cw, F, field=field, fields=fields)
 
 
@@ -38,6 +40,15 @@ def test_qe_alm_two_skies(field, lmax=24):
     assert np.array_equal(a, b)
     with pytest.raises(ValueError, match="lmax"):
         maps.qe_alm(eT, maps.truncate_alm(big[0], lmax - 1), None, None)
+    # a field that the estimator uses must be given
+    with pytest.raises(ValueError, match="uses the field elm"):
+        maps.qe_alm(est, X[0], None, None)
+    with pytest.raises(ValueError, match="uses the field blm"):
+        maps.qe_alm(est, *X, fields2=(Y[0], Y[1], None))
+    bad = np.array(Cw)
+    bad[:, 0, 1] = bad[:, 1, 0] = 1.1 * np.sqrt(bad[:, 0, 0] * bad[:, 1, 1])
+    with pytest.raises(ValueError, match="non-negative definite"):
+        maps.gaussian_alm(bad)
 
 
 def test_qe_flat_two_skies(n=24, lmax=40):
@@ -193,3 +204,35 @@ def test_kernel_library_freshness(tmp_path):
         raise OSError("no compiler")
     with pytest.warns(UserWarning, match="reinstall"):
         assert library("qebias.fullsky._smaps", str(edited), fail) == built
+
+
+def test_flat_lattice_and_band_checks(cmb):
+    """normalize_flat warns when the lattice stops below the filter's lmax (unless given a response of the lattice), and
+    the Monte Carlo helpers refuse annuli beyond the reconstruction's Lmax."""
+    import warnings
+    from qebias import Experiment, Reconstruction
+    from qebias.flatsky import maps as fm
+    r = Reconstruction(Experiment(delta_T=5.0, fwhm=1.4, lmin=2, lmax_T=300, lmax_P=300), "T", spec=cmb, Lmax=200)
+    box = np.radians(20.0)
+    X = fm.gaussian_teb(r.Ctot, 24, box, rng=1)
+    x = fm.qe_flat(r, X[0], None, None, box)
+    for resp in (None, "flat"):
+        with pytest.warns(UserWarning, match="use n >= 35"):
+            fm.normalize_flat(r, x, box, response=resp)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        fm.normalize_flat(r, x, box, response=lambda rec, n, box, shift: np.ones((n, n)))
+        Y = fm.gaussian_teb(r.Ctot, 35, box, rng=2)
+        fm.normalize_flat(r, fm.qe_flat(r, Y[0], None, None, box), box)
+    with pytest.raises(ValueError, match="beyond Lmax = 200"):
+        fm.mc_rdn0_flat(r, X, [(X, X)], box, [50, 150, 250])
+
+
+def test_qe_alm_leg_maps_freed():
+    """The leg maps dropped after their last use do not change the result (against stores that keep them)."""
+    for field in ("lens", "tau"):
+        Cw, est = _toy(24, field)
+        X = maps.gaussian_alm(Cw, rng=1)
+        for e in (est, [est, est]):
+            a, b = maps.qe_alm(e, *X), maps.qe_alm(e, *X, _legs=[({}, {})])
+            assert np.array_equal(np.array(a), np.array(b))

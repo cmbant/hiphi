@@ -1,5 +1,5 @@
 """
-End-to-end full-sky simulation check of the analytic response, N0 and N1 of `n1.Biases` (lenspyx sims).
+End-to-end full-sky simulation check of the analytic response, N0 and N1 of `qebias.Reconstruction` (lenspyx sims).
 
 Set-up: white noise dT (pol sqrt(2) dT), beam deconvolved, lmin..lmax CMB legs,
 reconstruction L <= Lmax.  Estimators: lensing gradient ("phi") and curl ("curl") for the chosen fields.

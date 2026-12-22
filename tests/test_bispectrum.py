@@ -476,3 +476,30 @@ def test_real_fast_edge_cases(cmb):
         k.real_fast = True
         assert np.allclose(Kf, Kc, rtol=1e-12, atol=1e-14 * max(float(np.abs(Kc).max()), 1e-300))
         assert np.isclose(Sf, Sc, rtol=1e-12, atol=1e-14 * max(abs(Sc), 1e-300))
+
+
+def test_loop_grid_and_short_spectra(cmb):
+    """The normalized loop kernels use the coarser loop grid by default (explicit nr, nphi: that grid throughout), and
+    S3u warns when the response spectra stop short."""
+    exp = qb.Experiment(delta_T=5.0, fwhm=1.4, lmin=2, lmax_T=300, lmax_P=300)
+    r = qb.Reconstruction(exp, "T", spec=cmb)
+    k, f, c = r.bispectrum(), r.bispectrum(nr=384, nphi=256), r.bispectrum(nr=128, nphi=96)
+    tri, nq = (100, 150, 200), (16, 12)
+    q = [kk.pair_kernels(*tri, r.clpp, nq=nq)[3] for kk in (k, f, c)]
+    assert q[0] == pytest.approx(q[2], rel=1e-12) and q[0] == pytest.approx(q[1], rel=5e-3) and q[0] != q[1]
+    t = [kk.T2(*tri, r.clpp, nq=nq) for kk in (k, f, c)]
+    assert t[0] == pytest.approx(t[2], rel=1e-12) and t[0] == pytest.approx(t[1], rel=2e-2)
+    n = [kk.N2_M([50, 200], r.clpp, nq=nq) for kk in (k, f, c)]
+    assert np.allclose(n[0], n[2], rtol=1e-12) and np.allclose(n[0], n[1], rtol=5e-3)
+    assert k.R(*tri) == pytest.approx(f.R(*tri), rel=1e-12)
+    # R after a loop kernel still uses the fine-grid response
+    k.real_fast = False
+    assert k.pair_kernels(*tri, r.clpp, nq=nq)[3] == pytest.approx(q[0], rel=1e-10)
+    ls = slice(0, 451)
+    short = qb.flatsky.bispectrum.FlatKernels(r.est, Ctot=r.Ctot, Cresp=qb.spectra.matrices(cmb, 1500)[1][ls])
+    with pytest.warns(UserWarning, match="response spectra end at 450 < 5"):
+        short.pair_kernels(250, 200, 300, r.clpp, nq=(4, 4))
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        short.pair_kernels(150, 150, 140, r.clpp, nq=(4, 4))
