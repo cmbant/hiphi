@@ -312,7 +312,7 @@ pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver choose
 
 - shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
 - deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
-- high-S/N flat-sky `"T"`/`"TEB"`: `"dual_fcg"` with strip-block preconditioners (below);
+- high-S/N flat-sky `"T"`/`"TEB"`: `"dual_fcg"` with strip-block and tile preconditioners (below);
 - high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside`,
   `"whitened"` if `lmax_unl = lmax_dat` and otherwise `"delens"`) with a per-m ring-block preconditioner
   (`prec="multigrid"`/`"ring"`), also for beam-limited `T`/`TEB` cuts (ring-block `"whitened"` CG is equivalent at
@@ -341,7 +341,7 @@ On the flat sky `"dual_fcg"` handles any footprint, holes, apodization and depth
 that depends on one pixel axis (or one diagonal) only modes along that axis couple, and each block, over T, E and B
 together, is inverted exactly; a patch bounded along both axes (a rectangle or a diamond) uses the two strips of its
 peak weights in a symmetric sweep. When the strips leave out part of the unobserved area (more than 5% of the bounding
-rectangle, or a hole much wider than the correlation length pi / lmax), overlapping square *tiles* of pixels around
+rectangle, or a hole of radius above 2 pi / l, with l the highest multipole of S/N above 1), overlapping square *tiles* of pixels around
 the edges and holes are added between the strips. Smaller holes and moderate depth variation are left to the conjugate
 gradients, which they slow little. At a lensed `phi` the solver is the perturbation FGMRES about `phi = 0` of the
 sphere. On a 15-degree box (n = 256, 4' beam, lmax 1500, tolerance 1e-6, four cores):

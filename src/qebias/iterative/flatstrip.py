@@ -13,8 +13,8 @@ overlapping Schwarz on the masked region, each strip solving for the part of it 
 Tiles.  With w_max the peak weight, A = A_full - U U^T, where A_full (uniform depth on the whole box) is diagonal in l
 and U = S^1/2 B^T P^T (w_max - w)^1/2 has a column for each pixel of missing weight.  Then
     A^-1 = F + F U (1 - U^T F U)^-1 U^T F,    F = A_full^-1,
-with U^T F U a table look-up.  The inverse in the middle is replaced by the damped sum of its inverses on overlapping
-square tiles, which handles any outline, holes and apodization locally; the strips, applied before and after the
+with U^T F U a table look-up.  The inverse in the middle is replaced by the sum of its inverses on overlapping square
+tiles, divided by the number of tiles over a pixel, which handles any outline, holes and apodization locally; the strips, applied before and after the
 tiles, carry the part that is global across the box."""
 
 import numpy as np
@@ -148,7 +148,7 @@ class _StripSweepPrecond:
     """Symmetric multiplicative sweep of strip-block inverses, B_0 -> B_1 -> B_0, or with tiles T in the middle,
     B_0 -> B_1 -> T -> B_1 -> B_0.  With reference weights w_k >= w (the peak weight along each line) every B_k A has
     spectrum in (0, 1], so the sweep is SPD without damping.  With E = (1 - B_0 A)(1 - B_1 A), of norm < 1 in the
-    A-norm, the sweep with tiles is 1 - E E^T + E T A E^T: SPD for any T >= 0, whatever its norm (the order
+    A-norm, the sweep with tiles is 1 - E E* + E T A E* (E* the A-adjoint of E): SPD for any T >= 0, whatever its norm (the order
     T, B, T would need the norm of T A below 2)."""
 
     is_multi_axis = True

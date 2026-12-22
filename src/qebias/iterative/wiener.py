@@ -5765,13 +5765,13 @@ class WienerFilter:
         """X_WF (unl space), Xbar (dat space), u and info for data d at deflection state st (pass st=None for
         phi = 0, skipping the lensing transforms).
 
-        tol: relative preconditioned residual (|M r| / |M b| for isotropic noise, except "whitened" at a lensed phi with
-        lmax_unl > lmax_dat, and for pixel-noise whitened
-        with polarization alone unless the preconditioner is a ring-block one, where the relative error of Xbar is
-        up to about 50 tol;
-        M-energy residual sqrt(<r, M r> / <b, M b>) for all pixel dual solvers; for the other pixel-noise whitened
-        solves the largest of the two and of 0.2 |r| / |u|, an upper estimate of the error of Xbar); u0: starting
-        guess (u of a
+        tol: relative residual.  Isotropic noise, and pixel-noise "whitened" with polarization alone unless the
+        preconditioner is a ring-block one: |M r| / |M b| (the relative error of Xbar is then up to about 50 tol for
+        the pixel noise).  Other "whitened" solves, isotropic ones at a lensed phi with lmax_unl > lmax_dat included, and
+        "dual_fcg" at phi = 0 on the flat sky: the largest of that, of the M-energy residual
+        sqrt(<r, M r> / <b, M b>) and of 0.2 |r| / |u|, an upper estimate of the error of Xbar.  "data" and "delens"
+        with pixel noise: the M-energy residual.  Perturbation solves of "dual_fcg" at a lensed phi: the residual
+        relative to the phi = 0 solution.  u0: starting guess (u of a
         previous solution with a compatible method); method: "whitened", "data", "delens", or (pixel noise)
         "dual_fcg".  For pixel noise, info also carries r_ninv_r = r_pix^T N_pix^-1 r_pix; at phi = 0 "dual_fcg"
         (and every dual method on the flat sky) runs single-level PCG (no lensing transforms) with up to min(1500,

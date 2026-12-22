@@ -109,7 +109,7 @@ review of the plan (agy) contributed most of the differences from the prototype:
 | change from the prototype | effect |
 |---|---|
 | sweep x, y, tiles, y, x instead of (x, y, x), tiles, (x, y, x) | a third fewer strip applications, same iterations; SPD for any tile term |
-| tile sum damped by (core / width)^2 | 61 to 51 iterations (disc), 101 to 87 (irregular), 46 to 35 (`TEB` disc) |
+| tile sum divided by the number of tiles over a pixel | 61 to 51 iterations (disc), 101 to 87 (irregular), 46 to 35 (`TEB` disc) |
 | only pixels below 0.3 of the peak weight enter tiles | tiles grow with the edges, not the area; condition number at most 1 / 0.3 worse |
 | tile inverses truncated at 0.3, from a randomized subspace | same iterations, 2 to 4 times faster set-up |
 | exact 2 x 2 missing weight and largest eigenvalue for Q, U | condition number 15 times smaller for unequal Q and U noise (also a fault of the strips alone) |
@@ -120,7 +120,19 @@ Dense check (n = 24, unpreconditioned condition number 3e4 to 5e4): 1.5 to 2.8 w
 the README. Also changed: a field without any data no longer fails in the strip set-up; the quadratic-estimator and MAP
 filters share their factorization and, on the flat sky too, the `phi = 0` solution of the data.
 
-Suggested by the review and not adopted: one factorization for the unlensed and lensed covariances through a per-mode
+A second pair of reviews, of the code, found: NaN, and a zero solution reported as converged, for unequal Q and U weights
+(the peak weight times dx^2 / dx^2 can be a rounding error below the weight); preconditioners pickled with the noise model
+and freed late; one pixel 2000 times deeper than the rest switching the tiles off (the reference weight now ignores the
+deepest 1%; such a disc needs 184 iterations, 44 without the pixel). **The coverage of the tiles must be constant:** cells
+that do not divide n covered some pixels 1 or 3 times per axis. Evenly spaced tiles of a fixed width, as the review
+suggested, made this worse (a hole of radius 10 pixels at n = 64: 20 to over 250 iterations depending on its position,
+against 20 to 24). A tile is now two consecutive cells of an even grid, so that every pixel is in exactly four: 20 to 22 at
+any position. Set-up also skips the 2 x 2 algebra without a QU weight and sizes the random subspace by the modes above
+the truncation (`TEB` disc, n = 128: 9.6 to 5.2 s).
+
+Suggested by the reviews and not adopted: tiles for a deep disc inside a survey 500 times shallower (it converges, in 99
+iterations against 25); rescaling before the float32 products (the whitened residual is dimensionless and of order 1);
+locks and nested pools (one solver per thread pool); one factorization for the unlensed and lensed covariances through a per-mode
 congruence (saves a few seconds once per run, slower for deep B); averaged strips in one sweep (23% faster at n = 512
 only); a low-l Galerkin solve for a central hole (2.2 to 1.8 s).
 
