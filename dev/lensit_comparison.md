@@ -39,6 +39,21 @@ error is in the unobserved area: 0.08 in the observed pixels with the diagonal p
 the gradient. One application of the lensed operator takes LensIt 50 to 100 ms at n = 256, on its four times larger grid;
 lensing and its adjoint take qebias 6 to 11 ms.
 
+### Without a mask, uniform noise
+
+LensIt then has a second solver, conjugate gradients on the lensed data covariance `b D C D^T b + N` in harmonic space
+(`ffs_lencov_alm`), much faster here than its masked filter. Time (iterations) to an error of about 1e-3, n = 256, 15 deg:
+
+| | qebias | LensIt, uniform-noise solver | LensIt, masked filter (diagonal) |
+|---|---|---|---|
+| `T`, 3 muK' | 0.1 s (4) | 0.2 s (4) | error 0.1 at 20 s |
+| `T`, 30 muK' | 0.1 s (4) | 0.2 s (4) | 1.1 s (18) |
+| `EB`, 3 muK' | 0.3 to 0.4 s (15 to 21) | 1.8 s (18) | 2.8 s (24) |
+| `TEB`, 3 muK' | 0.6 s (14) | 3.2 s (15) | not converged |
+
+The iteration counts are the same; qebias is faster by the cost of an iteration (its grid has a quarter of the pixels). The
+large differences above are therefore due to the mask, which rules this solver out.
+
 ## MAP without a mean field (n = 128, 7.5 deg)
 
 | | qebias | LensIt | relative difference of phi | J(LensIt) - J(qebias) |
