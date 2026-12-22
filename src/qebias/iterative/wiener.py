@@ -4915,6 +4915,7 @@ class WienerFilter:
                 raise ValueError(f"Clen ends at l = {len(Clen) - 1} < lmax_dat = {op.lmax_dat}")
             self._Clen_arr = np.asarray(Clen, float)[:ld + 1].copy()
         self._chol_max = int(chol_max)
+        self._requested_prec = prec
         self._ring_lmax = None if ring_lmax is None else (
             int(ring_lmax) if isinstance(ring_lmax, (int, np.integer)) else ring_lmax
         )
@@ -4974,6 +4975,19 @@ class WienerFilter:
             if Clen is not None:
                 Cl = PerMode(op, Clen, "dat", fields).table * keep[:, :, None] * keep[:, None, :]
                 self.P = self.N._new(Cl + self.N.table).pinv()
+
+    def __getstate__(self):
+        """Pickle the model and rebuild numerical preconditioners and solve caches on load."""
+        return dict(op=self.op, C=self._C_arr, fields=self.fields, Clen=self._Clen_arr,
+                    N_unl=self._N_unl_arg, prec_epsilon=self.prec_epsilon, noise=self.noise,
+                    prec=self._requested_prec, chol_max=self._chol_max, ring_lmax=self._ring_lmax)
+
+    def __setstate__(self, state):
+        if "_C_arr" in state:     # state from versions that serialized the instance dictionary
+            self.__dict__.update(state)
+            self._requested_prec = state.get("_requested_prec", self.prec_mode)
+        else:
+            self.__init__(**state)
 
     def _get_M_iso_len(self):
         """Isotropic preconditioner of "whitened" at a lensed phi: as M_iso, with the inverse noise of each field

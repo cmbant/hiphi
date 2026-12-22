@@ -221,8 +221,9 @@ def map_wiener(mp, it=None, spec_res=None, perp=True, curl=False, unl_filter=Fal
     """Analytic isotropic Wiener filter W_L = C_L / (C_L + N0_L) (L = 0..Lmax) at the observed-sky noise density,
     using the true Gaussian noise N0_L = N0u_L / R_L^2 (accounting for residual lensing B-mode variance).
 
-    With `it` (`IterativeLensing`) or `spec_res` (default `unl_filter=False`), matches `it.W` to ~1e-3 on
-    isotropic skies and extends it to masked skies via `_eff_ninv_and_fsky`.  Accurate to a few percent at moderate
+    With `it` (`IterativeLensing`) or `spec_res` (default `unl_filter=False`), computes the Wiener factor of the
+    residual-filter estimator on isotropic skies and extends it to masked skies via `_eff_ninv_and_fsky`.
+    `it.W` is the factor used to delens the CMB that enters that estimator.  Accurate to a few percent at moderate
     noise (>= 5 uK') and on signal-dominated bands; for deep polarization (1 uK' EB) in noise-dominated bands
     (N0 >~ C^phiphi) or under anisotropic masks, calibrate with `calibrate_debias`."""
     n0 = map_n0(mp, it=it, spec_res=spec_res, perp=perp, curl=curl, norm="phi", unl_filter=unl_filter)
@@ -313,12 +314,13 @@ def _solve_zero_list(wf, d_list, cg_tol, cg_maxiter, cg_method):
     if len(d_list) > 1 and wf.can_batch_zero(cg_method):
         sols = wf.solve_zero_batch(d_list, is_harm_signal=False, tol=cg_tol, maxiter=cg_maxiter,
                                    method=cg_method)
-        return [(s[0], s[1]) for s in sols]
-    out = []
-    for d in d_list:
-        xw, xb, _, _ = wf.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=cg_method)
-        out.append((xw, xb))
-    return out
+    else:
+        sols = [wf.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=cg_method) for d in d_list]
+    bad = sum(not info["converged"] for _, _, _, info in sols)
+    if bad:
+        warnings.warn(f"MAP MC-N1: {bad} of {len(sols)} Wiener solves did not converge", RuntimeWarning,
+                      stacklevel=2)
+    return [(xw, xb) for xw, xb, _, _ in sols]
 
 
 def _prepare_data_arg(mp, data):
@@ -438,30 +440,41 @@ def _measure_dat_spec_1d(mp, fields_tuple, ell_edges=None):
     return out
 
 
-def _fid_smooth_dat_spec(mp, edges):
-    """Apply the data-power binning and interpolation to the fiducial covariance."""
-    ids = list(FIELDS[mp.fields])
+def _smooth_dat_residual(mp, d, edges):
+    """Binned covariance residual on the modes that have nonzero precision for each pair."""
     ld = mp.lmax
+    idx = list(FIELDS[mp.fields])
     ell = np.arange(ld + 1)
-    N = mp.noise.N_pm
+    noise = mp.noise
     signal = PerMode(mp.op, mp._Clen_dat, "dat", mp.fields)
-    C = signal.table + N.table
-    pairs = [(i, i) for i in ids] + ([(0, 1)] if 0 in ids and 1 in ids else [])
-    out = np.zeros((ld + 1, 3, 3))
+    C = signal.table + noise.N_pm.table
+    active = np.diagonal(noise.Ninv_pm.table, axis1=1, axis2=2) > 0
     if mp.sky == "full":
-        centers = _bin_curved(ell, edges)
-        bin_power = lambda v: _bin_curved(v, edges)
+        t = ell
     else:
-        box = mp.op.box
-        ones = np.full(mp.op.t.shape, box)
-        centers = fm.annular_power(ones, box, edges, shift=mp.op.shift)[0]
-        C = C[signal.idx]
-        bin_power = lambda v: fm.annular_power(v * box, box, edges, b=ones, shift=mp.op.shift)[1]
-    for i, j in pairs:
-        val = bin_power(C[..., ids.index(i), ids.index(j)])
-        ok = np.isfinite(centers) & np.isfinite(val)
-        if np.any(ok):
-            out[:, i, j] = out[:, j, i] = np.interp(ell, centers[ok], val[ok])
+        t = mp.op.t.ravel()
+    k = np.searchsorted(edges, t, side="right") - 1
+    nb = len(edges) - 1
+    on_bins = (k >= 0) & (k < nb)
+    out = np.zeros((ld + 1, 3, 3))
+    for a, i in enumerate(idx):
+        for b, j in enumerate(idx[a:], a):
+            use = on_bins & active[:, a] & active[:, b]
+            if not np.any(use) or (a != b and not np.any(C[:, a, b])):      # (a pair absent from the model adds only noise)
+                continue
+            if mp.sky == "full":
+                weights = 2 * t[use] + 1
+                observed = maps.alm_power(d[a], d[b])[use]
+            else:
+                weights = np.ones(np.count_nonzero(use))
+                observed = np.real(d[a].ravel()[use] * np.conj(d[b].ravel()[use])) / mp.op.box ** 2
+            cnt = np.bincount(k[use], weights, nb)
+            populated = cnt > 0
+            centers = np.bincount(k[use], weights * t[use], nb)[populated] / cnt[populated]
+            power = np.bincount(k[use], weights * (observed - C[use, a, b]), nb)[populated] / cnt[populated]
+            active_ell = (noise.Ninv[:, i, i] > 0) & (noise.Ninv[:, j, j] > 0)
+            val = np.interp(ell, centers, power)
+            out[:, i, j] = out[:, j, i] = np.where(active_ell, val, 0.0)
     return out
 
 
@@ -489,18 +502,14 @@ def _measure_res_spec_1d(mp, res, ell_edges=None):
 
 def _rd_eval_n0_band(mp, Cxb, C_xbar_fid, x_ref, Ctot_ref, Cresp_ref, R_ref, norm, edges):
     """Evaluate the full quadratic N0 bandpower of `C_eff` formed by rescaling `Ctot_ref` by `Cxb / C_xbar_fid`."""
-    C_eff = Ctot_ref.copy()
-    rs = {}
+    # A diagonal congruence preserves PSD even for a model with TB or EB.
+    scale = np.ones(Ctot_ref.shape[:2])
     with np.errstate(divide="ignore", invalid="ignore"):
         for i in FIELDS[mp.fields]:
             fid = C_xbar_fid[:, i, i]
-            r = np.where(fid > 0, Cxb[:, i, i] / np.where(fid > 0, fid, 1.0), 1.0)
-            r = np.where(np.isfinite(r) & (r >= 0), r, 1.0)
-            C_eff[:, i, i] *= r
-            rs[i] = r
-    if 0 in rs and 1 in rs:
-        # Geometric mean keeps the 2x2 TE covariance PSD; subtracting the calibration-ensemble mean removes Jensen bias.
-        C_eff[:, 0, 1] = C_eff[:, 1, 0] = Ctot_ref[:, 0, 1] * np.sqrt(rs[0] * rs[1])
+            ratio = np.divide(Cxb[:, i, i], fid, out=np.ones_like(fid), where=fid > 0)
+            scale[:, i] = np.sqrt(np.where(np.isfinite(ratio) & (ratio >= 0), ratio, 1.0))
+    C_eff = Ctot_ref * scale[:, :, None] * scale[:, None, :]
     n0u = np.real(FullSkyBiases(x_ref, x_ref, C_eff, Cresp_ref, mp.Lmax).N0u())
     L = np.arange(mp.Lmax + 1, dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -671,8 +680,9 @@ class MAPDebiasCalibration:
         `self.debiased_spectrum(res, rd=rd, res_split=res_split, step=step)`.
 
         Jointly propagates the Monte Carlo uncertainty of normalization (`W_cal^2` or `R_pow_pair`), `N_mc`,
-        common `mean_power` (masked paired mode), and `delta_rdn0` (including the correlation between `N_mc` and
-        `C_xbar_fid`), together with all cross-band correlations.  When `res` is omitted, evaluates at the fiducial
+        common `mean_power` (masked paired mode), and an approximation to the change in `delta_rdn0`.
+        The normalization and noise moments are refitted jointly. The RD term uses the stored simulation
+        shifts to approximate changes in the nonlinear covariance baseline.  When `res` is omitted, evaluates at the fiducial
         calibration ensemble's mean raw power.  Bands with too few simulations or any non-positive leave-one-out
         normalization are returned as NaN."""
         jk = self._jk_cache
@@ -1215,8 +1225,8 @@ def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_re
         _band_transfer=band_transfer if mode_use == "cross" else None,
         mean_power=mean_power,
         _jk_cache=jk_cache,
-        _mf_free=all(hasattr(r, "phi") and getattr(r, "mf0_split", None) is None
-                     for r in list(phis_hat) + list(phis_hat_b or [])),
+        _mf_free=(mp.mf != "mc" and all(hasattr(r, "phi") and getattr(r, "mf0", None) is None
+                                       and getattr(r, "mf0_split", None) is None for r in all_sims)),
     )
 
 
@@ -1259,21 +1269,12 @@ def map_rdn0(mp, res=None, data=None, *, cal=None, rd=True, it=None, spec_res=No
         n0 = map_n0(mp, it=it, spec_res=spec_res, norm=norm, edges=edges)
         return n0, np.zeros_like(n0)
     d_prep = _prepare_data_arg(mp, data)
-    d_un = mp.wf.unstack(d_prep)
-    ell_edges = _dat_ell_edges(mp)
     x_res, fb_res, Ctot_res, Cresp_res, _ = _map_biases(mp, it=it, spec_res=spec_res)
     R_use = np.real(np.asarray(fb_res.response(field="lens")))[:mp.Lmax + 1]
-    # only modes inside the cuts enter the estimator: bin each field over its own band, ignore the data outside it
-    dC = np.zeros((mp.lmax + 1, 3, 3))
-    on = {i: np.flatnonzero(np.diagonal(mp.noise.Ninv, axis1=1, axis2=2)[:, i] > 0) for i in FIELDS[mp.fields]}
-    step = np.diff(ell_edges)[0]
-    for i, j in [(i, i) for i in on] + ([(0, 1)] if 0 in on and 1 in on else []):
-        lo, hi = max(on[i][0], on[j][0]), min(on[i][-1], on[j][-1])
-        ed = np.arange(lo, hi + 1, step)
-        ed = np.r_[ed[:-1] if len(ed) > 1 and hi + 1 - ed[-1] < step / 2 else ed, hi + 1]
-        d = _measure_dat_spec_1d(mp, d_un, ell_edges=ed) - _fid_smooth_dat_spec(mp, ed)
-        dC[lo:hi + 1, i, j] = dC[lo:hi + 1, j, i] = d[lo:hi + 1, i, j]
-    C_del_hat = Ctot_res + dC
+    ell_edges = _dat_ell_edges(mp)
+    if ell_edges[0] == 0:
+        ell_edges[0] = -0.5
+    C_del_hat = Ctot_res + _smooth_dat_residual(mp, d_prep, ell_edges)
     n0u = np.real(_rdn0u(x_res, x_res, Ctot_res, C_del_hat, Cresp_res, mp.Lmax))
     L = np.arange(mp.Lmax + 1, dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -1306,6 +1307,8 @@ def map_mc_n1(mp, n_pairs=16, seed=0, it=None, spec_res=None, clpp_res=None, R=N
         clpp_r = np.asarray(mp.spec["pp"], float)
     else:
         raise ValueError("spec_res has no residual lensing spectrum pp_res: pass clpp_res=")
+    if not np.isfinite(fsky_use) or not 0 < fsky_use <= 1 + 1e-12:
+        raise ValueError("fsky must lie in (0, 1]")
     Ls = 2 * mp.lmax
     if mp.sky == "flat":
         Ls = min(Ls, int(np.pi * mp.op.n / mp.op.box) - 1)
@@ -1321,7 +1324,7 @@ def map_mc_n1(mp, n_pairs=16, seed=0, it=None, spec_res=None, clpp_res=None, R=N
         wf_res = WienerFilter(mp.op, C_res_u, fields=mp.fields, noise=mp.noise, prec=mp.prec,
                               chol_max=mp.chol_max, ring_lmax=mp.ring_lmax)
         n1_method = "whitened" if mp.cg_method == "whitened" else (
-            "dual_fcg" if (mp.sky == "full" and mp.cg_method == "dual_fcg") else "data"
+            "dual_fcg" if mp.cg_method == "dual_fcg" else "data"
         )
 
     rng = np.random.default_rng(seed)

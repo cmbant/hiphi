@@ -366,8 +366,12 @@ def test_run_convergence_and_input_checks(cmb):
     for s in (1e-6, 2.0):
         with pytest.warns(UserWarning, match="times the power expected"):
             mp.run(None, s * data[1], s * data[2], n_iter=1)
-    with pytest.raises(ValueError, match="complex Fourier"):
-        mp.run(None, data[1].real, data[2].real)
+    # Even real Fourier coefficients describe a valid cosine-only field.
+    cosine = np.zeros((n, n))
+    cosine[2, 0] = cosine[-2, 0] = 1
+    assert np.array_equal(mp.data(t=np.ones_like(cosine), e=cosine, b=cosine)[0], cosine)
+    with pytest.raises(ValueError, match="Fourier coefficients must be even"):
+        mp.data(e=np.roll(cosine, 1, axis=0), b=cosine)
     with pytest.warns(UserWarning, match="below lmax_unl = 400"):
         MAPLensing(exp, "EB", n=24, box=box, **kw)
 

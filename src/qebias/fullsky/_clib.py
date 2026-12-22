@@ -9,7 +9,6 @@ import shlex
 import subprocess
 import sysconfig
 import threading
-import warnings
 
 from .. import config
 
@@ -84,10 +83,9 @@ def library(module, src, compile):
         pass                            # built before the hash was recorded
     try:
         return compile()
-    except (subprocess.CalledProcessError, OSError):
-        warnings.warn(f"{module} was not built from the present {os.path.basename(src)} and compiling it failed: "
-                      "using the installed build; reinstall qebias (pip install -e .) to rebuild it", stacklevel=2)
-        return path
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise ImportError(f"{module} is out of date and rebuilding {os.path.basename(src)} failed. "
+                          "Install a matching binary build or rebuild the editable install.") from exc
 
 
 def _load():

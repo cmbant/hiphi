@@ -436,10 +436,18 @@ def _depth_range(noise):
     of each: the first is zero for a map with unobserved pixels, the second small if a few pixels are far deeper than
     the rest."""
     low, top = [], []
-    for w in _peak_weights(noise):
+    for i, w in enumerate(_peak_weights(noise)):
         if w is not None and np.any(w > 0):
             peak = _typical_peak(w)
-            low.append(float(np.min(w)) / peak)
+            weakest = w
+            if i == 1:
+                qq, qu, uu = noise.ninv_P
+                if qu is None:
+                    weakest = np.minimum(qq, uu)
+                else:
+                    weakest = np.divide(np.maximum(qq * uu - qu * qu, 0), w,
+                                        out=np.zeros_like(w), where=w > 0)
+            low.append(float(np.min(weakest)) / peak)
             top.append(peak / float(np.max(w)))
     return (min(low), min(top)) if low else (0.0, 1.0)
 

@@ -432,10 +432,9 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
     instead of a scalar `fsky`, and `N_mc = 0.5 <C[(phi_a - phi_b)/W_ref]> / R_pow_pair`.
     The centered response uses two or more independent lens realizations. The auto-spectrum also subtracts
     the calibrated common mean power. Use matched mean fields in the calibration and data.
-  - `cal.N_mc_err` is the Monte Carlo error of `N_mc` at fixed normalization, and `cal.norm_err` the relative
-    uncertainty of the normalization; for the full coupled calibration error budget (jointly propagating
-    normalization, `N_mc`, `mean_power`, `delta_rdn0`, and cross-band correlations via a delete-one jackknife),
-    use `cal.calibration_covariance(res)` / `cal.calibration_error(res)`;
+  - `cal.N_mc_err` estimates scatter at fixed normalization and `cal.norm_err` the relative normalization
+    uncertainty. `cal.calibration_covariance(res)` / `cal.calibration_error(res)` refit the normalization,
+    noise and mean-power moments jointly and approximate the change in the RD correction for each deletion;
   - `cal.rdn0(res)` (or `res.rdn0(cal=cal)`) adds a realization-dependent shift computed from the data's delensed
     fields (`res.xwf` for $T, E$; `res.xbar` for $B$) at no extra Wiener-filter cost, using the full quadratic
     `N0u` kernel zero-centered on the calibration ensemble with analytic fixed-$W$ delensing feedback `1 / (1 - M_b)`.

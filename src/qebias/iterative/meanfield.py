@@ -32,9 +32,8 @@ K_ll' (E at l' scattered into B at l by the lenses, linear in C^pp):
     s_l'  = sum_l (2l+1)/(2l'+1) K_ll' / (N^B_l + b_l)     (information on E in the B data),
     C^res = [C^-1 + N^-1 + s]^-1                      (T, E given all the data; N^-1 = 0 beyond lmax),
 
-stationary in b and s, so that dPhi_B/dC^pp is the explicit derivative through K alone.  E -> E and T -> T scattering
-is unitary (it moves modes without adding information) and is left at quadratic order, as is the lensing of an
-unlensed B spectrum, which only adds to N^B here.
+After substituting s(b, K), Phi_B is stationary in b at the fixed point. The explicit derivative through K gives
+dPhi_B/dC^pp. E -> E and T -> T scattering and the lensing of an unlensed B spectrum are left at quadratic order.
 """
 import numpy as np
 import ducc0

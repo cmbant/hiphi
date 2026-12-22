@@ -88,9 +88,14 @@ def _psd_sqrt(M):
 
 def _check_psd(C):
     """Raise unless the covariance matrices are non-negative definite, to round-off of their correlation matrices."""
+    if C.ndim < 2 or C.shape[-2:] != (3, 3) or not np.all(np.isfinite(C)):
+        raise ValueError("expected finite 3 x 3 covariance matrices")
     d = np.sqrt(np.abs(np.einsum("...ii->...i", C)))
     d = np.where(d > 0, d, 1.0)
-    if C.size and np.linalg.eigvalsh(C / d[..., :, None] / d[..., None, :]).min() < -1e-6:
+    cor = C / d[..., :, None] / d[..., None, :]
+    if not np.allclose(cor, np.swapaxes(cor, -1, -2), rtol=1e-12, atol=1e-12):
+        raise ValueError("the covariance matrices must be symmetric")
+    if C.size and np.linalg.eigvalsh(cor).min() < -1e-6:
         raise ValueError("the covariance matrices are not non-negative definite (e.g. TE^2 > TT EE)")
 
 

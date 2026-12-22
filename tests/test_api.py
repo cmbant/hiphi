@@ -202,8 +202,9 @@ def test_kernel_library_freshness(tmp_path):
 
     def fail():
         raise OSError("no compiler")
-    with pytest.warns(UserWarning, match="reinstall"):
-        assert library("qebias.fullsky._smaps", str(edited), fail) == built
+    with pytest.raises(ImportError, match="out of date"):       # (its functions may have other arguments)
+        library("qebias.fullsky._smaps", str(edited), fail)
+    assert library("qebias.fullsky._smaps", str(tmp_path / "missing.c"), fail) == built
 
 
 def test_flat_lattice_and_band_checks(cmb):
