@@ -72,6 +72,28 @@ def _required_spectra(ests, C):
     return req
 
 
+def _check_fields(ests, sky, names):
+    """Raise when a field of the sky (T, E, B) that the estimators use is None, rather than counting it as zero."""
+    if any(a is None for a in sky):
+        for a, u, n in zip(sky, _used_fields(ests), names):
+            if a is None and np.any(u):
+                raise ValueError(f"the estimator uses the field {n}, which is None (pass zeros for a vanishing field)")
+
+
+def _psd_sqrt(M):
+    """Symmetric square roots of a stack of covariance matrices, non-negative definite to round-off (_check_psd)."""
+    w, v = np.linalg.eigh(M)
+    return np.einsum("...ab,...b,...cb->...ac", v, np.sqrt(np.clip(w, 0, None)), v)
+
+
+def _check_psd(C):
+    """Raise unless the covariance matrices are non-negative definite, to round-off of their correlation matrices."""
+    d = np.sqrt(np.abs(np.einsum("...ii->...i", C)))
+    d = np.where(d > 0, d, 1.0)
+    if C.size and np.linalg.eigvalsh(C / d[..., :, None] / d[..., None, :]).min() < -1e-6:
+        raise ValueError("the covariance matrices are not non-negative definite (e.g. TE^2 > TT EE)")
+
+
 def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0):
     """(lmax + 1, 3, 3) TEB matrix of measured spectra: an array of that shape (or longer), or a dict with any of
     TT, EE, BB, TE, TB, EB (missing ones zero; if `required` is given, missing keys in `required` raise ValueError).

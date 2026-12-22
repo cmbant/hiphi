@@ -162,7 +162,8 @@ lensed-gradient response used here changes the quadratic-estimator N0 by up to 3
 take a few seconds.
 
 **Simulations.** `maps.qe_alm(rec, tlm, elm, blm)` evaluates the (unnormalized) estimator on harmonic coefficients
-(ducc0/healpy layout; unused fields may be None, a larger lmax is truncated), `rec.normalize(xbar, "kappa")`
+(ducc0/healpy layout; fields the estimator does not use may be None, a larger lmax is truncated) of the unfiltered
+fields, with the beam and pixel window divided out, in the units of the spectra (muK). `rec.normalize(xbar, "kappa")`
 normalizes it, and `fields2=(tlm2, elm2, blm2)` gives the symmetrized estimator of two skies (realization-dependent
 N0, Monte Carlo N1). `maps.gaussian_alm(rec.Ctot)` makes Gaussian T, E, B coefficients, `maps.alm_power` power
 spectra of either layout. `flatsky.maps` has the same on a periodic box (`FlatGrid`, `qe_flat`, `gaussian_teb`,
@@ -193,7 +194,8 @@ of the data and of each pair are kept over the three products, which is 1.3-2 ti
 uses the spherical response by default. `response="flat"` (or `flatsky.flat_response()`) uses the flat-sky
 response instead, which differs from the spherical one at L of a few (large boxes); for a unit-response box
 estimate at the per-mille level supply a lattice calibration from simulations via `response(rec, n, box, shift)` to
-the flat normalization and MC helpers. Spherical noise curves can differ substantially at low L. Keep all annuli within the output band and below the axis Nyquist frequency.
+the flat normalization and MC helpers. Spherical noise curves can differ substantially at low L. The lattice must reach the estimator's lmax
+(`normalize_flat` warns otherwise) and the annuli must stay within the output band.
 `maps.mc_n1(rec, same, diff)` (`flatsky.mc_n1_flat` on a box) is the Monte Carlo N1, `2 <|x[S_phi, S'_phi]|^2> -
 2 <|x[S, S']|^2>`, from pairs of simulations with independent CMB and noise that share the lenses (`same`) or do not
 (`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and

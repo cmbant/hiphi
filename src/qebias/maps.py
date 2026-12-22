@@ -24,6 +24,7 @@ import numpy as np
 import ducc0
 
 from . import config
+from .estimators import _check_fields, _check_psd, _psd_sqrt
 
 
 def _u64(a):
@@ -96,7 +97,10 @@ def alm_power(a, b=None):
         if a.shape[0] == 0 or a.shape[1] % 2 == 0 or a.shape[1] < 2 * a.shape[0] - 1:
             raise ValueError(f"expected full coefficients a[l, lmax + m] (odd width >= 2 L + 1), not {a.shape}")
         lmax = a.shape[0] - 1
-        return np.real_if_close(np.sum(a * np.conj(b), axis=1) / (2 * np.arange(lmax + 1) + 1))
+        p = np.sum(a * np.conj(b), axis=1) / (2 * np.arange(lmax + 1) + 1)
+        # the imaginary part vanishes for real fields: drop it when it is round-off of the sums at every L
+        s = np.sqrt(np.sum(np.abs(a) ** 2, axis=1) * np.sum(np.abs(b) ** 2, axis=1)) / (2 * np.arange(lmax + 1) + 1)
+        return p.real if np.all(np.abs(p.imag) <= 1e-10 * s) else p
     if a.ndim != 1:
         raise ValueError(f"expected 1D packed or 2D full coefficients, not shape {a.shape}")
     lmax = alm_lmax(a)
@@ -112,9 +116,9 @@ def gaussian_alm(C, lmax=None, rng=None):
     lmax = len(C) - 1 if lmax is None else int(lmax)
     if lmax < 0 or lmax >= len(C):
         raise ValueError(f"lmax = {lmax} out of range for C of length {len(C)}")
+    _check_psd(C[:lmax + 1])
     rng = np.random.default_rng(rng)
-    w, v = np.linalg.eigh(C[:lmax + 1])
-    sq = np.einsum("lab,lb,lcb->lac", v, np.sqrt(np.clip(w, 0, None)), v)      # symmetric square roots
+    sq = _psd_sqrt(C[:lmax + 1])
     l, m = packed_index(lmax)
     z = rng.standard_normal((3, len(l))) + 1j * rng.standard_normal((3, len(l)))
     z = np.where(m == 0, np.sqrt(2.0) * z.real, z) / np.sqrt(2.0)
@@ -315,8 +319,9 @@ def _conj_match(a, b, tol=1e-13):
 
 def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None, _legs=None):
     """Unnormalized estimator xbar_LM of `est` (estimators.Estimator, or a Reconstruction) for real sky fields with
-    ducc0/healpy-layout coefficients tlm, elm, blm (to lmax >= est.lmax, truncated to est.lmax; unused fields may be
-    None).  fields2 = (tlm2, elm2, blm2): the symmetrized estimator of two different skies X, Y (each term
+    ducc0/healpy-layout coefficients tlm, elm, blm (to lmax >= est.lmax, truncated to est.lmax; fields that the
+    estimator does not use may be None).  They are the unfiltered fields (the estimator contains the filter), with the beam
+    and pixel window divided out, in the units of the spectra (muK), as rec.Ctot describes them.  fields2 = (tlm2, elm2, blm2): the symmetrized estimator of two different skies X, Y (each term
     h [A(X) B(Y) + A(Y) B(X)] / 2, e.g. for realization-dependent N0 or Monte Carlo N1), which reduces to the usual
     one for Y = X.  Pass `grid` (a GLGrid for band 2 lmax + Lmax) to reuse the geometry over many calls (nthreads
     sets the threads of a new one).  `est` may also be a list of estimators with the same lmax and filter (e.g. the
@@ -344,6 +349,8 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     if grid is not None and grid.band < 2 * lmax + Lmax:      # (nphi >= band + 1 by construction)
         raise ValueError(f"grid must be a GLGrid(band >= 2 lmax + Lmax = {2 * lmax + Lmax}), not GLGrid({grid.band}):"
                          " the products would alias")
+    for sky in ((tlm, elm, blm), *(() if fields2 is None else (fields2,))):
+        _check_fields(ests, sky, ("tlm", "elm", "blm"))
     grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads, thin=True)
     l_idx, _ = packed_index(lmax)
     F_real = not (np.iscomplexobj(ests[0].F[:lmax + 1]) and np.any(ests[0].F[:lmax + 1].imag))
@@ -497,6 +504,29 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     for key in work:
         if key not in partner:
             rem_spin[key[0]] = rem_spin.get(key[0], 0) + 1
+    # A leg map is dropped after the last term that uses it or its conjugate (each is npix complex numbers), unless
+    # the caller keeps the maps.
+    last = {}
+    if _legs is None:
+        legs = {}
+        for j, t in enumerate(t for key, (terms, _) in work.items() if key not in partner for t in terms):
+            for leg in (t.A, t.B):
+                k = leg_key(leg)
+                legs.setdefault(k, leg)
+                last[k] = j
+        direct = dict(last)
+        for k1, l1 in legs.items():
+            for k2, l2 in legs.items():
+                if direct[k2] > last[k1] and leg_conj(l2, l1):
+                    last[k1] = direct[k2]
+    done = 0
+
+    def drop_legs(j):
+        for maps_, by_spin in stores:
+            for k in [k for k in maps_ if last.get(k, j + 1) <= j]:
+                m = maps_.pop(k)
+                by_spin[k[0]] = [e for e in by_spin.get(k[0], ()) if e[1] is not m]
+
     saved_by_spin = {}    # S -> list of (prod_map, coeffs_array)
     kept = {}             # coefficients of the groups that have a conjugate partner
     M_arr = np.arange(-Lmax, Lmax + 1)
@@ -511,6 +541,9 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
             pmap = None
             for t in terms:
                 pmap = add_product(pmap, t)
+                if _legs is None:
+                    drop_legs(done)
+                done += 1
             c = None
             if S != 0 and -S in saved_by_spin:
                 for prev_m, prev_c in saved_by_spin[-S]:
@@ -572,7 +605,8 @@ def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True)
     normalization norm; the semi-analytic counterpart is rec.RDN0 of the measured data spectra.  cache: keep the
     filtered leg maps of the data (for all pairs) and of the two simulations (for their pair) instead of
     recomputing them for each of the three products, which saves two thirds of the syntheses at the cost of
-    holding the maps of three skies rather than two (cache=False for the lower memory use)."""
+    holding the maps of three skies rather than two (cache=False for the lower memory use, e.g. at lmax = 3000, where
+    each leg map of a sky takes 0.3-0.4 GB)."""
     power, store = _pair_power(rec, grid, norm, nthreads, cache)
 
     est = []

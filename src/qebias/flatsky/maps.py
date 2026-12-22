@@ -17,11 +17,13 @@ Products are evaluated on a grid fine enough to avoid aliasing into |L| <= Lmax.
 to reuse the geometry, spin phases and interpolated leg/output weights across an ensemble of simulations.
 """
 import itertools
+import warnings
 
 import numpy as np
 import ducc0
 
 from .. import config
+from ..estimators import _check_fields, _check_psd, _psd_sqrt, _used_fields
 from .biases import _refl2d
 
 
@@ -117,6 +119,7 @@ def gaussian_teb(C, n, box, rng=None, shift=0.5, nthreads=None):
     lmax; rng: a numpy Generator or seed."""
     rng = np.random.default_rng(rng)
     C = np.asarray(C, float)
+    _check_psd(C)
     nt = nthreads or config.NTHREADS
     nh = n // 2 + 1
     kx = 2 * np.pi * np.fft.fftfreq(n, 1.0 / n) / box
@@ -128,8 +131,7 @@ def gaussian_teb(C, n, box, rng=None, shift=0.5, nthreads=None):
     for i in range(3):
         for j in range(i, 3):
             M[..., i, j] = M[..., j, i] = _interp(C[:, i, j], t, band=False) * mask
-    w, v = np.linalg.eigh(M)
-    S = np.einsum("...ik,...k,...jk->...ij", v, np.sqrt(np.clip(w, 0, None)), v)      # symmetric square root
+    S = _psd_sqrt(M)
     raw = np.stack([rng.normal(size=(n, n)) for _ in range(3)], axis=0)
     W = ducc0.fft.r2c(raw, axes=(-2, -1), forward=True, inorm=0, nthreads=nt) * (box / n)  # (3, n, nh)
     X_half = np.einsum("xyij,jxy->ixy", S, W)                                         # (3, n, nh)
@@ -188,7 +190,9 @@ class FlatGrid:
         self.shift = float(shift)
         self.nthreads = nthreads or config.NTHREADS
         dk = 2 * np.pi / self.box
-        need = int(np.ceil((2 * (self.lmax + self.shift + 1) + self.Lmax + self.shift + 1) / dk)) + 1
+        # no aliasing into the output modes: neither the inputs nor the outputs reach beyond the (n, n) lattice
+        nyq = (self.n // 2 + 1) * dk
+        need = int(np.ceil((2 * min(self.lmax + self.shift + 1, nyq) + min(self.Lmax + self.shift + 1, nyq)) / dk)) + 1
         self.m = m = 2 * ducc0.fft.good_size((max(self.n, need) + 1) // 2)     # even and FFT-friendly
         self.dx = self.box / m
         # Geometry only needed on the (n, n) input modes (weights and phases are applied before zero-padding to m x m)
@@ -271,7 +275,9 @@ def _conj_match_2d(a, b, tol=1e-13):
 
 def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None, grid=None, _legs=None):
     """Unnormalized estimator xbar(L) of `est` (an Estimator or a Reconstruction) for the Fourier coefficients T, E,
-    B ((n, n) arrays, module docstring; unused fields may be None) of a box of side `box` radians.  fields2 =
+    B ((n, n) arrays, module docstring; fields that the estimator does not use may be None) of a box of side `box`
+    radians: the unfiltered fields (the estimator contains the filter), with the beam and pixel window divided out, in the
+    units of the spectra (muK).  fields2 =
     (T2, E2, B2): the symmetrized estimator of two different skies X, Y (each term h [A(X) B(Y) + A(Y) B(X)] / 2),
     the usual one for Y = X.  `est` may be a list of estimators with the same lmax (then a list is returned; leg
     maps and identical products are shared, e.g. lensing gradient and curl).  Pass `grid` (a `FlatGrid` for this
@@ -302,6 +308,8 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
     if len(shapes) != 1 or len(next(iter(shapes))) != 2 or len(set(next(iter(shapes)))) != 1:
         raise ValueError("T, E, B (and fields2) must be (n, n) arrays (or None)")
     n = next(iter(shapes))[0]
+    for sky in skies_raw:
+        _check_fields(ests, sky, "TEB")
     if grid is not None:
         if grid.n != n or not np.isclose(grid.box, box, rtol=1e-12, atol=0.0) or grid.shift != float(shift):
             raise ValueError("grid geometry (n, box, shift) does not match the input maps")
@@ -658,6 +666,7 @@ def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
             out = np.where(np.hypot(lx, ly) == 0, R0, out)
         return out
 
+    response.continuum = True             # (of all modes to lmax, not only those of the lattice)
     return response
 
 
@@ -667,6 +676,18 @@ def _resolve_response(response):
             raise ValueError(f"response must be None, 'flat' or a callable, not {response!r}")
         return flat_response()
     return response
+
+
+def _check_lattice(rec, n, box, shift):
+    """Warn when the modes of an (n, n) lattice stop below the multipoles of the filter: the estimate then lacks modes
+    that the continuum response counts."""
+    top = max((np.flatnonzero(u)[-1] for u in _used_fields([rec.est]) if np.any(u)), default=0)
+    lat = ((n - 1) // 2) * 2 * np.pi / box
+    if lat < top + shift:
+        warnings.warn(f"the {n} x {n} lattice of the {np.degrees(box):.3g} degree box reaches |l| = {lat:.0f} along the axes, "
+                      f"below the estimator's lmax = {top}: the normalized estimate is too small (use n >= "
+                      f"{2 * int(np.ceil((top + shift) * box / (2 * np.pi))) + 1}, or a response of the lattice)",
+                      UserWarning, stacklevel=3)
 
 
 def normalize_flat(rec, xbar, box, norm="phi", shift=0.5, response=None):
@@ -679,6 +700,8 @@ def normalize_flat(rec, xbar, box, norm="phi", shift=0.5, response=None):
     from ..reconstruction import field_norm
     response = _resolve_response(response)
     xbar = np.asarray(xbar)
+    if response is None or getattr(response, "continuum", False):
+        _check_lattice(rec, xbar.shape[0], box, shift)
     lx, ly = lgrid(xbar.shape[0], box)
     t = np.hypot(lx, ly) - shift
     r = (_spherical_response(rec, t, shift) if response is None else
@@ -698,6 +721,9 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response):
     a, b = (rec.a, rec.b) if cross else (rec, rec)
     response = _resolve_response(response)          # one table per reconstruction for all simulations
     Lmax = max(a.Lmax, b.Lmax)
+    if np.max(edges) > min(a.Lmax, b.Lmax) + 0.5:
+        raise ValueError(f"the annuli reach {np.max(edges):g}, beyond Lmax = {min(a.Lmax, b.Lmax)} of the reconstruction, where the "
+                         "normalized estimate is zero")
     grids = {}
     sizes = set()
 
