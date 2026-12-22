@@ -705,13 +705,15 @@ class IterativeLensing:
     for camb_pars or CAMB parameter keywords as for Reconstruction.  Attributes: steps (the Reconstruction of each
     step, to Lmax_delens), rec (the last), N0s (their normalized N0, kappa normalization, L = 0..Lmax), clpp (the
     full C^phiphi), Ws (the Wiener filter that delensed each step, L = 0..Lmax_delens; zero for step 0), W = Ws[-1],
-    spec (the partially delensed spectra of the last step, e.g. spec["len_BB"] the residual lensing B modes and
-    spec["pp_res"] the residual lensing spectrum, for n_iter > 0)."""
+    spec (the partially delensed spectra of the last step, e.g. spec["len_BB"] the residual lensing B modes
+    (with those from unmeasured E to l = lmax_P) and spec["pp_res"] the residual lensing spectrum, for n_iter > 0)."""
 
     def __init__(self, exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, camb_pars=None,
                  Lmax_delens=None, unresolved_E=True, **kw):
         if n_iter < 0:
             raise ValueError(f"n_iter must be >= 0, not {n_iter}")
+        if camb is not None and spec_lmax is not None:
+            raise ValueError("spec_lmax is for the CAMB model made here: with camb= its own lmax applies")
         if kw.get("curl") or (kw.get("field") or "lens") != "lens":
             raise ValueError("iterative lensing is for the lensing (gradient) estimator")
         for k in ("est", "spec"):

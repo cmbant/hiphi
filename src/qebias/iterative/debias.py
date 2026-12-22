@@ -203,7 +203,7 @@ def map_response(mp, it=None, spec_res=None, perp=True, curl=False, unl_filter=F
     return np.real(np.asarray(fb.response(field="curl" if curl else "lens")))[:mp.Lmax + 1]
 
 
-def map_n0(mp, it=None, spec_res=None, perp=True, curl=False, norm="phi", unl_filter=False, edges=None):
+def map_n0(mp, it=None, spec_res=None, perp=True, curl=False, norm="kappa", unl_filter=False, edges=None):
     """Analytic isotropic Gaussian noise bias N0_L = N0u_L / R_L^2 (L = 0..Lmax, in full-sky `norm` units) at the
     observed-sky noise density, matching `map_response` and `map_wiener`.  Matches `it.N0(norm=norm)` on isotropic
     skies when `it` is passed."""
@@ -272,6 +272,15 @@ def _draw_cmb_stack(mp, C_mat, rng):
         raw = fm.gaussian_teb(C_mat, mp.op.n, mp.op.box, rng=rng, shift=mp.op.shift, nthreads=mp.nthreads)
         raw = tuple(np.where(mp.op.band_unl, a, 0.0) for a in raw)
     return mp.wf.stack(*raw)
+
+
+def _draw_lenses(mp, clpp, rng):
+    """Draw a Gaussian potential to the end of the 1D spectrum `clpp`, which may be beyond mp.Lmax."""
+    Cp = np.zeros((len(clpp), 3, 3))
+    Cp[1:, 0, 0] = np.maximum(clpp[1:], 0.0)
+    if mp.sky == "full":
+        return maps.gaussian_alm(Cp, len(clpp) - 1, rng=rng)[0]
+    return fm.gaussian_teb(Cp, mp.op.n, mp.op.box, rng=rng, shift=mp.op.shift, nthreads=mp.nthreads)[0]
 
 
 def _draw_phi(mp, clpp, rng):
@@ -590,6 +599,7 @@ class MAPDebiasCalibration:
     _band_transfer: np.ndarray = None
     mean_power: np.ndarray = None
     _jk_cache: dict = None
+    _mf_free: bool = False      # known to be made from estimates without a Monte Carlo mean field
 
     def _step(self, step):
         return self.step if step is None else step
@@ -782,7 +792,9 @@ class MAPDebiasCalibration:
         mode an additive estimate of the common mean power is also removed from ordinary auto-power.
         A split-half cross uses the two half-ensemble maps and the total noise of the supplied
         calibration. Check that the split and calibration use compatible mean fields and noise.
-        An explicit mf_bias array supplies a further correction to the auto-spectrum."""
+        The Monte Carlo noise of the mean field is part of N_mc when the calibration simulations used the same mf mode as
+        the data; mf_bias="auto" subtracts mf_noise_bias only on isotropic skies when they are known to have had no
+        Monte Carlo mean field.  An explicit mf_bias array supplies a further correction to the auto-spectrum."""
         step = self._result_step(res, step)
         if res_split is not None and self.step != -1:
             raise ValueError("split-half solves require a final-step calibration (step=-1)")
@@ -794,9 +806,9 @@ class MAPDebiasCalibration:
         if self.mean_power is not None:
             spec = spec - self.mean_power
         if isinstance(mf_bias, str) and mf_bias == "auto":
-            if not self.solver.noise.is_isotropic:
-                # For matched single simulations the auto bias includes the mean. For
-                # matched pairs, the difference and the separately estimated mean cover it.
+            if not (self.solver.noise.is_isotropic and self._mf_free):
+                # Simulations with the mean field of the data have its Monte Carlo noise in N_mc (for matched pairs in
+                # the difference and the separately estimated mean).
                 return spec
             mb = mf_noise_bias(self.solver, res, cal=self, step=step)
             if mb is not None:
@@ -922,6 +934,11 @@ def empirical_response(mp, phis_hat, phis_in, phis_hat_b=None, W_ref=None, norm=
 def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_res=None, W_ref=None, norm="kappa",
                      edges=None, fsky=None, mode="auto", step=-1):
     """Build a consistent `MAPDebiasCalibration` from fiducial simulations of the full MAP estimator.
+
+    The simulations must have all the power of the real sky: `mp.simulate` stops the lenses at `mp.Lmax` and the
+    unlensed CMB at `mp.lmax_unl` by default, which leaves the lensed B power, and so N0, too low (N0 by about 6% for EB
+    at 3 muK-arcmin with lmax = Lmax = 1000).  Use `mp.simulate(rng, lmax_sim=..., Lmax_sim=...)` with e.g. lmax + 1500
+    and 2 lmax, and the same mean-field mode as for the data.
 
     Parameters
     ----------
@@ -1198,6 +1215,8 @@ def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_re
         _band_transfer=band_transfer if mode_use == "cross" else None,
         mean_power=mean_power,
         _jk_cache=jk_cache,
+        _mf_free=all(hasattr(r, "phi") and getattr(r, "mf0_split", None) is None
+                     for r in list(phis_hat) + list(phis_hat_b or [])),
     )
 
 
@@ -1217,7 +1236,7 @@ def map_rdn0(mp, res=None, data=None, *, cal=None, rd=True, it=None, spec_res=No
          Computes the semi-analytic RD-N0 of the residual-lensed-filter estimator matching `map_wiener(it=it)` (=
          `it.W`) from the measured data power spectrum (binned on populated multipole shells on flat and curved
          skies). Adds the difference from the equally smoothed fiducial model to the residual covariance.
-         Does not include N1 (add `it.N1()`).
+         Does not include N1 (add `it.N1(norm=norm)`, in the same bands: `bin_spectrum`).
          Accurate to ~1-7% at >= 5 uK'; at 1 uK' EB it overestimates MAP noise by ~7-12% in N0 >~ C^phiphi bands
          (use `calibrate_debias` for precision)."""
     if cal is not None:
@@ -1227,23 +1246,34 @@ def map_rdn0(mp, res=None, data=None, *, cal=None, rd=True, it=None, spec_res=No
         if res is not None:
             cal._result_step(res, None)
         return cal.rdn0(res, rd=rd)
-    norm = "phi" if norm is None else norm
+    norm = "kappa" if norm is None else norm
     if not mp.noise.is_isotropic:
         raise ValueError("map_rdn0 without `cal=` (semi-analytic mode) requires isotropic noise; on masked skies "
                          "calibrate with `mp.calibrate_debias(...)` and pass `cal=`")
     if it is None and spec_res is None:
         raise ValueError("map_rdn0 requires `cal=` (from calibrate_debias) or `it=` / `spec_res=` (for the "
                          "isotropic residual-lensed semi-analytic RD-N0)")
+    if data is None and res is not None and rd:
+        raise ValueError("the semi-analytic RD-N0 needs the data: pass data=, or rd=False for the analytic N0")
     if data is None or not rd:
         n0 = map_n0(mp, it=it, spec_res=spec_res, norm=norm, edges=edges)
         return n0, np.zeros_like(n0)
     d_prep = _prepare_data_arg(mp, data)
     d_un = mp.wf.unstack(d_prep)
     ell_edges = _dat_ell_edges(mp)
-    C_hat = _measure_dat_spec_1d(mp, d_un, ell_edges=ell_edges)
     x_res, fb_res, Ctot_res, Cresp_res, _ = _map_biases(mp, it=it, spec_res=spec_res)
     R_use = np.real(np.asarray(fb_res.response(field="lens")))[:mp.Lmax + 1]
-    C_del_hat = Ctot_res + (C_hat - _fid_smooth_dat_spec(mp, ell_edges))
+    # only modes inside the cuts enter the estimator: bin each field over its own band, ignore the data outside it
+    dC = np.zeros((mp.lmax + 1, 3, 3))
+    on = {i: np.flatnonzero(np.diagonal(mp.noise.Ninv, axis1=1, axis2=2)[:, i] > 0) for i in FIELDS[mp.fields]}
+    step = np.diff(ell_edges)[0]
+    for i, j in [(i, i) for i in on] + ([(0, 1)] if 0 in on and 1 in on else []):
+        lo, hi = max(on[i][0], on[j][0]), min(on[i][-1], on[j][-1])
+        ed = np.arange(lo, hi + 1, step)
+        ed = np.r_[ed[:-1] if len(ed) > 1 and hi + 1 - ed[-1] < step / 2 else ed, hi + 1]
+        d = _measure_dat_spec_1d(mp, d_un, ell_edges=ed) - _fid_smooth_dat_spec(mp, ed)
+        dC[lo:hi + 1, i, j] = dC[lo:hi + 1, j, i] = d[lo:hi + 1, i, j]
+    C_del_hat = Ctot_res + dC
     n0u = np.real(_rdn0u(x_res, x_res, Ctot_res, C_del_hat, Cresp_res, mp.Lmax))
     L = np.arange(mp.Lmax + 1, dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -1252,13 +1282,14 @@ def map_rdn0(mp, res=None, data=None, *, cal=None, rd=True, it=None, spec_res=No
     return out, np.zeros_like(out)
 
 
-def map_mc_n1(mp, n_pairs=16, seed=0, it=None, spec_res=None, clpp_res=None, R=None, norm="phi",
+def map_mc_n1(mp, n_pairs=16, seed=0, it=None, spec_res=None, clpp_res=None, R=None, norm="kappa",
               cg_tol=1e-6, cg_maxiter=200, edges=None, fsky=None):
     """Control-variate Monte Carlo N1 bias for the residual-lensed-filter iterative estimator (Legrand & Carron
     2022), returning `(n1, err)` in `norm` and physical full-sky C_L units (divided by `fsky`, default `<w>^2/<w^2>`).
 
     Evaluates the phi = 0 Wiener filter using the residual-lensed covariance `C_res` (from `it.spec` / `spec_res`,
-    matching `map_response(it=it)` and `IterativeLensing.N1`).  Note: when using `calibrate_debias`, `cal.N_mc`
+    matching `map_response(it=it)` and `IterativeLensing.N1`; without them the N1 of the quadratic estimator), with
+    lenses to L = 2 lmax, all those that contribute (as far as the spectrum and, on the flat sky, the grid reach).  Note: when using `calibrate_debias`, `cal.N_mc`
     already includes both N0^MAP and N1^MAP, so do NOT subtract `map_mc_n1` on top of `cal.rdn0()`."""
     n_pairs = int(n_pairs)
     if n_pairs < 1:
@@ -1271,11 +1302,15 @@ def map_mc_n1(mp, n_pairs=16, seed=0, it=None, spec_res=None, clpp_res=None, R=N
         clpp_r = np.asarray(spec_res["pp_res"], float)
     elif it is not None:
         clpp_r = np.asarray(it.clpp_res, float)
+    elif spec_res is None or spec_res is mp.spec:
+        clpp_r = np.asarray(mp.spec["pp"], float)
     else:
-        W0 = map_wiener(mp, it=it, spec_res=spec_res)
-        clpp = np.asarray(mp.spec["pp"], float)[:mp.Lmax + 1].copy()
-        clpp[0] = 0.0
-        clpp_r = clpp * (1.0 - W0)
+        raise ValueError("spec_res has no residual lensing spectrum pp_res: pass clpp_res=")
+    Ls = 2 * mp.lmax
+    if mp.sky == "flat":
+        Ls = min(Ls, int(np.pi * mp.op.n / mp.op.box) - 1)
+    clpp_r = clpp_r[:Ls + 1]
+    op = mp._sim_op(mp.lmax_unl, len(clpp_r) - 1)
 
     # Residual-lensed phi = 0 Wiener filter matching map_response(it=it)
     C_res_u = _res_cov_unl(mp, it=it, cl_res=spec_res)
@@ -1297,14 +1332,12 @@ def map_mc_n1(mp, n_pairs=16, seed=0, it=None, spec_res=None, clpp_res=None, R=N
 
     d_all = []
     for _ in range(n_pairs):
-        phi_a = _draw_phi(mp, clpp_r, rng)
-        phi_b = _draw_phi(mp, clpp_r, rng)
-        sta, stb = mp.op.deflection(phi_a), mp.op.deflection(phi_b)
+        sta, stb = (op.deflection(_draw_lenses(mp, clpp_r, rng)) for _ in range(2))
         X1, X2 = _draw_cmb_stack(mp, mp.C, rng), _draw_cmb_stack(mp, mp.C, rng)
         n1, n2 = mp.noise.simulate_noise(rng), mp.noise.simulate_noise(rng)
-        d1 = _combine_data(mp, mp.noise.signal_to_data(_apply_D(mp.op, sta, X1, mp.fields, grad_only_P=mp.wf._zero_B)), n1)
-        d2 = _combine_data(mp, mp.noise.signal_to_data(_apply_D(mp.op, sta, X2, mp.fields, grad_only_P=mp.wf._zero_B)), n2)
-        d2p = _combine_data(mp, mp.noise.signal_to_data(_apply_D(mp.op, stb, X2, mp.fields, grad_only_P=mp.wf._zero_B)), n2)
+        d1 = _combine_data(mp, mp.noise.signal_to_data(_apply_D(op, sta, X1, mp.fields, grad_only_P=mp.wf._zero_B)), n1)
+        d2 = _combine_data(mp, mp.noise.signal_to_data(_apply_D(op, sta, X2, mp.fields, grad_only_P=mp.wf._zero_B)), n2)
+        d2p = _combine_data(mp, mp.noise.signal_to_data(_apply_D(op, stb, X2, mp.fields, grad_only_P=mp.wf._zero_B)), n2)
         d_all.extend((d1, d2, d2p))
     sols = _solve_zero_list(wf_res, d_all, cg_tol, cg_maxiter, n1_method)
     # At zero deflection xwf uses C_len. The reference QE differentiates
@@ -1394,7 +1427,7 @@ def mf_noise_bias(mp, res, W=None, *, cal=None, it=None, spec_res=None, res_spli
         W_use = None
         denom = cal.R_pow_pair if cal.mode == "paired" else cal.fsky
     else:
-        norm = "phi" if norm is None else norm
+        norm = "kappa" if norm is None else norm
         step = -1 if step is None else step
         fsky_use = _eff_ninv_and_fsky(mp.noise)[1] if fsky is None else float(fsky)
         W_use = None if W is None else np.asarray(getattr(W, "W", W), float)
@@ -1458,7 +1491,7 @@ def debiased_spectrum(mp, res, W=None, rdn0=None, n1=None, mf_bias="auto", *, ca
         if mp is not cal.solver:
             raise ValueError("cal= fixes the solver")
         return cal.debiased_spectrum(res, rd=rd, mf_bias=mf_bias, res_split=res_split, step=step)
-    norm = "phi" if norm is None else norm
+    norm = "kappa" if norm is None else norm
     step = -1 if step is None else step
 
     if W is None:
