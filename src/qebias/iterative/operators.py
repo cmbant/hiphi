@@ -78,6 +78,21 @@ def _frozen(a):
     return a
 
 
+def _pixel_angles(geom):
+    """Colatitude and longitude of the pixels of a ring geometry, whose rings may be stored in any order."""
+    n = np.asarray(geom["nphi"]).astype(np.int64)
+    first = np.cumsum(n) - n
+    j = np.arange(int(n.sum())) - np.repeat(first, n)
+    theta = np.repeat(geom["theta"], n)
+    phi = np.repeat(geom["phi0"], n) + j * np.repeat(2 * np.pi / n, n)
+    start = np.asarray(geom["ringstart"]).astype(np.int64)
+    if np.array_equal(start, first):
+        return theta, phi
+    out = np.empty((2, len(j)))
+    out[:, np.repeat(start, n) + j] = theta, phi
+    return out[0], out[1]
+
+
 # (these index arrays have about lmax^2 / 2 entries each, so only a few are kept)
 @lru_cache(maxsize=8)
 def _alm_l(lmax):

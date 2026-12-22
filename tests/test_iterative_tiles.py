@@ -6,6 +6,7 @@ import pytest
 from qebias import spectra
 from qebias.iterative import CurvedLensingOp, CurvedPixelNoise, WienerFilter
 from qebias.iterative import _clib, curvedtiles
+from qebias.iterative.operators import _pixel_angles
 from qebias.iterative.wiener import _make_curved_ring_precond
 
 
@@ -84,9 +85,9 @@ def test_c_and_python_tiles_agree(spin, monkeypatch):
     K1, K2 = (curvedtiles._Kernel(x, spin, 60, 2.0) for x in (f, f * F))
     g = curvedtiles._Grid(32, spin, 2 if spin else 1, 60, 1)
     c = _vectors(np.array([0.3, 1.2]), np.array([1.0, 2.0]))
-    p, bp = g.discs(c, [0.12, 0.1])
-    q, bq = g.discs(c + 0.05, [0.2, 0.2])
-    d, w = np.linspace(0.02, 0.03, len(p)), np.full(len(q), 1e-3)
+    p, bp = g.discs(c, [0.2, 0.18])
+    q, bq = g.discs(c + 0.05, [0.3, 0.3])
+    d, w = np.linspace(0.028, 0.032, len(p)), np.full(len(q), 1e-3)
 
     def rows(x):
         return np.concatenate(g.frame(x), 1)
@@ -150,15 +151,76 @@ def test_choice_of_preconditioner(cmb):
     def kind(m, beam=beam, kind="auto"):
         nz = CurvedPixelNoise.healpix(64, 120, ninv_T=m * w0, beam_T=beam, fields="T", nthreads=2)
         return type(_make_curved_ring_precond(op, nz, C, "T", kind=kind)).__name__
-    gal, band = np.abs(v @ _vectors(1.0, 0.0)) > 0.3, (v[:, 2] > -0.8) & (v[:, 2] < 0.3)
+    gal, band = np.abs(v @ _vectors(1.0, 0.0)) > 0.3, (v[:, 2] > -0.7) & (v[:, 2] < 0.4)
     assert kind(_irregular(v)) == "TilePrecond"
     assert kind(_irregular(v), kind="ring") in ("_RingBlockPrecond", "_MultiAxisRingPrecond")
     assert kind(gal) == "_RingBlockPrecond" and kind(gal, kind="tiles") == "TilePrecond"
     assert kind(gal & band) == "_MultiAxisRingPrecond"
+    # small waves of the edge of a cut are described by ring blocks, larger ones and holes in two cuts are not
+    lat, lon = np.degrees(np.arcsin(v[:, 2])), np.arctan2(v[:, 1], v[:, 0])
+    assert kind(np.abs(lat) > 20 + 0.7 * np.sin(5 * lon)) == "_RingBlockPrecond"
+    assert kind(np.abs(lat) > 20 + 2 * np.sin(5 * lon)) == "TilePrecond"
+    assert kind(gal & band & (v @ _vectors(np.pi / 2, np.radians(40)) < np.cos(np.radians(12)))) == "TilePrecond"
+    assert kind(np.where(np.abs(lat) < 25 + 10 * np.sin(3 * lon), 1.0, 0.2)) == "_RingBlockPrecond"      # no mask
+    # the mask of polarization differs
+    P = _irregular(v) * w0 / 2
+    nz = CurvedPixelNoise.healpix(64, 120, ninv_T=gal * w0, ninv_P=P, beam_T=beam, beam_P=beam, fields="TEB", nthreads=2)
+    assert type(_make_curved_ring_precond(op, nz, _setup(cmb, "TEB")[2], "TEB")).__name__ == "TilePrecond"
     # a cut in l above 2: the kernels are not compact
-    assert kind(_irregular(v), np.where(l < 10, 0.0, 1.0)) in ("_RingBlockPrecond", "_MultiAxisRingPrecond")
+    with pytest.warns(RuntimeWarning, match="irregular"):
+        assert kind(_irregular(v), np.where(l < 10, 0.0, 1.0)) in ("_RingBlockPrecond", "_MultiAxisRingPrecond")
     with pytest.raises(ValueError, match="tiles"):
         kind(gal, np.where(l < 10, 0.0, 1.0), "tiles")
+
+
+def _solve(op, noise, C, d, **kw):
+    wf = WienerFilter(op, C, noise=noise, prec="tiles")
+    return wf.solve(None, d, tol=1e-6, maxiter=20, method="dual_fcg", **kw)[3]
+
+
+def test_unusual_input(cmb):
+    """Grids, units, empty fields and starting points that the tiles have to allow for."""
+    rng = np.random.default_rng(5)
+    op, noise, C = _setup(cmb, "T", lmax=60, ns=48)                       # nside not a power of two
+    d = _random(op, noise, C, rng)
+    assert _solve(op, noise, C, d)["converged"]
+    # a start with l < 2, where there is no signal
+    l = curvedtiles._alm_l(60)
+    u0 = np.where(l == 0, 5.0, 0.0)[None].astype(complex)
+    assert _solve(op, noise, C, d, u0=u0)["converged"]
+    # units
+    for f in (1e16, 1e-20):
+        nz = CurvedPixelNoise.healpix(48, 60, ninv_T=noise.ninv_T / f ** 2, beam_T=noise.beam_T, fields="T", nthreads=2)
+        assert _solve(op, nz, C * f ** 2, [x * f for x in d])["converged"]
+    # no data in one field
+    op, noise, C = _setup(cmb, "TEB", lmax=60, ns=32)
+    for t, p in ((0, 1), (1, 0)):
+        nz = CurvedPixelNoise.healpix(32, 60, ninv_T=t * noise.ninv_T, ninv_P=p * noise.ninv_P[0], beam_T=noise.beam_T,
+                                      beam_P=noise.beam_P, fields="TEB", nthreads=2)
+        assert _solve(op, nz, C, _random(op, nz, C, rng))["converged"]
+    # E-B correlation is not supported
+    op, noise, C = _setup(cmb, "EB", lmax=60, ns=32)
+    C[2:, 1, 2] = C[2:, 2, 1] = 0.1 * np.sqrt(C[2:, 1, 1] * C[2:, 2, 2])
+    assert not curvedtiles.TilePrecond.supported(noise, C, "EB")
+
+
+def test_order_of_rings(cmb):
+    """The rings of a map may be stored in any order."""
+    op, noise, C = _setup(cmb, "T", lmax=60, gl=True)
+    d = _random(op, noise, C, np.random.default_rng(6))
+    g, n = noise.geom, int(noise.geom["nphi"][0])
+    rev = np.arange(len(g["theta"]))[::-1]
+
+    def flip(x):
+        return x.reshape(-1, n)[::-1].ravel()
+    geom = dict(theta=g["theta"], nphi=g["nphi"], phi0=g["phi0"], ringstart=(rev * n).astype(np.uint64))
+    nz = CurvedPixelNoise(geom, 60, ninv_T=flip(noise.ninv_T), wpix=flip(noise.wpix), beam_T=noise.beam_T, fields="T",
+                          nthreads=2)
+    for x, y in zip(_pixel_angles(g), _pixel_angles(geom)):
+        np.testing.assert_allclose(y, flip(x), atol=1e-14)
+    assert [type(_make_curved_ring_precond(op, x, C, "T")).__name__ for x in (noise, nz)] == ["TilePrecond"] * 2
+    a, b = _solve(op, noise, C, d), _solve(op, nz, C, [flip(d[0])])
+    assert a["converged"] and b["converged"] and abs(a["iters"] - b["iters"]) <= 2
 
 
 @pytest.mark.parametrize("fields", ["T", "EB"])

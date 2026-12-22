@@ -342,19 +342,27 @@ Masks of any other shape (survey footprints with irregular edges, Galactic masks
 multilevel tile preconditioner of `iterative/curvedtiles.py`. Overlapping tiles a few wavelengths `2 pi / lmax` across,
 along the mask edges and over the holes, solve for the signal that the data leave undetermined there, from the
 correlation functions of the signal; a smooth projection does the same deep inside the mask, and larger scales are left to
-the same problem at half the resolution, down to a dense matrix at `l <= 48`. `prec="multigrid"`, which `"auto"` selects at
-high S/N, takes it when the mask differs by more than 10% in area from a product of axisymmetric cuts; `prec="tiles"`
-always uses it and `prec="ring"` never. It needs beams and spectra without zeros between `l = 2` and the cap. The set-up
-time and memory grow with the length of the edges in units of the smallest wavelength.  On 4 cores, for a footprint
+the same problem at half the resolution, down to a dense matrix at `l <= 48`. `prec="multigrid"`, which `MAPLensing` selects
+by default at high S/N (`WienerFilter` does not: pass it there), takes it when the mask has regions that the ring blocks do
+not describe and that contain a circle of radius `pi / l`, with `l` the highest multipole with `C_l/N_l > 2`: edges that
+wave by more than that, large holes between two cuts, separate patches with holes. Unless
+the S/N per mode at `lmax_dat` is above 3000, it also replaces the two-axis sweep for `T` where sharp edges are less regular
+than those of two cuts, and for all fields from `l = 1000`, where the sweep needs much more memory.
+Variations of the depth without masked pixels are left to the ring blocks. `prec="tiles"` always uses it (if there are
+masked pixels or varying depth) and `prec="ring"` never; `ring_lmax` caps it as it caps the ring blocks. It needs beams and
+spectra without zeros between `l = 2` and the cap, and no T-B or E-B correlation; without these a warning says that an
+irregular mask is left to the ring blocks. `Q` and `U` enter by their mean weight only, so that very unequal weights cost
+iterations. The set-up time and memory grow with the length of the edges in units of the smallest wavelength. On 4 cores, for a footprint
 with an irregular edge (`fsky` 0.44) and 3000 holes at nside 2048, 6 muK-arcmin in `T` and a 1.4' beam, to a tolerance of 1e-5:
 
 | `phi = 0` solve, `lmax_dat=3000` | set-up | iterations | solve | peak memory |
 |---|---|---|---|---|
-| `T` | 2 min | 53 | 8 min | 6 GB |
-| `EB` | 2 min | 12 | 2 min | 9 GB |
-| `TEB` | 4 min | 50 | 16 min | 13 GB |
+| `T` | 1.5 min | 54 | 7 min | 6 GB |
+| `EB` | 1 min | 12 | 2 min | 8 GB |
+| `TEB` | 2.5 min | 53 | 16 min | 12 GB |
 
-The number of iterations grows with the S/N per mode of `T` at `lmax_dat`: about 50 at 5, 70 at 100, and more than 120 at 700.
+The number of iterations grows slowly with the S/N per mode of `T` at `lmax_dat`: 53 at 5 and at 100, 68 at 700, about 100 at
+2000; at 2e4 it does not converge. With such an S/N at the cut, raise `lmax_dat` towards the beam scale.
 
 On the flat sky `"dual_fcg"` handles any footprint, holes, apodization and depth map with two kinds of block
 (`iterative/flatstrip.py`), chosen automatically. *Strip blocks* are the counterpart of the ring blocks: for a weight

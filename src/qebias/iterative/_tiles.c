@@ -116,7 +116,7 @@ static long tile_build(int spin, long np, const double *a, const double *d, long
 #define D(i) d[(i) % np]
     tile_kernel(spin, np, a, np, a, dt, ntab, k0p, k0m, B);
     for (long i = 0; i < n; i++) for (long j = 0; j < n; j++) B[i * n + j] *= D(i) * D(j);
-    const int r = (int)tile_pstrf(n, B, 0.02 * cut, n, L);          /* rows of L: B ~ L^T L; column major (n, r) */
+    const int r = (int)tile_pstrf(n, B, 0.15 * cut, n, L);          /* rows of L: B ~ L^T L; column major (n, r) */
     if (r < 0) goto end;
     if (r == 0) { out = 0; goto end; }
     const int lw = 1 + 6 * r + 2 * r * r, liw = 3 + 5 * r;
@@ -181,9 +181,9 @@ void tiles_build(int spin, long nt, const int64_t *ao, const double *a, const do
 }
 
 /* x = sum over tiles of V^T V x on their pixels, in place.  Tile t: pixels pix[po[t]:po[t+1]], factor of rank[t] rows of
- * npol times the number of pixels: row r is scale[so[t] + r] times the integers at V[t].  x: (npol, npix).  Returns 1 if
+ * npol times the number of pixels: row r is scale[so[t] + r] times the 8-bit integers at V[t].  x: (npol, npix).  Returns 1 if
  * out of memory. */
-int tiles_apply(long ntile, const int64_t *po, const int16_t *const *V, const int64_t *so, const float *scale,
+int tiles_apply(long ntile, const int64_t *po, const int8_t *const *V, const int64_t *so, const float *scale,
                 const int64_t *pix, int npol, long npix, float *x, int nthreads) {
     float *buf = malloc((size_t)(po[ntile] * npol + 1) * sizeof(float));
     int fail = !buf;
@@ -214,7 +214,7 @@ int tiles_apply(long ntile, const int64_t *po, const int16_t *const *V, const in
                 for (int c = 0; c < npol; c++) for (long i = 0; i < n; i++) f[c * n + i] = x[c * npix + p[i]] / s;
                 memset(g, 0, (size_t)m * sizeof(float));
                 for (long r = 0; r < so[t + 1] - so[t]; r++) {
-                    const int16_t *restrict v = V[t] + r * m;
+                    const int8_t *restrict v = V[t] + r * m;
                     float a = 0;
 #pragma omp simd reduction(+ : a)
                     for (long i = 0; i < m; i++) a += (float)v[i] * f[i];

@@ -36,6 +36,7 @@ import hashlib
 import os
 import threading
 import time
+import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 
@@ -46,7 +47,7 @@ import ducc0
 from ..flatsky.maps import _interp
 from ..maps import GLGrid, packed_index
 from ..wigner import gl_nodes, gl_unit
-from .operators import _alm_l, _cut
+from .operators import _alm_l, _cut, _pixel_angles
 
 FIELDS = {"T": (0,), "EB": (1, 2), "TEB": (0, 1, 2)}
 
@@ -598,9 +599,7 @@ def _find_mask_axis(noise):
 
 
 def _find_mask_axis_uncached(noise):
-    th_p = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
-    ph_p = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
-                           for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
+    th_p, ph_p = _pixel_angles(noise.geom)
     if noise.ninv_T is not None:
         w = noise.ninv_T / noise.wpix
     else:
@@ -699,9 +698,7 @@ def _detect_mask_axes_uncached(noise, max_axes=3):
     sel = gnorm > 0.45 * gmax
     if int(np.sum(sel)) < 20:
         return []
-    th_p = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))[sel]
-    ph_p = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
-                           for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])[sel]
+    th_p, ph_p = (x[sel] for x in _pixel_angles(noise.geom))
     gt, gp = g_th[sel] / gnorm[sel], g_ph[sel] / gnorm[sel]
     ct, st_ = np.cos(th_p), np.sin(th_p)
     cp, sp_ = np.cos(ph_p), np.sin(ph_p)
@@ -755,9 +752,7 @@ def _detect_mask_corners(noise, axes):
         return []
     w = (noise.ninv_T if noise.ninv_T is not None else 0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) / noise.wpix
     obs = w > 1e-6 * float(np.max(w))
-    th_p = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
-    ph_p = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
-                           for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
+    th_p, ph_p = _pixel_angles(noise.geom)
     V = np.column_stack([np.sin(th_p) * np.cos(ph_p), np.sin(th_p) * np.sin(ph_p), np.cos(th_p)])
     nbin = min(90, max(36, 2 * (noise.nside or 32)))
     edges = np.linspace(-1.0, 1.0, nbin + 1)
@@ -1899,9 +1894,7 @@ class _RingBlockPrecond:
             nring = 2 * lmb + 4
             theta, wg = gl_nodes(nring)
             gl_ring_w = 2.0 * np.pi * wg
-            th_p = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
-            ph_p = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
-                                   for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
+            th_p, ph_p = _pixel_angles(noise.geom)
             V = np.column_stack([np.sin(th_p) * np.cos(ph_p), np.sin(th_p) * np.sin(ph_p), np.cos(th_p)])
             th_rot = np.arccos(np.clip(V @ best_ax, -1.0, 1.0))
             del th_p, ph_p, V
@@ -2443,9 +2436,7 @@ class _RingBlockPrecond:
         if noise.nside is not None:
             ang = ducc0.healpix.Healpix_Base(noise.nside, "RING").pix2ang(hole_pix)
         else:
-            th_all = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
-            ph_all = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
-                                     for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
+            th_all, ph_all = _pixel_angles(noise.geom)
             ang = np.column_stack([th_all[hole_pix], ph_all[hole_pix]])
         ang = np.ascontiguousarray(ang, dtype=np.float64)
         loc_map = np.full(noise.npix, -1, dtype=int)
@@ -2872,9 +2863,7 @@ class _RingBlockPrecond:
         if noise.nside is not None:
             ang = ducc0.healpix.Healpix_Base(noise.nside, "RING").pix2ang(hole_pix)
         else:
-            th_all = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
-            ph_all = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
-                                     for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
+            th_all, ph_all = _pixel_angles(noise.geom)
             ang = np.column_stack([th_all[hole_pix], ph_all[hole_pix]])
         ang = np.ascontiguousarray(ang, dtype=np.float64)
         loc_map = np.full(noise.npix, -1, dtype=int)
@@ -3483,9 +3472,7 @@ class _MultiAxisRingPrecond:
         # Build blended conditional azimuthal ring-block preconditioner for each axis using 1D ring weights
         sharp = _is_mask_sharp(noise)
         ff = 0.50 if sharp else 0.40
-        th_p = np.repeat(noise.geom["theta"], noise.geom["nphi"].astype(int))
-        ph_p = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
-                               for p0, np_ in zip(noise.geom["phi0"], noise.geom["nphi"])])
+        th_p, ph_p = _pixel_angles(noise.geom)
         Vp = np.column_stack([np.sin(th_p) * np.cos(ph_p), np.sin(th_p) * np.sin(ph_p), np.cos(th_p)])
         del th_p, ph_p
         w_ref = (noise.ninv_T if "T" in fields else 0.5 * (noise.ninv_P[0] + noise.ninv_P[2])) / noise.wpix
@@ -4151,29 +4138,64 @@ def _curved_preconds():
     return _RingBlockPrecond, _MultiAxisRingPrecond, _DisjointCapPrecond, _CongruenceRingPrecond, _tile_class()
 
 
-def _mask_misfit(noise, axes):
-    """How far the mask is from a product of cuts about the given axes: the area where they differ over the observed or
-    the masked area, whichever is smaller.  Evaluated on 1 degree pixels, so small holes do not count, and with depth
-    variations above about a tenth of the typical depth compressed."""
+def _ring_blocks_fail(noise, caps, axes=None, comps=None, smooth=False):
+    """Whether the mask has masked regions that the ring blocks do not describe and that can hide modes of the signal, so
+    that they would converge slowly.  Described are, with one axis, rings that are masked completely, and as holes the
+    masked parts of rings that cover less than 35% of them; with two axes, what either cut masks; with the disconnected
+    patches comps of _detect_disjoint_caps, the outside of the caps.  Any other region fails that contains a circle of
+    radius pi / lmax.  The sweep over two axes is also slow for T if the edges are sharp and less regular than those of
+    two cuts, which smooth=True ignores.  caps: highest multipole of the blocks for each field."""
+    from scipy.spatial import cKDTree
+
     from .curvedtiles import _healpix_weights
-    ns = 64 if noise.nside is None else min(64, int(noise.nside))
-    w = _healpix_weights(noise, 0 if noise.ninv_T is not None else 2, ns)
-    if not np.any(w > 0):
-        return 0.0
-    x = 1.1 * w / (w + 0.1 * np.percentile(w[w > 0], 90))
-    a = ducc0.healpix.Healpix_Base(ns, "RING").pix2ang(np.arange(len(w)))
-    v = np.stack([np.sin(a[:, 0]) * np.cos(a[:, 1]), np.sin(a[:, 0]) * np.sin(a[:, 1]), np.cos(a[:, 0])], 1)
-    nb = 2 * ns
-    model = np.full(len(x), np.inf)
-    for ax in axes:
-        k = np.clip(((v @ np.asarray(ax) + 1) * nb / 2).astype(int), 0, nb - 1)
-        if len(axes) == 1:
-            f = np.bincount(k, x, nb) / np.maximum(np.bincount(k, minlength=nb), 1)
+    for spin, w, lmax in ((0, noise.ninv_T, caps["T"]), (2, noise.ninv_P, max(caps["E"], caps["B"]))):
+        if w is None or lmax < 2:
+            continue
+        ns = 1 << int(np.ceil(np.log2(max(0.8 * lmax, 16))))
+        ns = min(ns, 1024 if noise.nside is None else min(1024, 1 << int(np.log2(noise.nside))))
+        w = _healpix_weights(noise, spin, ns)
+        if not np.any(w > 0):
+            continue
+        masked = w < 0.03 * np.percentile(w[w > 0], 90)
+        if not np.any(masked):
+            continue
+        hb = ducc0.healpix.Healpix_Base(ns, "RING")
+        v = hb.pix2vec(np.arange(hb.npix()), nthreads=noise.nthreads)
+        unit = np.pi / lmax
+
+        def fraction(ax):
+            """Masked fraction of the ring about ax, about a pixel wide, that contains each pixel."""
+            k = (np.arccos(np.clip(v @ np.asarray(ax), -1, 1)) / (np.pi / (2 * ns))).astype(np.int32)
+            return (np.bincount(k, masked, 2 * ns + 1) / np.maximum(np.bincount(k, minlength=2 * ns + 1), 1))[k]
+
+        def radius(p, inside):
+            """Distance of the centres of the pixels p, all those inside a region, to its edge."""
+            nb = hb.neighbors(p, nthreads=noise.nthreads)
+            rim = np.unique(nb[(nb >= 0) & ~inside[nb]])
+            if not len(rim):
+                return np.full(len(p), np.pi)
+            return cKDTree(v[rim]).query(v[p], workers=noise.nthreads)[0] - 0.5 * np.sqrt(4 * np.pi / len(v))
+        if comps is not None:
+            hc = ducc0.healpix.Healpix_Base(noise.nside, "RING")
+            miss = np.zeros(len(v), bool)
+            for pix, ax in comps:
+                miss |= masked & (v @ ax > np.percentile(hc.pix2vec(np.flatnonzero(pix)) @ ax, 1))
+        elif len(axes) == 1:
+            f = fraction(axes[0])
+            miss, hole = masked & (f >= 0.35) & (f < 0.98), masked & (f < 0.35)
+            p = np.flatnonzero(hole)
+            if len(p) and np.count_nonzero(radius(p, hole) > 0.5 * unit) * lmax ** 2 / len(v) > 3000:
+                return True                                                 # more modes than the correction of holes has
         else:
-            f = np.array([np.percentile(x[k == i], 98) if np.any(k == i) else 0.0 for i in range(nb)])
-        model = np.minimum(model, f[k])
-    area = min(np.sum(x), np.sum(1 - np.minimum(x, 1)))
-    return float(np.sum(np.abs(x - model)) / area) if area > 1e-3 * len(x) else 0.0
+            miss = masked & np.all([fraction(ax) < 0.98 for ax in axes], axis=0)
+            if spin == 0 and not smooth:
+                nb = hb.neighbors(np.flatnonzero(~masked), nthreads=noise.nthreads)
+                if np.count_nonzero(miss) > 0.45 * np.count_nonzero(np.any((nb >= 0) & masked[nb], axis=1)):
+                    return True
+        p = np.flatnonzero(miss)
+        if len(p) and np.max(radius(p, miss)) > unit:
+            return True
+    return False
 
 
 def _make_curved_ring_precond(op, noise, C, fields, M_iso=None, l_mb_max=None, kind="auto"):
@@ -4188,17 +4210,28 @@ def _make_curved_ring_precond(op, noise, C, fields, M_iso=None, l_mb_max=None, k
     tiles = kind != "ring" and TilePrecond.supported(noise, C, fields, l_mb_max)
     if kind == "tiles":
         if not tiles:
-            raise ValueError("prec='tiles' needs beams and spectra without zeros at l >= 2 up to the highest multipole "
-                             "with C_l/N_l > 2, and no T-B or E-B correlation; use prec='ring'")
+            raise ValueError("prec='tiles' cannot be used: " + TilePrecond.REQUIRES)
         return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
+    caps = _auto_l_mb_fields(noise, C, fields, noise.lmax_dat, l_mb_max)
     comps = _detect_disjoint_caps(noise)
     if comps is not None:
+        if tiles and _ring_blocks_fail(noise, caps, comps=comps):
+            return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
         return _DisjointCapPrecond(op, noise, C, fields, M_iso, comps=comps, l_mb_max=l_mb_max)
     axes = _detect_mask_axes(noise)
-    if tiles:
+    if kind != "ring":
         axis = _find_mask_axis(noise)
-        if _mask_misfit(noise, axes if len(axes) >= 2 else [(0.0, 0.0, 1.0) if axis is None else axis[1]]) > 0.1:
+        Ninv = noise.mean_Ninv_spec("obs")
+        # the tiles are slow with a high S/N at the highest multipole, also where the sweep over two axes is not
+        deep = any(C[caps[f], i, i] * Ninv[caps[f], i, i] > 3000 for i, f in enumerate("TEB"))
+        if tiles and len(axes) >= 2 and max(caps.values()) >= 1000 and not deep:       # (ring blocks: 7 GB for EB)
             return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
+        if _ring_blocks_fail(noise, caps, axes[:2] if len(axes) >= 2 else [(0.0, 0.0, 1.0) if axis is None else axis[1]],
+                             smooth=deep or not _is_mask_sharp(noise)):
+            if tiles:
+                return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
+            warnings.warn("the mask has an irregular shape, for which the ring-block preconditioner converges slowly, "
+                          "and the tile preconditioner cannot be used: " + TilePrecond.REQUIRES, RuntimeWarning, stacklevel=2)
     if len(axes) >= 2:
         return _MultiAxisRingPrecond(op, noise, C, fields, M_iso, axes=axes, l_mb_max=l_mb_max)
     return _RingBlockPrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
@@ -4960,7 +4993,7 @@ class WienerFilter:
     T / TEB at high S/N).  On flat pixel noise method="dual_fcg" uses the strip-block and tile preconditioners
     of flatstrip.py unless prec="iso".
     chol_max: maximum real degrees of freedom in the coarse low-l block of prec="twolevel" (default 400).
-    ring_lmax: highest multipole of the curved-sky ring-block factorizations (default None: all multipoles up to
+    ring_lmax: highest multipole of the curved-sky ring blocks or tiles (default None: all multipoles up to
     lmax_dat where the peak C_l/N_l exceeds 2; set it to bound set-up time and memory at high lmax)."""
 
     def __init__(self, op, C, Ninv=None, fields=None, Clen=None, N_unl=None, prec_epsilon=1e-2, noise=None,
@@ -5384,6 +5417,8 @@ class WienerFilter:
             and not getattr(noise, "is_uniform", False)
             and self.prec_mode != "iso"
         )
+        if is_zero and use_curved_cgw:
+            self._get_ring_unl()                                      # (set up before the large maps below are made)
         b = noise.apply_ninv_sqrt_pix(d)
         b_sig = (noise.pix_dot(b, b), len(b))
 

@@ -20,7 +20,7 @@ from .. import config
 from ..flatsky import maps as _fm
 from ..maps import GLGrid, gaussian_alm, truncate_alm
 from ..spectra import ARCMIN
-from .operators import _alm_l, rdot
+from .operators import _alm_l, _pixel_angles, rdot
 from .wiener import FIELDS, PerMode
 
 
@@ -859,10 +859,7 @@ class CurvedPixelNoise:
         else:
             hb_new = ducc0.healpix.Healpix_Base(nside_c, "RING")
             npix_c = hb_new.npix()
-            th = np.repeat(self.geom["theta"], self.geom["nphi"].astype(int))
-            ph = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
-                                 for p0, np_ in zip(self.geom["phi0"], self.geom["nphi"])])
-            pix_c = hb_new.ang2pix(np.column_stack([th, ph]))
+            pix_c = hb_new.ang2pix(np.column_stack(_pixel_angles(self.geom)))
 
             def deg(a):
                 return np.bincount(pix_c, weights=a, minlength=npix_c)

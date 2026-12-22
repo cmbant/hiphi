@@ -201,11 +201,35 @@ since the perturbation solver needs an accurate `phi = 0` solution. The residual
   times larger for about the same iterations.
 
 **S/N at the cut.** The sharp end of the band gives the tiles side lobes that couple distant ones in proportion to the
-S/N at lmax. `T` with 3000 holes, iterations to 1e-6: 29 at S/N 30, 70 at 300; above that the tile functions are
-tapered from 0.8 lmax, and it converges slowly (error 2e-2 after 70 iterations at 3e3). The S/N at a cut of 3000 is about 5 for
+S/N at lmax. Above an S/N of 300 the tile functions are therefore tapered from 0.8 lmax. The S/N at a cut of 3000 is about 5 for
 6 muK-arcmin and 1.4'.
 
-**Against ring blocks.** `T`, nside 64, lmax 120, irregular mask, iterations (error) for tiles and for ring blocks: 360 (2e-4) and 360
+**The tail of K1.** An independent review found why the first version was slow at high S/N: K1 has a weak tail, and Z^T A Z missed
+its energy at the observed pixels beyond the neighbourhood of the tile that is summed. Included as an isotropic positive kernel,
+f_sky times the square of the tail in l space, it needs no more pixels (the neighbourhood could be reduced from 8 to
+5 pi / lmax). `T`, nside 256, lmax 500, 12' beam, 3000 holes, iterations to 1e-5 before and after: 60 and 40 at an S/N of 262 at the
+cut, 182 and 99 at 2140. At 1.7e4 neither converges.
+
+**Modes kept in a tile.** Eigenvalues of D^(1/2) K0 D^(1/2) above 0.4 suffice for polarization (0.1 costs 65% more memory for the
+same 12 iterations). For `T` they do so only when the S/N varies little over the band: with an S/N of 5 at the cut
+but 1e6 and more at low l, 0.4 needs 118 iterations at nside 256 and 82 at nside 2048, and 0.1 needs 64 and 54, for 15% to 30% more
+memory. Small maps show this only with a beam that leaves the same S/N at the cut as the large map (6 muK-arcmin, 46.6' at
+lmax 500).
+
+**Storage.** The factors are 8-bit integers with a scale per mode: the same counts as with 16 bits wherever it converges.
+
+**Choice between tiles and ring blocks** (`_ring_blocks_fail`). The misfit in area used first chose wrongly in nine cases that the
+review found: ring blocks that do not converge or are very slow for a rectangle, three cuts, two cuts with a hole of 12 deg, a cut
+with waves of 1.5 or 2.5 deg, separate caps with holes of 8 deg and `TEB` with another mask for P; and tiles without need for two
+maps of varying depth without a mask. What matters is whether a masked region that the ring blocks do not describe can hide
+a mode, i.e. contains a circle of radius pi / l. For two cuts the sweep over the axes keeps an advantage for polarization (31
+iterations and 0.9 s against 64 and 10 s, nside 64), for apodized edges, and above an S/N of about 3000 at the cut, where
+the tiles fail (`T`, apodized, nside 32, S/N 1e4: 81 iterations against no convergence in 150); for `T` with sharp edges
+at lower S/N the tiles take half its iterations (39 against 69 at an S/N of 10, nside 64).
+
+**Depth.** Variations by a factor of up to 4 inside the footprint change the count by one or two (`EB` 12 to 13, `T` 40 to 42).
+
+**Against ring blocks** (first version). `T`, nside 64, lmax 120, irregular mask, iterations (error) for tiles and for ring blocks: 360 (2e-4) and 360
 (0.2) at 10 muK-arcmin, 66 and 360 (2e-3) at 100, 17 and 119 at 1000, 10 and 26 at 5000. A lensed `T` solve takes 2 outer
 iterations and 4 s; with ring blocks it is not converged after 30 and 60 s.
 
@@ -213,16 +237,16 @@ iterations and 4 s; with ring blocks it is not converged after 30 and 60 s.
 
 | nside, lmax, muK-arcmin, beam | fields | S/N of `T` at lmax | set-up | iterations | s/iteration | peak memory |
 |---|---|---|---|---|---|---|
-| 2048, 3000, 6, 1.4' | T | 5 | 120 s | 53 | 8.7 | 6.0 GB |
-| 2048, 3000, 6, 1.4' | EB | | 112 s | 12 | 9.0 | 8.7 GB |
-| 2048, 3000, 6, 1.4' | TEB | 5 | 257 s | 50 | 19 | 13.4 GB |
-| 1024, 2000, 6, 1.4' | TEB | 105 | 146 s | 73 | 8.5 | 6.1 GB |
-| 2048, 1000, 10, 3' | TEB | 680 | 86 s | >120 (2e-5) | 5.1 | 8.3 GB |
-| 256, 500, 40, 12' | TEB | | | 60 | 0.33 | 1.7 GB |
-| 1024, 500, 40, 12' | TEB | | 26 s | 60 | 0.83 | 2.6 GB |
+| 2048, 3000, 6, 1.4' | T | 5 | 84 s | 54 | 7.8 | 6.0 GB |
+| 2048, 3000, 6, 1.4' | EB | | 62 s | 12 | 9.2 | 7.7 GB |
+| 2048, 3000, 6, 1.4' | TEB | 5 | 141 s | 53 | 18 | 11.7 GB |
+| 1024, 2000, 6, 1.4' | TEB | 105 | 91 s | 53 | 8.5 | 4.8 GB |
+| 2048, 1000, 10, 3' | TEB | 680 | 55 s | 68 | 4.5 | 7.9 GB |
+| 256, 500, 40, 12' | TEB | 262 | 10 s | 40 | 0.47 | 1.1 GB |
+| 1024, 500, 40, 12' | TEB | 262 | 15 s | 39 | 1.1 | 2.5 GB |
 
 The last two lines show that pixels much smaller than the band needs do not change the count. MAP reconstruction from `EB`, nside
-512, lmax 1000, 3 muK-arcmin, 3' beam: 21 minutes for 3 iterations with 4 mean-field simulations, 4-7 outer iterations per lensed solve;
+512, lmax 1000, 3 muK-arcmin, 3' beam: 16 minutes for 3 iterations with 4 mean-field simulations, 4-7 outer iterations per lensed solve;
 the correlation with the input rises from 0.832 (QE) to 0.869 at L = 30-150 and from 0.740 to 0.787 at L = 150-400.
 
 **Precision.** The maps of the tiles and of the interior term, and all maps of polarization, are in single precision without a

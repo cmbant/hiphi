@@ -204,7 +204,7 @@ class MAPLensing:
       free of aliasing to first order in the deflection: see CurvedLensingOp);
     cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
     prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid", "ring" or "tiles"; pixel noise only) and
-    coarse low-l block cap (WienerFilter); ring_lmax: highest multipole of the curved-sky ring-block factorizations
+    coarse low-l block cap (WienerFilter); ring_lmax: highest multipole of the curved-sky ring blocks or tiles
     (WienerFilter; default all multipoles with peak C_l/N_l > 2);
     curl: if True, jointly reconstruct the gradient and curl potentials (phi, Omega);
     cloo: curl prior spectrum C^OmegaOmega_L when curl=True (1D array to Lmax, or scalar multiple of C^phiphi;
@@ -445,7 +445,9 @@ class MAPLensing:
             shallow = snr_cut <= 15.0 and snr_max <= 1e4
             if cg_method == "auto":
                 healpix_over = getattr(noise, "nside", None) is not None and ld > 2 * int(noise.nside)
-                if fields == "EB":
+                if sky == "full" and prec in ("ring", "tiles") and not getattr(noise, "is_uniform", False):
+                    cg_method = "dual_fcg"                                   # (the others do not use these blocks)
+                elif fields == "EB":
                     if healpix_over and lu == ld:
                         cg_method = "whitened"
                     elif (sky == "full" and not healpix_over and not getattr(noise, "is_uniform", False)

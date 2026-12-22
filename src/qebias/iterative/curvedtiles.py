@@ -13,6 +13,10 @@ G = S^2 the matrices need only the correlation functions of K0 = G F, K1 = G F t
 
   Z^T A Z = Q^T D^(1/2) [K2 + K1 w K1] D^(1/2) Q.
 
+The product K1 w K1 is summed over the observed pixels within REACH of the tile.  K1 has a weak tail beyond, whose energy
+matters at high S/N; it is included as if a fraction f_sky of those pixels were observed at the reference depth, which
+adds an isotropic positive kernel to K2 (_Level._distant).
+
 The filter t is 1 unless the S/N at lmax is above LEAK: the kernels then have side lobes, because the band ends sharply,
 which couple distant tiles in proportion to that S/N, and t tapers them.
 
@@ -25,7 +29,8 @@ are given the variance of l = 2 and then projected out exactly (_ScalarOrSpin2._
 
 A of the finest level uses the pixels and weights of the data.  Data on other grids than the HEALPix grid of the tiles
 are resampled for the tile matrices and the coarse levels only; if they are too sparse for that, the tile matrices use
-their own points.  The factors of T are stored as 16-bit integers, and its maps are in single precision."""
+their own points.  The factors of T are stored as 8-bit integers, and its maps are in single precision."""
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import ducc0
@@ -40,10 +45,10 @@ from . import _clib
 CHUNK = 64              # tiles set up together
 L_DENSE = 48            # band of the dense coarsest level
 CELL = 3.5              # least side of the HEALPix cells of a tile in pi / lmax (a tile is 2 x 2 cells)
-EIG_CUT = 0.23          # smallest eigenvalue of D^(1/2) K1 D^(1/2) kept
+EIG_CUT = (0.1, 0.4)    # spin 0, 2: smallest eigenvalue of D^(1/2) K0 D^(1/2) kept (T has the larger range of S/N)
 SHALLOW = 0.3           # pixels below this fraction of the reference depth are treated as (partly) masked
-REACH = 8.0             # half-width in pi / lmax of the neighbourhood of a tile in Z^T A Z
-EDGE = (2.5, 15.0)      # distances from the data (pi / lmax) over which the interior term replaces the tiles
+REACH = 5.0             # half-width in pi / lmax of the neighbourhood of a tile in Z^T A Z
+EDGE = (2.5, 12.5)      # distances from the data (pi / lmax) over which the interior term replaces the tiles
 TAPER = 0.7             # the coarse level is tapered as exp(-(l / (TAPER lmax_coarse))^4)
 SOFT = (1.0, 0.02)      # spin 0, 2: softening of the interior term at low l (the T spectrum spans a larger range)
 ROLL, LEAK = 0.8, 300.0  # with S/N > LEAK at lmax, the tile functions are tapered from ROLL lmax
@@ -65,22 +70,22 @@ def _pmap(fn, items, nthreads):
     return [fn(x) for x in items]
 
 
-def _leading_modes(B):
-    """Eigenvectors of the positive matrix B with eigenvalues above EIG_CUT, from its pivoted Cholesky factor (a few
+def _leading_modes(B, cut):
+    """Eigenvectors of the positive matrix B with eigenvalues above cut, from its pivoted Cholesky factor (a few
     times fewer columns than B)."""
     n, dll = len(B), _clib.tiles()
     if dll is not None:
         X = np.empty((n, n))
-        rank = dll.tile_pstrf(n, B.ctypes.data, 0.02 * EIG_CUT, n, X.ctypes.data)
+        rank = dll.tile_pstrf(n, B.ctypes.data, 0.15 * cut, n, X.ctypes.data)
         if rank < 0:
             raise MemoryError("tile_pstrf")
         X = X[:rank].T
     else:
-        c, piv, rank, _ = sl.lapack.dpstrf(B, lower=1, tol=0.02 * EIG_CUT)
+        c, piv, rank, _ = sl.lapack.dpstrf(B, lower=1, tol=0.15 * cut)
         X = np.empty((n, rank))
         X[piv - 1] = np.tril(c[:, :rank])
     ev, u = np.linalg.eigh(X.T @ X)
-    k = ev > EIG_CUT
+    k = ev > cut
     return X @ (u[:, k] / np.sqrt(ev[k]))
 
 
@@ -157,7 +162,7 @@ class _Rings:
         self.sel = slice(None)
         if w is not None:
             first = g["ringstart"].astype(np.int64)
-            c = np.concatenate([[0], np.cumsum(w != 0, dtype=np.int32)])
+            c = np.concatenate([[0], np.cumsum(w != 0, dtype=np.int32 if len(w) < 2 ** 31 else np.int64)])
             use = c[first + n] > c[first]
             i, j = np.min(first[use], initial=len(w)), np.max((first + n)[use], initial=0)
             if np.sum(n[use]) == j - i:                                     # contiguous: a view of the map
@@ -246,7 +251,7 @@ def _tile_factors(fr, d, ba, data, w, bd, K0, K1, K2, nthreads):
     out, rank = np.empty(vo[-1], np.float32), np.empty(nt, np.int32)
     dll.tiles_build(K1.spin, nt, ba.ctypes.data, fr.ctypes.data, d.ctypes.data, bd.ctypes.data, data.ctypes.data,
                     w.ctypes.data, K1.dt, K1.n, *(t.ctypes.data for K in (K0, K1, K2) for t in (K.tab[0], K.tab[-1])),
-                    EIG_CUT, vo.ctypes.data, out.ctypes.data, rank.ctypes.data, dll.linalg, nthreads)
+                    EIG_CUT[K0.spin // 2], vo.ctypes.data, out.ctypes.data, rank.ctypes.data, dll.linalg, nthreads)
     if np.any(rank == -1):
         raise MemoryError("tiles_build")
     if np.any(rank < 0):
@@ -259,7 +264,7 @@ def _tile_factor(fr, d, data, w, K0, K1, K2):
     """One tile of _tile_factors, in Python."""
     npol = len(K1.tab)
     dp = np.tile(d, npol)
-    U = _leading_modes(dp[:, None] * K0(fr, fr) * dp)
+    U = _leading_modes(dp[:, None] * K0(fr, fr) * dp, EIG_CUT[K0.spin // 2])
     if not U.shape[1]:
         return None
     dQ = dp[:, None] * U
@@ -273,10 +278,10 @@ def _tile_factor(fr, d, data, w, K0, K1, K2):
 
 
 class _Tiles:
-    """The sum of V^T V over the tiles: pixels p, factors V (rank, npol len(p)) kept as 16-bit integers with a scale for each
+    """The sum of V^T V over the tiles: pixels p, factors V (rank, npol len(p)) kept as 8-bit integers with a scale for each
     row (the sum stays positive semidefinite), in large blocks of memory."""
 
-    BLOCK = 1 << 26
+    BLOCK = 1 << 24
 
     def __init__(self, npol, npix, nthreads):
         self.npol, self.npix, self.nt = npol, npix, nthreads
@@ -286,11 +291,11 @@ class _Tiles:
     def add(self, p, V):
         if self.free < V.size:
             self.free = max(self.BLOCK, V.size)
-            self.blocks.append(np.empty(self.free, np.int16))
+            self.blocks.append(np.empty(self.free, np.int8))
         i = len(self.blocks[-1]) - self.free
         q = self.blocks[-1][i:i + V.size].reshape(V.shape)
         self.free -= V.size
-        s = np.maximum(np.max(np.abs(V), axis=1), 1e-30) / 32767
+        s = np.maximum(np.max(np.abs(V), axis=1), 1e-30) / 127
         np.rint(V / s[:, None], out=q, casting="unsafe")
         self._pix.append(p)
         self._scale.append(s.astype(np.float32))
@@ -328,14 +333,14 @@ class _Tiles:
 class _Level:
     """Approximate inverse of A = 1 + S Y^T w Y S for a scalar (spin 0) or polarization (spin 2, E or E and B) field.
 
-    ns: HEALPix resolution of w; s: (ncomp, lmax + 1) amplitudes S_l; w: inverse variance of each pixel (RING order); w0:
-    reference inverse variance per steradian.  The tiles use the coarsest grid that carries the band (lmax <= 2 nside),
+    ns: HEALPix resolution of w; s: (ncomp, lmax + 1) amplitudes S_l; w: inverse variance of each pixel (RING order),
+    in units with a reference depth of one per steradian.  The tiles use the coarsest grid that carries the band (lmax <= 2 nside),
     and the finer grid of w enters their matrices where the mask cuts through a pixel.  data: (geometry, weights) of the
     map itself if w is not on its grid.  points: (angles, weights) of its pixels with data, to use them in the tile
     matrices."""
 
-    def __init__(self, ns, s, spin, w, w0, nthreads=1, data=None, points=None):
-        self.spin, self.w0, self.nt = spin, float(w0), nthreads
+    def __init__(self, ns, s, spin, w, nthreads=1, data=None, points=None):
+        self.spin, self.nt = spin, nthreads
         self.nc, self.lmax = len(s), s.shape[1] - 1
         self.g = _Grid(ns, spin, self.nc, self.lmax, nthreads)
         self.w = np.asarray(w, float)
@@ -351,7 +356,7 @@ class _Level:
         if self.dense:
             self._factor_dense()
             return
-        self.F = 1 / (1 + s ** 2 * self.w0)
+        self.F = 1 / (1 + s ** 2)
         self.Fl = self.F.astype(np.float32)[:, self.l]
         nlo = self.g.ns
         while nlo > 8 and nlo >= self.lmax:
@@ -368,24 +373,45 @@ class _Level:
 
     # ---- the coarsest level -------------------------------------------------------------------------------------
     def _factor_dense(self):
-        """Matrix of A in the real basis (sqrt(2) Re, sqrt(2) Im) of the coefficients, inverted."""
+        """Matrix of A in the real basis (sqrt(2) Re, sqrt(2) Im) of the coefficients, and its Cholesky factor."""
         m = _alm_m(self.lmax)
         lmin = 2 if self.spin else 0
         re, im = np.flatnonzero(self.l >= lmin), np.flatnonzero((self.l >= lmin) & (m > 0))
         self.ix = np.concatenate([re, im])
         self.im = np.repeat([False, True], [len(re), len(im)])
         self.fac = np.where(m[self.ix] > 0, np.sqrt(2.0), 1.0)
-        n = len(self.ix)
-        nt, self.obs.nt = self.nt, 1
+        # Y in this basis is Re(u_r exp(i m phi)) on ring r.  The sums over the pixels of a ring need only the Fourier
+        # components W of its weights: sum w Re(u e^{im phi}) Re(v e^{in phi}) = Re(u v^* W_{n - m} + u v W_{-n - m}) / 2
+        g, lmax, n = self.obs.kw, self.lmax, len(self.ix)
+        nr, ms = len(g["theta"]), m[self.ix]
+        W = np.zeros((nr, 2 * lmax + 1), complex)
+        k = np.arange(2 * lmax + 1)
+        for i, (r, nph, ph0) in enumerate(zip(g["ringstart"], g["nphi"], g["phi0"])):
+            x = self.wo[int(r):int(r) + int(nph)].astype(float)
+            W[i] = np.fft.fft(x)[k % len(x)] * np.exp(-1j * k * ph0)
+        U = np.zeros((self.nc * n, (2 if self.spin else 1) * nr), complex)
+        fac = self.fac * np.where(self.im, 1j, 1)
+        for c in range(self.nc):
+            for l in range(lmin, lmax + 1):
+                e = np.zeros((2 if self.spin else 1, len(self.l)), complex)
+                e[c, self.l == l] = self.s[c, l]
+                leg = ducc0.sht.alm2leg(alm=e, spin=self.spin, lmax=lmax, theta=g["theta"], nthreads=self.nt)
+                j = np.flatnonzero(self.l[self.ix] == l)
+                U[c * n + j] = (leg[:, :, ms[j]].reshape(-1, len(j)) * fac[j]).T
+        W, ms = np.tile(W, (U.shape[1] // nr, 1)).T, np.tile(ms, self.nc)
+        W = np.concatenate([W[:0:-1].conj(), W])                            # W_k = W[k + 2 lmax]
+        H = np.empty((len(U), len(U)))
 
-        def col(j):
-            e = np.zeros(n * self.nc)
-            e[j] = 1
-            return self._real(self.A(self._cplx(e)))
-        H = np.array(_pmap(col, range(n * self.nc), nt))
-        self.obs.nt = nt
-        self.inv = np.linalg.inv(0.5 * (H + H.T))
-        self.inv = 0.5 * (self.inv + self.inv.T)
+        def rows(i):
+            j, up = np.flatnonzero(ms == i), ms >= i
+            v = U[up]
+            v = v.conj() * W[ms[up] - i + 2 * lmax] + v * W[2 * lmax - ms[up] - i]
+            return j, up, 0.5 * (U[j] @ v.T).real
+        for j, up, h in _pmap(rows, range(lmax + 1), self.nt):
+            H[np.ix_(j, up)] = h
+            H[np.ix_(up, j)] = h.T
+        H[np.diag_indices_from(H)] += 1
+        self.inv = sl.cho_factor(H, lower=True, overwrite_a=True, check_finite=False)
 
     def _real(self, x):
         y = x[:, self.ix]
@@ -428,10 +454,10 @@ class _Level:
         return p[tree.query(g.frame(p)[0], workers=self.nt)[0] < dmax], tree
 
     def _edge_taper(self):
-        """Factor t_l of the tile functions, one unless S^2 w0 is large at lmax: the sharp end of the band gives them
+        """Factor t_l of the tile functions, one unless S^2 is large at lmax: the sharp end of the band gives them
         side lobes that couple distant tiles in proportion to it."""
         x = np.clip((np.arange(self.lmax + 1) / self.lmax - ROLL) / (1 - ROLL), 0, 1)
-        e = np.minimum(1, np.maximum(self.s[:, -1:] ** 2 * self.w0 / LEAK, 1) ** -0.5)
+        e = np.minimum(1, np.maximum(self.s[:, -1:] ** 2 / LEAK, 1) ** -0.5)
         return e ** (x ** 2)
 
     def _make_interior(self, seen, near, rim, t):
@@ -457,13 +483,25 @@ class _Level:
         self.inn = _Rings(geom, self.spin, self.nc, lmax, self.nt, chi, single=True)
         self.chi = chi[self.inn.sel].astype(np.float32)
         hp = 1 - np.exp(-(np.arange(lmax + 1) / (HIGHPASS * lmax)) ** 2)
-        sr = np.sqrt(self.s ** 2 + 1 / self.w0)
+        sr = np.sqrt(self.s ** 2 + 1)
         self.ja = (t * hp / sr).astype(np.float32)[:, self.l]
         self.jb = ((sr * hp / (SOFT[self.spin // 2] + hp ** 2)) ** 2).astype(np.float32)[:, self.l]
 
+    def _distant(self, f, r0, r1):
+        """Spectrum of the kernel K K^T, with K the kernel Y f Y^T at separations beyond r0 to r1 only: the energy that
+        signals of a tile have at the data that are not near it, for data of unit weight per steradian."""
+        lmax = 2 * self.lmax
+        th, wt = wigner.gl_nodes(2 * lmax)
+        wt = np.pi * wt * (1 + erf(4 * ((th - r0) / (r1 - r0) - 0.5)))
+        if self.spin == 0:
+            return wigner.wigc(wt * wigner.wig(f[0], th, 0, 0), th, 0, 0, lmax)[None] ** 2
+        b = f[1] if len(f) > 1 else np.zeros_like(f[0])
+        p, m = (wigner.wigc(wt * wigner.wig(f[0] + i * b, th, 2, 2 * i), th, 2, 2 * i, lmax) for i in (1, -1))
+        return 0.25 * np.stack([p + m, p - m]) ** 2
+
     def _make_tiles(self):
-        g, lmax, w0 = self.lo, self.lmax, self.w0
-        wp, unit = w0 * 4 * np.pi / g.npix, np.pi / lmax
+        g, lmax = self.lo, self.lmax
+        wp, unit = 4 * np.pi / g.npix, np.pi / lmax
         w = _rebin(self.w, self.g.ns, g.ns)
         G = self.s ** 2
         t = self._edge_taper()
@@ -492,7 +530,7 @@ class _Level:
             q = (f.ns // g.ns) ** 2
             fn, gn = ducc0.healpix.Healpix_Base(f.ns, "NEST"), ducc0.healpix.Healpix_Base(g.ns, "NEST")
             sf = np.zeros(g.npix, bool)
-            pf = np.flatnonzero(self.w > 1e-6 * w0 * 4 * np.pi / f.npix)
+            pf = np.flatnonzero(self.w > 1e-6 * 4 * np.pi / f.npix)
             n = np.bincount(f.hb.ring2nest(pf) // q, minlength=g.npix)
             sf[gn.nest2ring(np.flatnonzero((n > 0) & (n < q)))] = True
             cut = sf
@@ -502,8 +540,12 @@ class _Level:
         gn = ducc0.healpix.Healpix_Base(g.ns, "NEST")
         cells = np.unique(g.hb.ring2nest(np.flatnonzero(need)) >> (2 * k))
         members = _tiles_of_cells(nc, cells)
-        reach = 2.9 * (1 << k) * g.px + REACH * unit
-        K0, K1, K2 = (_Kernel(f, self.spin, lmax, 2 * reach) for f in (G * self.F, G * self.F * t, G * (self.F * t) ** 2))
+        cell = (1 << k) * g.px
+        reach = 2.9 * cell + REACH * unit
+        K0, K1 = (_Kernel(f, self.spin, lmax, 2 * reach) for f in (G * self.F, G * self.F * t))
+        far = self._distant(G * self.F * t, REACH * unit, REACH * unit + 2 * cell) * np.sum(self.w) / (4 * np.pi)
+        far[:, :lmax + 1] += G * (self.F * t) ** 2
+        K2 = _Kernel(far, self.spin, lmax, 2 * reach)
         sub = np.arange(1 << (2 * k))
 
         rows = lambda fr: np.concatenate(fr, 1)                                              # noqa: E731
@@ -571,12 +613,13 @@ class _Level:
         w = _rebin(self.w, self.g.ns, nk)
         taper = np.exp(-(np.arange(lk + 1) / (TAPER * lk)) ** 4)
         self.keep = self.l <= lk
-        self.child = _Level(nk, self.s[:, :lk + 1] * taper, self.spin, w, self.w0, self.nt)
+        self.w = None
+        self.child = _Level(nk, self.s[:, :lk + 1] * taper, self.spin, w, self.nt)
         self.taper = taper[self.child.l]
 
     def __call__(self, r):
         if self.dense:
-            return self._cplx(self.inv @ self._real(r))
+            return self._cplx(sl.cho_solve(self.inv, self._real(r), check_finite=False))
         x = self.Fl * r
         q = r - self.A(x)
         y = self.correct(q)
@@ -603,7 +646,7 @@ def _rebin(w, ns, nk):
 def _healpix_weights(noise, spin, ns):
     """Inverse variance of each pixel of the HEALPix grid ns (RING order) from the depth map of the noise model."""
     w = noise.ninv_T if spin == 0 else 0.5 * (noise.ninv_P[0] + noise.ninv_P[2])
-    if noise.nside is not None and noise.nside >= ns:
+    if noise.nside is not None and noise.nside >= ns and noise.nside & (noise.nside - 1) == 0:
         return _rebin(w, noise.nside, ns)
     # other grids: the depth of the nearest pixel at 16 points of each pixel
     g = noise.geom
@@ -631,26 +674,31 @@ class _ScalarOrSpin2:
         while 2 * ns < lmax:
             ns *= 2
         w = noise.ninv_T if spin == 0 else 0.5 * (noise.ninv_P[0] + noise.ninv_P[2])
-        # F A < 2 is needed: the few pixels much deeper than the reference count as less deep
-        points = None
-        data = noise.geom, np.minimum(w, 1.5 * w0 * noise.wpix)
-        if noise.nside is not None and noise.nside <= ns:
+        # The sweep needs F A < 2, so that the few pixels much deeper than the reference count as less deep.  Above
+        # lmax = 2 nside the quadrature of the pixels exceeds one, which the reference depth then includes
+        points, top = None, 1.5 * w0
+        if noise.nside is not None and lmax > 2 * noise.nside:
+            w0 = w0 * max(1.0, noise.dual_quad_norm())
+        data = noise.geom, np.minimum(w, top * noise.wpix) / w0
+        nested = noise.nside is not None and noise.nside & (noise.nside - 1) == 0
+        if nested and noise.nside <= ns:
             ns, data, w = noise.nside, None, data[1]
         else:
             ns *= 2
-            w = np.minimum(_healpix_weights(noise, spin, ns), 1.5 * w0 * 4 * np.pi / (12 * ns ** 2))
-            if noise.nside is None and len(data[1]) < 100 * ns ** 2:      # a grid too sparse to be resampled at edges
+            w = np.minimum(_healpix_weights(noise, spin, ns), top * 4 * np.pi / (12 * ns ** 2)) / w0
+            if not nested and len(data[1]) < 100 * ns ** 2:               # a grid too sparse to be resampled at edges
                 g = noise.geom
-                n, k = np.asarray(g["nphi"]).astype(np.int64), np.flatnonzero(data[1] > 0)
-                r = np.searchsorted(np.cumsum(n), k, side="right")
-                j = k - np.asarray(g["ringstart"]).astype(np.int64)[r]
-                ph = np.asarray(g["phi0"])[r] + 2 * np.pi * j / n[r]
+                k = np.flatnonzero(data[1] > 0)
+                n, start = (np.asarray(g[x]).astype(np.int64) for x in ("nphi", "ringstart"))
+                o = np.argsort(start)
+                r = o[np.searchsorted(start[o], k, side="right") - 1]
+                ph = np.asarray(g["phi0"])[r] + 2 * np.pi * (k - start[r]) / n[r]
                 points = np.stack([np.asarray(g["theta"])[r], ph % (2 * np.pi)], 1), data[1][k]
-        s = np.array(s, float)
+        s = np.array(s, float) * np.sqrt(w0)
         self.low = None
         if spin == 0:
             s[:, :2] = s[:, 2:3]
-        self.level = _Level(ns, s, spin, w, w0, noise.nthreads, data, points)
+        self.level = _Level(ns, s, spin, w, noise.nthreads, data, points)
         if spin == 0:
             # M - M E (E^T M E)^-1 E^T M: the inverse, on l >= 2, of the restriction of M^-1 to l >= 2
             l, m = self.level.l, _alm_m(lmax)
@@ -673,7 +721,7 @@ class _ScalarOrSpin2:
         y = self.level(np.where(self.low, 0, r))
         for g, x in zip(self.G @ self._comp(y), self.ME):
             y = y - g * x
-        y[:, self.low] = 0
+        y[:, self.low] = r[:, self.low]                         # (no signal: A = 1)
         return y
 
 
@@ -686,12 +734,15 @@ def _reference_depth(noise, spin):
 class TilePrecond:
     """Tile preconditioner of the whitened phi = 0 operator 1 + S B Y^T N^-1 Y B S (S = C^(1/2)) for masks of any shape.
 
-    T and polarization are treated separately after the congruence with diag(C)^(1/2) S^-1, which decouples T and E up to
-    their correlation.  Each uses its tiles up to the multipole cap of the ring-block preconditioners, and the isotropic
-    inverse above it.  supported() tells whether the beams and spectra allow it."""
+    Polarization uses the mean of the weights of Q and U.  T and polarization are treated separately after the congruence
+    with diag(C)^(1/2) S^-1, which decouples T and E up to their correlation.  Each uses its tiles up to the multipole cap
+    of the ring-block preconditioners, and the isotropic inverse above it.  supported() tells whether the beams and
+    spectra allow it."""
 
     is_multi_axis = True
     is_disjoint = False
+    REQUIRES = ("it needs beams and spectra without zeros from l = 2 to 256 and to the highest multipole with "
+                "C_l/N_l > 2 (or to ring_lmax), no signal in T at l < 2, and no T-B or E-B correlation")
 
     @staticmethod
     def _amplitudes(noise, C, fields, caps):
@@ -708,16 +759,16 @@ class TilePrecond:
 
     @classmethod
     def supported(cls, noise, C, fields, l_mb_max=None):
-        """The kernels are compact only if S b has no zeros at 2 <= l <= cap; T and E need signal."""
+        """The kernels are compact only if S b has no zeros at 2 <= l <= cap; T and E need signal, T none at l < 2."""
         from .wiener import _auto_l_mb_fields
         C = np.asarray(C, float)
         amps = cls._amplitudes(noise, C, fields, _auto_l_mb_fields(noise, C, fields, noise.lmax_dat, l_mb_max))
-        if fields == "TEB" and np.any(C[:, :2, 2] != 0):
+        if "E" in fields and (np.any(C[:, 1, 2] != 0) or ("T" in fields and np.any(C[:, 0, 2] != 0))):
             return False
-        return bool(amps) and all(np.all(s[:, 2:] > 0) for _, s in amps)
+        return bool(amps) and all(np.all(s[:, 2:] > 0) and (spin or not np.any(s[:, :2])) for spin, s in amps)
 
     def __init__(self, op, noise, C, fields, M_iso=None, l_mb_max=None):
-        from .wiener import FIELDS, PerMode, _auto_l_mb_fields, _CurvedDatOp
+        from .wiener import FIELDS, PerMode, _auto_l_mb_fields, _blas_single_thread, _CurvedDatOp
         ld, lu = int(op.lmax_dat), int(op.lmax_unl)
         C = np.asarray(C, float)
         self.ld, self.lu, self.fields = ld, lu, fields
@@ -746,9 +797,16 @@ class TilePrecond:
         Ninv = noise.mean_Ninv_spec("full")
         self.tail = np.array([(1 / (1 + C[:self.l_mb + 1, i, i] * Ninv[:self.l_mb + 1, i, i]))[lb] for i in FIELDS[fields]])
         self.parts = []
+        if _clib.tiles() is None:
+            warnings.warn("the tile preconditioner runs without its C kernels (no compiler found), which is much slower",
+                          RuntimeWarning, stacklevel=2)
         for spin, s in amps:
             first = 0 if spin == 0 else nf - 2
-            M = _ScalarOrSpin2(noise, s, spin, _reference_depth(noise, spin))
+            w0 = _reference_depth(noise, spin)
+            if not w0 > 0:                                                  # no data: A = 1
+                continue
+            with _blas_single_thread():                                     # (the tiles are set up in parallel)
+                M = _ScalarOrSpin2(noise, s, spin, w0)
             self.parts.append((slice(first, first + len(s)), lb < s.shape[1], M))
 
     def apply_dat(self, r_dat, M_iso_dat=None):
@@ -790,7 +848,7 @@ class TilePrecond:
         while L:
             x = L.pop()
             if x.dense:
-                n += x.inv.nbytes
+                n += x.inv[0].nbytes
             else:
                 n += x.tiles.nbytes if x.tiles is not None else 0
                 L.append(x.child)
