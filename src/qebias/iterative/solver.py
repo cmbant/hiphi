@@ -572,10 +572,13 @@ class MAPLensing:
             return (a[0] - b[0], a[1] - b[1])
         return a - b
 
-    def _vneg(self, a):
+    def _vscale(self, a, scale):
         if self.curl:
-            return (-a[0], -a[1])
-        return -a
+            return (scale * a[0], scale * a[1])
+        return scale * a
+
+    def _vneg(self, a):
+        return self._vscale(a, -1)
 
     def _vcopy(self, a):
         if self.curl:
@@ -1084,6 +1087,12 @@ class MAPLensing:
                     q_vec = self._vadd(q_vec, y, -a)
                     alphas.append((a, rho, s, y))
                 r = self._vprecond(q_vec)
+                # Scale the initial inverse Hessian: the isotropic one is up to about twice too large for deep
+                # polarization, where full steps are rejected. Half of it at first, then the last measured curvature.
+                gamma = 0.5
+                if S:
+                    gamma = float(np.clip(self._vdot(S[-1], Y[-1]) / self._vdot(Y[-1], self._vprecond(Y[-1])), 0.1, 1.0))
+                r = self._vscale(r, gamma)
                 for a, rho, s, y in reversed(alphas):
                     bta = rho * self._vdot(y, r)
                     r = self._vadd(r, s, a - bta)
@@ -1091,7 +1100,7 @@ class MAPLensing:
                 slope = self._vdot(G, p)
                 if slope >= 0:
                     S, Y = [], []
-                    p = self._vneg(self._vprecond(G))
+                    p = self._vscale(self._vprecond(G), -0.5)
                     slope = self._vdot(G, p)
                 accepted = False
                 for attempt in range(2):
@@ -1121,11 +1130,11 @@ class MAPLensing:
                                         cg=info[-1]["cg"] + aux["cg"]["iters"],
                                         cg_converged=aux["cg"]["converged"], seconds=time.time() - t0)
                         S, Y = [], []
-                        p = self._vneg(self._vprecond(G))
+                        p = self._vscale(self._vprecond(G), -0.5)
                         slope = self._vdot(G, p)
                     elif S:
                         S, Y = [], []
-                        p = self._vneg(self._vprecond(G))
+                        p = self._vscale(self._vprecond(G), -0.5)
                         slope = self._vdot(G, p)
                     else:
                         break

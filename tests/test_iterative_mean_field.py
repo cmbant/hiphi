@@ -241,3 +241,17 @@ def test_masked_solver_gradient(cmb, sky, curl):
         assert np.allclose(g - g0, np.where(keep, m0, 0), atol=1e-6 * np.max(np.abs(g)))
         assert np.isclose((ev(step(1))[0] - ev(step(-1))[0]) / (2 * h), mp.dot(g, v), rtol=1e-4)
         assert abs(mp.dot(gf[part], v)) > 1e-3 * abs(mp.dot(g, v))
+
+
+def test_run_deep_polarization_steps(cmb):
+    """Deep polarization: the scaled initial inverse Hessian gives accepted full steps and a steadily decreasing
+    objective (unscaled it is about twice too large, and steps are rejected)."""
+    exp = qb.Experiment(delta_T=1.5 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=500, lmax_P=500)
+    n = 64
+    mp = MAPLensing(exp, "EB", spec=cmb, Lmax=500, lmax_unl=800, sky="flat", n=n, box=2 * np.pi * n / 1350, nthreads=2)
+    data, _ = mp.simulate(np.random.default_rng(1))
+    info = mp.run(*data, n_iter=8, cg_tol=1e-5).info
+    J = np.array([i["J"] for i in info[1:]])
+    assert np.all(np.diff(J) < 0)
+    assert all(i["step"] == 1 for i in info[2:])
+    assert info[-1]["gnorm"] < 0.15 * info[1]["gnorm"]
