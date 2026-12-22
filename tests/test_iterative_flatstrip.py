@@ -321,3 +321,24 @@ def test_nan_preconditioner_is_not_converged():
     nan = lambda x: x * np.nan                                    # noqa: E731
     assert _solve_harm_pcg_energy(op, lambda x: x, nan, b)[2][-1] == np.inf
     assert _solve_harm_pcg_energy_batch(op, lambda x: x, nan, b[None])[2][0][-1] == np.inf
+
+
+def test_tiles_hole_position_and_deep_pixel():
+    """The iteration count does not depend on where a hole lies relative to the tiles (every pixel is in four tiles, also
+    when the cells do not divide n), and one very deep pixel does not switch the tiles off."""
+    n = 64
+    X, Y = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+
+    def solve(w):
+        op, noise, S, _ = _setup(n, "T", w.astype(float), snr=1e4, ld=600)
+        M = make_flat_strip_precond(op, noise, S, "T")
+        b = S(noise.data_to_harm((np.random.default_rng(4).standard_normal((n, n)),)))
+        _, it, res = _solve_harm_pcg_energy(op, lambda u: u + S(noise.apply_Ninv(S(u))), M, b, tol=1e-6, maxiter=250)
+        assert res[-1] < 1e-6
+        return it
+
+    for shift in (0, 5, 10, 12):
+        assert solve(np.hypot(X - 20 - shift, Y - 20 - shift) > 10.0) < 35
+    w = 1.0 * (np.hypot(X - 32, Y - 32) < 23)
+    w[30, 33] = 2000.0
+    solve(w)

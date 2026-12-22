@@ -351,19 +351,22 @@ sphere. On a 15-degree box (n = 256, 4' beam, lmax 1500, tolerance 1e-6, four co
 | sharp rectangular patch | `T`, 3 muK-arcmin | 0.4 s | 39 iterations, 0.6 s | 8 outer, 2 s |
 | the same | `T`, 1 muK-arcmin | 0.5 s | 89, 1.6 s | 8, 3 s |
 | the same | `TEB`, 3 muK-arcmin | 2 s | 39, 3 s | 15, 16 s |
-| disc | `T`, 3 muK-arcmin | 4 s | 51, 2 s | 8, 6 s |
-| the same | `T`, 1 muK-arcmin | 4 s | 107, 5 s | 8, 12 s |
-| the same | `TEB`, 3 muK-arcmin | 17 s | 59, 10 s | 15, 52 s |
-| irregular outline and island, 30 holes, depth varying by 2.3 | `T`, 3 muK-arcmin | 9 s | 70, 4 s | 8, 8 s |
-| annulus | `T`, 3 muK-arcmin | 17 s | 67, 4 s | 8, 11 s |
+| disc | `T`, 3 muK-arcmin | 3 s | 52, 2 s | 8, 7 s |
+| the same | `T`, 1 muK-arcmin | 3 s | 105, 5 s | 8, 11 s |
+| the same | `TEB`, 3 muK-arcmin | 15 s | 58, 10 s | 15, 50 s |
+| irregular outline and island, 30 holes, depth varying by 2.3 | `T`, 3 muK-arcmin | 8 s | 72, 4 s | 8, 9 s |
+| annulus | `T`, 3 muK-arcmin | 16 s | 69, 4 s | 8, 10 s |
 
 The set-up (for the unlensed and the lensed covariance) is done once per `MAPLensing`. The strip blocks are dense: 21 MB
 for `T` and up to 190 MB for `TEB` at this size, growing as the cube of `lmax * box`; the tiles take 30 to 160 MB,
-growing with the length of the edges. For `T` on a disc at n = 512 and lmax 3000 the solves take 60 iterations (12 s)
-and 20 outer iterations (56 s). `prec="iso"` selects the earlier pixel-dual solver, which does not converge on
+growing with the length of the edges. For `T` on a disc at n = 512 and lmax 3000 the solves take 53 iterations (12 s)
+and 20 outer iterations (62 s). `prec="iso"` selects the earlier pixel-dual solver, which does not converge on
 high-S/N patches. Deep masked `"EB"` keeps `"delens"`, which is faster there at a lensed `phi`. At `phi = 0`,
 mean-field simulations are batched as on the sphere. A masked MAP run for `T` on the disc, with its mean-field
 simulations, converges in 42 s.
+
+`dev/compare_lensit.py` compares the flat-sky filter and MAP with [LensIt](https://github.com/carronj/lensit); results in
+`dev/lensit_comparison.md`.
 
 The solver subtracts the masked QE mean field at the starting point. By default (`mf="hybrid"`) it combines a one-time
 signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations)
