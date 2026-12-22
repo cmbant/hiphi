@@ -74,7 +74,7 @@ def _c_mp_x(s, t, Cg, Cp, l):
 
 def test_fullsky_response_perp_vs_3j(cmb, lmax=8):
     """Independent harmonic Wigner-3j check of FullSkyBiases.response with Cperp (both perp_EB and perp_TB,
-    lensing and curl) ."""
+    lensing and curl)."""
     from sympy.physics.wigner import wigner_3j
     cache = {}
 

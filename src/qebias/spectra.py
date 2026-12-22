@@ -156,7 +156,7 @@ def camb_accurate_lmax(pars):
 
 def _camb_perp(grad, version):
     """perp_EB, perp_TB (module convention) from the columns PP_perp, TP_perp of CAMB's get_lensed_gradient_cls.
-    CAMB up to 2.0.5 returns minus LCH Eqs. (95)-(96) for both (camb_perp_signs.md), which is this convention;
+    CAMB up to 2.0.5 returns minus LCH Eqs. (95)-(96) for both, which is this convention;
     from 2.0.6 CAMB follows Eqs. (95)-(96), with the sign of Eq. (99) corrected."""
     sign = 1.0 if _version_tuple(version) < (2, 0, 6) else -1.0
     return sign * grad[:, 3] / 2, sign * grad[:, 5]
