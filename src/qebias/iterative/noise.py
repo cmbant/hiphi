@@ -153,7 +153,7 @@ def _sim_noise_P(nP, rng):
     # Eigenvector for lam1: (cos a, sin a) where tan(2a) = 2 qu / (qq - uu)
     ang = 0.5 * np.arctan2(2.0 * qu, df)
     c, s = np.cos(ang), np.sin(ang)
-    floor = 1e-12 * lam1        # one measured polarization angle: the other combination has no information
+    floor = 1e-14 * lam1        # round-off of lam2: one measured polarization angle, no information on the other
     z1 = rng.standard_normal(qq.shape)
     z2 = rng.standard_normal(qq.shape)
     a1 = np.where(lam1 > 0, z1 / np.sqrt(np.where(lam1 > 0, lam1, 1.0)), 0.0)
@@ -237,6 +237,14 @@ class IsotropicNoise:
                     raise ValueError(f"the {'TEB'[i]} data have shape {np.shape(maps_[i])}, expected "
                                      f"{self.op.band_dat.shape} Fourier coefficients")
             vals = [np.where(self.op.band_dat, maps_[i], 0) for i in used]
+            # A real Fourier array is valid for a cosine-only map. An arbitrary
+            # real pixel map generally lacks the even symmetry of that spectrum.
+            for a in vals:
+                if np.isrealobj(a):
+                    neg = (-np.arange(a.shape[0])) % a.shape[0]
+                    tolerance = 1e-10 * np.max(np.abs(a))
+                    if np.max(np.abs(a - a[np.ix_(neg, neg)])) > tolerance:
+                        raise ValueError("real-valued Fourier coefficients must be even under wavevector reversal")
         return np.stack([np.asarray(v, complex) for v in vals])
 
     def apply_Ninv(self, x):

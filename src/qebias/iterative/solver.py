@@ -336,7 +336,6 @@ class MAPLensing:
             lidx = packed_index(Lmax)[0]
             keep = (lidx >= 1) & (clpp[lidx] > 0)
             per = lambda a: np.where(keep, np.asarray(a)[lidx], 0.0)     # noqa: E731
-            self.dot = lambda a, b: self.op.dot(a, b)                      # noqa: E731
             self._lidx = lidx
         else:
             Rmf, _, RF_full = mf_response_flat(self.op, self.C, F0_mf, fields, Ninv=Ninv_mf)
@@ -346,7 +345,6 @@ class MAPLensing:
             keep = self.op.band_phi(Lmax) & (t >= 0.5) & (cpp_t > 0)
             clpp_mode = cpp_t
             per = lambda a: np.where(keep, a, 0.0)                         # noqa: E731
-            self.dot = lambda a, b: self.op.dot(a, b)                      # noqa: E731
         self.keep = keep
         cpp_mode = per(clpp) if sky == "full" else np.where(keep, clpp_mode, 0.0)
         self.prior = np.where(keep, 1.0 / np.where(keep, cpp_mode, 1.0), 0.0)
@@ -520,6 +518,10 @@ class MAPLensing:
                                    prec=prec, chol_max=chol_max, ring_lmax=ring_lmax)
 
     # ---- helpers ------------------------------------------------------------------------------------------------
+    def dot(self, a, b):
+        """Real inner product on the solver's harmonic layout."""
+        return self.op.dot(a, b)
+
     def _zero_phi(self):
         return np.zeros(self.keep.shape, complex)
 
@@ -797,8 +799,6 @@ class MAPLensing:
         if self.noise.is_isotropic:
             if q is not None or u is not None:
                 raise ValueError("isotropic noise expects harmonic coefficients (t, e, b), not pixel maps (q, u)")
-            if self.sky == "flat" and any(a is not None and np.isrealobj(a) and np.any(a) for a in (t, e, b)):
-                raise ValueError("isotropic noise on the flat sky expects complex Fourier coefficients, not real maps")
             return self.noise.prepare_data(t=t, e=e, b=b)
         if q is None and e is not None:
             if np.iscomplexobj(e):
@@ -1053,9 +1053,14 @@ class MAPLensing:
         self._check_amplitude(d)
         default_iter = n_iter is None
         n_iter = 60 if default_iter else int(n_iter)
+        mf0_split = mf0_n = None
         if isinstance(init, MAPResult):
-            mf0 = init.mf0 if mf0 is None else mf0
-            mf_qe = init.mf_qe if mf_qe is None else mf_qe
+            if init.solver is self:
+                if mf0 is None:
+                    mf0, mf0_split, mf0_n = init.mf0, init.mf0_split, init.mf0_n
+                mf_qe = init.mf_qe if mf_qe is None else mf_qe
+            # The arrays below can still seed a compatible new solver; its mean fields
+            # belong to that solver and are computed separately.
             init = (init.phi[-1], init.omega[-1]) if self.curl and init.omega is not None else init.phi[-1]
             if self.curl and not isinstance(init, tuple):
                 init = (init, self._zero_phi())
@@ -1063,7 +1068,6 @@ class MAPLensing:
             warnings.warn("explicit harmonic noise has no matching Experiment QE, using Newton start", stacklevel=2)
             init = "newton"
         mc_mf = None
-        mf0_split = mf0_n = None
         if self._mf_const:
             if mf0 is None:
                 mf0, minfo = mc_mean_field(self.op, self.wf, None, self.Lmax, n_sims=mf_sims, seed=mf_seed,
@@ -1276,8 +1280,9 @@ class MAPLensing:
             _warn_cg("MAPLensing.run: the Wiener filter of the mean-field simulations",
                      sum(i.get("mf_cg_bad", 0) for i in info), len(info) * mc_mf.n_sims,
                      "simulation solves of accepted evaluations")
-        converged = bool(gn <= grad_tol * g0)
-        if default_iter and not converged and len(info) > n_iter:
+        reached_gradient = bool(np.isfinite(gn) and gn <= grad_tol * g0)
+        converged = reached_gradient and bool(aux["cg"]["converged"]) and not aux.get("mf", {}).get("cg_bad", 0)
+        if default_iter and not reached_gradient and len(info) > n_iter:
             warnings.warn(f"MAPLensing.run: |g| / |g(0)| = {gn / g0:.1e} > grad_tol = {grad_tol:g} after {n_iter} iterations; "
                           "continue with init=res, or raise n_iter", RuntimeWarning, stacklevel=2)
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe,

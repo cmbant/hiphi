@@ -654,9 +654,26 @@ def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
                                                                   PchipInterpolator(Ln[hi_n], qr.imag)))
                 L1, L2 = float(Ln[hi_n][0]), float(Ln[hi_n][-1])
 
-                def f(tt, lowf=lowf, qf=qf, Rs=Rs, L1=L1, L2=L2):
+                # Spherical support can end before the continuum convolution does, especially
+                # for parity-odd estimators. Interpolate the continuum samples past the join.
+                tail = Ln >= L2
+                direct_tail = (PchipInterpolator(Ln[tail], Rn[tail].real, extrapolate=False)
+                               if np.count_nonzero(tail) > 1 else None)
+                imag_tail = (PchipInterpolator(Ln[tail], Rn[tail].imag, extrapolate=False)
+                             if direct_tail is not None and np.iscomplexobj(Rn) else None)
+
+                def f(tt, lowf=lowf, qf=qf, Rs=Rs, L1=L1, L2=L2,
+                      direct_tail=direct_tail, imag_tail=imag_tail):
                     tc = np.clip(tt, L1, L2)
-                    return np.where(tt <= L1, lowf(np.minimum(tt, L1)), _interp(Rs, tt, band=False) * qf(tc))
+                    mid = _interp(Rs, tt, band=False) * qf(tc)
+                    out = np.where(tt <= L1, lowf(np.minimum(tt, L1)), mid)
+                    if direct_tail is not None:
+                        t_tail = np.maximum(tt, L2)
+                        v = direct_tail(t_tail)
+                        if imag_tail is not None:
+                            v = v + 1j * imag_tail(t_tail)
+                        out = np.where(tt > L2, v, out)
+                    return out
             else:
                 f = lowf
             hit = cache[key] = (rec, f, R0, float(Ln[-1]))

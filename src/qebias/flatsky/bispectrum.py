@@ -1549,7 +1549,7 @@ class FlatKernels:
     # ---- second-order mean-squared power-spectrum bias N^(2)_M ----------------------------------------------------
     def N2_Mu(self, Ls, clpp, nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """Unnormalized second-order mean-squared power-spectrum bias of estimators x and y at the multipoles Ls
-        (flat sky; the counterpart of FlatN2.N2u, lensing_bispectrum.tex eq:rotMM):
+        (flat sky; the counterpart of FlatN2.N2u, lensing_bispectrum.tex eq:n2m):
 
           N^(2)u_{M,xy}(L) = (1/2) int_q R2u_x(L; q, L - q) conj(R2u_y(L; q, L - q)) C^phiphi_q C^phiphi_|L - q|.
 

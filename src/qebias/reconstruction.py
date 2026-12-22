@@ -461,7 +461,7 @@ class Reconstruction:
     def N2_M(self, Ls, norm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
         """Second-order mean-squared power-spectrum bias N^(2)_M (flat sky, FlatKernels.N2_M) at the multipoles Ls:
         (1/2) int_q |R2(L; q, L - q)|^2 C^phiphi_q C^phiphi_|L - q| (the counterpart of the pair bias N2 = N^(2)_P,
-        lensing_bispectrum.tex eq:rotMM).  Normalized with the kernel-grid response (cancelling quadrature error)
+        lensing_bispectrum.tex eq:n2m).  Normalized with the kernel-grid response (cancelling quadrature error)
         and zeroed where the full-sky response vanishes.  The response spectra must extend to about lmax + 2000
         (spec_lmax) and the lens modes run to qmax (default max(2 lmax, lmax + 2000), at least that of N2; C^phiphi must reach
         it).  f2: "exact" (spec["gradgrad"], default when present) or "grad"; nq: (radial, angular) points of the
@@ -664,10 +664,12 @@ class _UnresolvedB:
 
     MARGIN = 2500           # E modes to lmax_P + MARGIN
 
-    def __init__(self, exp, used, spec):
+    def __init__(self, exp, used, spec, Lmax_delens=None):
         from .iterative.meanfield import _ScatterEB
         lb = exp.lmax_P
-        n = min(len(spec["unl_EE"]), len(spec["pp"]), lb + self.MARGIN + 1) - 1
+        n = min(len(spec["unl_EE"]) - 1, lb + self.MARGIN)
+        Ld = len(spec["pp"]) - 1 if Lmax_delens is None else Lmax_delens
+        Ld = min(Ld, len(spec["pp"]) - 1, lb + n)
         l = np.arange(n + 1)
         TT, EE, TE = (np.asarray(spec["unl_" + k], float)[:n + 1] for k in ("TT", "EE", "TE"))
         C = np.moveaxis(np.array([[TT, TE], [TE, EE]]), -1, 0)
@@ -676,16 +678,18 @@ class _UnresolvedB:
                                                (exp.lmax_T, exp.lmax_P))):
             if f in used:
                 ok = (l >= max(lo, 2)) & (l <= hi)
-                Ni[ok, i, i] = 1 / np.maximum(np.asarray(N)[l[ok]], 1e-10 * C[ok, i, i])
+                den = np.maximum(np.asarray(N)[l[ok]], 1e-10 * C[ok, i, i])
+                Ni[ok, i, i] = np.divide(1.0, den, out=np.zeros_like(den), where=den > 0)
         # C - C (C + N)^-1 C = C (1 + N^-1 C)^-1, the covariance of the unlensed E given the data
         self.E = np.linalg.solve(np.swapaxes(np.eye(2) + Ni @ C, 1, 2), np.swapaxes(C, 1, 2))[:, 1, 1]
         self.E[:2] = 0
-        self.n, self.lb, self.K = n, lb, _ScatterEB(lb, n, n)
+        self.n, self.lb, self.K = n, lb, _ScatterEB(lb, n, Ld)
 
     def add(self, BB, clpp):
         """BB plus the B modes made from the unresolved E by lenses of spectrum clpp."""
-        out, c = np.array(BB, float), np.zeros(self.n + 1)
-        m = min(len(clpp), self.n + 1)
+        out = np.array(BB, float)
+        c = np.zeros(self.K.Lmax + 1)
+        m = min(len(clpp), len(c))
         c[:m] = clpp[:m]
         out[2:self.lb + 1] += self.K.forward(self.E, self.K.lenses(c))[2:]
         return out
@@ -749,7 +753,8 @@ class IterativeLensing:
             raise ValueError(f"the CAMB spectra end at L = {len(clpp) - 1} < Lmax_delens = {Ld}")
         L = np.arange(Ld + 1)
         nf = norm_factor(L[:Lmax + 1], "kappa")
-        self._unres = _UnresolvedB(exp, used, spec) if unresolved_E and n_iter > 0 and "B" in used else None
+        self._unres = (_UnresolvedB(exp, used, spec, Ld)
+                       if unresolved_E and n_iter > 0 and "B" in used else None)
         self.steps, self.N0s = [], []
         self.Ws = [np.zeros(Ld + 1)]
         for it in range(n_iter + 1):
