@@ -343,3 +343,48 @@ def test_line_search_low_information(cmb):
         J0 = mp.evaluate(res.phi[1], d, cg_tol=1e-11)[0]
         J1 = mp.evaluate(res.phi[1], d, cg_tol=1e-3)[0]
         assert abs(J1 - J0) < 1e-6 * abs(J0)
+
+
+def test_run_convergence_and_input_checks(cmb):
+    """converged and the warning of the default n_iter, init=MAPResult, and the checks of the data and of the grid."""
+    import warnings
+    exp = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=2, lmax_T=300, lmax_P=300)
+    n, kw = 48, dict(spec=cmb, Lmax=300, lmax_unl=400, sky="flat", nthreads=2)
+    box = 2 * np.pi * n / 1000
+    mp = MAPLensing(exp, "EB", n=n, box=box, curl=True, **kw)
+    data, _ = mp.simulate(np.random.default_rng(1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        res = mp.run(*data)
+        assert res.converged and len(res.info) < 40
+        again = mp.run(*data, init=res)
+        assert again.converged and len(again.info) == 2
+        assert np.array_equal(again.omega[-1], res.omega[-1])
+        assert not mp.run(*data, n_iter=1, init="zero", grad_tol=1e-9).converged
+    with pytest.raises(ValueError, match="tuple"):
+        mp.run(*data, init=res.phi[-1])
+    for s in (1e-6, 2.0):
+        with pytest.warns(UserWarning, match="times the power expected"):
+            mp.run(None, s * data[1], s * data[2], n_iter=1)
+    with pytest.raises(ValueError, match="complex Fourier"):
+        mp.run(None, data[1].real, data[2].real)
+    with pytest.warns(UserWarning, match="below lmax_unl = 400"):
+        MAPLensing(exp, "EB", n=24, box=box, **kw)
+
+
+def test_linear_mode_masked_mean_field(cmb):
+    """mf="linear" with pixel noise contains the mean field of the mask at phi = 0."""
+    from qebias.iterative import FlatPixelNoise
+    n, ld = 32, 200
+    box = 2 * np.pi * n / 700
+    mask = np.zeros((n, n))
+    mask[6:26, 6:26] = 1
+    noise = FlatPixelNoise(n, box, ld, ninv_T=mask * (box / n) ** 2 / (10 * qb.spectra.ARCMIN) ** 2, fields="T")
+    mp = MAPLensing(spec=cmb, noise=noise, Lmax=ld, lmax_unl=ld + 50, mf="linear", nthreads=2)
+    data, _ = mp.simulate(np.random.default_rng(1))
+    res = mp.run(*data, n_iter=2, mf_sims=4)
+    assert res.mf0 is not None and res.mf0_n == 4
+    d = mp.data(*data)
+    zero = np.zeros_like(res.phi[0])
+    G, G0 = mp.evaluate(zero, d, mf0=res.mf0)[1], mp.evaluate(zero, d)[1]
+    assert np.allclose(G - G0, np.where(mp.keep, res.mf0, 0), atol=1e-6 * np.abs(G).max())

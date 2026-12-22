@@ -30,15 +30,15 @@ def test_scatter_kernel(cmb):
     C, _, cpp = _model(cmb, ld, lu, 1.0)
     cpp = np.array(cmb["pp"][:lu + 1])
     K = _ScatterEB(ld, lu, lu)
-    K.set_lenses(cpp, 0.3 * cpp)
+    a = K.lenses(cpp, 0.3 * cpp)
     rng = np.random.default_rng(1)
     f = rng.random(ld + 1)
-    x, y = K.forward(C[:, 1, 1]), K.adjoint(f)
+    x, y = K.forward(C[:, 1, 1], a), K.adjoint(f, a)
     w = lambda n: 2 * np.arange(n + 1) + 1                                                            # noqa: E731
     assert np.isclose(np.sum(w(ld) * f * x), np.sum(w(lu) * y * C[:, 1, 1]), rtol=1e-11)
-    K.set_lenses(cpp)
+    a = K.lenses(cpp)
     l = np.array([50, 150, 300])
-    assert np.allclose(K.forward(C[:, 1, 1])[l], np.asarray(cmb["len_BB"])[l], rtol=0.06)
+    assert np.allclose(K.forward(C[:, 1, 1], a)[l], np.asarray(cmb["len_BB"])[l], rtol=0.06)
 
 
 @pytest.mark.parametrize("fields", ["EB", "TEB"])
@@ -128,9 +128,9 @@ def test_deterministic_equivalent_random_matrix():
     wd, wu = 2 * np.arange(ld + 1) + 1, 2 * np.arange(lu + 1) + 1
 
     class Kernel:
-        set_lenses = staticmethod(lambda *a: None)
-        forward = staticmethod(lambda c: V @ (wu * c))
-        adjoint = staticmethod(lambda f: V.T @ (wd * f))
+        lenses = staticmethod(lambda *a: None)
+        forward = staticmethod(lambda c, a: V @ (wu * c))
+        adjoint = staticmethod(lambda f, a: V.T @ (wd * f))
 
     fun = MeanFieldFunctional(C, Ninv, 5, "EB")
     fun.K = Kernel
@@ -248,7 +248,7 @@ def test_run_deep_polarization_steps(cmb):
     objective (unscaled it is about twice too large, and steps are rejected)."""
     exp = qb.Experiment(delta_T=1.5 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=500, lmax_P=500)
     n = 64
-    mp = MAPLensing(exp, "EB", spec=cmb, Lmax=500, lmax_unl=800, sky="flat", n=n, box=2 * np.pi * n / 1350, nthreads=2)
+    mp = MAPLensing(exp, "EB", spec=cmb, Lmax=500, lmax_unl=800, sky="flat", n=n, box=2 * np.pi * n / 1700, nthreads=2)
     data, _ = mp.simulate(np.random.default_rng(1))
     info = mp.run(*data, n_iter=8, cg_tol=1e-5).info
     J = np.array([i["J"] for i in info[1:]])

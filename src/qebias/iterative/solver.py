@@ -13,7 +13,7 @@ Mean-field options for g^MF(phi) = grad (1/2) ln det Cov(phi):
   * "analytic" (default for isotropic noise): gradient of the average of (1/2) ln det Cov(phi) over lenses with the
     power spectrum of phi (meanfield.MeanFieldFunctional), which is R_L[C^phiphi of phi] phi_LM: exact to linear
     order in phi, and good to a few per cent of simulations at the phi of a MAP estimate;
-  * "linear": R^MF phi with the phi = 0 response, several times too large at the true phi for deep polarization data;
+  * "linear": R^MF phi with the phi = 0 response (plus g^MF(0) for pixel noise), several times too large at the true phi for deep polarization data;
   * "hybrid" (default for pixel noise): Monte Carlo g^MF(0) computed once at phi = 0 (signal-only with isotropic
     control variate) plus the "analytic" finite-phi term for the mean depth of the observed area and the power of phi
     per observed area;
@@ -39,7 +39,7 @@ from ..flatsky.maps import _interp, annular_power
 from ..maps import alm_power, gaussian_alm, packed_index
 from ..reconstruction import norm_factor
 from .operators import CurvedLensingOp, FlatLensingOp
-from .wiener import WienerFilter, FIELDS
+from .wiener import PerMode, WienerFilter, FIELDS
 from .meanfield import MCMeanField, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise
 
@@ -78,7 +78,8 @@ class MAPResult:
       omega: list of curl potential estimates per iteration when solver.curl=True (None otherwise);
       mf0_split: half-ensemble split (mf0_a, mf0_b) of the phi = 0 MC mean field when computed with mf_sims >= 2
         (enables zero-extra-solve mean-field noise bias subtraction in power spectra);
-      mf0_n: number of simulations in mf0 when computed here (the halves of mf0_split use 2 (mf0_n // 2))."""
+      mf0_n: number of simulations in mf0 when computed here (the halves of mf0_split use 2 (mf0_n // 2));
+      converged: whether the gradient reached grad_tol times its value at phi = 0."""
     phi: list
     xwf: np.ndarray
     xbar: np.ndarray
@@ -89,6 +90,7 @@ class MAPResult:
     omega: list = None
     mf0_split: tuple = None
     mf0_n: int = None
+    converged: bool = None
 
     def normalized(self, W, step=-1, norm="phi", field="lens"):
         """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, e.g. IterativeLensing.W, or the
@@ -186,12 +188,15 @@ class MAPLensing:
       IsotropicNoise from `exp`;
     spec: spectra dict (spectra.camb_spectra; unl_* to lmax_unl, len_* to lmax and pp to Lmax; grad_* also used by
       isotropic qe_start when present, falling back to len_* otherwise);
-    Lmax: largest multipole of phi (default lmax of the data);
-    lmax_unl: band of the unlensed CMB (default lmax + 500, within the spectra);
+    Lmax: largest multipole of phi (default lmax of the data).  Lenses beyond it are left out of the model and bias
+      the estimate: about 5% in power at L = 200-400 for EB with lmax = Lmax = 1000, and more for smaller Lmax, so take
+      Lmax of about 2000 for lmax of 1000 or less (simulate() draws lenses to Lmax only, and does not show it);
+    lmax_unl: band of the unlensed CMB (default lmax + 500, within the spectra).  Polarization needs that margin: with
+      lmax_unl = lmax the power is 1.4 times too large at L > lmax / 2 for EB at lmax 1000 (T changes by 2%);
     sky: "full" (default when noise is omitted), or "flat" with n (pixels per side) and box (side in radians);
       inferred from `noise` when a pixel noise model is given;
     mf: mean-field mode: "auto" (default: "analytic" for isotropic noise, "hybrid" for pixel noise), "analytic"
-      (isotropic noise; finite-phi response), "linear" (phi = 0 response),
+      (isotropic noise; finite-phi response), "linear" (phi = 0 response; for pixel noise with the MC g^MF(0)),
       "hybrid" (MC g^MF(0) + the finite-phi analytic term), "mc0" (constant MC g^MF(0)), "mc" (phi-dependent MC with common
       random numbers) or "none";
     band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax, which keeps the remapped field
@@ -252,6 +257,9 @@ class MAPLensing:
         self.spec = spec
         nspec = min(len(spec["unl_TT"]), len(spec["pp"])) - 1
         self.lmax_unl = int(lmax_unl) if lmax_unl is not None else min(ld + 500, nspec)
+        if lmax_unl is None and used_P and nspec < ld + 500:
+            warnings.warn(f"the spectra end at {nspec}: lmax_unl is cut from lmax + 500 = {ld + 500} to that, which biases "
+                          "polarization reconstructions at high L (give longer spectra)", UserWarning, stacklevel=2)
         self.Lmax = int(Lmax) if Lmax is not None else ld
         lu, Lmax = self.lmax_unl, self.Lmax
         if lu < ld or lu > nspec or Lmax > nspec:
@@ -301,6 +309,8 @@ class MAPLensing:
         if mf == "analytic" and not noise.is_isotropic:
             raise ValueError("mf='analytic' needs isotropic noise; use 'hybrid', 'mc' or 'linear'")
         self.mf = mf
+        # modes with a constant term, the mean field at phi = 0 of a mask or varying depth
+        self._mf_const = mf in ("hybrid", "mc0") or (mf == "linear" and not noise.is_isotropic)
 
         Ninv_full = noise.mean_Ninv_spec("full")
         Ninv_obs = noise.mean_Ninv_spec("obs")
@@ -347,6 +357,12 @@ class MAPLensing:
             fun = MeanFieldFunctional(self.C, Ninv_mf, Lmax, fields)
             if fun.active:
                 self._mf_fun = fun
+                lat = ((n - 1) // 2) * 2 * np.pi / box if sky == "flat" else np.inf
+                if lat < lu:
+                    warnings.warn(f"the {n} x {n} grid of the {np.degrees(box):.3g} degree box reaches |l| = {lat:.0f}, below "
+                                  f"lmax_unl = {lu}: the mean field at finite phi is then wrong at high L (use n >= "
+                                  f"{2 * int(np.ceil(lu * box / (2 * np.pi))) + 1}, or a smaller lmax and lmax_unl)", UserWarning,
+                                  stacklevel=2)
                 if sky == "flat":                                      # linear interpolation in t = |L| - shift
                     self._mf_band = self.op.band_phi(Lmax) & (self.op.t >= 0.5)
                     tc = np.clip(self.op.t[self._mf_band], 0, Lmax)
@@ -749,12 +765,30 @@ class MAPLensing:
         phi = np.where(self.keep, self._qe_norm_inv() * gqd, 0)
         return (phi, mf_qe) if return_mf else phi
 
+    def _check_amplitude(self, d):
+        """Warn when the power of harmonic data is far from that of the lensed spectra plus noise (wrong units, or a beam
+        that was not divided out): chi^2 per mode of the data with the isotropic covariance of the model."""
+        if not self.noise.is_isotropic or not np.any(d):
+            return
+        F = PerMode(self.op, _iso_inv_cov(self._Clen_dat, self.Ninv, self.fields), "dat", self.fields)
+        on = np.einsum("kii->ki", F.table) > 0
+        if self.sky == "full":
+            on = on * (2 * np.arange(len(on)) + 1)[:, None]
+        ndof = np.sum(on)
+        x = sum(self.op.dot(a, b) for a, b in zip(d, F(d))) / max(ndof, 1)
+        if ndof and not 0.7 - 5 * np.sqrt(2 / ndof) < x < 1.5 + 5 * np.sqrt(2 / ndof):
+            warnings.warn(f"the data have {x:.2g} times the power expected from the lensed spectra and the noise: check their "
+                          "units (those of the spectra, muK) and that the beam and pixel window are divided out", UserWarning,
+                          stacklevel=3)
+
     def data(self, t=None, e=None, b=None, *, q=None, u=None):
         """Prepare data for the solver's noise model: stacked harmonic coefficients (t, e, b) for isotropic noise,
         or real pixel maps (t, q, u) for pixel noise (positional (t, q, u) is also accepted)."""
         if self.noise.is_isotropic:
             if q is not None or u is not None:
                 raise ValueError("isotropic noise expects harmonic coefficients (t, e, b), not pixel maps (q, u)")
+            if self.sky == "flat" and any(a is not None and np.isrealobj(a) and np.any(a) for a in (t, e, b)):
+                raise ValueError("isotropic noise on the flat sky expects complex Fourier coefficients, not real maps")
             return self.noise.prepare_data(t=t, e=e, b=b)
         if q is None and e is not None:
             if np.iscomplexobj(e):
@@ -846,7 +880,6 @@ class MAPLensing:
             cmb = gaussian_alm(C, rng=rng)
         else:
             from .meanfield import _draw_white_unl
-            from .wiener import PerMode
             cmb = PerMode(op, C, "unl", "TEB").sqrt()(_draw_white_unl(op, 3, rng))
         used = FIELDS[self.fields]
         cmb = [cmb[i] if i in used else None for i in range(3)]
@@ -894,7 +927,8 @@ class MAPLensing:
         accepted as another name of cg_maxiter).  With curl=True, omega is the curl potential (default zero), phi
         may also be a tuple (phi, omega), and the gradient is the tuple (G_phi, G_omega).  Returns (J, gradient,
         aux) with aux a dict of xwf, xbar, u and the conjugate-gradient report cg. For mf="mc", J excludes
-        the log determinant while the gradient includes its MC estimate. For hybrid and mc0 supply mf0."""
+        the log determinant while the gradient includes its MC estimate. For hybrid and mc0 (and linear with pixel noise)
+        supply mf0, the mean field at phi = 0 (MAPResult.mf0), which is otherwise left out."""
         maxiter = cg_maxiter if maxiter is None else maxiter
         if self.curl and isinstance(phi, tuple):
             phi, omega = phi
@@ -947,7 +981,7 @@ class MAPLensing:
         # mean field: linear and finite-phi terms, and the value at phi = 0 where there is one
         Pf, gf, gf_c = self._mf_finite(phi, om)
         aux = dict(xwf=xwf, xbar=xbar, u=u, cg=info)
-        with_mf0 = mf0 is not None and self.mf in ("hybrid", "mc0")
+        with_mf0 = mf0 is not None and self._mf_const
         A = (self.Rmf + self.prior) * phi
         J = J_data + 0.5 * self.dot(phi, A) + Pf
         G = A + gf - gqd
@@ -966,16 +1000,20 @@ class MAPLensing:
             Gc = Gc + g0
         return J, (G, Gc), aux
 
-    def run(self, t=None, e=None, b=None, n_iter=10, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
+    def run(self, t=None, e=None, b=None, n_iter=None, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
             grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=20, mf_seed=0,
             mf_method="sig_cv", mf0=None, mf_qe=None, callback=None, cg_tol_adapt=True, cg_tol_max=None,
             ew_gamma=2e-2):
         """MAP estimate from the data (t, e, b) (isotropic harmonic) or (t, q, u) (pixel noise; unused fields may be
-        None).  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
+        None).  n_iter: largest number of L-BFGS iterations, which stop when the norm of the gradient is grad_tol times
+        that at phi = 0 (MAPResult.converged).  The default is 60, with a warning when that is not enough: 3-10 suffice for
+        most data, but polarization at 1 muK-arcmin and lmax 1000 takes 20-40.  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
         quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi (or `(phi, omega)` tuple when
-        curl=True), e.g. res.phi[-1] of an earlier run to continue it.  For Monte Carlo mean-field modes ("hybrid",
-        "mc0", "mc"), `mf_sims`, `mf_seed` and `mf_method` control the simulation ensemble, and precomputed `mf0` /
-        `mf_qe` may be passed in to reuse across data realizations.  With `cg_tol_adapt=True` (default), uses an
+        curl=True), e.g. res.phi[-1] of an earlier run, or that MAPResult itself (with its omega, mf0 and mf_qe), to
+        continue it.  For Monte Carlo mean-field modes ("hybrid",
+        "mc0", "mc", and "linear" with pixel noise), `mf_sims`, `mf_seed` and `mf_method` control the simulation ensemble, and precomputed `mf0` /
+        `mf_qe` may be passed in to reuse across data realizations (20 simulations leave a noise of 10-25% of phi for a masked
+        temperature map at lmax 1500; use a few hundred for a final result).  With `cg_tol_adapt=True` (default), uses an
         Eisenstat-Walker adaptive Wiener-filter tolerance (loose early, tightened monotonically to `cg_tol` as the
         gradient norm drops, and always solving the final accepted iterate at exact `cg_tol`).  callback(phi, info):
         called after each accepted L-BFGS iteration with the estimate (the tuple (phi, omega) when curl=True) and its
@@ -983,12 +1021,21 @@ class MAPLensing:
         limit of each Wiener-filter solve (WienerFilter.solve; pixel-noise solves at phi = 0, which need no lensing
         transforms, may take up to min(1500, 15 cg_maxiter) iterations).  Returns a MAPResult."""
         d = self.data(t, e, b, q=q, u=u)
+        self._check_amplitude(d)
+        default_iter = n_iter is None
+        n_iter = 60 if default_iter else int(n_iter)
+        if isinstance(init, MAPResult):
+            mf0 = init.mf0 if mf0 is None else mf0
+            mf_qe = init.mf_qe if mf_qe is None else mf_qe
+            init = (init.phi[-1], init.omega[-1]) if self.curl and init.omega is not None else init.phi[-1]
+            if self.curl and not isinstance(init, tuple):
+                init = (init, self._zero_phi())
         if isinstance(init, str) and init == "qe" and self.noise.is_isotropic and not self._noise_from_exp:
             warnings.warn("explicit harmonic noise has no matching Experiment QE, using Newton start", stacklevel=2)
             init = "newton"
         mc_mf = None
         mf0_split = mf0_n = None
-        if self.mf in ("hybrid", "mc0"):
+        if self._mf_const:
             if mf0 is None:
                 mf0, minfo = mc_mean_field(self.op, self.wf, None, self.Lmax, n_sims=mf_sims, seed=mf_seed,
                                            method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter,
@@ -1031,10 +1078,9 @@ class MAPLensing:
         start = not isinstance(init, str)
         if start:
             if self.curl:
-                if isinstance(init, tuple) and len(init) == 2:
-                    p0, o0 = np.asarray(init[0]), np.asarray(init[1])
-                else:
-                    p0, o0 = np.asarray(init), self._zero_phi()
+                if not (isinstance(init, (tuple, list)) and len(init) == 2):
+                    raise ValueError("with curl=True, init must be a tuple (phi, omega) or a MAPResult")
+                p0, o0 = np.asarray(init[0]), np.asarray(init[1])
                 if p0.shape != phis[0].shape or o0.shape != phis[0].shape:
                     raise ValueError(f"init has shape ({p0.shape}, {o0.shape}), not {phis[0].shape}")
                 x = (np.where(self.keep, p0, 0).astype(phis[0].dtype),
@@ -1201,8 +1247,12 @@ class MAPLensing:
             _warn_cg("MAPLensing.run: the Wiener filter of the mean-field simulations",
                      sum(i.get("mf_cg_bad", 0) for i in info), len(info) * mc_mf.n_sims,
                      "simulation solves of accepted evaluations")
+        converged = bool(gn <= grad_tol * g0)
+        if default_iter and not converged and len(info) > n_iter:
+            warnings.warn(f"MAPLensing.run: |g| / |g(0)| = {gn / g0:.1e} > grad_tol = {grad_tol:g} after {n_iter} iterations; "
+                          "continue with init=res, or raise n_iter", RuntimeWarning, stacklevel=2)
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe,
-                         omega=oms, mf0_split=mf0_split, mf0_n=mf0_n)
+                         omega=oms, mf0_split=mf0_split, mf0_n=mf0_n, converged=converged)
 
     # ---- power-spectrum debiasing methods (delegating to debias.py) ---------------------------------------------
     def grad_qd_pair(self, st, xbar1, xwf1, xbar2, xwf2, curl=False):

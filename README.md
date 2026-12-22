@@ -374,7 +374,7 @@ aniso = 0.6 + 0.8 * (0.5 * (1.0 + np.sin(th) * np.cos(ph)))               # anis
 ninv_T = mask * aniso * (4.0 * np.pi / hb.npix()) / (10.0 * qb.spectra.ARCMIN) ** 2
 noise = CurvedPixelNoise.healpix(nside, lmax, ninv_T=ninv_T, beam_T=gaussian_beam(30.0, lmax), fields="T")
 
-mp = MAPLensing(spec=qb.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl=lmax + 30, noise=noise)
+mp = MAPLensing(spec=qb.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl=lmax + 30, noise=noise)  # +30: T at low lmax
 (T_obs, _, _), phi_in = mp.simulate(rng=1)                               # beam, pixels and noise of `noise`
 
 res = mp.run(t=T_obs, n_iter=6, mf_sims=12, mf_seed=7)   # auto: dual_fcg + ring-block prec, mf="hybrid"
@@ -392,11 +392,16 @@ seeds: 0.954 ± 0.005 vs 0.955 at 30–100; 9 full-sky seeds: 0.785 ± 0.005 vs 
 `<phi_MAP phi_in> / <phi_in phi_in>`, is within 3% of `IterativeLensing.W` (or its errors; 5% in the last band, L = 1500-2000, at lmax 2000) for lmax 2000-3000 (EB at 1.4 and 7,
 TEB at 1.4 muK-arcmin), but not at lower lmax: for EB at lmax 1000 it is 16% higher at L = 500-700 and 45% higher at
 L = 700-1000 (at lmax 500 the forecast is up to a factor of 2-3 off), where W must come from simulations. The unlensed band
-`lmax_unl` must exceed the data band to model the power lensed into it (essential for temperature); unused fields are
+`lmax_unl` must exceed the data band to model the power lensed into it (default lmax + 500; with
+`lmax_unl = lmax` the EB power at lmax 1000 is 1.4 times too large at L > 500), and `Lmax` the lenses that matter (default lmax;
+for lmax of 1000 or less take about 2000, since lenses left out bias the rest by 5% at L = 200-400), and on the flat sky
+the grid must reach `lmax_unl`; unused fields are
 ignored and may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`), and `cg_maxiter` adjusts the CG iteration
 limit of `run()`; by default `cg_tol_adapt=True` uses an Eisenstat–Walker adaptive Wiener-filter tolerance (loose early,
 tightening monotonically to `cg_tol` as the gradient drops, cutting CG iterations by ~1.5–1.7× while matching the
-fixed-tolerance final `phi` to ~1e-5–1e-4); `mp.run(t, e, b, n_iter=4, init=res.phi[-1])` continues an earlier run (with
+fixed-tolerance final `phi` to ~1e-5–1e-4); `run()` iterates until the gradient is `grad_tol` (1e-3) of that at
+`phi = 0` (`res.converged`), at most `n_iter` (60) times: 3-10 for most data, 20-40 for polarization at 1 muK-arcmin and
+lmax 1000; `mp.run(t, e, b, n_iter=4, init=res)` continues an earlier run (with
 fresh L-BFGS memory), and `callback=f` calls `f(phi, info)` after each iteration (e.g. to checkpoint a long run; return
 `True` to stop).
 

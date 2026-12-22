@@ -136,9 +136,9 @@ def mf_response_curved(C, F, Lmax, fields="TEB", ntheta=None, curl=False):
 
 
 class _ScatterEB:
-    """First-order lensing scattering of E at l' <= lu into B at l <= ld by lenses of spectrum clpp (and curl cloo):
-    forward(C)_l = sum_l' K_ll' C_l' and its transpose adjoint(f)_l' = sum_l (2l+1)/(2l'+1) K_ll' f_l, as Wigner
-    transforms (transposes of each other to round-off)."""
+    """First-order lensing scattering of E at l' <= lu into B at l <= ld by lenses of spectrum clpp (and curl cloo),
+    a = lenses(clpp, cloo): forward(C, a)_l = sum_l' K_ll' C_l' and its transpose adjoint(f, a)_l' =
+    sum_l (2l+1)/(2l'+1) K_ll' f_l, as Wigner transforms (transposes of each other to round-off)."""
 
     def __init__(self, ld, lu, Lmax):
         self.ld, self.lu, self.Lmax = int(ld), int(lu), int(Lmax)
@@ -150,24 +150,24 @@ class _ScatterEB:
             u, v, up, vp = _eth(l, 2), _ethbar(l, 2), _eth(l, sp), _ethbar(l, sp)
             self.terms += [(sp, (3, sp + 1), 0, sg, u * up), (sp, (1, sp - 1), 0, sg, v * vp),
                            (sp, (3, sp - 1), 1, -sg, u * vp), (sp, (1, sp + 1), 1, -sg, v * up)]
-        self.set_lenses(np.zeros(self.Lmax + 1))
 
-    def set_lenses(self, clpp, cloo=None):
+    def lenses(self, clpp, cloo=None):
+        """The correlation functions of the deflection components (returned, not kept: threads may share self)."""
         L = np.arange(self.Lmax + 1.0)
         f = L * (L + 1)
         c = [np.asarray(clpp, float), 0.0 if cloo is None else np.asarray(cloo, float)]
-        self.a = (wigner.wig(f * (c[0] + c[1]), self.th, 1, 1), wigner.wig(f * (c[0] - c[1]), self.th, 1, -1))
+        return (wigner.wig(f * (c[0] + c[1]), self.th, 1, 1), wigner.wig(f * (c[0] - c[1]), self.th, 1, -1))
 
-    def forward(self, C):
+    def forward(self, C, a):
         out = 0.0
         for sp in (2, -2):
-            x = sum(g * self.a[k] * wigner.wig(f * C, self.th, *s) for p, s, k, g, f in self.terms if p == sp)
+            x = sum(g * a[k] * wigner.wig(f * C, self.th, *s) for p, s, k, g, f in self.terms if p == sp)
             out = out + wigner.wigc(self.w * x, self.th, 2, sp, self.ld)
         return np.pi / 4 * out
 
-    def adjoint(self, F):
+    def adjoint(self, F, a):
         x = {sp: self.w * wigner.wig(np.asarray(F, float), self.th, 2, sp) for sp in (2, -2)}
-        return np.pi / 4 * sum(f * wigner.wigc(g * self.a[k] * x[sp], self.th, *s, self.lu)
+        return np.pi / 4 * sum(f * wigner.wigc(g * a[k] * x[sp], self.th, *s, self.lu)
                                for sp, s, k, g, f in self.terms)
 
 
@@ -225,11 +225,11 @@ class MeanFieldFunctional:
         zero = np.zeros(self.Lmax + 1)
         if not self.active:
             return 0.0, zero, None if cloo is None else zero.copy()
-        self.K.set_lenses(clpp, cloo)
+        a = self.K.lenses(clpp, cloo)
         s, nb = np.zeros(len(self.C2)), self.nb
         for _ in range(int(maxiter)):
-            b = np.maximum(self.K.forward(self._cres(s)), 0)
-            new = np.maximum(self.K.adjoint(nb / (1 + nb * b)), 0)
+            b = np.maximum(self.K.forward(self._cres(s), a), 0)
+            new = np.maximum(self.K.adjoint(nb / (1 + nb * b), a), 0)
             err = np.max(np.abs(new - s) * self.C2[:, 1, 1] / (1 + new * self.C2[:, 1, 1]))
             s = new                                                  # an increasing map: monotonic convergence from s = 0
             if err < tol:
@@ -237,7 +237,7 @@ class MeanFieldFunctional:
         else:
             raise RuntimeError("the finite-phi mean-field equations did not converge")
         cres = self._cres(s)
-        b = np.maximum(self.K.forward(cres), 0)
+        b = np.maximum(self.K.forward(cres, a), 0)
         inv_r = nb / (1 + nb * b)
         phi = 0.5 * np.sum(self.wu * (self._logdet(s) - self._ld0)) + 0.5 * np.sum(
             self.wd * (np.log1p(nb * b) - inv_r * b))
