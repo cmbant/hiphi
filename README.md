@@ -273,7 +273,7 @@ mp = MAPLensing(exp, "TEB", sky="flat", n=n, box=box)                 # lmax_unl
 
 res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
 it = mp.forecast(n_iter=6)                # IterativeLensing(exp, "TEB", 6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
-kappa_hat = res.normalized(it.W, norm="kappa")   # approximate unit response using the forecast
+kappa_hat = res.normalized(it.W, norm="kappa")   # approximate unit response using the forecast (about 3% at lmax >= 2000)
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 Lb, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   # rho^2 ~ C^pp / (C^pp + N0 + N1)
 ```
@@ -384,7 +384,10 @@ transforms stall both, so prefer `einsum` to `np.vdot` in code that surrounds th
 without it the prediction is 3–4% high at L > 700 for polarization); the same holds on the full sky (5 muK-arcmin,
 lmax 1500), where apparent 0.01–0.02 departures at L < 100 in 3- or 5-seed averages are sample variance (the
 C^phiphi ~ L^-4 weighting leaves few effective modes in the lowest bands) and vanish in larger QE ensembles (30 flat
-seeds: 0.954 ± 0.005 vs 0.955 at 30–100; 9 full-sky seeds: 0.785 ± 0.005 vs 0.784). The unlensed band
+seeds: 0.954 ± 0.005 vs 0.955 at 30–100; 9 full-sky seeds: 0.785 ± 0.005 vs 0.784). The response of the MAP estimate,
+`<phi_MAP phi_in> / <phi_in phi_in>`, is within 3% of `IterativeLensing.W` (or its errors; 5% in the last band, L = 1500-2000, at lmax 2000) for lmax 2000-3000 (EB at 1.4 and 7,
+TEB at 1.4 muK-arcmin), but not at lower lmax: for EB at lmax 1000 it is 16% higher at L = 500-700 and 45% higher at
+L = 700-1000 (at lmax 500 the forecast is up to a factor of 2-3 off), where W must come from simulations. The unlensed band
 `lmax_unl` must exceed the data band to model the power lensed into it (essential for temperature); unused fields are
 ignored and may be passed as `None` (e.g. `mp.run(e=e, b=b)` for `"EB"`), and `cg_maxiter` adjusts the CG iteration
 limit of `run()`; by default `cg_tol_adapt=True` uses an Eisenstat–Walker adaptive Wiener-filter tolerance (loose early,

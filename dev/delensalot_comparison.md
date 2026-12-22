@@ -103,8 +103,18 @@ Measured W_L = <phi_MAP phi_in> / <phi_in phi_in> (16 seeds, lmax 500, 8 iterati
 
 The forecast is off by up to 30% at low L and about 2x where N0 > C^phiphi, and the MAP response changes with the
 mean-field model. These numbers are also for lmax 500, where R^MF is up to 5 R^F, and the forecast additionally
-assumes that the unobserved E modes above lmax are delensed too; the size of the mismatch at lmax 3000 has not been
-measured. Any analytic or calibrated W must use the solver's own mean-field treatment (consistent with the
+assumes that the unobserved E modes above lmax are delensed too.
+
+**The mismatch is a low-lmax problem.** Converged flat-sky EB runs (12 simulations each, 1.4 muK-arcmin polarization
+noise, 1' beam, `mf="analytic"`), measured W / forecast W:
+
+| lmax | 100-200 | 200-300 | 300-500 | 500-700 | 700-1000 | 1000-1500 | 1500-2000 |
+|---|---|---|---|---|---|---|---|
+| 1000 | 1.02 | 1.02 | 1.07 | 1.16 | 1.45 | | |
+| 2000 | 0.99 | 1.00 | 1.00 | 1.00 | 1.00 | 1.01 | 1.05 |
+| 3000 | 1.01 | 1.00 | 1.00 | 0.99 | 0.97 | 0.97 | 0.98 |
+
+(standard errors about 0.01, 0.02 at lmax 1000, L = 700-1000). TEB at lmax 3000 is the same to 0.01. Any analytic or calibrated W must use the solver's own mean-field treatment (consistent with the
 xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibration, `iterative_map_p7_debias.md`).
 
 ## 5. Solver: fixes made, and speed against delensalot
