@@ -81,6 +81,17 @@ def field_norm(L, norm, field):
     return np.sqrt(nf) if _lensing_field(field) else np.ones_like(nf)
 
 
+def _check_conventions(spec):
+    """Warn about input spectra that look like D_l = l(l+1)C_l/2pi, or a lensing spectrum that is not raw C^phiphi."""
+    TT, pp = (np.asarray(spec[k]) if spec.get(k) is not None else np.zeros(0) for k in ("len_TT", "pp"))
+    if len(TT) > 300 and 0 < TT[30] < 5 * TT[300]:                # C_30 / C_300 is about 20 for the CMB, D_30 / D_300 0.2
+        warnings.warn("spec['len_TT'] falls too slowly with l for a CMB C_l: the spectra must be C_l, not "
+                      "l(l+1)C_l/2pi", stacklevel=3)
+    if len(pp) > 100 and pp[100] > 1e-10:                         # about 3e-15, against 1e-7 for [L(L+1)]^2 C_L / 2pi
+        warnings.warn(f"spec['pp'][100] = {pp[100]:.1e} is far too large for C^phiphi_L: it must be the raw spectrum, not "
+                      "[L(L+1)]^2 C_L/2pi or that of the convergence", stacklevel=3)
+
+
 def _flat_normalize(Nu, Ra, Rb, L, norm, fa, fb, full):
     """Nu / (Ra conj(Rb)) times the field normalizations: a flat-sky bias normalized by the flat-sky responses at the
     same multipoles (the ratio in which the curvature of the sky largely cancels at low L); zero where the full-sky
@@ -149,10 +160,8 @@ class Reconstruction:
         if spec is None:
             ls = spec_lmax or max(self.Lmax, 2 * lmax, lmax + 2500)   # lmax + 2500: N2 and N2_M for every field
             spec = _spectra.camb_spectra(ls, pars=_camb_pars_for(camb_pars, ls), **camb_kw)
-        elif lmax >= 1000 and len(spec["len_TT"]) > 1000 and 0 < spec["len_TT"][100] < 20 * spec["len_TT"][1000]:
-            # C_100 / C_1000 is a few hundred for the CMB, D_100 / D_1000 a few
-            warnings.warn("spec['len_TT'] falls too slowly with l for a CMB C_l: the spectra must be C_l, not "
-                          "l(l+1)C_l/2pi", stacklevel=2)
+        else:
+            _check_conventions(spec)
         self.spec = spec
         if lmax > len(spec["len_TT"]) - 1:
             raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < lmax = {lmax}")
@@ -242,10 +251,10 @@ class Reconstruction:
         Rp = self.full.response(field="lens")
         return self._normalize(np.abs(Rp) ** 2 * self.clpp[:self.Lmax + 1], L, norm)
 
-    def normalize(self, xbar, norm="phi"):
+    def normalize(self, xbar, norm="kappa"):
         """Normalized estimate from the unnormalized xbar of maps.qe_alm (xbar[L, Lmax + M], or any array whose
-        first axis is L = 0..): xbar_LM / R_L, times L(L+1)/2 for norm="kappa" (sqrt(L(L+1)) for "deflection") for
-        lensing and curl; zero where R_L = 0.  This does not subtract the mean field.
+        first axis is L = 0..): xbar_LM / R_L, times L(L+1)/2 for norm="kappa" (the default, as for N0 and N1;
+        sqrt(L(L+1)) for "deflection", 1 for "phi") for lensing and curl; zero where R_L = 0.  This does not subtract the mean field.
         Subtract it before taking the power, including the isotropic monopole for scalar modulations and sources.
         The disconnected variance is N0(norm). A lensed sky also contains connected biases."""
         xbar = np.asarray(xbar)
@@ -383,7 +392,8 @@ class Reconstruction:
 
     def N0(self, norm="kappa"):
         """Gaussian reconstruction noise of the normalized estimator, L = 0..Lmax (norm: for lensing and curl
-        estimators; other fields are not rescaled)."""
+        estimators; other fields are not rescaled).  Zero, not infinite, where the estimator has no response (L = 0 and
+        L > 2 lmax): leave those L out of sums over C / (C + N0)."""
         L = np.arange(self.Lmax + 1)
         return self._normalize(self.full.N0u(), L, norm)
 
@@ -705,13 +715,15 @@ class IterativeLensing:
     for camb_pars or CAMB parameter keywords as for Reconstruction.  Attributes: steps (the Reconstruction of each
     step, to Lmax_delens), rec (the last), N0s (their normalized N0, kappa normalization, L = 0..Lmax), clpp (the
     full C^phiphi), Ws (the Wiener filter that delensed each step, L = 0..Lmax_delens; zero for step 0), W = Ws[-1],
-    spec (the partially delensed spectra of the last step, e.g. spec["len_BB"] the residual lensing B modes and
-    spec["pp_res"] the residual lensing spectrum, for n_iter > 0)."""
+    spec (the partially delensed spectra of the last step, e.g. spec["len_BB"] the residual lensing B modes
+    (with those from unmeasured E to l = lmax_P) and spec["pp_res"] the residual lensing spectrum, for n_iter > 0)."""
 
     def __init__(self, exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, camb_pars=None,
                  Lmax_delens=None, unresolved_E=True, **kw):
         if n_iter < 0:
             raise ValueError(f"n_iter must be >= 0, not {n_iter}")
+        if camb is not None and spec_lmax is not None:
+            raise ValueError("spec_lmax is for the CAMB model made here: with camb= its own lmax applies")
         if kw.get("curl") or (kw.get("field") or "lens") != "lens":
             raise ValueError("iterative lensing is for the lensing (gradient) estimator")
         for k in ("est", "spec"):

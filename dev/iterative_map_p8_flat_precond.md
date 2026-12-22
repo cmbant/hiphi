@@ -48,12 +48,164 @@ Tried and not adopted (15 deg, n = 256, lmax 1500, `T`):
   entirely outside the patch, half of it within 16 pixels of the corners. A Galerkin term on the signals of the
   pixels around the corners (observed or not) reduces 89 to 52 (324 columns) or 40 (1156), but costs 11 s and 27 s:
   not worth it. Corner pixels inside the patch only, or all modes below l = 150 or 300, do not help (72 to 80).
-- **Octagons and discs.** Sweeps over all four directions do not converge (150 to 300 iterations, residual 1e-2),
-  in any order, and neither does a two-reference sweep of nearly exact rectangle and diamond inverses. Why two
-  perpendicular strips work and these do not is not understood; such footprints keep the earlier solver.
+- **Octagons and discs** with sweeps over all four directions: 150 to 300 iterations without convergence. Now
+  explained, and solved with tiles: Secs. 0b and 0c.
 
-Open: footprints that are not rectangles or diamonds; real cos/sin blocks, per-field caps and HODLR for boxes where
+Open: footprints that are not rectangles or diamonds (Sec. 0b); real cos/sin blocks, per-field caps and HODLR for boxes where
 the dense complex blocks are too large; stage 5.
+
+## 0b. Reassessment: any footprint (prototype; the package version is in Sec. 0c)
+
+The prototype script has been replaced by `iterative/flatstrip.py`. `T`, `EB`, `TEB`, 4' beam, lmax 1500, tolerance 1e-6, box 15 deg at n = 256.
+
+**Why the strips work, and why the octagon did not.** The strip sweep is overlapping Schwarz on the *masked* region:
+each strip solves for part of it exactly, and the parts overlap at the corners. The octagon test failed because a
+diagonal strip on the torus repeats every box/sqrt(2): with a patch 0.7 of the box wide, the diagonal profiles had no
+empty part and never saw the cut corners. With a patch of half the box the same four-direction sweep takes 23
+iterations. A disc still does not converge (2e-5 after 150): the slivers between it and the octagon are left out.
+
+**Tiles.** With w_max the peak weight, A = A_full - U U^T with one column of U per pixel of missing weight
+(w_max - w: mask, holes, apodization and depth alike), and A^-1 = F + F U K^-1 U^T F with F = A_full^-1 diagonal in l
+and K = 1 - U^T F U a table look-up. K^-1 is replaced by the sum of its inverses on overlapping tiles (16 pixels plus
+8 on each side). An application costs two FFT pairs and small dense products; fully masked tiles share one inverse.
+Tiles alone slow down as the box grows (116 iterations at n = 128, 229 at n = 256): a global part is needed. The best
+found is the present strip sweep of the bounding rectangle, applied before and after the tiles:
+
+| `phi = 0` iterations, n = 256, `T` | tiles | tiles + modes l < 300 | tiles + strips |
+|---|---|---|---|
+| disc, 3 muK-arcmin | 229 | 113 | **56** |
+| disc, 1 muK-arcmin | - | > 250 | **127** |
+| irregular outline, island, 30 holes, depth varying by 2.3 | > 250 | 106 | **100** |
+| disc apodized to zero | 197 | 100 | **62** |
+| sharp rectangle (strips alone: 39) | - | 117 | **19** |
+| disc, `TEB`, n = 128 | 115 | 87 | **42** |
+| disc, `EB`, n = 128 | 54 | **23** | 27 |
+
+The isotropic preconditioner is at 1e-3 after 3000 iterations on the disc (n = 128). With tiles + strips in the
+existing lensed solver, unchanged:
+
+| case | `phi = 0` | lensed `phi`, outer iterations |
+|---|---|---|
+| disc `T`, n = 256 | 56, 10 s | 8, 27 s |
+| irregular `T`, n = 256 | 100, 30 s | 8, 59 s |
+| disc `TEB`, n = 128 | 42, 14 s | 13, 32 s |
+| disc `EB`, n = 128 | 27, 14 s | 14, 27 s |
+
+Times include the set-up (2 to 13 s each for `phi = 0` and lensed; 41 to 127 MB) and are for unoptimized Python.
+The lensed count is as for rectangles, so the time is all in the inner solves.
+
+**Rejected: hierarchical low-rank (HODLR) inverse of the pixel covariance** (n = 128 and 256, `T`). Compressed to the
+noise level it is accurate (3 iterations) but the rank is about the number of modes in half the patch (2700; set-up
+over 200 s), also when the band limit is moved out to where S/N < 1. Compressing the scaled off-diagonal blocks
+instead gives small ranks (about 100) but the smallest eigenvalue of the preconditioned matrix is about 1e-5: the
+halves nearly cancel at high S/N, so each would be needed to a relative accuracy of about N/S.
+
+## 0c. Implemented
+
+`_TileSchwarz` and `_StripSweepPrecond(tiles=...)` in `iterative/flatstrip.py`, for every footprint the strips alone do
+not describe; the footprint guard and the fallback to the pixel-dual solver are gone (except `prec="iso"`). An independent
+review of the plan (agy) contributed most of the differences from the prototype:
+
+| change from the prototype | effect |
+|---|---|
+| sweep x, y, tiles, y, x instead of (x, y, x), tiles, (x, y, x) | a third fewer strip applications, same iterations; SPD for any tile term |
+| tile sum divided by the number of tiles over a pixel | 61 to 51 iterations (disc), 101 to 87 (irregular), 46 to 35 (`TEB` disc) |
+| only pixels below 0.3 of the peak weight enter tiles | tiles grow with the edges, not the area; condition number at most 1 / 0.3 worse |
+| tile inverses truncated at 0.3, from a randomized subspace | same iterations, 2 to 4 times faster set-up |
+| exact 2 x 2 missing weight and largest eigenvalue for Q, U | condition number 15 times smaller for unequal Q and U noise (also a fault of the strips alone) |
+| fully masked tiles applied together, precomputed indices | 3 to 5 times faster iterations |
+| tile size from pi / l_eff and from the width of the gap left by the strips | fixed pixel sizes failed for oversampled maps and at n = 512 |
+
+Dense check (n = 24, unpreconditioned condition number 3e4 to 5e4): 1.5 to 2.8 with strips and tiles. Timings are in
+the README. Also changed: a field without any data no longer fails in the strip set-up; the quadratic-estimator and MAP
+filters share their factorization and, on the flat sky too, the `phi = 0` solution of the data.
+
+A second pair of reviews, of the code, found: NaN, and a zero solution reported as converged, for unequal Q and U weights
+(the peak weight times dx^2 / dx^2 can be a rounding error below the weight); preconditioners pickled with the noise model
+and freed late; one pixel 2000 times deeper than the rest switching the tiles off (the reference weight now ignores the
+deepest 1%; such a disc needs 184 iterations, 44 without the pixel). **The coverage of the tiles must be constant:** cells
+that do not divide n covered some pixels 1 or 3 times per axis. Evenly spaced tiles of a fixed width, as the review
+suggested, made this worse (a hole of radius 10 pixels at n = 64: 20 to over 250 iterations depending on its position,
+against 20 to 24). A tile is now two consecutive cells of an even grid, so that every pixel is in exactly four: 20 to 22 at
+any position. Set-up also skips the 2 x 2 algebra without a QU weight and sizes the random subspace by the modes above
+the truncation (`TEB` disc, n = 128: 9.6 to 5.2 s).
+
+Suggested by the reviews and not adopted: tiles for a deep disc inside a survey 500 times shallower (it converges, in 99
+iterations against 25); rescaling before the float32 products (the whitened residual is dimensionless and of order 1);
+locks and nested pools (one solver per thread pool); one factorization for the unlensed and lensed covariances through a per-mode
+congruence (saves a few seconds once per run, slower for deep B); averaged strips in one sweep (23% faster at n = 512
+only); a low-l Galerkin solve for a central hole (2.2 to 1.8 s).
+
+**`"whitened"` at a lensed phi** now continues the inverse noise to lmax_unl (`_get_M_iso_len`). At tolerance 1e-5, flat `EB`
+(lmax 1500, lmax_unl 2000) takes 33 iterations instead of 189, flat `TEB` 125 instead of over 300 (error 2e-2), full-sky
+`EB` (500, 800) 66 instead of over 300. The extended preconditioner hides the error of a warm start on modes that lensing
+leaves uncoupled, so these solves also stop on |r| / |u|. Close to phi = 0 a warm start is slower than before (`TEB`:
+84 iterations against 15 for a deflection 0.05 of the true one).
+
+Open: real cos/sin strip blocks, per-field caps and HODLR for boxes with lmax * box above about 1000 (`TEB` strips take
+0.7 GB at n = 512, lmax 3000, and would take 5 GB at twice the box); the same algebra on the sphere, with the ring sweep
+as the global part; stage 5.
+
+## 0d. `cg_method="auto"` for polarization alone, and the number of MAP iterations
+
+**Depth variation without a cut.** By (a) of Sec. 2 the isotropic preconditioner bounds the condition number by the ratio R of
+the largest to the smallest weight, at any S/N. Whole `EB` MAP runs of 8 iterations (1 thread, other jobs running;
+n = 160, 10 deg, 2' beam, lmax 1500, lmax_unl 2000 unless given; the final objective J agrees except in the 0.3
+muK-arcmin row, where neither method always converged):
+
+| R, noise in T | `"whitened"` | `"delens"` |
+|---|---|---|
+| 1, 1 muK-arcmin | 2.3 s | 5.4 s |
+| 10, 1 | 5.4 s | 20.5 s |
+| 100, 1 | 7.4 s | 18.4 s |
+| 1000, 1 | 13.9 s, 1 solve not converged | 23.9 s |
+| 30, 5 | 0.9 s | 1.9 s |
+| 1000, 5 | 1.3 s | 1.7 s |
+| 30, 0.3 | 19 s, 9 solves not converged | 115 s, 7 not converged |
+| 30, 1, lmax_unl = lmax | 1.7 s | 12.5 s |
+| 30, 1, lmax 2500, n = 256 | 10.4 s | 101.5 s |
+
+So "auto" takes `"whitened"` for R < 100. With a patch edge, holes or apodization (R infinite) it does not converge in 200
+iterations at 1 muK-arcmin, where `"delens"` takes 3 to 6 s a solve; `"dual_fcg"` needs a sixth of the iterations but 5 to 50 s.
+The S/N in the rule uses the typical peak weight, so that a few very deep pixels do not change the choice.
+
+**L-BFGS on deep polarization** (1.4 muK-arcmin polarization noise, 1' beam, lmax 1000) takes 24 (`EB`) and 32 (`TEB`)
+iterations to a gradient of 1e-3 of the first. What was tried changes this by little: 12 or 30 stored pairs instead of 6 (+1),
+the curvature of the iterated forecast in H0 (-2 to -4), and a scaling of H0 per band of L from the stored pairs (-1 to -2,
+none of it adopted). The rate, about 0.8 per iteration once started, is that expected of conjugate gradients on a Hessian whose
+off-diagonal part is a random matrix with about as many data modes as lensing modes, which no scaling in L can
+remove. After 11 iterations the correlation with the input at L = 200-600 is within 0.0014 (`EB`) and 0.004 (`TEB`) of the final
+one, although phi still differs from the maximum by 6-14% and 7-21% (rising with L); fewer iterations are therefore enough if the
+simulations that calibrate the estimate use the same number.
+
+## 0e. Tiles on the sphere: prototype
+
+`dev/proto_curved_tiles.py`: `T`, `phi = 0`, HEALPix, observed fraction 0.66; C/N at the cut 17 to 27, as in practice.
+
+**The package fails on irregular masks.** `T`, nside 128, lmax 250, 10 muK-arcmin, 90' beam: a straight cut |b| > 20 deg takes 5
+iterations, but the same cut with a wavy edge, or a Planck-like outline with patches at high latitude, does not converge in 600. At a lensed
+`phi` the wavy cut also fails (100 iterations): without an accurate `phi = 0` solution the perturbation solver is not used.
+`EB` converges, slowly: 282 and 189 iterations against 3 (5 muK-arcmin, 5' beam). There the lensed solve
+of the Planck-like mask takes as many outer iterations as the straight cut (6) but 9 s instead of 1 s, all in the inner solves.
+
+**Ring blocks (peak weight per ring), tiles, ring blocks**, as on the flat sky. A tile is the four (or three) HEALPix
+base cells around a vertex of a coarse grid, so every pixel is in exactly four. Error of the Wiener-filtered map:
+
+| case | rings alone, 600 iterations | rings + tiles |
+|---|---|---|
+| nside 64, lmax 125, wavy | 0.3 | 4e-3 after 60, 3e-6 after 120 |
+| nside 64, lmax 125, Planck-like | 0.3 | 8e-5 after 60 |
+| nside 128, lmax 250, Planck-like | 0.2 | 7e-3 after 80, 3e-4 after 120 |
+
+- The residual is misleading without tiles (7e-5 with an error of 0.2).
+- The flat-sky tile inverse 1 - U^T F U assumes an exact quadrature. On HEALPix it takes a fifth more iterations at nside 64
+  and fails at nside 128. The Galerkin form Z^T A Z, with Z = F U and the observed pixels around the tile summed explicitly,
+  has no cancellation and works in both.
+- With a sharp cut at C/N of 5e5 neither converges in 120 iterations.
+
+Open: the count grows with resolution (8e-5 after 60 iterations at nside 64, 4e-2 at nside 128); memory (634 MB at nside 128
+with no sharing or merging of tiles) and set-up (110 s in Python). Fully masked tiles can share factors: in the equatorial belt of HEALPix
+(|b| < 42 deg in the map's coordinates) a shift by whole pixels in longitude is a rotation. Then `E`, `B`, and the lensed covariance.
 
 ## 1. Where the two skies stand
 

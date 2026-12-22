@@ -451,6 +451,11 @@ def test_input_guards_and_hardened_rows(cmb):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         qb.Reconstruction(e, "T", spec=toy, Lmax=10)
+    e = qb.Experiment(6.0, 1.4, lmax_T=300, lmax_P=300)              # also at low lmax, and [L(L+1)]^2 C_L/2pi as pp
+    with pytest.warns(UserWarning, match="must be C_l"):
+        qb.Reconstruction(e, "T", spec={k: v[:400] * l[:400] ** 2 for k, v in toy.items()}, Lmax=10)
+    with pytest.warns(UserWarning, match="raw spectrum"):
+        qb.Reconstruction(e, "T", spec=dict(cmb, pp=cmb["pp"] * np.arange(len(cmb["pp"])) ** 4.0 / 6), Lmax=10)
     rec = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=20)
     h = rec.hardened(("src", "amp"))
     with pytest.raises(ValueError, match="already hardened"):

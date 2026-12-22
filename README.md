@@ -151,7 +151,7 @@ The reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2
 does not cut the delensing short; `camb=` (a `CambLensing`), `camb_pars=` or CAMB keywords choose the model.
 `qb.iterative_N0(...)` returns just `(it.N0s, it.rec)`. Any `Reconstruction.N1` or `N2` takes `clpp=` (the lensing spectrum
 in the trispectrum), and `N1` takes `flat=True` (the flat-sky N1 at all L, same output, about three times faster; L <= 30 come
-from the exact full-sky rows, as the unnormalized flat-sky N1 — or N1u_flat normalized by the full-sky response — is
+from the exact full-sky rows, as the unnormalized flat-sky N1 (`FlatSkyBiases.N1u`), or that normalized by the full-sky response, is
 24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10):
 
 ```python
@@ -167,7 +167,7 @@ take a few seconds.
 
 **Simulations.** `maps.qe_alm(rec, tlm, elm, blm)` evaluates the (unnormalized) estimator on harmonic coefficients
 (ducc0/healpy layout; fields the estimator does not use may be None, a larger lmax is truncated) of the unfiltered
-fields, with the beam and pixel window divided out, in the units of the spectra (muK). `rec.normalize(xbar, "kappa")`
+fields, with the beam and pixel window divided out, in the units of the spectra (muK). `rec.normalize(xbar)`
 normalizes it, and `fields2=(tlm2, elm2, blm2)` gives the symmetrized estimator of two skies (realization-dependent
 N0, Monte Carlo N1). `maps.gaussian_alm(rec.Ctot)` makes Gaussian T, E, B coefficients, `maps.alm_power` power
 spectra of either layout. `flatsky.maps` has the same on a periodic box (`FlatGrid`, `qe_flat`, `gaussian_teb`,
@@ -281,7 +281,7 @@ mp = MAPLensing(exp, "TEB", sky="flat", n=n, box=box)                 # lmax_unl
 
 res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
 it = mp.forecast(n_iter=6)                # IterativeLensing(exp, "TEB", 6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
-kappa_hat = res.normalized(it.W, norm="kappa")   # approximate unit response using the forecast (about 3% at lmax >= 2000)
+kappa_hat = res.normalized(it.W, norm="kappa")   # (the default norm) approximate unit response using the forecast (about 3% at lmax >= 2000)
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 Lb, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   # rho^2 ~ C^pp / (C^pp + N0 + N1)
 ```
@@ -310,9 +310,11 @@ For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` 
 inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_beam`) to `MAPLensing` and pass real
 pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver chooses the Wiener-filter method:
 
-- shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
-- deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
-- high-S/N flat-sky `"T"`/`"TEB"`: `"dual_fcg"` with strip-block preconditioners (below);
+- flat-sky `"EB"` with every pixel observed to at least 1% of the peak weight (smooth depth variation, no cut):
+  `"whitened"`, 2 to 10 times faster there than the two dual methods;
+- other shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
+- other deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
+- high-S/N flat-sky `"T"`/`"TEB"`: `"dual_fcg"` with strip-block and tile preconditioners (below);
 - high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside`,
   `"whitened"` if `lmax_unl = lmax_dat` and otherwise `"delens"`) with a per-m ring-block preconditioner
   (`prec="multigrid"`/`"ring"`), also for beam-limited `T`/`TEB` cuts (ring-block `"whitened"` CG is equivalent at
@@ -334,32 +336,39 @@ and zero beam below multipole 2, at lensed `phi`, `"dual_fcg"` solves for the pe
 solution cached per data map (seeded by `qe_start`) and, for polarization, a delensing correction to the preconditioner.
 At `phi = 0`, Monte Carlo mean-field simulations (`mf="hybrid"`/`"mc0"`) are batched through the shared ring-block
 operator. Apodizing rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown; other footprints may
-converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`. On the flat sky `"dual_fcg"` uses the counterpart of the ring blocks, strip blocks
-(`iterative/flatstrip.py`): for a weight that depends on one pixel axis the Fourier modes of each l_y decouple, and
-each block (over l_x and over T, E and B together) is inverted exactly. A patch bounded along both axes uses the two
-strips of its column-wise and row-wise peak weights in a symmetric sweep; depth variation and point-source holes
-inside the patch are left to the conjugate gradients, which they slow little, and without a patch edge the isotropic
-preconditioner is used (its condition number is bounded by the depth ratio). At a lensed `phi` the solver is the
-perturbation FGMRES about `phi = 0` of the sphere. On a 15-degree box (n = 256, 4' beam, lmax 1500, tolerance
-1e-6, four cores):
+converge slowly, and the solver warns when the Wiener filter does not reach `cg_tol`.
 
-| footprint | fields, depth | `phi = 0` | lensed `phi` |
-|---|---|---|---|
-| sharp rectangular patch | `T`, 3 muK-arcmin | 39 iterations, 1.7 s | 8 outer, 4 s |
-| the same | `T`, 1 muK-arcmin | 89, 3.7 s | 8, 8 s |
-| the same | `TEB`, 3 muK-arcmin | 39, 5 s | 15, 26 s |
-| apodized patch, depth varying by 2.3, 30 holes | `TEB`, 3 muK-arcmin | 45, 6 s | 14, 27 s |
-| unmasked, depth varying by 2.3 | `T`, 3 muK-arcmin | 16, 0.1 s | 8, 0.4 s |
-| unmasked, 30 holes | `T`, 3 muK-arcmin | 20, 0.1 s | 8, 0.4 s |
+On the flat sky `"dual_fcg"` handles any footprint, holes, apodization and depth map with two kinds of block
+(`iterative/flatstrip.py`), chosen automatically. *Strip blocks* are the counterpart of the ring blocks: for a weight
+that depends on one pixel axis (or one diagonal) only modes along that axis couple, and each block, over T, E and B
+together, is inverted exactly; a patch bounded along both axes (a rectangle or a diamond) uses the two strips of its
+peak weights in a symmetric sweep. When the strips leave out part of the unobserved area (more than 5% of the bounding
+rectangle, or a hole of radius above 2 pi / l, with l the highest multipole of S/N above 1), overlapping square *tiles* of pixels around
+the edges and holes are added between the strips. Smaller holes and moderate depth variation are left to the conjugate
+gradients, which they slow little. At a lensed `phi` the solver is the perturbation FGMRES about `phi = 0` of the
+sphere. On a 15-degree box (n = 256, 4' beam, lmax 1500, tolerance 1e-6, four cores):
 
-(the pixel dual solver used before needed about 200 iterations at `phi = 0` for holes alone and 1000 to over 2000,
-or did not converge, for the others). The strip blocks are dense, 21 MB for `T` and up to 190 MB for `TEB` at this
-size, growing as the cube of `lmax * box`. A patch bounded by the two box diagonals (a diamond) uses the pair of
-diagonal strips instead. Footprints that do not fill their bounding rectangle or diamond to 95% (a disc, an octagon)
-keep the earlier flexible CG and remain slow at high S/N: sweeps over two or over all four directions do not help
-them (a disc at 3 muK-arcmin does not converge in 1000 iterations with either). Deep masked `"EB"` keeps `"delens"`,
-which is faster there at a lensed `phi`. At `phi = 0`, mean-field simulations are batched through the strip blocks
-as on the sphere (a 4-iteration `TEB` run on the apodized patch above: 105 s).
+| footprint | fields, depth | set-up | `phi = 0` | lensed `phi` |
+|---|---|---|---|---|
+| sharp rectangular patch | `T`, 3 muK-arcmin | 0.4 s | 39 iterations, 0.6 s | 8 outer, 2 s |
+| the same | `T`, 1 muK-arcmin | 0.5 s | 89, 1.6 s | 8, 3 s |
+| the same | `TEB`, 3 muK-arcmin | 2 s | 39, 3 s | 15, 16 s |
+| disc | `T`, 3 muK-arcmin | 3 s | 52, 2 s | 8, 7 s |
+| the same | `T`, 1 muK-arcmin | 3 s | 105, 5 s | 8, 11 s |
+| the same | `TEB`, 3 muK-arcmin | 15 s | 58, 10 s | 15, 50 s |
+| irregular outline and island, 30 holes, depth varying by 2.3 | `T`, 3 muK-arcmin | 8 s | 72, 4 s | 8, 9 s |
+| annulus | `T`, 3 muK-arcmin | 16 s | 69, 4 s | 8, 10 s |
+
+The set-up (for the unlensed and the lensed covariance) is done once per `MAPLensing`. The strip blocks are dense: 21 MB
+for `T` and up to 190 MB for `TEB` at this size, growing as the cube of `lmax * box`; the tiles take 30 to 160 MB,
+growing with the length of the edges. For `T` on a disc at n = 512 and lmax 3000 the solves take 53 iterations (12 s)
+and 20 outer iterations (62 s). `prec="iso"` selects the earlier pixel-dual solver, which does not converge on
+high-S/N patches. Deep masked `"EB"` keeps `"delens"`, which is faster there at a lensed `phi`. At `phi = 0`,
+mean-field simulations are batched as on the sphere. A masked MAP run for `T` on the disc, with its mean-field
+simulations, converges in 42 s.
+
+`dev/compare_lensit.py` compares the flat-sky filter and MAP with [LensIt](https://github.com/carronj/lensit); results in
+`dev/lensit_comparison.md`.
 
 The solver subtracts the masked QE mean field at the starting point. By default (`mf="hybrid"`) it combines a one-time
 signal-only control-variate Monte Carlo mean field at `phi = 0` (`res.mf0`, `res.mf_qe`, reusable across realizations)
@@ -437,13 +446,20 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
     `N1` again: `N_mc` already includes it. The calibration fixes `norm`, `edges`, the MAP iteration `step` and
     `it` / `spec_res`, and refuses conflicting arguments.
 
+  The simulations need the full lensing power of the sky: `mp.simulate` stops the lenses at `mp.Lmax` and the
+  unlensed CMB at `mp.lmax_unl` unless told otherwise (for a low lmax take both to about 2000), which makes N0 about 6% too low for EB at 3 μK′ with
+  lmax = Lmax = 1000 (0.7% with the arguments below). Run them with the `mf` mode of the data: `N_mc` then includes the
+  Monte Carlo noise of the mean field, and nothing more is subtracted for it.
+
   In validation ensembles (flat EB at 1 and 5 μK′ with lmax 1200, curved isotropic EB, masked flat EB) the debiased
   spectra recovered the input within about 2σ in every band, including bands with $N_0$ up to 80 $C^{\phi\phi}$. Check new
   configurations on simulations.
 - **Analytic iterative model (zero MAP sims):** `mp.map_response(it=it)`, `mp.map_n0(it=it)`, and
   `mp.map_wiener(it=it)` use the residual-lensed filter $(C_{\rm res} + N_{\rm eff})^{-1}$ (matching
   `IterativeLensing` on isotropic skies and extending to apodized masks via `<w>^2/<w^2>`), paired with
-  residual-filter semi-analytic `res.rdn0(data=..., it=it)` (isotropic skies) and `mp.mc_n1(it=it)`. Adequate at
+  residual-filter semi-analytic `res.rdn0(data=..., it=it)` (isotropic skies) and N1 from `it.N1()` or `mp.mc_n1(it=it)`
+  (all with `norm="kappa"` by default; second example below). Use `it=` rather than `spec_res=` spectra from CAMB, which lack
+  the B modes from unmeasured E. Adequate at
   moderate noise ($\ge 5\,\mu\mathrm{K}'$) or signal-dominated bands, but at deep polarization ($1\,\mu\mathrm{K}'$
   EB) or low-$l_{\max}$ EB in $N_0 \gtrsim C^{\phi\phi}$ bands—and under varying-depth masks—use `calibrate_debias`.
 - **Mean-field noise bias under masks:** `res.mf_noise_bias(cal=cal)` gives a zero-extra-solve linear
@@ -458,11 +474,20 @@ noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing wor
   mean fields (`res.omega`, `res.normalized(W_curl, field="curl")`).
 
 ```python
+# mp, res, t, e, b: from the flat-sky TEB example, not the masked one (forecast needs an Experiment)
 edges = np.array([60.0, 120.0, 200.0, 300.0, 450.0, 650.0, 900.0, 1200.0])
-cal = mp.calibrate_debias(sim_results, phi_in_list, phis_hat_b=sim_results_b, it=it, norm="kappa", edges=edges)
+it = mp.forecast()
+sims = [mp.simulate(rng=i, lmax_sim=mp.lmax + 1500, Lmax_sim=2 * mp.lmax) for i in range(40)]    # (data, phi_in)
+cal = mp.calibrate_debias([mp.run(*d) for d, _ in sims], [p for _, p in sims], it=it, edges=edges)
 cl_kk_hat = cal.debiased_spectrum(res)                 # calibrated total noise and delensed RD correction
 rdn0_plus_n1, err = cal.rdn0(res)                      # calibrated realization-dependent total MAP noise bias
 curl_null = res.delensed_curl(it=it, norm="kappa")     # zero-extra-WF delensed curl null test
+
+# without MAP simulations (isotropic noise): analytic W, realization-dependent N0 of the data and N1
+from qebias.iterative import bin_spectrum
+rdn0, _ = res.rdn0(data=(t, e, b), it=it, edges=edges)
+n1 = bin_spectrum(mp, it.N1(flat=True), edges)
+cl_kk_analytic = res.debiased_spectrum(mp.map_wiener(it=it), rdn0=rdn0, n1=n1, edges=edges)
 ```
 
 **Spectra ranges.** The biases are convolutions of the spectra, and the code refuses spectra that stop too early

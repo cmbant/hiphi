@@ -307,7 +307,7 @@ def test_joint_curl_injection_and_delensed_curl(cmb, sky):
     om_norm = res_b.normalized(W_c, norm="kappa", field="curl")
     assert om_norm.shape == res_b.omega[-1].shape
     # Zero-cost delensed_curl on gradient-only run detects injected curl
-    dc = res_g.delensed_curl()
+    dc = res_g.delensed_curl(norm="phi")
     assert rho(dc, o_in) > 0.35
 
 
@@ -382,7 +382,9 @@ def test_debias_isotropic_api_and_identities(cmb, sky):
     assert sa.shape == (len(edges) - 1,) and np.all(np.isfinite(sa)) and np.all(sa > 0)
     assert np.all(sa_err == 0.0)
     # Without data, falls back to analytic map_n0
-    sa0, _ = mp.rdn0(res, spec_res=cmb, norm="kappa", edges=edges)
+    sa0, _ = mp.rdn0(res, spec_res=cmb, norm="kappa", edges=edges, rd=False)
+    with pytest.raises(ValueError, match="needs the data"):
+        mp.rdn0(res, spec_res=cmb, edges=edges)
     assert np.allclose(sa0, N0)
 
     # Residual-filter MC-N1
@@ -908,3 +910,38 @@ def test_slow_masked_flat_paired_debias_unbiased():
     se = np.sqrt(diff.var(0, ddof=1) / len(diff) + np.diag(cov_cal))
     z = diff.mean(0) / se
     assert np.all(np.abs(z) < 3.5), f"Masked paired debias z={z}, n_ratio={n_ratio}"
+
+
+def test_debias_review_h():
+    """Data outside the cuts do not enter the semi-analytic RD-N0; simulations and MC N1 with lenses beyond Lmax; the
+    mean-field noise of matched calibrations is subtracted once."""
+    from qebias.iterative.solver import MAPResult
+    cam = spectra.CambLensing(2700)
+    s = cam.spectra(gradgrad=False)
+    exp = _exp(200, 5.0, 10.0, lmin=65)
+    mp = MAPLensing(exp, "EB", spec=s, Lmax=200, lmax_unl=400, sky="full", nthreads=2)
+    it = mp.forecast(n_iter=2, camb=cam)
+    edges = np.array([10.0, 60.0, 120.0, 201.0])
+    (_, e, b), p = mp.simulate(rng=1, lmax_sim=2000, Lmax_sim=1500)          # B modes at l < 200 come from E at l ~ 1000
+    assert p.shape == mp.keep.shape
+    low = maps.packed_index(200)[0] < 65
+    r = [mp.rdn0(data=(None, np.where(low, f * e, e), np.where(low, f * b, b)), it=it, edges=edges)[0] for f in (0, 1, 5)]
+    assert np.allclose(r[0], r[1], rtol=1e-12) and np.allclose(r[2], r[1], rtol=1e-12)
+    assert np.allclose(r[1], mp.map_n0(it=it, edges=edges), rtol=0.1)                  # both kappa by default
+    n1, err = mp.mc_n1(n_pairs=30, it=it, edges=edges, seed=4)
+    n1a = np.array([np.average(it.N1()[int(a):int(c)], weights=2 * np.arange(a, c) + 1) for a, c in zip(edges[:-1], edges[1:])])
+    assert np.all(np.abs(n1 - n1a) < 4 * err + 0.03 * n1a), (n1 / n1a, err / n1a)
+    for kw, m in ((dict(Lmax_sim=100), "Lmax_sim"), (dict(phi=p, Lmax_sim=400), "given phi")):
+        with pytest.raises(ValueError, match=m):
+            mp.simulate(rng=1, **kw)
+    with pytest.raises(ValueError, match="spec_lmax"):
+        qb.IterativeLensing(exp, "EB", camb=cam, spec_lmax=3000)
+    # mean-field noise with a calibration of the same kind, and one known to have none
+    rng = np.random.default_rng(2)
+    mk = lambda split: MAPResult(phi=[0.5 * p, 0.5 * p + 1e-3 * rng.standard_normal(p.shape) * p], xwf=None, xbar=None,
+                                 solver=mp, mf0_split=(mp.prior * p, -mp.prior * p) if split else None, mf0_n=4)
+    data = mk(True)
+    for split in (True, False):
+        cal = mp.calibrate_debias([mk(split), mk(split)], [p, p], it=it, edges=edges)
+        d = cal.debiased_spectrum(data, rd=False) - cal.debiased_spectrum(data, rd=False, mf_bias=False)
+        assert np.all(d == 0) if split else np.all(d < 0), (split, d)

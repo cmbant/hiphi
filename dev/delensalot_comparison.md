@@ -150,7 +150,8 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   which is also more accurate. "delens" therefore stays the right default, and the missing extension does not explain
   the earlier speed difference between the codes. (Two jobs shared the CPU; rely on the iteration counts more than the times.)
 
-  Not yet changed in the package. An earlier version of this note blamed delensalot's stopping rule; that was wrong.
+  Now in the package (`WienerFilter._get_M_iso_len`; the table is of the prototype), with a stopping rule that also
+  bounds |r| / |u|, for warm starts. An earlier version of this note blamed delensalot's stopping rule; that was wrong.
 - **qebias methods at lmax 2000 (same phi, tolerance 1e-5):**
 
   | Method | Iterations | Time |
