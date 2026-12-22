@@ -53,9 +53,6 @@ class LensingBiases:
         self.full = FullSkyBiases(x, y, Ctot, Cresp, Lmax, Cperp=Cperp, Clen=Clen)
         self.flat = FlatSkyBiases(x, y, Ctot, Cresp, Cperp=Cperp, Lmax=self.full.Lmax, Clen=Clen)
         self.Lmax = self.full.Lmax
-        self.same = x is y
-        self._autos = [self.full] if self.same else [
-            FullSkyBiases(e, e, Ctot, Cresp, Lmax, Cperp=Cperp, Clen=Clen) for e in (x, y)]
         self.info = {}
 
     def response(self, est=None, curl=None, field=None):
