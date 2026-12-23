@@ -1251,7 +1251,7 @@ class FlatKernels:
         return 2 * np.einsum("nij,npq,nip,njq,n->", Gx, Gy, self.pair(self.Ct, l), self.pair(self.Ct, L - l), self.w)
 
     # ---- loop terms (third order in the lenses) ---------------------------------------------------------------
-    def qgrid(self, nq=(32, 24), qmin=2.0, qmax=None):
+    def qgrid(self, nq=(48, 32), qmin=2.0, qmax=None):
         """Log-polar grid of lens modes q: nq = (radial Gauss-Legendre points in ln q, angles) from qmin to qmax
         (default 2 lmax).  Returns the modes (n, 2) and weights w, int d^2q/(2 pi)^2 F(q) = sum(w F)."""
         qmax = 2 * self.lmax if qmax is None else qmax
@@ -1271,7 +1271,7 @@ class FlatKernels:
         for i in range(0, len(self.lv), m):
             yield slice(i, i + m)
 
-    def pair_loops(self, L1, L2, clpp, nq=(32, 24), qmin=2.0, chunk=200000, kinds=("lens", "lens"), q=None,
+    def pair_loops(self, L1, L2, clpp, nq=(48, 32), qmin=2.0, chunk=200000, kinds=("lens", "lens"), q=None,
                    qmax=None):
         """Terms of the pair cumulant <xbar(L1) ybar(L2)>_CMB,c with no isotropic link, to third order in the lenses
         (unnormalized; L1, L2 wavevectors, L3 = -L1 - L2):
@@ -1502,7 +1502,7 @@ class FlatKernels:
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
         return _real(n * t0 / denom)
 
-    def pair_kernels(self, L1, L2, L3, clpp, norm="kappa", nq=(32, 24), qmin=2.0, kinds=("lens", "lens"), q=None,
+    def pair_kernels(self, L1, L2, L3, clpp, norm="kappa", nq=(48, 32), qmin=2.0, kinds=("lens", "lens"), q=None,
                      qmax=None):
         """Normalized third-order pair-loop kernels on the triangle (L1, L2, L3) (estimators x at L1, y at L2, third
         leg L3; wrapper around pair_loops): returns (qv, wq, K, Q) where
@@ -1512,8 +1512,11 @@ class FlatKernels:
 
         with v1, v2, v3 = vectors(L1, L2, L3) so that the two internal lens modes have wavevectors q and -v3 - q
         (K stays in phi normalization on the internal lens legs, so sum(wq * clpp_q * K) = N1 in the power-spectrum
-        limit v2 = -v1).  Returns zeros if a normalizing response vanishes (pass resp= for the full-sky responses,
-        whose zeros the grid response lacks); parity-odd combinations flip sign under
+        limit v2 = -v1).  With the default grids Q is within 1% on ordinary triangles and a few per cent on
+        squeezed ones (two long legs and a short one), where the integral over the lens modes partly cancels; it can be
+        tens of per cent off where the long legs are deep in the noise-dominated range (check with a finer nq).
+        Returns zeros if a normalizing response vanishes (pass resp= for the full-sky responses, whose zeros the
+        grid response lacks); parity-odd combinations flip sign under
         odd permutations of (L1, L2, L3)."""
         self._check_L((L1, L2, L3), (self.x, self.y, None))
         _check_kinds(kinds, tuple(_FIELD_CODE))

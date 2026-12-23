@@ -714,7 +714,10 @@ class FlatSkyBiases:
         The response to a lens wavevector L' is a trigonometric polynomial in L' (the transform of a function
         on the real-space grid), so its average over the direction of L' at fixed |L'| = L' + shift is done
         exactly by a non-uniform FFT onto rings.  Rings are taken at every L' up to Lp_dense and every Lp_step
-        above, with a cubic spline in between (the matrix rows are smooth in L')."""
+        above, with a cubic spline in between (the matrix rows are smooth in L').
+
+        Memory: grows as lmax^2 at fixed dl and Lpmax / lmax: about 2 GB at lmax = 2500 and 8 GB at
+        lmax = 5000 for an auto spectrum with dl = 5 and Lpmax = 2 lmax."""
         Ls = self._check_out(Ls, self.x, self.y)
         Lp = lens_lmax(clpp, Lpmax, self.lmax)
         clpp = np.asarray(clpp, dtype=float)
@@ -892,13 +895,24 @@ class FlatSkyBiases:
                 need = self_pairs + canon_pairs
                 fx_all = self._n1_fields(Gx, A1, A2, u1, u2, need)
                 fy_all = fx_all if same else self._n1_fields(Gy, A1, A2, u1, u2, need)
+                Gx = Gy = Gxs = Gys = A1 = A2 = C1 = u1 = u2 = p1 = p2 = None      # large arrays, not used again
 
                 # 1. Canonical conjugate pairs (half of the off-zero pairs); symmetrize T once at the end
                 for kind, grp in canon_groups:
                     if not group_active(fx_all, grp) or (not same and not group_active(fy_all, grp)):
                         continue
-                    Fx = fft_c2c(idx, [fx_all[p] for p in grp], 0, row_hi, row_lo)
-                    Fy = Fx if same else fft_c2c(idx, [fy_all[p] for p in grp], 1, row_hi, row_lo)
+                    if same and kind == "pair_trans":
+                        # one pair at a time (half the memory): p needs only the reflected V1 of its transpose q;
+                        # q's V1*conj(V2) is refl of p's, so doubling p's gives the same T + refl(T)
+                        p, q = grp
+                        Fx = fft_c2c(idx, [fx_all.pop(q)], 0, row_hi, row_lo)
+                        self._accum_auto(T, Fx[0], v2_w=0.0, nthreads=self.nt)
+                        v2x = refl_v1(Fx[0, 1:3], 0)
+                        Fx = fft_c2c(idx, [fx_all.pop(p)], 0, row_hi, row_lo)
+                        self._accum_auto(T, Fx[0], v2x[0], v2x[1], v2_w=2.0, nthreads=self.nt)
+                        continue
+                    Fx = fft_c2c(idx, [fx_all.pop(p) for p in grp], 0, row_hi, row_lo)
+                    Fy = Fx if same else fft_c2c(idx, [fy_all.pop(p) for p in grp], 1, row_hi, row_lo)
                     if kind == "conj_trans":
                         if same:
                             self._accum_auto(T, Fx[0], conj_sig=sig_x, nthreads=self.nt)
@@ -913,17 +927,11 @@ class FlatSkyBiases:
                         else:
                             v2y = refl_v1(Fy[0, 1:3], 1)
                             self._accum_cross(T, Fx[0], Fy[0], v2x[0], v2x[1], v2y[0], v2y[1])
-                    elif kind == "pair_trans":
-                        if same:
-                            v2x = refl_v1(Fx[1, 1:3], 0)
-                            # q's V1*conj(V2) is refl of p's, so doubling p's V1*conj(V2) gives the same T + refl(T)
-                            self._accum_auto(T, Fx[0], v2x[0], v2x[1], v2_w=2.0, nthreads=self.nt)
-                            self._accum_auto(T, Fx[1], v2_w=0.0, nthreads=self.nt)
-                        else:
-                            for ip, iq in ((0, 1), (1, 0)):
-                                v2x = refl_v1(Fx[iq, 1:3], 0)
-                                v2y = refl_v1(Fy[iq, 1:3], 1)
-                                self._accum_cross(T, Fx[ip], Fy[ip], v2x[0], v2x[1], v2y[0], v2y[1])
+                    elif kind == "pair_trans":                          # x and y different
+                        for ip, iq in ((0, 1), (1, 0)):
+                            v2x = refl_v1(Fx[iq, 1:3], 0)
+                            v2y = refl_v1(Fy[iq, 1:3], 1)
+                            self._accum_cross(T, Fx[ip], Fy[ip], v2x[0], v2x[1], v2y[0], v2y[1])
                     else:  # pair_conj
                         for ip, iq in ((0, 1), (1, 0)):
                             v2x0, v2x1 = sig_x * np.conj(Fx[iq, 1]), sig_x * np.conj(Fx[iq, 2])
@@ -945,6 +953,7 @@ class FlatSkyBiases:
 
                 # 2. Self-conjugate pair(s) (0, 0) via half-plane r2c FFTs
                 if self_pairs:
+                    Fx = Fy = cbuf_x = cbuf_y = v2x = v2buf_x = v2buf_y = None     # release the full-plane buffers
                     T_half = np.zeros((3, n, nh), float if same else complex)
                     for p in self_pairs:
                         if not any(np.any(v) for v in fx_all[p]) or (not same and not any(np.any(v) for v in fy_all[p])):

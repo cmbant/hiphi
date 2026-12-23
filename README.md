@@ -584,7 +584,7 @@ N_L / (R^x_L conj(R^y_L)).
 curl and random general estimators, and `tests/test_fields.py` the responses and cross-responses to the other
 fields (applied at map level), N0 and lensing N1 of their estimators and of Hu-Okamoto pairs; `tests/test_tempura.py`
 compares the full-sky normalizations and cross-responses of Hu-Okamoto lensing, curl, amplitude, rotation and source
-estimators with tempura (pytempura) when it is installed (about 1e-5; not a requirement); `tests/test_falafel.py` compares the map-level estimators (`maps.qe_alm`: lensing, curl, amplitude, source and EB rotation) with falafel when it and pixell are installed (agreement to round-off); `tests/test_qescov.py` compares temperature N1 with qescov when it is installed;
+estimators with tempura (pytempura) when it is installed (about 1e-5; not a requirement); `tests/test_falafel.py` compares the map-level estimators (`maps.qe_alm`: lensing, curl, amplitude, source and EB rotation) with falafel when it and pixell are installed (agreement to round-off); `tests/test_qescov.py` compares temperature N1, and the flat-sky Gaussian bispectrum `FlatKernels.T0` with the exact full-sky one, with qescov when it is installed (T0: within 0.4% for triangles with a side of at least 100, 0.6% at L = 40, 40, 40);
 `tests/test_flat_twocentre.py` compares the flat-sky N1 at all L with the per-multipole calculation;
 `tests/test_lensitbiases.py` compares the flat-sky response and N1 with lensitbiases, only when `LENSITBIASES`
 points to a checkout (it is not a requirement); `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the full-sky
