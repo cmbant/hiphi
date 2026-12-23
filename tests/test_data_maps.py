@@ -1,0 +1,241 @@
+"""Estimators whose legs come from different data maps (Leg.data: one filter for each map, N0 from the covariances of the
+maps): brute-force matrices, equivalent estimators of a single map, Reconstruction(exp_grad=...), crosses of
+reconstructions of different maps, and simulations."""
+import numpy as np
+import pytest
+
+import qebias as qb
+import test_dense as td
+from qebias import estimators as E
+from qebias import flatsky, maps
+
+
+def _q01(est, dofs, Lmax):
+    """Q[L, Lmax + M, i, j] with xbar_LM = sum_ij u_i Q_ij v_j for the data maps u (0) and v (1)."""
+    n = dofs.n
+    grid = maps.GLGrid(2 * est.lmax + Lmax, max(est.lmax, Lmax) + 4, nthreads=1)
+    sky = [dofs.packed(e) for e in np.eye(n)]
+    Q = np.zeros((Lmax + 1, 2 * Lmax + 1, n, n), complex)
+    for i in range(n):
+        for j in range(n):
+            Q[:, :, i, j] = maps.qe_alm(est, *zip(sky[i], sky[j]), Lmax=Lmax, grid=grid)
+    return Q
+
+
+def test_two_maps_dense(lmax=3, Lp=4, tol=1e-9):
+    """Response, N0 with four different covariances and N1 of estimators of two maps, against matrices."""
+    rng = np.random.default_rng(5)
+    Cw, C0, C1, Cresp, S = (td.rand_teb(lmax, rng) for _ in range(5))
+    F = np.array([E.inverse_filter(C, 2, lmax, lmax) for C in (C0, C1)])
+    F[1, lmax] = 0                                                       # the second map ends earlier
+    x = E.lensing(lmax, Cw, F, "TEB")
+    y = E.quadratic(lmax, Cw, F[::-1], "lens", pairs="TE,EB", symmetrize=True)
+    # <X_i X_j> of the two maps: a common sky plus noise that is partly common
+    Ct = np.array([[S + C0, S + 0.3 * C0], [S + 0.3 * C0, S + C1]])
+    dense = td.Dense(lmax, S, Cresp, Lp)
+    d, Lmax = dense.dofs, dense.Lmax
+    Cd = np.block([[d.cov(Ct[i, j]) for j in range(2)] for i in range(2)])
+    n = d.n
+    L, clpp = np.arange(1, Lmax + 1), np.array([0, 1.0, 0.5, 0.2, 0.1])
+    q = {}
+    for k, e in (("x", x), ("y", y)):
+        q01 = _q01(e, d, Lmax)
+        qt = np.swapaxes(q01, 2, 3)
+        J = np.zeros(q01.shape[:2] + (2 * n, 2 * n), complex)
+        J[:, :, :n, n:], J[:, :, n:, :n] = q01 / 2, qt / 2
+        q[k] = J
+        dense._Q[id(e)] = ((q01 + qt) / 2, 0.0)                          # both maps with the same sky
+    for a, b in (("x", "x"), ("x", "y"), ("y", "y")):
+        ea, eb = {"x": x, "y": y}[a], {"x": x, "y": y}[b]
+        fb = qb.FullSkyBiases(ea, eb, Ct, Cresp, Lmax)
+        N0d = td.m_stats(2 * np.einsum("lmij,jk,lmkn,ni->lm", q[a], Cd, np.conj(q[b]), Cd, optimize=True), Lmax)[0]
+        assert np.abs(fb.N0u()[L] - N0d[L]).max() < tol * np.abs(N0d[L]).max()
+        N1d = td.m_stats(dense.N1u(ea, eb, clpp), Lmax)[0]
+        assert np.abs(fb.N1u_exact(clpp, Lpmax=Lp)[L] - N1d[L]).max() < tol * np.abs(N1d[L]).max()
+        R = td.m_stats(dense.response(ea)[0], Lmax)[0]
+        assert np.abs(fb.response()[1:Lp + 1] - R[1:Lp + 1]).max() < tol * np.abs(R[1:Lp + 1]).max()
+
+
+@pytest.fixture(scope="module")
+def exps():
+    return (qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=600, lmax_P=600),
+            qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=50, lmax_T=400, lmax_P=500),
+            qb.Experiment(delta_T=20.0, fwhm=4.0, lmin=30, lmax_T=600, lmax_P=600))
+
+
+def _absorbed(est):
+    """The same estimator of a single map with the filters of the maps absorbed into the legs."""
+    leg = lambda g: E.Leg(g.s, est.cW(g))  # noqa: E731
+    return E.Estimator([E.Term(leg(t.A), leg(t.B), t.h) for t in est.terms],
+                       np.broadcast_to(np.eye(3), (est.lmax + 1, 3, 3)), est.field)
+
+
+def test_gradient_leg_cut(cmb, exps):
+    """One map with a lower cut of the gradient leg: every bias of the equivalent estimator with a single filter."""
+    e0, e1, _ = exps
+    Ls = [60, 300, 700]
+    for fields in ("T", "TEB"):
+        r = qb.Reconstruction(e0, fields, spec=cmb, Lmax=800, exp_grad=e1)
+        assert r.lmax == 600 and r.Ctot.shape == (2, 2, 601, 3, 3) and np.array_equal(r.Ctot[0, 1], r.Ctot[0, 0])
+        s = qb.Reconstruction(e0, spec=cmb, Lmax=800, est=_absorbed(r.est))
+        assert np.allclose(r.response(), s.response(), rtol=1e-10, atol=0)
+        assert np.allclose(r.N0()[1:], s.N0()[1:], rtol=1e-10, atol=0)
+        assert np.allclose(r.flat.N0u(Ls), s.flat.N0u(Ls), rtol=1e-10) and np.allclose(
+            r.flat.response(Ls), s.flat.response(Ls), rtol=1e-10)
+        kw = dict(beta_max=np.radians(5), rk=np.radians(4))          # (both truncated alike)
+        assert np.allclose(r.N1(flat=True, **kw), s.N1(flat=True, **kw), rtol=1e-8, atol=0)
+        assert np.allclose(r.N2(Ls, dl=40.0), s.N2(Ls, dl=40.0), rtol=1e-8)
+    assert np.allclose(r.N2_M(Ls), s.N2_M(Ls), rtol=1e-8)
+    sky = maps.gaussian_alm(s.Ctot, rng=1)
+    a = maps.qe_alm(s, *sky)
+    assert np.allclose(maps.qe_alm(r, *sky), a, rtol=0, atol=1e-10 * np.abs(a).max())
+    # both estimators of a symmetrized pair have the same response, as one map
+    m = qb.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e1, symmetrize=True)
+    p, q = (qb.Reconstruction(a, "T", spec=cmb, Lmax=800, exp_grad=b) for a, b in ((e0, e1), (e1, e0)))
+    assert np.allclose(m.response(), (p.response() + q.response()) / 2, rtol=1e-12, atol=0)
+    # equal cuts: the usual estimator, also hardened
+    u = qb.Reconstruction(e0, "T", spec=cmb, Lmax=800)
+    v = qb.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e0)
+    assert np.allclose(u.N0(), v.N0(), rtol=1e-12) and np.allclose(
+        u.hardened(("src", "amp")).N0()[2:], v.hardened(("src", "amp")).N0()[2:], rtol=1e-9)
+    h = m.hardened("src")
+    assert np.abs(h.response("src")[2:700] / m.response("src")[2:700]).max() < 1e-8
+
+
+def test_noise_of_maps(cmb, exps):
+    """The noise common to the maps, in one estimator and between two, RDN0, and arguments that must be refused."""
+    e0, _, e2 = exps
+    kw = dict(spec=cmb, Lmax=700)
+    with pytest.raises(ValueError, match="noise that they have in common"):
+        qb.Reconstruction(e0, "T", exp_grad=e2, **kw)
+    with pytest.raises(ValueError, match="two data maps"):
+        qb.Reconstruction(e0, "T", noise_cross=0, **kw)
+    r = qb.Reconstruction(e0, "TEB", exp_grad=e2, noise_cross=0, **kw)
+    N = e0.noise(600)
+    assert np.allclose(r.Ctot[0, 1], r.Clen, rtol=1e-14)
+    assert np.allclose(r.Ctot[1, 1][:, 0, 0] - r.Clen[:, 0, 0], e2.noise(600)[0], rtol=1e-6)
+    c = qb.Reconstruction(e0, "TEB", exp_grad=e2, noise_cross=N, **kw)
+    assert np.allclose(c.Ctot[0, 1], c.Ctot[0, 0], rtol=1e-14) and not np.allclose(c.N0(), r.N0(), rtol=0.01)
+    # RDN0 for data with the model spectra, as an array and by pairs of maps
+    d = {(i, j): {k: r.Ctot[i, j][:, a, b] for k, a, b in (("TT", 0, 0), ("EE", 1, 1), ("BB", 2, 2), ("TE", 0, 1))}
+         for i, j in ((0, 0), (0, 1), (1, 1))}
+    assert np.allclose(r.RDN0(r.Ctot), r.N0(), rtol=1e-12) and np.allclose(r.RDN0(d), r.N0(), rtol=1e-12)
+    assert np.allclose(r.flat.RDN0u([300], d), r.flat.N0u([300], dl=1.0), rtol=1e-10)
+    with pytest.raises(ValueError, match="missing the spectra of the maps"):
+        r.RDN0({k: v for k, v in d.items() if k != (0, 1)})
+    with pytest.raises(ValueError, match="keys are pairs"):
+        r.RDN0({**d, (0, 2): d[0, 0]})
+    # crosses: independent noise leaves the lensed spectra alone; the N1 does not depend on the noise
+    a, b = qb.Reconstruction(e0, "T", **kw), qb.Reconstruction(e2, "T", **kw)
+    with pytest.raises(ValueError, match="noise_cross=0"):
+        a.cross(b)
+    x = a.cross(b, noise_cross=0)
+    ref = qb.FullSkyBiases(a.est, b.est, a.Clen, a.Cresp, 700, Cperp=a.Cperp).N0u() / (a.response() * b.response())
+    L = np.arange(2, 701)
+    assert np.allclose(x.N0(norm="phi")[L], ref[L].real, rtol=1e-12)
+    s = a.cross(a, noise_cross=0)                                        # two splits
+    assert s.separate_maps and np.all(s.N0()[L] < a.N0()[L])
+    assert np.allclose(a.cross(a).N0(), a.N0(), rtol=1e-12) and not a.cross(a).separate_maps
+    t = a.cross(r, noise_cross={(0, 0): None, (0, 1): 0})                # the first map of r is that of a
+    assert t.Ctot.shape == (1, 2, 601, 3, 3) and np.allclose(t.Ctot[0, 0], a.Ctot) and np.allclose(t.Ctot[0, 1], a.Clen)
+    assert np.all(np.isfinite(x.N2_M([100, 300]))) and np.all(np.isfinite(x.N2([100, 300], dl=40.0)))
+    with pytest.raises(ValueError, match="Ctot"):
+        a.bispectrum(b)
+    with pytest.raises(NotImplementedError):
+        r.bispectrum()
+    with pytest.raises(ValueError, match="uses 2 data maps"):
+        qb.Reconstruction(e0, est=r.est, **kw)
+    with pytest.raises(ValueError, match="Leg.data"):
+        E.Estimator([E.Term(E.Leg(0, {0: np.ones(5)}, 1), E.Leg(0, {0: np.ones(5)}), np.ones(9))], np.zeros((5, 3, 3)))
+
+
+def test_maps_simulations(cmb):
+    """Gaussian skies of two maps: N0 from the power of the estimates, and mc_rdn0 (full sky and flat box)."""
+    e0 = qb.Experiment(delta_T=30.0, fwhm=20.0, lmin=2, lmax_T=60, lmax_P=60)
+    e1 = qb.Experiment(delta_T=60.0, fwhm=30.0, lmin=2, lmax_T=60, lmax_P=50)
+    r = qb.Reconstruction(e0, "TEB", spec=cmb, Lmax=80, exp_grad=e1, noise_cross=0)
+    C = r.Ctot
+    rng = np.random.default_rng(3)
+    grid = maps.GLGrid(2 * 60 + 80, 80, thin=True)
+    sims = [maps.gaussian_alm(C, rng=rng) for _ in range(40)]
+    t01 = np.mean([maps.alm_power(s[0][0], s[0][1]) for s in sims], axis=0)
+    assert abs(np.mean(t01[10:] / C[0, 1, 10:, 0, 0]) - 1) < 0.02
+    P = np.mean([maps.alm_power(r.normalize(maps.qe_alm(r, *s, Lmax=80, grid=grid))) for s in sims], axis=0)
+    L = np.arange(2, 81)
+    chi = (P[L] / r.N0()[L] - 1) * np.sqrt((2 * L + 1) * len(sims) / 2)
+    assert abs(np.sum(chi) / np.sqrt(len(L))) < 4 and abs(np.mean(chi ** 2) - 1) < 0.8
+    rd, err = maps.mc_rdn0(r, sims[0], [(sims[2 * i + 1], sims[2 * i + 2]) for i in range(8)], grid=grid)
+    d = {(i, j): {k: maps.alm_power(sims[0][a][i], sims[0][b][j]) for k, a, b in (
+        ("TT", 0, 0), ("EE", 1, 1), ("BB", 2, 2), ("TE", 0, 1))} for i in range(2) for j in range(2)}
+    assert abs(np.mean(rd[10:70] / r.RDN0(d)[10:70]) - 1) < 0.03
+    # a cross of reconstructions of different maps takes pairs of skies
+    a, b = (qb.Reconstruction(e, "T", spec=cmb, Lmax=80) for e in (e0, e1))
+    x = a.cross(b, noise_cross=0)
+    pair = lambda s: tuple(tuple(None if f is None else f[i] for f in s) for i in range(2))  # noqa: E731
+    sk = [pair(s) for s in sims[:17]]
+    rx = maps.mc_rdn0(x, sk[0], [(sk[2 * i + 1], sk[2 * i + 2]) for i in range(8)], grid=grid)[0]
+    assert abs(np.mean(rx[10:70] / x.N0()[10:70]) - 1) < 0.08
+    with pytest.raises(ValueError, match="pair"):
+        maps.mc_rdn0(x, sims[0], [(sims[1], sims[2])], grid=grid)
+    # flat box
+    n, box, edges = 48, np.radians(60.0), [10, 30, 60]
+    fs = [flatsky.gaussian_teb(C, n, box, rng=rng) for _ in range(17)]
+    assert isinstance(fs[0][0], tuple) and len(fs[0]) == 3
+    out = flatsky.mc_rdn0_flat(r, fs[0], [(fs[2 * i + 1], fs[2 * i + 2]) for i in range(8)], box, edges)
+    ref = flatsky.annular_average(r.N0(), n, box, edges)
+    assert np.all(np.abs(np.asarray(out[1]) / ref - 1) < 0.15)
+    fx = [pair(s) for s in fs]
+    ox = flatsky.mc_rdn0_flat(x, fx[0], [(fx[2 * i + 1], fx[2 * i + 2]) for i in range(8)], box, edges)
+    assert np.all(np.abs(np.asarray(ox[1]) / flatsky.annular_average(x.N0(), n, box, edges) - 1) < 0.25)
+
+
+def test_split_power(cmb):
+    """The power without noise bias against the explicit mean over four different splits, for one and two reconstructions, and
+    its RDN0; noise that differs between the splits and from the model leaves no bias."""
+    from itertools import permutations
+    e = qb.Experiment(delta_T=3000.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
+    r, b = (qb.Reconstruction(e, f, spec=cmb, Lmax=50) for f in ("T", "TEB"))
+    rng, m = np.random.default_rng(8), 5
+    lens, noise = r.Clen, r.Ctot - r.Clen
+
+    def sky(amp=1.0):
+        c = maps.gaussian_alm(lens, rng=rng)
+        return [tuple(x + n for x, n in zip(c, maps.gaussian_alm(noise * m * amp * (1 + 0.5 * i), rng=rng)))
+                for i in range(m)]
+    d, s1, s2 = sky(), sky(), sky()
+
+    def ref(a, b, X, Y):
+        def est(rec, i, j):
+            q = [rec.normalize(maps.qe_alm(rec, *u[i], fields2=v[j], Lmax=50)) for u, v in ((X, Y), (Y, X))]
+            return (q[0] + q[1]) / 2
+        xa, xb = ({(i, j): est(rec, i, j) for i in range(m) for j in range(m) if i != j} for rec in (a, b))
+        sets = list(permutations(range(m), 4))
+        return sum(maps.alm_power(xa[i, j], xb[k, l]) for i, j, k, l in sets) / len(sets)
+    p = maps.split_power(r, d)
+    want = ref(r, r, d, d)
+    assert np.allclose(p[1:], want[1:], rtol=1e-9, atol=1e-12 * np.abs(want).max())
+    x = r.cross(b)
+    assert np.allclose(maps.split_power(x, d, cache=False)[1:], ref(r, b, d, d)[1:], atol=1e-10 * np.abs(want).max())
+    rd = maps.mc_rdn0(r, d, [(s1, s2)], splits=True)[0]
+    want = 2 * (ref(r, r, d, s1) + ref(r, r, d, s2)) - 2 * ref(r, r, s1, s2)
+    assert np.allclose(rd[1:], want[1:], atol=1e-10 * np.abs(want).max())
+    with pytest.raises(ValueError, match="at least 4 splits"):
+        maps.split_power(r, d[:3])
+    # the mean over skies with four times the noise of the model is the N0 of the sky alone
+    L = np.arange(2, 51)
+    grid = maps.GLGrid(2 * 40 + 50, 50, thin=True)
+    P = np.array([maps.split_power(r, sky(4.0), grid=grid) for _ in range(60)])[:, L]
+    n0 = r.cross(r, noise_cross=0).N0()[L]
+    z = (P.mean(0) - n0) / (P.std(0, ddof=1) / np.sqrt(len(P)))
+    assert abs(np.sum(z)) / np.sqrt(len(L)) < 4 and np.mean(z ** 2) < 2
+    assert np.median(r.N0()[L] / n0) > 1.02
+    # flat box
+    n, box, edges = 32, np.radians(60.0), [5, 20, 40]
+    fd = [flatsky.gaussian_teb(r.Ctot, n, box, rng=rng) for _ in range(4)]
+    Lc, pf = flatsky.split_power_flat(r, fd, box, edges)
+    q = {(i, j): flatsky.normalize_flat(r, flatsky.qe_flat(r, *fd[i], box, fields2=fd[j]), box)
+         for i in range(4) for j in range(4) if i != j}
+    want = np.mean([flatsky.annular_power(q[i, j], box, edges, b=q[k, l])[1] for i, j, k, l in permutations(range(4))], axis=0)
+    assert np.allclose(pf, want, rtol=1e-9) and len(Lc) == 2
+    fs = [[flatsky.gaussian_teb(r.Ctot, n, box, rng=rng) for _ in range(4)] for _ in range(2)]
+    assert np.all(np.isfinite(flatsky.mc_rdn0_flat(r, fd, [fs], box, edges, splits=True)[1]))

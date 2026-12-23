@@ -24,7 +24,7 @@ import numpy as np
 import ducc0
 
 from . import config
-from .estimators import _check_fields, _check_psd, _psd_sqrt
+from .estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _sky_maps
 
 
 def _u64(a):
@@ -111,8 +111,13 @@ def alm_power(a, b=None):
 
 def gaussian_alm(C, lmax=None, rng=None):
     """Gaussian real-field T, E, B packed coefficients (ducc0/healpy layout) with the (lmax + 1, 3, 3) TEB power
-    matrices C (e.g. Reconstruction.Ctot for the observed, noisy sky; a non-negative definite matrix per l)."""
+    matrices C (e.g. Reconstruction.Ctot for the observed, noisy sky; a non-negative definite matrix per l).
+    For the covariances (n, n, lmax + 1, 3, 3) of n data maps (Reconstruction.Ctot of an estimator of two maps), T, E
+    and B are tuples of the n maps, as qe_alm takes them."""
     C = np.asarray(C, dtype=float)
+    n = len(C) if C.ndim == 5 else 0
+    if n:
+        C = _joint_cov(C)
     lmax = len(C) - 1 if lmax is None else int(lmax)
     if lmax < 0 or lmax >= len(C):
         raise ValueError(f"lmax = {lmax} out of range for C of length {len(C)}")
@@ -120,10 +125,11 @@ def gaussian_alm(C, lmax=None, rng=None):
     rng = np.random.default_rng(rng)
     sq = _psd_sqrt(C[:lmax + 1])
     l, m = packed_index(lmax)
-    z = rng.standard_normal((3, len(l))) + 1j * rng.standard_normal((3, len(l)))
+    nf = sq.shape[-1]
+    z = rng.standard_normal((nf, len(l))) + 1j * rng.standard_normal((nf, len(l)))
     z = np.where(m == 0, np.sqrt(2.0) * z.real, z) / np.sqrt(2.0)
     a = np.einsum("nab,bn->an", sq[l], z)
-    return a[0], a[1], a[2]
+    return tuple(tuple(a[i::3]) for i in range(3)) if n else (a[0], a[1], a[2])
 
 
 def realfield_split(a, lmax):
@@ -241,21 +247,21 @@ def _packed_input(a, lmax, name):
     return truncate_alm(a, lmax) if lin > lmax else a
 
 
-def spin_components(est, tlm, elm, blm):
-    """Full coefficients {0, 2, -2} of the filtered spin components _aXbar (filter est.F, TEB basis); fields may be
+def spin_components(est, tlm, elm, blm, data=0):
+    """Full coefficients {0, 2, -2} of the filtered spin components _aXbar (est.filter(data), TEB basis); fields may be
     None (zero) or have a larger lmax (truncated)."""
     lmax = est.lmax
     X = np.stack([full_from_packed(_packed_input(a, lmax, n), lmax)
                   for a, n in ((tlm, "tlm"), (elm, "elm"), (blm, "blm"))])   # (3, l, m)
-    Xb = np.einsum("lab,blm->alm", est.F[:lmax + 1], X)
+    Xb = np.einsum("lab,blm->alm", est.filter(data)[:lmax + 1], X)
     return {0: Xb[0], 2: -(Xb[1] + 1j * Xb[2]), -2: -(Xb[1] - 1j * Xb[2])}
 
 
-def _spin_components_packed(est, tlm, elm, blm, l_idx):
+def _spin_components_packed(est, tlm, elm, blm, l_idx, data=0):
     """Packed real-field splits {0: (g0, c0), 2: (g2, c2), -2: (gm2, cm2)} of the filtered spin components _aXbar
     without expanding to full (l, m) layout; None entries denote identically zero arrays."""
     lmax = est.lmax
-    F = est.F[:lmax + 1]
+    F = est.filter(data)[:lmax + 1]
     raw = [None if a is None else _packed_input(a, lmax, n) for a, n in ((tlm, "tlm"), (elm, "elm"), (blm, "blm"))]
     has_im = np.iscomplexobj(F) and np.any(F.imag)
     Fr = F.real
@@ -324,7 +330,8 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     and pixel window divided out, in the units of the spectra (muK), as rec.Ctot describes them.  fields2 = (tlm2, elm2, blm2): the symmetrized estimator of two different skies X, Y (each term
     h [A(X) B(Y) + A(Y) B(X)] / 2, e.g. for realization-dependent N0 or Monte Carlo N1), which reduces to the usual
     one for Y = X.  Pass `grid` (a GLGrid for band 2 lmax + Lmax) to reuse the geometry over many calls (nthreads
-    sets the threads of a new one).  `est` may also be a list of estimators with the same lmax and filter (e.g. the
+    sets the threads of a new one).  For an estimator of several data maps (Leg.data, e.g. a separate map for the gradient
+    leg) each of tlm, elm, blm (and of fields2) is a tuple of the arrays of the maps.  `est` may also be a list of estimators with the same lmax and filter (e.g. the
     lensing gradient and curl estimators): the leg maps and the transforms of identical leg products are then
     shared, so the curl comes with the gradient at no extra cost, and a list is returned.
 
@@ -338,7 +345,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         return []
     lmax = ests[0].lmax
     for e in ests[1:]:
-        if e.lmax != lmax or not np.array_equal(e.F[:lmax + 1], ests[0].F[:lmax + 1]):
+        if e.lmax != lmax or not np.array_equal(e.F, ests[0].F):
             raise ValueError("the estimators must have the same lmax and filter (call qe_alm for each filter)")
     if Lmax is None:
         Lmax = max(r.Lmax if hasattr(r, "est") and hasattr(r, "Lmax")
@@ -349,24 +356,24 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     if grid is not None and grid.band < 2 * lmax + Lmax:      # (nphi >= band + 1 by construction)
         raise ValueError(f"grid must be a GLGrid(band >= 2 lmax + Lmax = {2 * lmax + Lmax}), not GLGrid({grid.band}):"
                          " the products would alias")
-    for sky in ((tlm, elm, blm), *(() if fields2 is None else (fields2,))):
-        _check_fields(ests, sky, ("tlm", "elm", "blm"))
+    nmaps, names = ests[0].nmaps, ("tlm", "elm", "blm")
+    if fields2 is not None and len(fields2) != 3:
+        raise ValueError("fields2 must be (tlm2, elm2, blm2)")
+    skies = [_sky_maps(sky, nmaps, names) for sky in ((tlm, elm, blm), *(() if fields2 is None else (fields2,)))]
+    for sky in skies:
+        for d in range(nmaps):
+            _check_fields(ests, sky[d], names, (d,) * len(ests))
     grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads, thin=True)
     l_idx, _ = packed_index(lmax)
-    F_real = not (np.iscomplexobj(ests[0].F[:lmax + 1]) and np.any(ests[0].F[:lmax + 1].imag))
-    skies = [(tlm, elm, blm)]
-    if fields2 is not None:
-        if len(fields2) != 3:
-            raise ValueError("fields2 must be (tlm2, elm2, blm2)")
-        skies.append(tuple(fields2))
-    Xs = [None] * len(skies)          # filtered spin components of each sky, made when a leg map needs them
+    F_real = not (np.iscomplexobj(ests[0].F) and np.any(ests[0].F.imag))
+    Xs = {}                           # filtered spin components of each sky and data map, made when a leg map needs them
 
-    def spin_comps(i):
-        if Xs[i] is None:
-            Xs[i] = _spin_components_packed(ests[0], *skies[i], l_idx)
-        return Xs[i]
+    def spin_comps(i, d=0):
+        if (i, d) not in Xs:
+            Xs[i, d] = _spin_components_packed(ests[0], *skies[i][d], l_idx, d)
+        return Xs[i, d]
 
-    # leg maps of each sky: (maps by leg, legs by spin as (w_dict, map) for exact conjugate-leg reuse).  _legs gives
+    # leg maps of each sky: (maps by leg, legs by (spin, data map) as (w_dict, map) for exact conjugate-leg reuse).  _legs gives
     # one such store per sky to keep the maps over several calls with the same filter, lmax and grid (mc_rdn0).
     stores = [({}, {}) for _ in skies] if _legs is None else list(_legs)
     if _legs is None:
@@ -374,7 +381,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
             spin_comps(i)
 
     def leg_key(leg):
-        return (leg.s,) + tuple((c, np.asarray(w)[:lmax + 1].tobytes()) for c, w in sorted(leg.w.items()))
+        return ((leg.s, leg.data),) + tuple((c, np.asarray(w)[:lmax + 1].tobytes()) for c, w in sorted(leg.w.items()))
 
     def leg_map(leg, i=0):
         k = leg_key(leg)
@@ -388,7 +395,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         w_clean = {c: np.asarray(w)[:lmax + 1] for c, w in leg.w.items()}
         if F_real and leg.s != 0:
             sg = (-1.0) ** leg.s
-            for prev_w, prev_m in by_spin.get(-leg.s, ()):
+            for prev_w, prev_m in by_spin.get((-leg.s, leg.data), ()):
                 if len(prev_w) == len(w_clean) and all(-c in prev_w for c in w_clean):
                     if all(np.array_equal(w_clean[c], sg * np.conj(prev_w[-c])) for c in w_clean):
                         maps_[k] = np.conj(prev_m)
@@ -398,7 +405,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
                         return maps_[k]
         g_acc, c_acc = None, None
         for c, w in w_clean.items():
-            xg, xc = spin_comps(i)[c]
+            xg, xc = spin_comps(i, leg.data)[c]
             if xg is None and xc is None:
                 continue
             wr = w.real
@@ -422,7 +429,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         m = grid.synth_packed(g_acc, c_acc, leg.s, lmax)
         maps_[k] = m
         if F_real:
-            by_spin.setdefault(leg.s, []).append((w_clean, m))
+            by_spin.setdefault((leg.s, leg.data), []).append((w_clean, m))
         return m
 
     def add_product(acc, t):
@@ -460,7 +467,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         k = (id(l2), id(l1))
         if k not in conj_cache:
             sig = 0
-            if F_real and l2.s == -l1.s and len(l2.w) == len(l1.w) and all(-c in l1.w for c in l2.w):
+            if F_real and l2.data == l1.data and l2.s == -l1.s and len(l2.w) == len(l1.w) and all(-c in l1.w for c in l2.w):
                 w1 = {c: np.asarray(w)[:lmax + 1] for c, w in l1.w.items()}
                 w2 = {c: np.asarray(w)[:lmax + 1] for c, w in l2.w.items()}
                 sg = (-1.0) ** l2.s
@@ -566,36 +573,92 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     return outs if many else outs[0]
 
 
-def _pair_power(rec, grid, norm, nthreads, cache):
+def _split_power(estimate, power, X, Y, sx, sy):
+    """The power of quadratic estimates over all sets of four different splits: the mean of C(x_ij, x_kl) over distinct i, j,
+    k, l, with x_ij the symmetrized estimate of the split i of the sky X and the split j of Y (of X and Y exchanged too).
+    estimate(X_i, Y_j, store_i, store_j) -> a tuple of estimates, power(estimates) -> their (cross-)power.  With
+    A_i = sum_j x_ij (j != i) and A = sum_i A_i, the sum over distinct i, j, k, l is C(A, A) - 4 sum_i C(A_i, A_i)
+    + 4 sum_(i<j) C(x_ij, x_ij) (Madhavacheril et al. 2020)."""
+    m = len(X)
+    if m < 4 or len(Y) != m:
+        raise ValueError("a power spectrum without noise bias needs at least 4 splits (the same number for every sky)")
+    sx, sy = sx or [None] * m, sy or [None] * m
+    A, pairs = [None] * m, 0.0
+    for i in range(m):
+        for j in range(i + 1, m):
+            x = estimate(X[i], Y[j], sx[i], sy[j])
+            if X is not Y:
+                x = tuple(0.5 * (p + q) for p, q in zip(x, estimate(Y[i], X[j], sy[i], sx[j])))
+            pairs = pairs + power(x)
+            for k in (i, j):
+                A[k] = x if A[k] is None else tuple(p + q for p, q in zip(A[k], x))
+    tot = power(tuple(sum(a) for a in zip(*A))) - 4 * sum(power(a) for a in A) + 4 * pairs
+    return tot / (m * (m - 1) * (m - 2) * (m - 3))
+
+
+def _pair_power(rec, grid, norm, nthreads, cache, splits=False):
     """power(X, Y, sx, sy), the (cross-)power C[X, Y] of the normalized symmetrized estimates of two skies for a
-    Reconstruction or CrossReconstruction, and store(), a new leg-map store for one sky (None without cache)."""
+    Reconstruction or CrossReconstruction, and store(X), a new leg-map store for the sky X (None without cache).
+    splits: each sky is a sequence of splits, and the power is that of _split_power."""
     cross = hasattr(rec, "ea") and hasattr(rec, "a")
     a, b = (rec.a, rec.b) if cross else (rec, rec)
-    Lmax = rec.Lmax
+    Lmax, own = rec.Lmax, cross and getattr(rec, "separate_maps", False)
+
+    def of(X, i):
+        """the fields of a sky for a (i = 0) or b (1): (T, E, B), or one such sky for each when their data maps differ"""
+        if not own:
+            return X
+        if len(X) != 2:
+            raise ValueError("the two reconstructions use different data maps: each sky must be a pair (sky for the "
+                             "first, sky for the second), each (tlm, elm, blm)")
+        return X[i]
     lmax = max(a.lmax, b.lmax)
     if grid is None:
         grid = GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads, thin=True)
-    shared = (a.lmax == b.lmax and np.array_equal(a.est.F[:a.lmax + 1], b.est.F[:b.lmax + 1]))
+    shared = a.lmax == b.lmax and np.array_equal(a.est.F, b.est.F) and not own
 
-    def store():
+    def store(X):
         # leg maps of one sky, for the filter of a and (when it differs) of b
-        return [({}, {}), ({}, {})] if cache else None
+        if not cache:
+            return None
+        return [[({}, {}), ({}, {})] for _ in X] if splits else [({}, {}), ({}, {})]
 
-    def power(X, Y, sx, sy):
+    def estimate(X, Y, sx, sy):
         legs = [None, None] if sx is None else [(sx[0], sy[0]), (sx[1], sy[1])]
         if a is b:
             xa = xb = qe_alm(a, *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[0])
         elif shared:
             xa, xb = qe_alm([a, b], *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[0])
         else:
-            xa = qe_alm(a, *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[0])
-            xb = qe_alm(b, *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[1])
-        return alm_power(a.normalize(xa, norm), b.normalize(xb, norm))
+            xa = qe_alm(a, *of(X, 0), Lmax=Lmax, grid=grid, fields2=of(Y, 0), _legs=legs[0])
+            xb = qe_alm(b, *of(X, 1), Lmax=Lmax, grid=grid, fields2=of(Y, 1), _legs=legs[1])
+        xa = a.normalize(xa, norm)
+        return xa, xa if a is b else b.normalize(xb, norm)
+
+    def power(X, Y, sx, sy):
+        if splits:
+            return _split_power(estimate, lambda x: alm_power(*x), X, Y, sx, sy)
+        return alm_power(*estimate(X, Y, sx, sy))
 
     return power, store
 
 
-def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True):
+def split_power(rec, splits, grid=None, norm="kappa", nthreads=None, cache=True):
+    """Power spectrum of a reconstruction (for rec = a.cross(b) the cross-spectrum) without noise bias, from m >= 4 splits of
+    the data with independent noise (Madhavacheril et al. 2020, arXiv:2011.02475): the mean of the cross-spectra of
+    the estimates x_ij and x_kl over all distinct i, j, k, l, L = 0..Lmax in the normalization norm.  splits: a sequence of the
+    data maps (tlm, elm, blm) of the splits.  The noise of the splits, whatever its spectrum, enters the variance
+    alone.  The Gaussian bias left is that of the sky, without noise: rec.cross(rec, noise_cross=0).N0(), or
+    realization-dependent RDN0(cl_data) of the same object with the mean cross-spectra of the splits, or
+    mc_rdn0(rec, splits, sims, splits=True); N1 is unchanged.  The filter of rec should be that for the noise of the sum of the
+    splits.  Takes m (m - 1) / 2 estimates; cache: keep the leg maps of all the splits."""
+    splits = list(splits)
+    power, store = _pair_power(rec, grid, norm, nthreads, cache, splits=True)
+    s = store(splits)
+    return power(splits, splits, s, s)
+
+
+def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True, splits=False):
     """Monte Carlo realization-dependent N0 of a reconstruction power spectrum, 4 <C[d, S]> - 2 <C[S, S']>, where
     C[X, Y] is the power (for rec = a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X
     and Y (qe_alm with fields2).  rec: a Reconstruction or CrossReconstruction; data: the data (tlm, elm, blm);
@@ -606,22 +669,50 @@ def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True)
     filtered leg maps of the data (for all pairs) and of the two simulations (for their pair) instead of
     recomputing them for each of the three products, which saves two thirds of the syntheses at the cost of
     holding the maps of three skies rather than two (cache=False for the lower memory use, e.g. at lmax = 3000, where
-    each leg map of a sky takes 0.3-0.4 GB)."""
-    power, store = _pair_power(rec, grid, norm, nthreads, cache)
+    each leg map of a sky takes 0.3-0.4 GB).
+    splits=True: the RDN0 of split_power: the data and every simulation are sequences of the same number of splits."""
+    if splits:
+        data = list(data)
+    power, store = _pair_power(rec, grid, norm, nthreads, cache, splits)
 
     est = []
-    sd = store()
+    sd = store(data)
     for pair in sims:
         if len(pair) != 2:
             raise ValueError("sims must be pairs (S, S') of simulations, each (tlm, elm, blm)")
         S1, S2 = pair
-        s1, s2 = store(), store()
+        if splits:
+            S1, S2 = list(S1), list(S2)
+        s1, s2 = store(S1), store(S2)
         est.append(2 * (power(data, S1, sd, s1) + power(data, S2, sd, s2)) - 2 * power(S1, S2, s1, s2))
     if not est:
         raise ValueError("need at least one pair of simulations")
     est = np.array(est)
     err = est.std(0, ddof=1) / np.sqrt(len(est)) if len(est) > 1 else np.full(est.shape[1], np.nan)
     return est.mean(0), err
+
+
+def _mean_halves(estimates):
+    """Means of the even and of the odd elements of an iterable of arrays."""
+    tot, n = [0.0, 0.0], [0, 0]
+    for k, x in enumerate(estimates):
+        tot[k % 2] = tot[k % 2] + x
+        n[k % 2] += 1
+    if not n[1]:
+        raise ValueError("a mean field needs at least two simulations")
+    return tot[0] / n[0], tot[1] / n[1]
+
+
+def mean_field(rec, sims, grid=None, norm="kappa", nthreads=None):
+    """Monte Carlo mean field of a Reconstruction: the means of its normalized estimates (L, Lmax + M) over the two
+    halves of the simulations sims (an iterable of skies (tlm, elm, blm), with the mask, filter and inhomogeneous noise of the
+    data and independent lenses).  Subtract the mean of the two from an estimate for a map, and a different one from each side
+    of a power spectrum, C[x - mf1, x - mf2], which has then no bias from the noise of the mean field:
+
+        mf1, mf2 = maps.mean_field(rec, sims)
+        x = rec.normalize(maps.qe_alm(rec, tlm, elm, blm))
+        cl = maps.alm_power(x - mf1, x - mf2)"""
+    return _mean_halves(rec.normalize(qe_alm(rec, *s, grid=grid, nthreads=nthreads), norm) for s in sims)
 
 
 def _chunks(it, n):
@@ -664,7 +755,7 @@ def mc_n1(rec, same, diff, grid=None, norm="kappa", nthreads=None, cache=True, g
             # is not reused)
             hit = stores.get(id(X))
             if hit is None or hit[0] is not X:
-                hit = stores[id(X)] = (X, store())
+                hit = stores[id(X)] = (X, store(X))
             return hit[1]
 
         def mean_power(pairs):

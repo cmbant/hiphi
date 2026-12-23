@@ -117,7 +117,7 @@ noise, 1' beam, `mf="analytic"`), measured W / forecast W:
 `IterativeLensing` now adds by default: the lmax 1000 ratios at L > 300 become about 1.11, 1.24 and 1.59, while the
 forecast of rho^2 = C / (C + N0 + N1), 3-7% too high at L = 300-700 before, now agrees to 1%). W and the noise are thus
 separate questions: the MAP filter does not include the residual lensing. TEB at lmax 3000 is the same to 0.01. Any analytic or calibrated W must use the solver's own mean-field treatment (consistent with the
-xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibration, `iterative_map_p7_debias.md`).
+xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibration, `iterative/debias.py`).
 
 ## 5. Solver: fixes made, and speed against delensalot
 

@@ -1,4 +1,4 @@
-# Design: Phase P6 — Masks, Anisotropic Pixel Noise, and Fast Masked Wiener Filtering for `qebias.iterative`
+# Notes: masks, anisotropic pixel noise and fast masked Wiener filtering in `qebias.iterative`
 
 Status: implemented and verified (P6.1 pixel noise & MC mean field; P6.2 pixel-space dual, delensing dual,
 flexible-CG, and SPD multigrid masked Wiener solvers).
@@ -57,7 +57,7 @@ existing real-field harmonic inner products `alm_dot` (curved) and `flat_dot` (f
 - **Exact isotropic regression:** When $N_{\rm pix}^{-1} = \Omega_p / N_0$ is uniform and unmasked on a Gauss-Legendre
   grid of `band >= 2 * lmax_dat` or on an $n \times n$ flat periodic box,
   $$B^\dagger P^\dagger N_{\rm pix}^{-1} P B = \mathrm{diag}\!\left(\frac{B_\ell^2}{N_0}\right) = \mathcal{N}_{\rm iso}^{-1}$$
-  holds to machine precision ($\sim 10^{-15}$). Measured in `agy_scratch/bench_p6_design.py`:
+  holds to machine precision ($\sim 10^{-15}$). Measured:
   - HEALPix (`nside=256, lmax=500, TEB`): $P B$ adjoint error `5.56e-15`; $B^\dagger P^\dagger N_{\rm pix}^{-1} P B$
     symmetry error `6.39e-14`; wall time `77.2 ms` (3 threads).
   - Gauss-Legendre (`band=1000, lmax=500, TEB`): wall time `36.0 ms` (3 threads).
@@ -248,7 +248,7 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
     selects `"dual_fcg"` with `prec="multigrid"` (single-axis `_RingBlockPrecond`, two-axis `_MultiAxisRingPrecond` on
     intersecting cuts, or `_DisjointCapPrecond` on separate patches, paired with delensing-enhanced perturbation FGMRES);
     on flat skies, selects `"whitened"` if every pixel has at least 1% of the peak weight (see
-    `iterative_map_p8_flat_precond.md`, Sec. 0d), and otherwise keeps `"delens"` when $C/N_{\rm cut} > 15$ (falling back to `"whitened"` on HEALPix over-bandlimited
+    `masked_filter_flat_and_tiles.md`, Sec. 0d), and otherwise keeps `"delens"` when $C/N_{\rm cut} > 15$ (falling back to `"whitened"` on HEALPix over-bandlimited
     $\ell_{\max}^{\rm dat} > 2 N_{\rm side}$ with $\ell_{\max}^{\rm unl} = \ell_{\max}^{\rm dat}$).
   - `T` or `TEB`: `"data"` when $C/N_{\rm cut} \le 15$ and $C/N_{\max} \le 10^4$, `"dual_fcg"` otherwise; on the
     **curved sky** with `prec="multigrid"` (`_RingBlockPrecond` + CG-Woodbury), also for beam-limited cuts
@@ -280,7 +280,7 @@ existing `0.5 * sum(op.dot(a, b) for a, b in zip(d, xbar))` so isotropic results
     included (with `"twolevel"` it tripled EB iteration counts, so polarization alone keeps $|M r|/|M b|$).
 
 ### 3.3 Preconditioners (`prec="auto"|"iso"|"twolevel"|"multigrid"|"ring"`)
-Prototype and final benchmarks (`agy_scratch/bench_*.py`) evaluated isotropic `full` vs `obs` mean, multi-band pixel
+Prototype and final benchmarks evaluated isotropic `full` vs `obs` mean, multi-band pixel
 diagonals, cooled Elsner–Wandelt messenger fields, Galerkin Laplace/biharmonic inpainting, Ritz deflation, recursive
 nested-CG `qcinv`, linear V-cycle harmonic multigrid, sparse pixel-space Laplacians, symmetric two-level dual Woodbury,
 and exact per-$m$ ring-block Cholesky:
@@ -430,7 +430,7 @@ and exact per-$m$ ring-block Cholesky:
   maps"), omitting the $\phi$-dependent mean-field response $g^{\rm MF}(\phi) - g^{\rm MF}(0) \approx R^{\rm MF}\phi$
   biases the MAP amplitude low by ~15–20% for $T$ and ~1–5% for $EB$.
 
-### 4.2 Dense-Matrix Verification (`agy_scratch/bench_precond.py` & `bench_mg.py`)
+### 4.2 Dense-Matrix Verification
 On a masked sphere (`ld=6, lu=8, Lmax=4, EB, C^BB=0, f_sky=0.791`) compared against exact dense `slogdet` derivatives:
 
 | Estimator / Approximation | Metric | Measured Result |
@@ -564,46 +564,7 @@ $m \leftrightarrow 4 N_{\rm side} - m$ coupling.
 
 ---
 
-## 7. Risks and Mitigations
-
-| Risk | Impact | Mitigation |
-|---|---|---|
-| Sharp high-S/N harmonic cut (`SNR_cut >> 30`) with `lmax_unl > lmax_dat` in pixel mode | Slow `"whitened"` CG convergence | Document beam-limited expectation; emit CG non-convergence warning; allow `lmax_unl = lmax_dat` or larger `cg_maxiter`; keep `prec="twolevel"` default. |
-| Large $\ell_c$ making dense Cholesky setup slow | Slow `__init__` | Cap `chol_max = 400` modes (setup `< 0.35 s`) and degrade onto a coarse grid (`nside_c` / block-summed flat grid). |
-| MC mean-field noise biasing reconstructed $\phi$ when $N_{\rm mf}$ is too small | Noisy $g^{\rm MF}(0)$ | Default to `sig_cv` (12× variance reduction, zero variance when unmasked); allow passing cached `mf0` / `mf_qe` computed with large $N_{\rm mf}$ across realizations. |
-| Regressions in existing isotropic API or numerical results | Breaks existing users/tests | `IsotropicNoise` wraps the exact existing `PerMode` / `Ninv` code paths; all 27 existing iterative tests plus explicit uniform-pixel-vs-isotropic regression tests verify exact agreement. |
-| High-S/N $B$-mode overshoot when `qe_start` omits masked QE mean field | Bad starting point $\phi^{(1)}$ | Subtract $\hat g^{\rm MF, len}_{\rm MC}(0)$ in masked `qe_start` and normalize by `obs`-sky response. |
-
----
-
-## 8. Phased Implementation and Test Plan
-
-1. **Phase A — Noise models (`iterative/noise.py`):** Implement `IsotropicNoise`, `CurvedPixelNoise` (HEALPix, GL,
-   general ring), `FlatPixelNoise`, `gaussian_beam`.
-   *Tests:* Adjointness of $P B$ and symmetry of $B^\dagger P^\dagger N_{\rm pix}^{-1} P B$ to $< 10^{-13}$ for HEALPix,
-   GL, flat, scalar & $2\times 2$ Stokes `ninv_P`; exact uniform-noise regression to `IsotropicNoise` on GL and flat
-   ($< 10^{-13}$); `simulate_noise` sample covariance check.
-2. **Phase B — Masked Wiener filter & preconditioner (`iterative/wiener.py`, `operators.py`):** Add `NoiseModel` support
-   to `WienerFilter`, fast $\phi=0$ masked CG (skipping $\mathcal{D}, \mathcal{D}^\dagger$), `prec="iso"|"twolevel"|"auto"`,
-   and `grad_only_P` in `CurvedLensingOp`.
-   *Tests:* Exact isotropic regression (`WienerFilter` with `IsotropicNoise` and with uniform GL/flat `PixelNoise`
-   matches existing output to $< 10^{-12}$); dense-matrix comparison on small masked curved & flat problems to
-   $< 10^{-9}$; symmetry and speedup check of `prec="twolevel"`; variational objective identity check.
-3. **Phase C — Monte Carlo & hybrid mean field (`iterative/meanfield.py`):** Implement `mc_mean_field` (`"sig_cv"`,
-   `"sig"`, `"std"`, `"noi"`), supporting both $\phi = 0$ and $\phi \ne 0$, curved and flat, isotropic and pixel noise.
-   *Tests:* Dense-matrix `slogdet` check on masked sphere & flat box; MC mean field agrees with analytic $R^{\rm MF}\phi$
-   in the isotropic case within its Monte Carlo standard error; `sig_cv` vanishes identically at $\phi = 0$ on unmasked
-   uniform skies; variance reduction check vs `std`.
-4. **Phase D — `MAPLensing` integration (`iterative/solver.py`, `iterative/__init__.py`):** Accept `noise=` in
-   `MAPLensing` (defaulting to `IsotropicNoise` from `exp`, preserving the exact existing signature), wire `mf="auto"|"analytic"|"hybrid"|"mc"|"mc0"|"none"`, masked `qe_start` with masked QE mean-field subtraction, `mf0=`/`mf_qe=` caching, and gradient-based step handling for `mf="mc"`.
-   *Tests:* Exact regression of `MAPLensing` with uniform pixel noise (GL and flat) to isotropic `MAPLensing`;
-   finite-difference objective/gradient consistency for masked `hybrid` and `mc0` on curved and flat skies; end-to-end
-   masked + anisotropic reconstruction at $\ell_{\max} = 300\text{–}500$ (`EB`, both curved HEALPix/GL and flat box)
-   showing clear cross-correlation improvement over the masked QE inside the observed region.
-
----
-
-## 9. References
+## 7. References
 
 - **Hirata, C. M. & Seljak, U. (2003),** *Reconstruction of lensing from the cosmic microwave background polarization*,
   Phys. Rev. D 68, 083002 [astro-ph/0306354].

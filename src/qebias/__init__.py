@@ -24,17 +24,17 @@ N_L / (R^x_L conj(R^y_L)).  Reconstruction, CrossReconstruction and IterativeLen
 """
 from . import config, estimators, iterative, maps, spectra, wigner
 from .config import set_nthreads
-from .estimators import FIELDS, Estimator, Leg, Term, inverse_filter, lensing, quadratic, teb_matrix
+from .estimators import FIELDS, Estimator, Leg, Profile, Term, inverse_filter, lensing, quadratic, squeezed, teb_matrix
 from .flatsky import FlatKernels, FlatN2, FlatSkyBiases
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases, l_nodes
-from .reconstruction import (CrossReconstruction, IterativeLensing, Reconstruction, field_norm, iterative_N0,
-                             norm_factor)
+from .reconstruction import (CrossReconstruction, IterativeLensing, Reconstruction, cmb_derivatives, field_norm,
+                             iterative_N0, norm_factor)
 from .spectra import CambLensing, Experiment
 
 __version__ = "0.1.0"
 
-__all__ = ["FIELDS", "Estimator", "Leg", "Term", "lensing", "quadratic", "inverse_filter", "teb_matrix",
+__all__ = ["FIELDS", "Estimator", "Leg", "Term", "Profile", "lensing", "quadratic", "squeezed", "inverse_filter", "teb_matrix",
            "FullSkyBiases", "FlatSkyBiases", "LensingBiases", "FlatN2", "FlatKernels", "Reconstruction",
-           "CrossReconstruction", "IterativeLensing", "iterative_N0", "Experiment", "CambLensing", "norm_factor",
+           "CrossReconstruction", "IterativeLensing", "iterative_N0", "cmb_derivatives", "Experiment", "CambLensing", "norm_factor",
            "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "iterative", "maps", "spectra", "wigner"]

@@ -50,3 +50,25 @@ def test_vs_tempura(cmb, lmax=1000, lmin=2, tol=2e-4):
             fb = FullSkyBiases(e, e, Ct, Cl, lmax, Clen=Cl)
             ours = (fb.response(field=b) / fb.response()).real
             assert np.abs(tempura(a, "TT")[sel] * Rt[sel] / ours[sel] - 1).max() < tol, combo
+    # estimators of different maps: four filters and four covariances
+    ns = pytest.importorskip("pytempura.noise_spec")
+    f = [1 / (OT * (1 + 0.3 * k * np.arange(lmax + 1) / lmax)) for k in range(4)]
+    cv = np.array([[OT * (1 + 0.2 * i - 0.1 * j) for j in range(2)] for i in range(2)])
+    teb = lambda a: E.teb_matrix(lmax, a)  # noqa: E731
+    x, y = (E.quadratic(lmax, Cl, np.array([teb(f[2 * k]), teb(f[2 * k + 1])]), "lens", "T", Lmax=lmax) for k in (0, 1))
+    N = FullSkyBiases(x, y, np.array([[teb(cv[i, j]) for j in range(2)] for i in range(2)]), Cl, lmax).N0u().real
+    Nt = np.asarray(ns.qtt_asym("lens", lmax, lmin, lmax, f[0], tt * f[1], f[2], tt * f[3], cv[0, 0], cv[1, 1], cv[0, 1],
+                                cv[1, 0]))[0]
+    assert np.abs(Nt[sel] / N[sel] - 1).max() < tol
+    # sources with a profile: tempura's response is u_l1 u_l2 / u_L, i.e. its source field is ours times u_L
+    norm = pytest.importorskip("pytempura.norm")
+    l = np.arange(lmax + 1.0)
+    u = 1 / (1 + (l / 700) ** 2)
+    prof = E.Profile(u)
+    ucl, tcl = {"TT": tt, "EE": ee, "TE": te, "BB": 0 * tt}, {"TT": OT, "EE": OE, "BB": OB, "TE": Ct[:, 0, 1]}
+    e = E.quadratic(lmax, Cl, F, prof, "T", Lmax=lmax)
+    fb = FullSkyBiases(e, e, Ct, Cl, lmax, Clen=Cl)
+    At = np.asarray(norm.get_norms(["src"], ucl, ucl, tcl, lmin, lmax, k_ellmax=lmax, profile=u)["src"])
+    assert np.abs(At[sel] / (u ** 2 / fb.response().real)[sel] - 1).max() < tol
+    Rt = np.asarray(norm.get_cross("SRC", "TT", ucl, tcl, lmin, lmax, k_ellmax=lmax, profile=u))
+    assert np.abs(Rt[sel] * u[sel] / fb.response(field="lens").real[sel] - 1).max() < tol

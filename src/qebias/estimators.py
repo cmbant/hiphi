@@ -10,6 +10,10 @@ Filtered fields Xbar = F_l X with F_l any 3x3 matrix per multipole (TEB basis), 
                   d_LM = int d^2n conj(SY_LM(n)) A(n) B(n), contributes h_L d_LM
   Estimator:      xbar_LM = sum_terms h_L d_LM  (unnormalized);  xhat = xbar / R_L.
 
+Several data maps (e.g. a foreground-cleaned map for one leg, or data splits): Leg.data is the index of the map that the leg
+is made from, and the estimator then has one filter F for each map.  All the maps see the same sky, so the response and
+N1 depend on the maps only through the filters; N0 needs the covariance of the maps.
+
 All the standard lensing estimators (and anything else with separable weights) are of this form.
 """
 from dataclasses import dataclass
@@ -40,13 +44,16 @@ def teb_matrix(lmax, TT=None, EE=None, BB=None, TE=None, TB=None, EB=None):
     return M
 
 
-def _used_fields(ests):
-    """Boolean arrays (T, E, B) over l = 0..lmax: where any leg of the estimators `ests` uses the field."""
+def _used_fields(ests, data=None):
+    """Boolean arrays (T, E, B) over l = 0..lmax: where any leg of the estimators `ests` uses the field (data: a data
+    map for each estimator, to count only the legs made from it)."""
     lmax = ests[0].lmax
     used = [np.zeros(lmax + 1, dtype=bool) for _ in range(3)]
-    for est in ests:
+    for k, est in enumerate(ests):
         for t in est.terms:
             for leg in (t.A, t.B):
+                if data is not None and leg.data != data[k]:
+                    continue
                 W = np.zeros((lmax + 1, 3), dtype=complex)
                 for b, w in est.cW(leg).items():
                     W[:, COMPS.index(b)] = np.asarray(w)[:lmax + 1]
@@ -57,11 +64,11 @@ def _used_fields(ests):
     return used
 
 
-def _required_spectra(ests, C):
+def _required_spectra(ests, C, data=None):
     """Spectra keys from {TT, EE, BB, TE, TB, EB} actively used by `ests` where the model covariance C is nonzero."""
     lmax = ests[0].lmax
     C = np.asarray(C)[:lmax + 1]
-    used = _used_fields(ests)
+    used = _used_fields(ests, data)
     req = set()
     for i, k in ((0, "TT"), (1, "EE"), (2, "BB")):
         if np.any(used[i] & (C[:, i, i] != 0)):
@@ -72,10 +79,24 @@ def _required_spectra(ests, C):
     return req
 
 
-def _check_fields(ests, sky, names):
+def _sky_maps(sky, nmaps, names="TEB"):
+    """[(T, E, B) of each data map] from the fields of a sky, each an array (or None), or a tuple or list of one array per
+    data map for an estimator of several maps (a single array or None: the same for all the maps)."""
+    out = []
+    for a, n in zip(sky, names):
+        if isinstance(a, (tuple, list)):
+            if len(a) != nmaps:
+                raise ValueError(f"{n} has {len(a)} maps, and the estimator uses {nmaps}")
+            out.append(tuple(a))
+        else:
+            out.append((a,) * nmaps)
+    return list(zip(*out))
+
+
+def _check_fields(ests, sky, names, data=None):
     """Raise when a field of the sky (T, E, B) that the estimators use is None, rather than counting it as zero."""
     if any(a is None for a in sky):
-        for a, u, n in zip(sky, _used_fields(ests), names):
+        for a, u, n in zip(sky, _used_fields(ests, data), names):
             if a is None and np.any(u):
                 raise ValueError(f"the estimator uses the field {n}, which is None (pass zeros for a vanishing field)")
 
@@ -86,9 +107,20 @@ def _psd_sqrt(M):
     return np.einsum("...ab,...b,...cb->...ac", v, np.sqrt(np.clip(w, 0, None)), v)
 
 
+def _joint_cov(C):
+    """(l, 3n, 3n) covariance of the T, E, B of n data maps from the array (n, n, l, 3, 3) of their covariances."""
+    if C.ndim != 5 or C.shape[0] != C.shape[1] or C.shape[-2:] != (3, 3):
+        raise ValueError("expected the covariances (n, n, lmax + 1, 3, 3) of n data maps")
+    n = len(C)
+    J = np.moveaxis(C, 2, 0).transpose(0, 1, 3, 2, 4).reshape(C.shape[2], 3 * n, 3 * n)
+    if not np.allclose(J, np.swapaxes(J, 1, 2), rtol=1e-10, atol=0):
+        raise ValueError("the covariance of the maps j and i must be the transpose of that of i and j")
+    return J
+
+
 def _check_psd(C):
     """Raise unless the covariance matrices are non-negative definite, to round-off of their correlation matrices."""
-    if C.ndim < 2 or C.shape[-2:] != (3, 3) or not np.all(np.isfinite(C)):
+    if C.ndim < 2 or C.shape[-1] != C.shape[-2] or C.shape[-1] % 3 or not np.all(np.isfinite(C)):
         raise ValueError("expected finite 3 x 3 covariance matrices")
     d = np.sqrt(np.abs(np.einsum("...ii->...i", C)))
     d = np.where(d > 0, d, 1.0)
@@ -99,7 +131,51 @@ def _check_psd(C):
         raise ValueError("the covariance matrices are not non-negative definite (e.g. TE^2 > TT EE)")
 
 
-def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0):
+def _cov_blocks(C, x, y, name="Ctot"):
+    """The covariances of the data maps of the estimator x with those of y: [i][j] -> (lmax + 1, 3, 3), from an array of
+    that shape (all the maps have this covariance: they are one map with different filters) or (nx, ny, lmax + 1, 3, 3)."""
+    C = np.asarray(C)
+    if C.ndim == 3:
+        return [[C] * y.nmaps for _ in range(x.nmaps)]
+    if C.ndim != 5 or C.shape[:2] != (x.nmaps, y.nmaps):
+        raise ValueError(f"{name} must have the shape (lmax + 1, 3, 3), or ({x.nmaps}, {y.nmaps}, lmax + 1, 3, 3) for "
+                         f"the data maps of the two estimators, not {C.shape}")
+    return [[C[i, j] for j in range(y.nmaps)] for i in range(x.nmaps)]
+
+
+def _data_cov_maps(cl, x, y, C0, name="cl_data", margin=0):
+    """Measured spectra as an array of the shape of C0, the model covariance of the data maps of x and y: _data_cov for one
+    map; for several, an array, or a dict {(i, j): spectra} of the map i of x with the map j of y, in the formats of
+    _data_cov (when x is y, (j, i) follows from (i, j))."""
+    C0 = np.asarray(C0)
+    lmax = x.lmax
+    if C0.ndim == 3 and not (isinstance(cl, dict) and any(isinstance(k, tuple) for k in cl)):
+        return _data_cov(cl, lmax, required=_required_spectra((x, y), C0), name=name, ests=(x, y), margin=margin)
+    B0 = _cov_blocks(C0, x, y)
+    if not isinstance(cl, dict):
+        cl = np.asarray(cl)
+        if cl.ndim != 5 or cl.shape[:2] != (x.nmaps, y.nmaps) or cl.shape[3:] != (3, 3) or cl.shape[2] < lmax + 1:
+            raise ValueError(f"{name} must be a dict {{(i, j): spectra}} or an array ({x.nmaps}, {y.nmaps}, lmax + 1, 3, 3)")
+        return cl[:, :, :lmax + 1]
+    bad = [k for k in cl if not (isinstance(k, tuple) and len(k) == 2 and 0 <= k[0] < x.nmaps and 0 <= k[1] < y.nmaps)]
+    if bad:
+        raise ValueError(f"{name}: the keys are pairs (map of the first estimator, map of the second), not {bad[0]!r}")
+    out = np.zeros((x.nmaps, y.nmaps, lmax + 1, 3, 3))
+    for i in range(x.nmaps):
+        for j in range(y.nmaps):
+            flip = (i, j) not in cl and x is y and (j, i) in cl
+            key = (j, i) if flip else (i, j)
+            req = _required_spectra((x, y), B0[i][j], (i, j))
+            if key not in cl:
+                if req:
+                    raise ValueError(f"{name} is missing the spectra of the maps {(i, j)}")
+                continue
+            M = _data_cov(cl[key], lmax, required=req, name=f"{name}[{key}]", ests=(x, y), margin=margin, data=(i, j))
+            out[i, j] = np.swapaxes(M, 1, 2) if flip else M
+    return out
+
+
+def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0, data=None):
     """(lmax + 1, 3, 3) TEB matrix of measured spectra: an array of that shape (or longer), or a dict with any of
     TT, EE, BB, TE, TB, EB (missing ones zero; if `required` is given, missing keys in `required` raise ValueError).
     A dict spectrum must reach lmax, or, when the estimators `ests` are given, the largest multipole at which they
@@ -113,7 +189,7 @@ def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0):
             missing = sorted(set(required) - set(cl))
             if missing:
                 raise ValueError(f"{name} is missing required spectra {missing} used by the estimator")
-        used = _used_fields(ests) if ests is not None else None
+        used = _used_fields(ests, data) if ests is not None else None
         M = np.zeros((lmax + 1, 3, 3))
         for (i, j), k in (((0, 0), "TT"), ((1, 1), "EE"), ((2, 2), "BB"), ((0, 1), "TE"), ((0, 2), "TB"),
                           ((1, 2), "EB")):
@@ -145,6 +221,7 @@ def _output_lmax(lmax, *ests):
 class Leg:
     s: int
     w: dict
+    data: int = 0
 
 
 @dataclass
@@ -160,19 +237,29 @@ class Term:
 
 class Estimator:
     def __init__(self, terms, F, field=None):
-        """terms: list of Term; F: (lmax + 1, 3, 3) filter in the TEB basis; field: what it reconstructs (FIELDS, used
+        """terms: list of Term; F: (lmax + 1, 3, 3) filter in the TEB basis, or (nmaps, lmax + 1, 3, 3) with one filter
+        for each data map (Leg.data); field: what it reconstructs (FIELDS, used
         as the default for responses), or None for a general estimator."""
         self.terms = list(terms)
         self.field = field
         self.F = np.asarray(F)
-        self.lmax = len(self.F) - 1
-        self.Fs = op_to_spin(self.F)
+        if self.F.ndim not in (3, 4) or self.F.shape[-2:] != (3, 3):
+            raise ValueError("F must have the shape (lmax + 1, 3, 3) or (nmaps, lmax + 1, 3, 3)")
+        self.nmaps = len(self.F) if self.F.ndim == 4 else 1
+        self.lmax = self.F.shape[-3] - 1
+        self.Fs = [op_to_spin(self.filter(i)) for i in range(self.nmaps)]
+        if any(not 0 <= leg.data < self.nmaps for t in self.terms for leg in (t.A, t.B)):
+            raise ValueError(f"a leg uses a data map without a filter: Leg.data must be below nmaps = {self.nmaps}")
+
+    def filter(self, i=0):
+        """The filter (lmax + 1, 3, 3) of data map i."""
+        return self.F[i] if self.F.ndim == 4 else self.F
 
     def cW(self, leg):
         """Kernel spectra of a leg on the unfiltered sky spin components: dict b -> w_l F^{a b}_l."""
         out = {}
         for ib, b in enumerate(COMPS):
-            c = sum(np.asarray(w)[:self.lmax + 1] * self.Fs[:, COMPS.index(a), ib] for a, w in leg.w.items())
+            c = sum(np.asarray(w)[:self.lmax + 1] * self.Fs[leg.data][:, COMPS.index(a), ib] for a, w in leg.w.items())
             if np.any(c != 0):
                 out[b] = c
         return out
@@ -206,6 +293,7 @@ def conj_leg(s, cW):
 # polarization rotation Q + iU -> exp(2 i alpha)(Q + iU), m_{+-2} = +-2i).  "src": unresolved point sources (white
 # Poisson temperature), delta <T(n) T(n')> = S(n) delta(n, n').
 MODULATIONS = {"amp": {0: 1.0, 2: 1.0, -2: 1.0}, "tau": {0: -1.0, 2: -1.0, -2: -1.0}, "rot": {0: 0.0, 2: 2j, -2: -2j}}
+# A Profile is a source field like "src" with sources of a given shape.
 FIELDS = ("lens", "curl") + tuple(MODULATIONS) + ("src",)
 _TEB = {"T": 0, "E": 1, "B": 2}
 _P = [np.diag(np.eye(3)[i]) for i in range(3)]      # projectors on T, E, B (TEB basis)
@@ -240,6 +328,45 @@ def pairs_fields(pairs_set):
     return "".join(c for i, c in enumerate("TEB") if any(i in p for p in pairs_set))
 
 
+class Profile:
+    """Sources of a given shape in temperature, a field like "src" (which is u_l = 1): delta <T(n) T(n')> = int dm S(m)
+    u(n - m) u(n' - m), with the harmonic profile u_l, l = 0.., so that delta <T_l1 T_l2> is that of point sources times
+    u_l1 u_l2.  E.g. for clusters u_l can be the square root of the shape of their power spectrum.  The data are
+    deconvolved, so the beam does not enter u_l.  The normalization of u_l sets that of S; hardened estimators do not
+    depend on it.  Use it wherever a field is asked for: Reconstruction(exp, "T", field=Profile(u)),
+    rec.hardened(Profile(u)), rec.response(field=Profile(u))."""
+
+    def __init__(self, u, name="profile"):
+        self.u = np.array(u, dtype=float)
+        if self.u.ndim != 1 or not np.all(np.isfinite(self.u)) or not np.any(self.u):
+            raise ValueError("the profile must be a one-dimensional array of finite values u_l from l = 0, not all zero")
+        self.u.setflags(write=False)
+        self.name = str(name)
+
+    def __repr__(self):
+        return f"Profile({self.name!r}, lmax={len(self.u) - 1})"
+
+    # by value, so that two copies of the same profile are the same field
+    def __eq__(self, other):
+        return isinstance(other, Profile) and np.array_equal(self.u, other.u)
+
+    def __hash__(self):
+        return hash(self.u.tobytes())
+
+
+def _is_source(field):
+    return isinstance(field, Profile) or (isinstance(field, str) and field == "src")
+
+
+def _source_profile(field, lmax):
+    """u_l, l = 0..lmax, of a source field."""
+    if not isinstance(field, Profile):
+        return np.ones(lmax + 1)
+    if len(field.u) < lmax + 1:
+        raise ValueError(f"the profile ends at l = {len(field.u) - 1} < lmax = {lmax}")
+    return field.u[:lmax + 1]
+
+
 def _real(v):
     """Real array if v has no imaginary part (keeps the weights of the standard estimators real)."""
     v = np.asarray(v)
@@ -247,12 +374,15 @@ def _real(v):
 
 
 def _check_field(field):
-    if field not in FIELDS:
-        raise ValueError(f"field must be one of {', '.join(FIELDS)}, not {field!r}")
+    if not (isinstance(field, Profile) or field in FIELDS):
+        raise ValueError(f"field must be one of {', '.join(FIELDS)} or a Profile, not {field!r}")
 
 
 def _sky_top(F, pairs, field, Cw=None, Cp=None):
     """Conservative upper support of a standard spherical auto or symmetrized QE."""
+    if F.ndim == 4:                                   # two maps: the plain leg from the first
+        n0, n1 = ([np.flatnonzero(np.any(f[:, i] != 0, axis=1)) for i in range(3)] for f in F)
+        return max((int(n0[i][-1] + n1[j][-1]) for i, j in pairs if len(n0[i]) and len(n1[j])), default=-1)
     b = np.array([False, False, True])
     odd = b[:, None] ^ b[None, :]
     parity = ((Cw is None or not np.any(Cw[:, odd])) and
@@ -270,14 +400,15 @@ def _sky_top(F, pairs, field, Cw=None, Cp=None):
     return top
 
 
-def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cperp=None):
-    """Quadratic estimator of `field` (see FIELDS: "lens", "curl", "amp", "tau", "rot", "src") from the pairs of
+def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cperp=None, symmetrize=False):
+    """Quadratic estimator of `field` (see FIELDS: "lens", "curl", "amp", "tau", "rot", "src", or a Profile) from the pairs of
     fields selected by fields / pairs (field_pairs), with weight spectra Cw ((lmax + 1, 3, 3), TEB basis) and filter F
     ((lmax + 1, 3, 3); the inverse covariance for GMV-type estimators, diagonal for Hu-Okamoto ones):
 
         lens:  xbar_LM = (a_L / 2) ([_1 V_+]_LM - [_-1 V_-]_LM),  a_L = sqrt(L(L+1)),  V_+- = <Xbar, eth^+- X^w>;
         curl:  xbar_LM = -i (a_L / 2) ([_1 V_+]_LM + [_-1 V_-]_LM);
-        modulations:  xbar_LM = [<Xbar, m X^w>]_LM;    src:  xbar_LM = (1/2) [Tbar^2]_LM (Cw is not used),
+        modulations:  xbar_LM = [<Xbar, m X^w>]_LM;    src:  xbar_LM = (1/2) [Tbar^2]_LM (Cw is not used;
+        for a Profile, of the filtered map convolved with it, u_l Tbar_lm),
 
     with <Xbar, Y> = Tbar Y_T + (1/2)[conj(_2 Pbar) _2 Y + conj(_-2 Pbar) _-2 Y] = Tbar Y_T + Qbar Q_Y + Ubar U_Y and
     X^w = Cw Xbar, both restricted to the selected pairs.  A curl potential Omega deflects by (-d_y Omega, d_x Omega)
@@ -285,23 +416,37 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
     opposite sign).  These are the maximum-likelihood (optimal) separable forms
     when Cw is the response spectrum (the lensed gradient spectra for lensing, the lensed spectra otherwise) and F
     the inverse covariance.  Cperp (lensing and curl): perpendicular gradient spectra added to the weights as in
-    FullSkyBiases (eth^+ and eth^- act on X^w with Cw + i Cperp and Cw - i Cperp, spin basis)."""
+    FullSkyBiases (eth^+ and eth^- act on X^w with Cw + i Cperp and Cw - i Cperp, spin basis).
+
+    F of shape (2, lmax + 1, 3, 3): an estimator of two data maps with these filters, Xbar from map 0 and X^w (the
+    gradient leg) from map 1; symmetrize=True: the mean of this and of the one with the maps exchanged."""
     _check_field(field)
     pr = field_pairs(fields, pairs)
     Lmax = 2 * lmax if Lmax is None else Lmax
     l = np.arange(lmax + 1.0)
     F = np.asarray(F)
-    if len(F) < lmax + 1:
-        raise ValueError(f"F ends at {len(F) - 1} < lmax = {lmax}")
-    F = F[:lmax + 1]
-    if field == "src":
-        if pr != {(0, 0)}:
-            raise ValueError("the point-source estimator is temperature only (fields='T' or pairs='TT')")
-        h = 0.5 * np.ones(Lmax + 1)
-        est = Estimator([Term(Leg(0, {0: np.ones(lmax + 1)}), Leg(0, {0: np.ones(lmax + 1)}), h)], F, field)
-        est.standard = True
-        est.sky_top = _sky_top(F, pr, field)
+    if F.shape[-3] < lmax + 1:
+        raise ValueError(f"F ends at {F.shape[-3] - 1} < lmax = {lmax}")
+    F = F[..., :lmax + 1, :, :]
+    two = F.ndim == 4
+    if two and len(F) != 2:
+        raise ValueError("F must be one filter (lmax + 1, 3, 3) or two (2, lmax + 1, 3, 3)")
+
+    def build(terms, top):
+        if two:                                       # (plain leg A from map 0, weighted leg B from map 1)
+            t1 = [Term(t.A, Leg(t.B.s, t.B.w, 1), t.h) for t in terms]
+            if symmetrize:
+                t1 = [Term(Leg(t.A.s, t.A.w, i), Leg(t.B.s, t.B.w, 1 - i), 0.5 * t.h) for i in (0, 1) for t in terms]
+            terms = t1
+        est = Estimator(terms, F, field)
+        est.sky_top = top
+        est.standard = True        # built here: the M <-> -M symmetry check of FullSkyBiases.N1u_lowL applies
         return est
+    if _is_source(field):
+        if pr != {(0, 0)}:
+            raise ValueError("the estimator is temperature only (fields='T' or pairs='TT')")
+        h, u = 0.5 * np.ones(Lmax + 1), np.array(_source_profile(field, lmax))
+        return build([Term(Leg(0, {0: u}), Leg(0, {0: u}), h)], _sky_top(F, pr, field))
     if field == "rot" and pr == {(0, 0)}:
         raise ValueError("the polarization rotation estimator requires polarization (not fields='T' or pairs='TT')")
     Cw = np.asarray(Cw)
@@ -354,10 +499,7 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
                      if m != 0 and np.any(W0[:, COMPS.index(s), COMPS.index(c)] != 0)}
                 if m != 0:
                     terms.append(Term(Leg(-s, A), Leg(s, B), _real(m * np.ones(Lmax + 1))))
-    est = Estimator(terms, F, field)
-    est.sky_top = _sky_top(F, pr, field, Cw, Cperp if use_perp else None)
-    est.standard = True             # built here: the M <-> -M symmetry check of FullSkyBiases.N1u_lowL applies
-    return est
+    return build(terms, _sky_top(F, pr, field, Cw, Cperp if use_perp else None))
 
 
 def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None, pairs=None):
@@ -376,6 +518,48 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None, pairs=
     weights match the non-perturbative response of FullSkyBiases(..., Cperp=Cperp): eth^+ and eth^- then act on
     X^w with Cw + i Cperp and Cw - i Cperp respectively (spin basis), for which N0 equals the response."""
     return quadratic(lmax, Cw, F, "curl" if curl else "lens", fields, pairs, Lmax, Cperp)
+
+
+def squeezed(lmax, Cw, F, kind="shear", Lmax=None, symmetrize=False):
+    """Temperature estimators of the lensing potential with the weights of the large-scale-lens limit L << l, split by
+    their dependence on the angle between L and l: kind="shear" (cos 2 theta), which responds little to
+    foregrounds that are locally isotropic, or "dilation" (no angular dependence, also called magnification; Schaan & Ferraro
+    2019, arXiv:1804.06403; on the full sky Qu, Challinor & Sherwin 2023, arXiv:2208.14988):
+
+        xbar_LM = (b_L / 8) ([_2 V_+]_LM + [_-2 V_-]_LM),  V_+- = T sum_lm g_l T_lm _+-2 Y_lm,
+            g_l = b_l / (l(l+1)) dC_l/dln l F_l^2,  b_l = sqrt((l-1) l (l+1) (l+2))    (shear);
+        xbar_LM = (L(L+1) / 4) [T sum_lm g_l T_lm Y_lm]_LM,  g_l = (dC_l/dln l + 2 C_l) F_l^2    (dilation),
+
+    with C_l = Cw[l, 0, 0] and F_l = F[l, 0, 0] (the inverse total spectrum) for the T multipoles that the filter uses.  The
+    normalization is that of quadratic(): N0 is close to the response at low L.  At L near l the weights are far from optimal, and
+    the response goes through zero, where the noise of the normalized estimate is infinite.  The shear has no L < 2.
+    F of shape (2, lmax + 1, 3, 3) and symmetrize: as for quadratic, with g_l applied to map 1."""
+    if kind not in ("shear", "dilation"):
+        raise ValueError(f"kind must be 'shear' or 'dilation', not {kind!r}")
+    F, Cw = np.asarray(F), np.asarray(Cw)
+    if min(F.shape[-3], len(Cw)) < lmax + 1:
+        raise ValueError(f"F and Cw must reach lmax = {lmax}")
+    two = F.ndim == 4
+    if not two and symmetrize:
+        raise ValueError("symmetrize is for an estimator of two data maps")
+    f = [np.array(a[:lmax + 1, 0, 0]) for a in (F if two else [F])]
+    Lmax = 2 * lmax if Lmax is None else Lmax
+    l, L, C = np.arange(lmax + 1.0), np.arange(Lmax + 1.0), Cw[:lmax + 1, 0, 0]
+    dC = l * np.gradient(C)
+    b = lambda n: np.sqrt(np.maximum((n - 1) * n * (n + 1) * (n + 2), 0))  # noqa: E731
+    if kind == "shear":
+        g, h, spins = b(l) / np.maximum(l * (l + 1), 1) * dC, b(L) / 8, (2, -2)
+    else:
+        g, h, spins = dC + 2 * C, L * (L + 1) / 4, (0,)
+    terms = []
+    for i, j in ([(0, 1), (1, 0)] if symmetrize else [(0, len(f) - 1)]):
+        plain = np.divide(1.0, f[i], out=np.zeros(lmax + 1), where=f[i] != 0)     # the unfiltered map, in the filter's range
+        terms += [Term(Leg(0, {0: plain}, i), Leg(s, {0: g * f[j]}, j), h * (0.5 if symmetrize else 1.0)) for s in spins]
+    FT = [teb_matrix(lmax, TT=a) for a in f]
+    est = Estimator(terms, np.array(FT) if two else FT[0], "lens")
+    est.sky_top = _sky_top(est.F, {(0, 0)}, "lens")
+    est.standard = True
+    return est
 
 
 def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True, lmin_P=None):
@@ -407,8 +591,8 @@ def pad(est, lmax):
     n = lmax + 1 - (est.lmax + 1)
 
     def leg(g):
-        return Leg(g.s, {c: np.pad(np.asarray(w)[:est.lmax + 1], (0, n)) for c, w in g.w.items()})
-    F = np.concatenate([est.F, np.zeros((n, 3, 3))])
+        return Leg(g.s, {c: np.pad(np.asarray(w)[:est.lmax + 1], (0, n)) for c, w in g.w.items()}, g.data)
+    F = np.concatenate([est.F, np.zeros(est.F.shape[:-3] + (n, 3, 3))], axis=-3)
     out = Estimator([Term(leg(t.A), leg(t.B), t.h) for t in est.terms], F, est.field)
     for k in ("standard", "real_field"):
         if getattr(est, k, False):

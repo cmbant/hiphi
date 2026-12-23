@@ -31,8 +31,10 @@ from scipy.sparse.linalg import spsolve
 import ducc0
 
 from .. import config
-from ..estimators import COMPS, FIELDS, MODULATIONS, _data_cov, _output_lmax, _required_spectra, cov_to_spin, lens_lmax
+from ..estimators import (COMPS, MODULATIONS, _check_field, _cov_blocks, _data_cov_maps, _is_source, _output_lmax,
+                          _source_profile, cov_to_spin, lens_lmax)
 from ..fullsky._clib import lib as _clib
+from ..fullsky.biases import _spin_blocks
 
 NEG = [0, 2, 1]          # index of the component -b
 
@@ -82,7 +84,7 @@ def _spin_conj_sign(G, neg_act, tol=1e-11):
 
 
 class FlatSkyBiases:
-    """x, y: estimators.Estimator; Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices, as FullSkyBiases; Cperp: optional TEB
+    """x, y: estimators.Estimator; Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices, as FullSkyBiases (also for several data maps); Cperp: optional TEB
     matrix of the perpendicular gradient spectra (spectra.matrices), used with Cresp in the lens response; Lmax: largest
     multipole of N1u (default 2 lmax, or the end of the weights h_L); Clen: TEB matrix of the lensed spectra, for the linear responses to the
     modulation fields (response(field=...))."""
@@ -95,12 +97,13 @@ class FlatSkyBiases:
         self.Lmax = _output_lmax(self.lmax, x, y) if Lmax is None else int(Lmax)
         self.info = {}
         self._kernels = None
-        for name, arr in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
+        Cb = _cov_blocks(Ctot, x, y)
+        for name, arr in (("Ctot", Cb[0][0]), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
             if arr is not None and len(arr) < self.lmax + 1:
                 raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
         pad = lambda a: np.concatenate([a, np.zeros((1,) + a.shape[1:], a.dtype)])  # noqa: E731
-        self._Ctot_teb = np.asarray(Ctot)[:self.lmax + 1]
-        self.Ct = pad(cov_to_spin(self._Ctot_teb))
+        self._Ctot_teb = np.asarray(Ctot)[..., :self.lmax + 1, :, :]
+        self.Ct = _spin_blocks(Cb, self.lmax, pad)
         self.Cg = pad(cov_to_spin(np.asarray(Cresp)[:self.lmax + 1]))
         self.Cp = None if Cperp is None or not np.any(Cperp) else pad(cov_to_spin(np.asarray(Cperp)[:self.lmax + 1]))
         self.Cl = None if Clen is None else pad(cov_to_spin(np.asarray(Clen)[:self.lmax + 1]))
@@ -121,7 +124,8 @@ class FlatSkyBiases:
     @staticmethod
     def _groups(est):
         """Terms grouped by the bands [first, last] of nonzero weight of the sky components of their two legs:
-        list of (terms, bands of leg A, bands of leg B), bands a dict component index -> (first, last)."""
+        list of (terms, bands of leg A, bands of leg B, data map of A, data map of B), bands a dict component index ->
+        (first, last)."""
         def bands(leg):
             out = {}
             for b, w in est.cW(leg).items():
@@ -132,8 +136,8 @@ class FlatSkyBiases:
         groups = {}
         for t in est.terms:
             bA, bB = bands(t.A), bands(t.B)
-            key = (tuple(sorted(bA.items())), tuple(sorted(bB.items())))
-            groups.setdefault(key, ([], bA, bB))[0].append(t)
+            key = (tuple(sorted(bA.items())), tuple(sorted(bB.items())), t.A.data, t.B.data)
+            groups.setdefault(key, ([], bA, bB, t.A.data, t.B.data))[0].append(t)
         return list(groups.values())
 
     @staticmethod
@@ -290,7 +294,7 @@ class FlatSkyBiases:
         Lf = L + self.shift
         edges = set()
         for est in ests:
-            for _, bA, bB in self._groups(est):
+            for _, bA, bB, _, _ in self._groups(est):
                 for i0, i1 in (*bA.values(), *bB.values()):
                     edges.update((max(i0 - 0.5 + self.shift, 0.0), i1 + 0.5 + self.shift))
         edges = np.array(sorted(edges))
@@ -355,8 +359,7 @@ class FlatSkyBiases:
                 raise ValueError(f"curl={curl} with field={field!r}")
             field = "curl" if curl else "lens"
         field = field or getattr(est, "field", None) or "lens"
-        if field not in FIELDS:
-            raise ValueError(f"field must be one of {', '.join(FIELDS)}, not {field!r}")
+        _check_field(field)
         if field not in ("lens", "curl"):
             return self._response_linear(Ls, est, field, dl)
         curl = field == "curl"
@@ -390,7 +393,9 @@ class FlatSkyBiases:
         """Linear responses: delta <X_b(l1) X_b'(l2)> = m_{s_b'} C^{b,-b'}(l1) e12^{s_b'} + m_{s_b} C^{b,-b'}(l2)
         e12^{-s_b} per unit modulation x(L), L = l1 + l2 (the lensing response with L.l_j replaced by m_s), and 1
         for TT per unit source power."""
-        if field != "src" and self.Cl is None:
+        src = _is_source(field)
+        u = np.append(_source_profile(field, self.lmax), 0.0) if src else None
+        if not src and self.Cl is None:
             raise ValueError(f"the response to {field} needs the lensed spectra: FlatSkyBiases(..., Clen=...)")
         act = self.act if est is self.x or est is self.y else self._active(est)
         out = np.zeros(len(Ls), complex)
@@ -398,9 +403,9 @@ class FlatSkyBiases:
             wt, p1, p2 = self._direct(L, dl, est)
             G = self._G(est, L, p1, p2, act=act) * wt
             tot = 0.0
-            if field == "src":
+            if src:
                 if 0 in act:
-                    tot = np.sum(G[act.index(0), act.index(0)])
+                    tot = np.sum(G[act.index(0), act.index(0)] * self._at(u, p1, cut=False) * self._at(u, p2, cut=False))
             else:
                 m = MODULATIONS[field]
                 e12 = p1["e"] * np.conj(p2["e"])
@@ -445,23 +450,30 @@ class FlatSkyBiases:
 
         for k, L in enumerate(Ls):
             wt, p1, p2 = self._direct(L, dl, self.x, self.y)
-            C1, C2 = self._C(self.Ct, p1), self._C(self.Ct, p2)
+            Cs = {}
+
+            def cov(i, dx, dy):
+                """spectra of the data map dx of x with dy of y at the points of l_i"""
+                k_ = (i, id(self.Ct[dx][dy]))
+                if k_ not in Cs:
+                    Cs[k_] = self._C(self.Ct[dx][dy], p1 if i == 1 else p2)
+                return Cs[k_]
             tot = 0.0
             # G_x C C G_y^* pairs a leg of x with a leg of y at each point: the band-edge coverage is that of the
             # intersection of their bands, applied to the spectra (the weights are continued past the edges); terms
             # are grouped by the bands of their legs (one group per estimator for the usual filters)
-            for tx, Ax, Bx in gx:
+            for tx, Ax, Bx, iA, iB in gx:
                 Gx = self._G(self.x, L, p1, p2, cut="cont", terms=tx) * wt
-                for ty, Ay, By in gy:
+                for ty, Ay, By, jA, jB in gy:
                     Gy = self._G(self.y, L, p1, p2, cut="cont", terms=ty)
                     Gys = np.roll(Gy, len(wt) // 2, axis=-1)                  # G_y with l1 <-> l2
                     # sum G_x^{bb'} conj(G_y^{cc'}(q)) C^{bc}_1 C^{b'c'}_2: A_x meets A_y at l1, B_x meets B_y at l2
-                    A = np.einsum("bcn,bdn->cdn", C1 * cover(p1, Ax, Ay), Gx)       # -> (c, b')
-                    A = np.einsum("cdn,den->cen", A, C2 * cover(p2, Bx, By))        # -> (c, c')
+                    A = np.einsum("bcn,bdn->cdn", cov(1, iA, jA) * cover(p1, Ax, Ay), Gx)       # -> (c, b')
+                    A = np.einsum("cdn,den->cen", A, cov(2, iB, jB) * cover(p2, Bx, By))        # -> (c, c')
                     tot += np.sum(A * np.conj(Gy))
                     # sum G_x^{bb'} conj(G_y^{cc'}(-q)) C^{bc'}_1 C^{b'c}_2: A_x meets B_y at l1, B_x meets A_y at l2
-                    B = np.einsum("ben,bdn->edn", C1 * cover(p1, Ax, By), Gx)       # (c', b')
-                    B = np.einsum("edn,dcn->ecn", B, C2 * cover(p2, Bx, Ay))        # (c', c)
+                    B = np.einsum("ben,bdn->edn", cov(1, iA, jB) * cover(p1, Ax, By), Gx)       # (c', b')
+                    B = np.einsum("edn,dcn->ecn", B, cov(2, iB, jA) * cover(p2, Bx, Ay))        # (c', c)
                     tot += np.sum(B * np.conj(np.swapaxes(Gys, 0, 1)))
             out[k] = tot / (2 * np.pi) ** 2
         return out
@@ -474,11 +486,9 @@ class FlatSkyBiases:
         Ctot), as Reconstruction.RDN0.  dl: as in N0u, but unbinned measured spectra scatter between multipoles, which
         needs dl <~ 1 (with 10% of the sky, dl = 4 misses up to 1% of N0; smooth or binned spectra allow 4)."""
         C0 = self._Ctot_teb
-        ests = (self.x, self.y)
         margin = 1                                    # the bands end half a multipole above the cut
-        C = C0 if cl_model is None else _data_cov(cl_model, self.lmax, name="cl_model", ests=ests, margin=margin,
-                                                  required=_required_spectra(ests, C0))
-        Ch = _data_cov(cl_data, self.lmax, required=_required_spectra(ests, C), ests=ests, margin=margin)
+        C = C0 if cl_model is None else _data_cov_maps(cl_model, self.x, self.y, C0, name="cl_model", margin=margin)
+        Ch = _data_cov_maps(cl_data, self.x, self.y, C, margin=margin)
         z = np.zeros((self.lmax + 1, 3, 3))
         n_d = FlatSkyBiases(self.x, self.y, Ch, z, shift=self.shift, nthreads=self._nt, Lmax=self.Lmax).N0u(Ls, dl=dl)
         n_dd = FlatSkyBiases(self.x, self.y, Ch - C, z, shift=self.shift, nthreads=self._nt,

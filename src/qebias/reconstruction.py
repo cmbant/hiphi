@@ -26,8 +26,8 @@ import warnings
 import numpy as np
 
 from . import spectra as _spectra
-from .estimators import (Estimator, _data_cov, _required_spectra, field_pairs, harden, inverse_filter, pad,
-                         pairs_fields, quadratic, teb_matrix, FIELDS)
+from .estimators import (Estimator, Profile, _check_field, _data_cov_maps, _is_source, _used_fields, field_pairs,
+                         harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
 from .flatsky import FlatSkyBiases, FlatN2
 from .flatsky.biases import _check_Ls
 from .fullsky import FullSkyBiases
@@ -75,8 +75,8 @@ def _camb_pars_for(camb_pars, ls):
 def field_norm(L, norm, field):
     """Square root of norm_factor for lensing and curl estimators, 1 for the other fields (left unscaled;
     field=None is treated as an unscaled custom field)."""
-    if field is not None and field not in FIELDS:
-        raise ValueError(f"field must be one of {', '.join(FIELDS)} (or None), not {field!r}")
+    if field is not None:
+        _check_field(field)
     nf = norm_factor(L, norm)
     return np.sqrt(nf) if _lensing_field(field) else np.ones_like(nf)
 
@@ -125,11 +125,19 @@ class Reconstruction:
     (and so in the normalization and N1).  Lmax: largest reconstruction multipole (default 2 lmax, with lmax the
     largest multipole of the fields used, or est.lmax).  spec_lmax: multipole range of the CAMB spectra (default
     max(Lmax, 2 lmax, lmax + 2500): N1 needs C^phiphi to 2 lmax, N2 C^phiphi and the response spectra beyond
-    lmax + 2000)."""
+    lmax + 2000).
+
+    exp_grad: the Experiment (noise and multipole cuts) of a second data map from which the gradient leg (for the other fields
+    the weighted leg) is made, e.g. a map cleaned of foregrounds, or cut at a lower lmax; exp is then the map of the other
+    leg.  noise_cross: the noise common to the two maps: None: they are the same map, with different cuts (the noise
+    must then be the same); 0: independent noise; or (N_T, N_P), cross-spectra of their noise from l = 0.
+    symmetrize=True: the mean of the estimator and the one with the two maps exchanged.  Each map has its own
+    inverse-variance filter.  The maps enter the map-level functions as tuples (maps.qe_alm), and Ctot has the shape (2, 2,
+    lmax + 1, 3, 3)."""
 
     def __init__(self, exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights=None,
                  perp_weights=False, joint=None, est=None, camb_pars=None, spec_lmax=None, field=None, pairs=None,
-                 **camb_kw):
+                 exp_grad=None, noise_cross=None, symmetrize=False, **camb_kw):
         if curl is not None and not isinstance(curl, (bool, int, np.bool_, np.integer)):   # e.g. spectra as 3rd argument
             raise TypeError(f"curl must be True or False, not a {type(curl).__name__} (pass spectra as spec=)")
         if "lmax" in camb_kw:
@@ -140,17 +148,26 @@ class Reconstruction:
             field = "curl" if curl else (getattr(est, "field", None) or "lens")
         elif curl and field != "curl":
             raise ValueError(f"curl=True with field={field!r}")
-        if field not in FIELDS:
-            raise ValueError(f"field must be one of {', '.join(FIELDS)}, not {field!r}")
+        _check_field(field)
         self.field, self.curl = field, field == "curl"
         self.exp, self.fields, self.pairs = exp, fields, pairs
+        self.exps = [exp] if exp_grad is None else [exp, exp_grad]
+        self.symmetrize = bool(symmetrize)
+        if exp_grad is None and (noise_cross is not None or symmetrize):
+            raise ValueError("noise_cross and symmetrize are for an estimator of two data maps (exp_grad)")
+        if est is not None and est.nmaps != len(self.exps):
+            raise ValueError(f"the estimator uses {est.nmaps} data maps, and {len(self.exps)} experiments are given "
+                             "(exp and exp_grad)")
         lensing_field = _lensing_field(field)
         if weights is None:
             weights = "grad" if lensing_field else "len"
         if est is None:
             used = pairs_fields(field_pairs(fields, pairs))
-        if est is None and weights not in ("grad", "unl", "len"):
-            raise ValueError(f"weights must be 'grad', 'unl' or 'len', not {weights!r}")
+        squeeze = weights in ("shear", "dilation")
+        if est is None and not squeeze and weights not in ("grad", "unl", "len"):
+            raise ValueError(f"weights must be 'grad', 'unl', 'len', 'shear' or 'dilation', not {weights!r}")
+        if est is None and squeeze and (field != "lens" or used != "T"):
+            raise ValueError(f"weights={weights!r} is a temperature estimator of lensing (fields='T', field='lens')")
         if est is None and perp_weights and weights != "grad":
             raise ValueError("perp_weights adds the perpendicular gradient spectra to gradient weights (weights='grad')")
         if perp_weights and not lensing_field:
@@ -161,8 +178,9 @@ class Reconstruction:
             lmax = est.lmax
             used = "TEB"
         else:
-            lmax = max(exp.lmax_T if "T" in used else 0, exp.lmax_P if ("E" in used or "B" in used) else 0)
-        self.lmax = lmax
+            lmax = max(max(e.lmax_T if "T" in used else 0, e.lmax_P if ("E" in used or "B" in used) else 0)
+                       for e in self.exps)
+        self.lmax, self.used = lmax, used
         self.Lmax = 2 * lmax if Lmax is None else Lmax
         if spec is None:
             ls = spec_lmax or max(self.Lmax, 2 * lmax, lmax + 2500)   # lmax + 2500: N2 and N2_M for every field
@@ -172,8 +190,9 @@ class Reconstruction:
         self.spec = spec
         if lmax > len(spec["len_TT"]) - 1:
             raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < lmax = {lmax}")
-        NT, NP = exp.noise(lmax, fields=used)
-        self.Ctot, self.Cresp, Cperp = _spectra.matrices(spec, lmax, NT, NP, perp=True)
+        noise = [e.noise(lmax, fields=used) for e in self.exps]
+        self.Ctot, self.Cresp, Cperp = _spectra.matrices(spec, lmax, *noise[0], perp=True)
+        Cmaps = [self.Ctot] + [_spectra.matrices(spec, lmax, *N)[0] for N in noise[1:]]
         self.Clen = _spectra.matrices(spec, lmax, response="len")[1]
         self.Cperp = Cperp if perp else None
         if est is None:
@@ -181,27 +200,40 @@ class Reconstruction:
                 Cw = self.Cresp
             elif weights == "unl":
                 Cw = _spectra.matrices(spec, lmax, response="unl")[1]
-            elif weights == "len":
+            else:
                 Cw = _spectra.matrices(spec, lmax, response="len")[1]
             joint = (fields == "TEB" and pairs is None) if joint is None else joint
-            F = inverse_filter(self.Ctot, exp.lmin, exp.lmax_T if "T" in used else -1,
-                               exp.lmax_P if ("E" in used or "B" in used) else -1, joint=joint,
-                               lmin_P=getattr(exp, "lmin_pol", None))
-            if not np.any(F):
-                raise ValueError(f"no multipoles are used: check lmin = {exp.lmin}, lmax_T = {exp.lmax_T}, "
-                                 f"lmax_P = {exp.lmax_P} of the experiment")
-            est = quadratic(lmax, Cw, F, field, fields, pairs, Lmax=self.Lmax, Cperp=Cperp if perp_weights else None)
-            self._bb_lens = _bb_lensing_fraction(field, fields, pairs, exp, self.Ctot, self.Clen)
+            Fs = []
+            for e, C in zip(self.exps, Cmaps):
+                F = inverse_filter(C, e.lmin, e.lmax_T if "T" in used else -1,
+                                   e.lmax_P if ("E" in used or "B" in used) else -1, joint=joint,
+                                   lmin_P=getattr(e, "lmin_pol", None))
+                if not np.any(F):
+                    raise ValueError(f"no multipoles are used: check lmin = {e.lmin}, lmax_T = {e.lmax_T}, "
+                                     f"lmax_P = {e.lmax_P} of the experiment")
+                Fs.append(F)
+            F = Fs[0] if len(Fs) == 1 else np.array(Fs)
+            if squeeze:
+                est = squeezed(lmax, self.Clen, F, weights, Lmax=self.Lmax, symmetrize=symmetrize)
+            else:
+                est = quadratic(lmax, Cw, F, field, fields, pairs, Lmax=self.Lmax,
+                                Cperp=Cperp if perp_weights else None, symmetrize=symmetrize)
+            self._bb_lens = max(_bb_lensing_fraction(field, fields, pairs, e, C, self.Clen)
+                                for e, C in zip(self.exps, Cmaps))
         else:
             self._bb_lens = 0.0
         # Positive infinity marks missing data. Project out the missing
         # component after constructing the filter, before any spin transform.
-        for i, noise in enumerate((NT, NP, NP)):
-            missing = np.isposinf(noise)
-            if np.any(est.F[missing, :, i]):
-                raise ValueError("a filter uses a mode with infinite noise")
-            self.Ctot[missing, i, :] = 0
-            self.Ctot[missing, :, i] = 0
+        for d, (C, (NT, NP)) in enumerate(zip(Cmaps, noise)):
+            for i, N in enumerate((NT, NP, NP)):
+                missing = np.isposinf(N)
+                if np.any(est.filter(d)[missing, :, i]):
+                    raise ValueError("a filter uses a mode with infinite noise")
+                C[missing, i, :] = 0
+                C[missing, :, i] = 0
+        if exp_grad is not None:
+            C01 = _maps_cov(spec, lmax, exp, exp_grad, used, used, noise_cross)
+            self.Ctot = np.array([[Cmaps[0], C01], [np.swapaxes(C01, 1, 2), Cmaps[1]]])
         self.est = est
         self._full = self._lb = None
         self._R = None
@@ -319,22 +351,23 @@ class Reconstruction:
     def hardened(self, against=("src",), source_fields=None):
         """Bias-hardened reconstruction (Namikawa, Hanson & Takahashi 2013, generalized to any number of sources):
         the estimator xbar - sum_j a^j_L sbar^j, with the quadratic estimators s^j of the fields `against` (e.g.
-        "src" for point sources, "amp" or "tau" for a modulation) built with the same filter, and a_L chosen so that
+        "src" for point sources, an estimators.Profile for sources of a given shape, "amp" or "tau" for a modulation) built with the same filter, and a_L chosen so that
         the response to every field in `against` vanishes (pass all the fields in one call: a hardened reconstruction
         cannot be hardened again).  source_fields: the fields of the source estimators
-        (default: temperature for "src", else those of this reconstruction).  Returns a Reconstruction of the
+        (default: temperature for sources, else those of this reconstruction).  Returns a Reconstruction of the
         hardened estimator (normalized by its own true response; N0, N1 and the cross-responses then follow)."""
-        against = (against,) if isinstance(against, str) else tuple(against)
+        against = (against,) if isinstance(against, (str, Profile)) else tuple(against)
         if getattr(self, "hardened_against", ()):       # the new sources would respond to the earlier fields again
             raise ValueError(f"already hardened against {self.hardened_against}: pass all the fields in one call")
         if self.field in against:
             raise ValueError(f"cannot harden a {self.field!r} estimator against its own field")
         srcs = []
         for f in against:
-            fl = source_fields or ("T" if f == "src" else self.fields)
-            pr = None if (f == "src" or source_fields) else self.pairs
+            fl = source_fields or ("T" if _is_source(f) else self.fields)
+            pr = None if (_is_source(f) or source_fields) else self.pairs
             Cw_s = self.Cresp if _lensing_field(f) else self.Clen
-            srcs.append(quadratic(self.lmax, Cw_s, self.est.F, field=f, fields=fl, pairs=pr, Lmax=self.Lmax))
+            srcs.append(quadratic(self.lmax, Cw_s, self.est.F, field=f, fields=fl, pairs=pr, Lmax=self.Lmax,
+                                  symmetrize=self.symmetrize))
 
         def resp(e, k):
             return FullSkyBiases(e, e, self.Ctot, self.Cresp, self.Lmax, Cperp=self.Cperp,
@@ -388,9 +421,11 @@ class Reconstruction:
         rec._bb_lens = self._bb_lens
         return rec
 
-    def cross(self, other):
-        """CrossReconstruction of this estimator with another Reconstruction's (same spectra and noise; lmax and Lmax may differ)."""
-        return CrossReconstruction(self, other)
+    def cross(self, other, noise_cross=None):
+        """CrossReconstruction of this estimator with another Reconstruction's (same spectra; lmax and Lmax may differ).
+        noise_cross: the noise common to the data maps of the two (CrossReconstruction): None when they are the same maps,
+        0 for maps with independent noise (other experiments, or splits of the data)."""
+        return CrossReconstruction(self, other, noise_cross)
 
     def _normalize(self, Nu, L, norm):
         R = self._response()[L]
@@ -479,12 +514,12 @@ class Reconstruction:
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
         self._n2_resp(qmax)
-        k = self.bispectrum(f2=f2, **kw)
+        k = self.bispectrum(f2=f2, _noise=False, **kw)     # (N2_M does not depend on the noise)
         out = k.N2_M(Ls, self.clpp, norm=norm, nq=nq, qmin=qmin, qmax=qmax)
         return np.where(np.abs(self._response()[Ls]) > 0, out, 0.0)
 
 
-    def bispectrum(self, y=None, z=None, f2=None, resp=None, **kw):
+    def bispectrum(self, y=None, z=None, f2=None, resp=None, _noise=True, **kw):
         """Flat-sky kernels of the bispectrum biases of this estimator (at L1) with the reconstructions y (at L2)
         and z (at L3) (default y = self, z = y; the same spectra and noise): flatsky.bispectrum.FlatKernels with
         this reconstruction's spectra, whose methods R, S, T0, pair_kernels and T2 give the normalized kernels on a
@@ -501,8 +536,10 @@ class Reconstruction:
         y = self if y is None else y
         z = y if z is None else z
         for a, b in ((self, y), (self, z), (y, z)):
+            if _noise and len(a.exps) > 1:
+                raise NotImplementedError("the bispectrum kernels are for estimators of a single data map")
             if a is not b:
-                _check_compatible(a, b)
+                (_check_compatible if _noise else _check_spectra)(a, b)
         lmax = max(r.lmax for r in (self, y, z))
         padded = {}
         ests = []
@@ -524,64 +561,180 @@ class Reconstruction:
         g = lambda n: np.asarray(self.spec[f"grad_{n}"])[:lr + 1] if f"grad_{n}" in self.spec else None  # noqa: E731
         Cresp = teb_matrix(lr, g("TT"), g("EE"), g("BB"), g("TE"))
         gg = self._n2_gradgrad(f2, lr)
-        return FlatKernels(*ests, Ctot=rec.Ctot, Cresp=Cresp, Cperp=rec.Cperp, Clen=rec.Clen, gradgrad=gg,
+        return FlatKernels(*ests, Ctot=rec.Ctot if _noise else rec.Clen, Cresp=Cresp, Cperp=rec.Cperp, Clen=rec.Clen, gradgrad=gg,
                            resp=resp, **kw)
 
 
-def _check_compatible(a, b):
-    """Two reconstructions must share the spectra, the observed covariance and the perp setting."""
+def _maps_cov(spec, lmax, e1, e2, used1, used2, noise_cross=None):
+    """(lmax + 1, 3, 3) covariance of the data maps of the Experiments e1 and e2: the lensed spectra plus the noise that they
+    have in common (noise_cross, see Reconstruction)."""
+    if noise_cross is None:             # the same map: the noise must be the same where both use it
+        N1, N2 = e1.noise(lmax, fields=used1), e2.noise(lmax, fields=used2)
+        N = [np.minimum(a, b) for a, b in zip(N1, N2)]
+        for a, b, f, c in zip(N1, N2, ("T", "EB"), ("lmax_T", "lmax_P")):
+            top = min(getattr(e1, c), getattr(e2, c), lmax) + 1
+            if set(f) & set(used1) and set(f) & set(used2) and not np.allclose(a[:top], b[:top], rtol=1e-12, atol=0.0):
+                raise ValueError("the data maps have different noise: give the noise that they have in common, "
+                                 "noise_cross=0 (independent) or (N_T, N_P)")
+    elif np.ndim(noise_cross) == 0:
+        if noise_cross != 0:
+            raise ValueError("noise_cross must be None (the same map), 0 (independent noise) or (N_T, N_P)")
+        N = (0.0, 0.0)
+    else:
+        if len(noise_cross) != 2:
+            raise ValueError("noise_cross must be None (the same map), 0 (independent noise) or (N_T, N_P)")
+        N = noise_cross
+    C = _spectra.matrices(spec, lmax, *N)[0]
+    return np.where(np.isfinite(C), C, 0.0)          # (infinite noise: modes that no filter uses)
+
+
+def _check_spectra(a, b):
     if a.spec is not b.spec:
         keys_a = {k for k in a.spec if k != "full_sky"}
         keys_b = {k for k in b.spec if k != "full_sky"}
         if keys_a != keys_b or not all(np.array_equal(np.asarray(a.spec[k]), np.asarray(b.spec[k])) for k in keys_a):
             raise ValueError("the two reconstructions must use the same spectra (pass spec=a.spec to the second)")
     n = min(a.lmax, b.lmax) + 1
-    if not np.allclose(a.Ctot[:n], b.Ctot[:n], rtol=1e-12, atol=0.0):
-        raise ValueError("the two reconstructions must have the same observed covariance Ctot (same Experiment noise/beam)")
     if (a.Cperp is None) != (b.Cperp is None) or (
             a.Cperp is not None and not np.allclose(a.Cperp[:n], b.Cperp[:n], rtol=1e-12, atol=0.0)):
         raise ValueError("the two reconstructions must have the same perp setting (Cperp)")
 
 
+def _same_maps(a, b):
+    """Whether the two reconstructions have the same data maps (the same noise)."""
+    n = min(a.lmax, b.lmax) + 1
+    return a.est.nmaps == b.est.nmaps and np.allclose(a.Ctot[..., :n, :, :], b.Ctot[..., :n, :, :], rtol=1e-12, atol=0.0)
+
+
+def _check_compatible(a, b):
+    """Two reconstructions must share the spectra, the observed covariance and the perp setting."""
+    _check_spectra(a, b)
+    if not _same_maps(a, b):
+        raise ValueError("the two reconstructions must have the same observed covariance Ctot (same Experiment noise/beam)")
+
+
 def _rdn0u(x, y, Ctot, cl_data, Cresp, Lmax, cl_model=None):
     """Unnormalized semi-analytic RDN0 = N0u[Chat] - N0u[Chat - C] (N0u is bilinear in the observed spectra)."""
-    lmax = x.lmax
-    C0 = np.asarray(Ctot)[:lmax + 1]
-    C = C0 if cl_model is None else _data_cov(cl_model, lmax, required=_required_spectra((x, y), C0), name="cl_model",
-                                              ests=(x, y))
-    Ch = _data_cov(cl_data, lmax, required=_required_spectra((x, y), C), ests=(x, y))
+    C0 = np.asarray(Ctot)[..., :x.lmax + 1, :, :]
+    C = C0 if cl_model is None else _data_cov_maps(cl_model, x, y, C0, name="cl_model")
+    Ch = _data_cov_maps(cl_data, x, y, C)
     n_d = FullSkyBiases(x, y, Ch, Cresp, Lmax).N0u()
     n_dd = FullSkyBiases(x, y, Ch - C, Cresp, Lmax).N0u()
     return n_d - n_dd
 
 
-class CrossReconstruction:
-    """Biases of the cross-spectrum of two reconstructions a, b (Reconstruction objects with the same spectra and
-    noise; lmax and Lmax may differ: the cross-spectrum is to the smaller Lmax), e.g. temperature x polarization, or
-    lensing x curl.  Each estimator is normalized by its own true
-    response, so the biases are N_L / (R^a_L conj(R^b_L)).  Usually made with a.cross(b)."""
+def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, **kw):
+    """Derivatives of the response and of N1 with respect to the CMB spectra, for a fixed estimator (weights, filter and
+    normalization), as used to propagate the uncertainty of the CMB spectra to a measured lensing spectrum: for a true sky with
+    D_l + dD_l, the mean spectrum of the reconstruction normalized with rec (after RDN0) is
 
-    def __init__(self, a, b):
-        _check_compatible(a, b)
+        C_L (1 + sum_X,b dlnR[X][L, b] dD^X_b) + N1_L + sum_X,b dN1[X][L, b] dD^X_b
+
+    to first order, D_l = l(l+1) C_l / 2pi, dD^X_b its (constant) change in the band edges[b] <= l < edges[b + 1].
+
+    rec: a Reconstruction or CrossReconstruction (dlnR is then the sum for the two estimators);  spectra: from TT, EE, BB, TE
+    (default those of the fields of the estimators);  returns (dlnR, dN1), dicts of arrays (Lmax + 1, number of
+    bands), dN1 in the normalization norm (None for n1=False).  The spectra are the response spectra (the lensed gradient
+    spectra for lensing, the lensed spectra for other fields); the small perpendicular gradient spectra are held fixed.
+    The response is linear and N1 quadratic in the spectra, so that the differences used are exact up to round-off.  Takes one
+    response, and two N1, for each band and spectrum: use bands as wide as the spectra allow.  flat and kw: as for rec.N1 (flat=True by default, for speed).  The derivative of N1 in C^phiphi is
+    rec.N1(matrix=True)."""
+    cross = isinstance(rec, CrossReconstruction)
+    recs = (rec.a, rec.b) if cross else (rec,)
+    m = rec._m if cross else rec
+    edges = np.asarray(edges, int)
+    if edges.ndim != 1 or len(edges) < 2 or np.any(np.diff(edges) <= 0) or edges[0] < 0:
+        raise ValueError("edges must be increasing multipoles (edges[b] <= l < edges[b + 1])")
+    index = {"TT": (0, 0), "EE": (1, 1), "BB": (2, 2), "TE": (0, 1)}
+    if spectra is None:
+        used = [any(np.any(_used_fields([r.est])[i]) for r in recs) for i in range(3)]
+        spectra = [k for k, (i, j) in index.items() if used[i] and used[j]]
+    spectra = [spectra] if isinstance(spectra, str) else list(spectra)
+    if set(spectra) - set(index):
+        raise ValueError(f"spectra must be from {', '.join(index)}, not {spectra}")
+    l = np.arange(rec.lmax + 1)
+    nb, Lmax = len(edges) - 1, rec.Lmax
+    dlnR = {k: np.zeros((Lmax + 1, nb), complex) for k in spectra}
+    dN1 = {k: None for k in spectra}
+    ests = (rec.ea, rec.eb) if cross else (rec.est, rec.est)
+
+    def n1u(C):
+        h = LensingBiases(*ests, rec.Ctot, C, Lmax, Cperp=m.Cperp, Clen=m.Clen)
+        return (h.N1u_flat if flat else h.N1u)(m.clpp, **kw)
+    for k in spectra:
+        i, j = index[k]
+        for b in range(nb):
+            E = np.zeros((rec.lmax + 1, 3, 3))
+            band = (l >= max(edges[b], 1)) & (l < edges[b + 1])
+            E[band, i, j] = E[band, j, i] = 2 * np.pi / (l[band] * (l[band] + 1.0))
+            if not np.any(band):
+                continue
+            for r in recs:
+                n = r.lmax + 1
+                R = FullSkyBiases(r.est, r.est, r.Ctot, E[:n], Lmax, Clen=E[:n]).response(field=r.field)
+                R0 = r._response()[:Lmax + 1]
+                x = np.divide(R, R0, out=np.zeros(Lmax + 1, complex), where=np.abs(R0) > 0)
+                dlnR[k][:, b] += x if r is recs[0] else np.conj(x)
+            if not cross:
+                dlnR[k][:, b] *= 2
+            if n1:
+                # a step like the spectrum itself, against round-off: the central difference is exact for any step
+                step = np.max(np.abs(m.Cresp[band, i, j] if np.any(m.Cresp[band, i, j]) else
+                                     m.Cresp[band, 0, 0]) / E[band, i, j])
+                d = (n1u(m.Cresp + step * E) - n1u(m.Cresp - step * E)) / (2 * step)
+                d = rec._normalize(d, np.arange(len(d)), norm)
+                d = d[1] if cross else d
+                if dN1[k] is None:
+                    dN1[k] = np.zeros((len(d), nb), d.dtype)
+                dN1[k] = dN1[k].astype(np.result_type(dN1[k], d))
+                dN1[k][:, b] = d
+    return {k: np.real_if_close(v) for k, v in dlnR.items()}, (dN1 if n1 else None)
+
+
+class CrossReconstruction:
+    """Biases of the cross-spectrum of two reconstructions a, b (Reconstruction objects with the same spectra;
+    lmax and Lmax may differ: the cross-spectrum is to the smaller Lmax), e.g. temperature x polarization, or
+    lensing x curl.  Each estimator is normalized by its own true
+    response, so the biases are N_L / (R^a_L conj(R^b_L)).  Usually made with a.cross(b).
+
+    noise_cross: the noise common to a data map of a and one of b, as in Reconstruction (None: the same maps; 0: independent;
+    or (N_T, N_P)); for estimators of two maps also a dict {(i, j): ...} for the map i of a and j of b (pairs left out:
+    None).  Only N0 and RDN0 depend on it.  Ctot is their covariance, of shape (nmaps_a, nmaps_b, lmax + 1, 3, 3) when the
+    data maps are not the same (separate_maps); the map-level Monte Carlo functions then take each sky as a pair (sky
+    for a, sky for b)."""
+
+    def __init__(self, a, b, noise_cross=None):
+        _check_spectra(a, b)
         self.a, self.b = a, b
         # different lmax: the estimator with the smaller one is padded with zeros (the same estimator), and the
         # spectra matrices are those of the larger; the cross-spectrum is to the smaller Lmax
         self.lmax, self.Lmax, self.spec = max(a.lmax, b.lmax), min(a.Lmax, b.Lmax), a.spec
         self._m = a if a.lmax >= b.lmax else b
         self.ea, self.eb = pad(a.est, self.lmax), pad(b.est, self.lmax)
+        single = len(a.exps) == len(b.exps) == 1
+        if noise_cross is None and _same_maps(a, b):
+            self.separate_maps, self.Ctot = False, self._m.Ctot
+        elif noise_cross is None and single:            # (the same map, with noise that differs only where it is not used)
+            self.separate_maps, self.Ctot = False, _maps_cov(self.spec, self.lmax, a.exp, b.exp, a.used, b.used)
+        else:
+            self.separate_maps = True
+            nc = noise_cross if isinstance(noise_cross, dict) else {(i, j): noise_cross for i in range(len(a.exps))
+                                                                    for j in range(len(b.exps))}
+            self.Ctot = np.array([[_maps_cov(self.spec, self.lmax, e1, e2, a.used, b.used, nc.get((i, j)))
+                                   for j, e2 in enumerate(b.exps)] for i, e1 in enumerate(a.exps)])
         self._full = self._lb = None
 
     @property
     def full(self):
         if self._full is None:
-            self._full = FullSkyBiases(self.ea, self.eb, self._m.Ctot, self._m.Cresp, self.Lmax, Cperp=self._m.Cperp,
+            self._full = FullSkyBiases(self.ea, self.eb, self.Ctot, self._m.Cresp, self.Lmax, Cperp=self._m.Cperp,
                                        Clen=self._m.Clen)
         return self._full
 
     @property
     def hybrid(self):
         if self._lb is None:
-            self._lb = LensingBiases(self.ea, self.eb, self._m.Ctot, self._m.Cresp, self.Lmax, Cperp=self._m.Cperp,
+            self._lb = LensingBiases(self.ea, self.eb, self.Ctot, self._m.Cresp, self.Lmax, Cperp=self._m.Cperp,
                                      Clen=self._m.Clen)
         return self._lb
 
@@ -616,7 +769,7 @@ class CrossReconstruction:
     def RDN0(self, cl_data, norm="kappa", cl_model=None):
         """Semi-analytic realization-dependent N0 of the cross-spectrum (Reconstruction.RDN0), L = 0..Lmax."""
         L = np.arange(self.Lmax + 1)
-        return self._normalize(_rdn0u(self.ea, self.eb, self._m.Ctot, cl_data, self._m.Cresp, self.Lmax, cl_model),
+        return self._normalize(_rdn0u(self.ea, self.eb, self.Ctot, cl_data, self._m.Cresp, self.Lmax, cl_model),
                                L, norm)[1]
 
     def N1(self, norm="kappa", matrix=False, clpp=None, flat=False, **kw):
@@ -660,7 +813,7 @@ class CrossReconstruction:
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
         self._m._n2_resp(qmax)
-        k = self.a.bispectrum(self.b, f2=f2, **kw)
+        k = self.a.bispectrum(self.b, f2=f2, _noise=False, **kw)
         out = k.N2_M(Ls, self.a.clpp, norm=norm, nq=nq, qmin=qmin, qmax=qmax)
         RR = self.a._response()[Ls] * self.b._response()[Ls]
         return np.where(np.abs(RR) > 0, out, 0.0)

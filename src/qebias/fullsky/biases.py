@@ -22,7 +22,7 @@ import ducc0
 
 from .. import config
 from .. import wigner
-from ..estimators import COMPS, MODULATIONS, FIELDS, _output_lmax, conj_leg, cov_to_spin, lens_lmax
+from ..estimators import COMPS, MODULATIONS, _check_field, _cov_blocks, _is_source, _output_lmax, _source_profile, conj_leg, cov_to_spin, lens_lmax
 from ._clib import check_alloc, lib as _clib
 
 _U = lambda a: np.asarray(a, dtype=np.uint64)  # noqa: E731
@@ -195,10 +195,22 @@ def jj(j1, j2, lmax, mmax=None):
     return x(E1, E2) - x(B1, B2) + 1j * (x(B1, E2) + x(E1, B2))
 
 
+def _spin_blocks(blocks, lmax, post=lambda a: a):
+    """post(cov_to_spin) of the blocks [i][j] of _cov_blocks (made once for blocks that are the same array)."""
+    done = {}
+    for row in blocks:
+        for C in row:
+            if id(C) not in done:
+                done[id(C)] = post(cov_to_spin(np.asarray(C)[:lmax + 1]))
+    return [[done[id(C)] for C in row] for row in blocks]
+
+
 class FullSkyBiases:
     """Response, N0 and N1 for a pair of estimators x, y (estimators.Estimator) on the full sky.
 
-    Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices of the observed spectra and of the (gradient) response spectra;
+    Ctot, Cresp: (lmax + 1, 3, 3) TEB matrices of the observed spectra and of the (gradient) response spectra (Ctot of
+    shape (nx, ny, lmax + 1, 3, 3), the covariances <X_i Y_j^dagger> of the data maps i of x and j of y, for estimators
+    of several maps, or of different maps);
     Cperp: optional TEB matrix of the perpendicular gradient spectra (spectra.matrices), which enter the lens response
     with Cresp (in the response and N1; N0 does not depend on them).  Clen: TEB matrix of the lensed spectra, for the
     (linear) responses to the modulation fields (estimators.MODULATIONS); N1 is always the lensing N1."""
@@ -209,13 +221,15 @@ class FullSkyBiases:
             raise ValueError("the two estimators must have the same lmax (pad the filter with zeros)")
         self.lmax = x.lmax
         self.Lmax = _output_lmax(self.lmax, x, y) if Lmax is None else Lmax
-        for name, arr in (("Ctot", Ctot), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
+        Ctot = _cov_blocks(Ctot, x, y)
+        for name, arr in (("Ctot", Ctot[0][0]), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
             if arr is not None and len(arr) < self.lmax + 1:
                 raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
         self.Clen = None if Clen is None else cov_to_spin(np.asarray(Clen)[:self.lmax + 1])
         self._Cresp_teb = np.asarray(Cresp)[:self.lmax + 1]
         self._Cperp_teb = None if Cperp is None or not np.any(Cperp) else np.asarray(Cperp)[:self.lmax + 1]
-        self.Ct, self.Cg = cov_to_spin(np.asarray(Ctot)[:self.lmax + 1]), cov_to_spin(np.asarray(Cresp)[:self.lmax + 1])
+        self.Ct = _spin_blocks(Ctot, self.lmax)
+        self.Cg = cov_to_spin(np.asarray(Cresp)[:self.lmax + 1])
         if Cperp is not None and np.any(Cperp):
             # the lowering and raising kernels see C_par +/- i C_perp (spin basis); the sign is fixed by the flat-sky
             # limit (tests/test_perp.py), whose convention is checked against lensed maps
@@ -231,7 +245,7 @@ class FullSkyBiases:
         `field` (estimators.FIELDS), by default est.field (phi for a general estimator).  Lensing: non-perturbative (Cresp and Cperp); with curl the response to the curl
         potential Omega_LM (deflection grad phi + curl Omega: eth phi -> eth (phi + i Omega), ethbar phi -> ethbar (phi
         - i Omega)).  Modulations delta _sX = m_s x _sX: linear, with the lensed spectra Clen.  src: response to the
-        point-source power S, delta <T(n) T(n')> = S(n) delta(n, n').  A response to another field than the
+        point-source power S, delta <T(n) T(n')> = S(n) delta(n, n') (or a source of the shape of an estimators.Profile).  A response to another field than the
         estimator's own (e.g. of a lensing estimator to sources) is the cross-response used for bias hardening."""
         est = est or self.x
         if est.lmax != self.lmax:
@@ -241,8 +255,7 @@ class FullSkyBiases:
                 raise ValueError(f"curl={curl} with field={field!r}")
             field = "curl" if curl else "lens"
         field = field or getattr(est, "field", None) or "lens"
-        if field not in FIELDS:
-            raise ValueError(f"field must be one of {', '.join(FIELDS)}, not {field!r}")
+        _check_field(field)
         if field not in ("lens", "curl"):
             return self._response_linear(est, field)
         curl = field == "curl"
@@ -333,7 +346,9 @@ class FullSkyBiases:
         return out
 
     def _response_linear(self, est, field):
-        if field != "src" and self.Clen is None:
+        src = _is_source(field)
+        u = _source_profile(field, self.lmax) if src else None
+        if not src and self.Clen is None:
             raise ValueError(f"the response to {field} needs the lensed spectra: FullSkyBiases(..., Clen=...)")
         th, w = self._beta_nodes()
         R = np.zeros(self.Lmax + 1, complex)
@@ -348,9 +363,10 @@ class FullSkyBiases:
         for t in est.terms:
             cA = est.cW(t.A)
             sC, cC = conj_leg(t.B.s, est.cW(t.B))
-            if field == "src":
+            if src:
                 if 0 not in cA or 0 not in cC:
                     continue
+                cA, cC = {0: cA[0] * u}, {0: cC[0] * u}
                 K = wigner.wig(cA[0], th, t.A.s, 0) * np.conj(wigner.wig(cC[0], th, sC, 0))
             else:
                 m = MODULATIONS[field]
@@ -393,7 +409,7 @@ class FullSkyBiases:
                                 v1o = (h1 * coef) * fac * (a[i2] * np.conj(b[i2 + 1]) + a[i2 + 1] * np.conj(b[i2]))
                                 r1_o[i2] += v1o
                                 r1_abs += float(np.sum(np.abs(v1o)))
-                    if field == "src":
+                    if src:
                         if 0 in cA and 0 in cC:
                             _acc(cA[0], cC[0], 0, 1.0)
                     else:
@@ -418,8 +434,8 @@ class FullSkyBiases:
         return R
 
     def _xi_spec(self, estA, A, estC, C):
-        cA, cC = estA.cW(A), estC.cW(C)
-        return sum((va * self.Ct[:, COMPS.index(b), COMPS.index(c)] * np.conj(vc)
+        cA, cC, Ct = estA.cW(A), estC.cW(C), self.Ct[A.data][C.data]
+        return sum((va * Ct[:, COMPS.index(b), COMPS.index(c)] * np.conj(vc)
                    for b, va in cA.items() for c, vc in cC.items()), np.zeros(self.lmax + 1, complex))
 
     def _xi(self, estA, A, estC, C, th):

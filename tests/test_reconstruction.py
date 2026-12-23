@@ -121,7 +121,7 @@ def test_spectra_ranges_and_cross(cmb):
         rT.cross(qb.Reconstruction(exp, "EB", spec=dict(cmb, pp=2 * cmb["pp"]), Lmax=100))
     # CrossReconstruction checks Ctot, Cperp, and symmetric spec keys; supports primary_lensing
     exp2 = qb.Experiment(delta_T=20.0, fwhm=5.0, lmin=30, lmax_T=100, lmax_P=100)
-    with pytest.raises(ValueError, match="Ctot"):
+    with pytest.raises(ValueError, match="noise that they have in common"):
         rT.cross(qb.Reconstruction(exp2, "T", spec=cmb, Lmax=100))
     with pytest.raises(ValueError, match="Cperp"):
         rP.cross(qb.Reconstruction(exp, "EB", spec=cmb, Lmax=100, perp=False))

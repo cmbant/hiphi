@@ -136,6 +136,37 @@ other (response, N0, N1, N2, crosses). For temperature source hardening the resp
 GMV estimator hardened against sources (7-34% of N0) agrees with `rec.N1()` within errors of 0.7-1.6% of N1. `rec.cross(other)` also accepts estimators with different lmax (the one with the smaller lmax
 is padded with zeros, `estimators.pad`), giving the biases of their cross-spectrum to the smaller Lmax.
 
+Sources with a common shape are hardened against with a profile, `rec.hardened(qb.Profile(u_l))`: the source field adds
+`u_l1 u_l2` times itself to the covariance of the temperature multipoles `l1`, `l2` (`u_l` from `l = 0` to lmax; a beam-deconvolved
+point source has `u_l = 1`, which is `"src"`; for clusters, for example, the square root of their power spectrum; Sailer, Schaan & Ferraro
+2020). `Reconstruction(exp, "T", field=qb.Profile(u_l))` is the estimator of the source field itself.
+
+**Different maps for the two legs.** `Reconstruction(exp, "T", exp_grad=exp2)` makes the gradient leg from a second map with its
+own noise, multipole cuts and inverse-variance filter (`exp2`), e.g. a map cleaned of foregrounds, and
+`symmetrize=True` takes the mean with the maps exchanged. `noise_cross` is the noise that the maps have in common: `None` for the
+same map with other cuts (e.g. a lower `lmax_T` for the gradient leg), `0` for independent noise, or cross-spectra `(N_T, N_P)`. The
+response, N1 and N2 depend on the maps only through the filters, and N0 and RDN0 on the four covariances (`rec.Ctot[i, j]`). In
+the same way `rec.cross(other, noise_cross=0)` is the cross-spectrum of reconstructions from maps with independent noise. The map-level
+functions then take a tuple of maps for each field (`qe_alm(rec, (t1, t2), (e1, e2), (b1, b2))`), and for a cross-spectrum a
+pair of skies.
+
+```python
+cut = qb.Experiment(delta_T=1.0, fwhm=1.4, lmin=30, lmax_T=2000, lmax_P=3000)
+rec2 = qb.Reconstruction(exp, "T", spec=rec.spec, exp_grad=cut)              # gradient leg to l = 2000
+splits = rec.cross(rec, noise_cross=0)                                       # two maps with independent noise
+```
+
+**Shear and dilation.** `Reconstruction(exp, "T", weights="shear")` is the shear-only estimator (Schaan & Ferraro 2019; full
+sky: Qu, Challinor & Sherwin 2023), less sensitive to foregrounds than the usual weights, and `weights="dilation"` the isotropic
+part (`estimators.squeezed`); all the biases and the map-level functions follow as for any estimator. Their weights are those
+of the limit `L << l`; at higher L the noise is larger, and infinite where the response goes through zero.
+
+**Dependence on the CMB spectra.** `qb.cmb_derivatives(rec, edges)` returns the derivatives of the response and of N1 with respect to the CMB
+spectra in bands of `l(l+1) C_l / 2 pi`, for a fixed estimator and normalization, as needed to marginalize over the
+CMB spectra in a lensing likelihood (`n1=False`: the response only, a fraction of a second for each band and spectrum;
+N1 takes two evaluations of `rec.N1(flat=True)` for each). `Reconstruction(exp, est=rec.est, spec=other)` gives the
+biases of the same estimator for a sky with other spectra.
+
 **Iterative (partially delensed) reconstruction.** `spectra.CambLensing(lmax)` keeps a CAMB model and returns the
 spectra lensed by any residual lensing spectrum, `spectra(clpp_res)` (lensed, lensed-gradient and gradient-gradient
 spectra from CAMB with that C^phiphi; `pp` stays the full spectrum, `pp_res` is the residual).
@@ -207,6 +238,12 @@ response instead, which differs from the spherical one at L of a few (large boxe
 estimate at the per-mille level supply a lattice calibration from simulations via `response(rec, n, box, shift)` to
 the flat normalization and MC helpers. Spherical noise curves can differ substantially at low L. The lattice must reach the estimator's lmax
 (`normalize_flat` warns otherwise) and the annuli must stay within the output band.
+`maps.split_power(rec, [d1, d2, ...])` (`flatsky.split_power_flat` on a box) is the power spectrum from at least 4 splits of the data
+with independent noise, using only products of four different splits (Madhavacheril et al. 2020): it has no bias from the
+noise, whatever its spectrum. The Gaussian bias left is that of the sky, `rec.cross(rec, noise_cross=0).N0()`, with the
+realization-dependent `RDN0` of the same object (for the mean cross-spectra of the splits) or
+`maps.mc_rdn0(rec, splits, sims, splits=True)`. `maps.mean_field(rec, sims)` returns the Monte Carlo mean field of
+the normalized estimates in two halves, one for each side of a power spectrum.
 `maps.mc_n1(rec, same, diff)` (`flatsky.mc_n1_flat` on a box) is the Monte Carlo N1, `2 <|x[S_phi, S'_phi]|^2> -
 2 <|x[S, S']|^2>`, from pairs of simulations with independent CMB and noise that share the lenses (`same`) or do not
 (`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and
@@ -589,16 +626,16 @@ N0u, R_lens = pb.N0u().real, pb.response(field="lens").real
 
 | module | contents |
 |---|---|
-| `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `inverse_filter()`, `teb_matrix()` |
+| `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `squeezed()` (shear and dilation), `Profile` (sources with a shape), `inverse_filter()`, `teb_matrix()` |
 | `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6), `CambLensing` (partially delensed spectra) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations), N0 and semi-analytic RDN0 (`RDN0u`) at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
 | `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response (`R`, scalar or batched in `(L2, L3)`), first-order response of the pair cumulant (`S`), Gaussian triple cumulant (`T0`), normalized and unnormalized loop terms (`pair_kernels` / `pair_loops`, `T2` / `T2loop`), and the second-order mean-squared power bias (`N2_M` / `N2_Mu`) |
-| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1 |
+| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1; `cmb_derivatives` |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
-| `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0, `mc_n1`: Monte Carlo N1); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
-| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies; `normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
+| `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0, `mc_n1`: Monte Carlo N1, `mean_field`), and the power without noise bias from data splits (`split_power`); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
+| `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies; `normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`, `mean_field_flat`, `split_power_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
 | `iterative` | map-level MAP lensing reconstruction (`MAPLensing`, `curl=True` joint gradient+curl): exact lensing operators on the sphere and flat sky (`CurvedLensingOp`, `FlatLensingOp`), isotropic and masked/anisotropic pixel noise (`CurvedPixelNoise`, `FlatPixelNoise`), Wiener filters with Eisenstat–Walker adaptive CG tolerance, analytic and MC mean fields (gradient and curl), and MAP power-spectrum debiasing (`calibrate_debias`, `MAPDebiasCalibration`, `map_response`, `map_n0`, `map_wiener`, `map_rdn0`, `map_mc_n1`, `empirical_response`, `split_half_mf`, `mf_noise_bias`, `debiased_spectrum`) |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
@@ -618,7 +655,11 @@ Please cite the papers behind the parts you use, as well as this package.
 - M. Kesden, A. Cooray & M. Kamionkowski, PRD 67, 123507 (2003),
   [astro-ph/0302536](https://arxiv.org/abs/astro-ph/0302536): N1; D. Hanson et al., PRD 83, 043005 (2011),
   [1008.4403](https://arxiv.org/abs/1008.4403): N2.
-- T. Namikawa, D. Hanson & R. Takahashi, MNRAS 431, 609 (2013), [1209.0091](https://arxiv.org/abs/1209.0091): bias hardening.
+- T. Namikawa, D. Hanson & R. Takahashi, MNRAS 431, 609 (2013), [1209.0091](https://arxiv.org/abs/1209.0091): bias hardening;
+  N. Sailer, E. Schaan & S. Ferraro, PRD 102, 063517 (2020), [2007.04325](https://arxiv.org/abs/2007.04325): sources with a profile.
+- E. Schaan & S. Ferraro, PRL 122, 181301 (2019), [1804.06403](https://arxiv.org/abs/1804.06403), and F. J. Qu, A. Challinor &
+  B. D. Sherwin, PRD 108, 063518 (2023), [2208.14988](https://arxiv.org/abs/2208.14988): the shear estimator.
+- M. S. Madhavacheril et al., [2011.02475](https://arxiv.org/abs/2011.02475): power spectra without noise bias from data splits.
 - A. Cooray, M. Kamionkowski & R. R. Caldwell, PRD 71, 123527 (2005),
   [astro-ph/0503002](https://arxiv.org/abs/astro-ph/0503002), and M. Robertson & A. Lewis (2023),
   [2303.13313](https://arxiv.org/abs/2303.13313): the curl.
@@ -651,7 +692,7 @@ Please cite the papers behind the parts you use, as well as this package.
 curl and random general estimators, and `tests/test_fields.py` the responses and cross-responses to the other
 fields (applied at map level), N0 and lensing N1 of their estimators and of Hu-Okamoto pairs; `tests/test_tempura.py`
 compares the full-sky normalizations and cross-responses of Hu-Okamoto lensing, curl, amplitude, rotation and source
-estimators with tempura (pytempura) when it is installed (about 1e-5; not a requirement); `tests/test_falafel.py` compares the map-level estimators (`maps.qe_alm`: lensing, curl, amplitude, source and EB rotation) with falafel when it and pixell are installed (agreement to round-off); `tests/test_qescov.py` compares temperature N1, and the flat-sky Gaussian bispectrum `FlatKernels.T0` with the exact full-sky one, with qescov when it is installed (T0: within 0.4% for triangles with a side of at least 100, 0.6% at L = 40, 40, 40);
+estimators, estimators with different filters for the legs and source profiles with tempura (pytempura) when it is installed (about 1e-5; not a requirement); `tests/test_falafel.py` compares the map-level estimators (`maps.qe_alm`: lensing, curl, amplitude, source, EB rotation and shear) with falafel when it and pixell are installed (agreement to round-off); `tests/test_qescov.py` compares temperature N1, and the flat-sky Gaussian bispectrum `FlatKernels.T0` with the exact full-sky one, with qescov when it is installed (T0: within 0.4% for triangles with a side of at least 100, 0.6% at L = 40, 40, 40);
 `tests/test_flat_twocentre.py` compares the flat-sky N1 at all L with the per-multipole calculation;
 `tests/test_lensitbiases.py` compares the flat-sky response and N1 with lensitbiases, only when `LENSITBIASES`
 points to a checkout (it is not a requirement); `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the full-sky

@@ -23,7 +23,8 @@ import numpy as np
 import ducc0
 
 from .. import config
-from ..estimators import _check_fields, _check_psd, _psd_sqrt, _used_fields
+from ..estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _sky_maps, _used_fields
+from ..maps import _mean_halves, _split_power
 from .biases import _refl2d
 
 
@@ -116,9 +117,14 @@ def _unfold_r2c(half, n):
 def gaussian_teb(C, n, box, rng=None, shift=0.5, nthreads=None):
     """Fourier coefficients (T, E, B), (n, n) arrays in the module conventions, of a Gaussian realization on a
     periodic box of side `box` radians of the TEB spectra C ((lmax + 1, 3, 3), e.g. Reconstruction.Ctot), zero above
-    lmax; rng: a numpy Generator or seed."""
+    lmax; rng: a numpy Generator or seed.  For the covariances (nmaps, nmaps, lmax + 1, 3, 3) of several data maps, T, E
+    and B are tuples of the maps, as qe_flat takes them."""
     rng = np.random.default_rng(rng)
     C = np.asarray(C, float)
+    several = C.ndim == 5
+    if several:
+        C = _joint_cov(C)
+    nf = C.shape[-1]
     _check_psd(C)
     nt = nthreads or config.NTHREADS
     nh = n // 2 + 1
@@ -126,17 +132,17 @@ def gaussian_teb(C, n, box, rng=None, shift=0.5, nthreads=None):
     ky = 2 * np.pi * np.fft.rfftfreq(n, 1.0 / n) / box
     lx, ly = np.meshgrid(kx, ky, indexing="ij")
     t = np.hypot(lx, ly) - shift
-    M = np.empty((n, nh, 3, 3))
+    M = np.empty((n, nh, nf, nf))
     mask = t < len(C) - 0.5
-    for i in range(3):
-        for j in range(i, 3):
+    for i in range(nf):
+        for j in range(i, nf):
             M[..., i, j] = M[..., j, i] = _interp(C[:, i, j], t, band=False) * mask
     S = _psd_sqrt(M)
-    raw = np.stack([rng.normal(size=(n, n)) for _ in range(3)], axis=0)
+    raw = np.stack([rng.normal(size=(n, n)) for _ in range(nf)], axis=0)
     W = ducc0.fft.r2c(raw, axes=(-2, -1), forward=True, inorm=0, nthreads=nt) * (box / n)  # (3, n, nh)
     X_half = np.einsum("xyij,jxy->ixy", S, W)                                         # (3, n, nh)
     X = _unfold_r2c(X_half, n)
-    return X[0], X[1], X[2]
+    return tuple(tuple(X[i::3]) for i in range(3)) if several else (X[0], X[1], X[2])
 
 
 def _off_nyquist(n):
@@ -277,7 +283,8 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
     """Unnormalized estimator xbar(L) of `est` (an Estimator or a Reconstruction) for the Fourier coefficients T, E,
     B ((n, n) arrays, module docstring; fields that the estimator does not use may be None) of a box of side `box`
     radians: the unfiltered fields (the estimator contains the filter), with the beam and pixel window divided out, in the
-    units of the spectra (muK).  fields2 =
+    units of the spectra (muK).  For an estimator of several data maps (Leg.data) each of T, E, B (and of fields2) is a
+    tuple of the arrays of the maps.  fields2 =
     (T2, E2, B2): the symmetrized estimator of two different skies X, Y (each term h [A(X) B(Y) + A(Y) B(X)] / 2),
     the usual one for Y = X.  `est` may be a list of estimators with the same lmax (then a list is returned; leg
     maps and identical products are shared, e.g. lensing gradient and curl).  Pass `grid` (a `FlatGrid` for this
@@ -299,17 +306,20 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
                    for r, e in zip(raw, ests))
     else:
         Lmax = int(Lmax)
-    skies_raw = [(T, E, B)]
-    if fields2 is not None:
-        if len(fields2) != 3:
-            raise ValueError("fields2 must be (T2, E2, B2)")
-        skies_raw.append(tuple(fields2))
-    shapes = {np.shape(a) for sky in skies_raw for a in sky if a is not None}
+    if fields2 is not None and len(fields2) != 3:
+        raise ValueError("fields2 must be (T2, E2, B2)")
+    nmaps = ests[0].nmaps
+    if any(e.nmaps != nmaps for e in ests):
+        raise ValueError("the estimators must use the same data maps")
+    # the skies, for each data map in turn: skies_raw[i][d] = (T, E, B)
+    skies_raw = [_sky_maps(sky, nmaps) for sky in ((T, E, B), *(() if fields2 is None else (fields2,)))]
+    shapes = {np.shape(a) for sky in skies_raw for m_ in sky for a in m_ if a is not None}
     if len(shapes) != 1 or len(next(iter(shapes))) != 2 or len(set(next(iter(shapes)))) != 1:
         raise ValueError("T, E, B (and fields2) must be (n, n) arrays (or None)")
     n = next(iter(shapes))[0]
     for sky in skies_raw:
-        _check_fields(ests, sky, "TEB")
+        for d in range(nmaps):
+            _check_fields(ests, sky[d], "TEB", (d,) * len(ests))
     if grid is not None:
         if grid.n != n or not np.isclose(grid.box, box, rtol=1e-12, atol=0.0) or grid.shift != float(shift):
             raise ValueError("grid geometry (n, box, shift) does not match the input maps")
@@ -320,30 +330,30 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
         grid = FlatGrid(n, box, lmax, Lmax=Lmax, shift=shift, nthreads=nthreads)
         nt = grid.nthreads
     m = grid.m
-    sky_herm = [_is_hermitian_sky(sky, n) for sky in skies_raw]
-    skies = [tuple(np.zeros((n, n), complex) if a is None else a for a in sky) for sky in skies_raw]
+    sky_herm = [all(_is_hermitian_sky(m_, n) for m_ in sky) for sky in skies_raw]
+    skies = [[tuple(np.zeros((n, n), complex) if a is None else a for a in m_) for m_ in sky] for sky in skies_raw]
     # Keep spin components on the compact (n, n) input grid; drop the ambiguous Nyquist row/column when n is even
-    Xs = [None] * len(skies)
+    Xs = {}
 
-    def spin_comps(i):
-        if Xs[i] is None:
-            Xs[i] = {}
-            for c, a in spin_components(*skies[i]).items():
+    def spin_comps(i, d=0):
+        if (i, d) not in Xs:
+            Xs[i, d] = {}
+            for c, a in spin_components(*skies[i][d]).items():
                 a = a.copy()
                 if n % 2 == 0:
                     a[n // 2, :] = 0
                     a[:, n // 2] = 0
-                Xs[i][c] = a
-        return Xs[i]
+                Xs[i, d][c] = a
+        return Xs[i, d]
 
     n_pos = (n + 1) // 2              # positive/zero k modes in 0..n_pos-1
     n_neg = n // 2                    # negative k modes in n_pos..n-1 (maps to -n_neg:)
-    # leg maps of each sky: (maps by leg, legs by spin as (cw_dict, map) for conjugate-leg reuse on Hermitian skies).
+    # leg maps of each sky: (maps by leg, legs by (spin, data map) as (cw_dict, map) for conjugate-leg reuse on Hermitian skies).
     # _legs gives one such store per sky to keep the maps over several calls with the same grid (mc_rdn0_flat).
     stores = [({}, {}) for _ in skies] if _legs is None else list(_legs)
 
     def leg_key(e_, leg):
-        return (leg.s,) + tuple((b, np.asarray(w).tobytes()) for b, w in sorted(e_.cW(leg).items()))
+        return ((leg.s, leg.data),) + tuple((b, np.asarray(w).tobytes()) for b, w in sorted(e_.cW(leg).items()))
 
     def leg_map(e_, leg, i=0):
         k = leg_key(e_, leg)
@@ -357,7 +367,7 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
         # Conjugate-leg reuse for real-space real skies: conj(A(n)) has spin -s and cW'[-b] = (-1)^s conj(cW[b])
         if sky_herm[i] and leg.s != 0:
             sg = (-1.0) ** leg.s
-            for prev_cw, prev_m in by_spin.get(-leg.s, ()):
+            for prev_cw, prev_m in by_spin.get((-leg.s, leg.data), ()):
                 if len(prev_cw) == len(cw) and all(-b in prev_cw for b in cw):
                     if all(np.array_equal(cw[b], sg * np.conj(prev_cw[-b])) for b in cw):
                         maps_[k] = np.conj(prev_m)
@@ -365,7 +375,7 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
                     if all(np.array_equal(cw[b], -sg * np.conj(prev_cw[-b])) for b in cw):
                         maps_[k] = -np.conj(prev_m)
                         return maps_[k]
-        a_in = sum(grid.wl_in(w) * spin_comps(i)[b] for b, w in cw.items())
+        a_in = sum(grid.wl_in(w) * spin_comps(i, leg.data)[b] for b, w in cw.items())
         if leg.s != 0:
             a_in = a_in * grid.epow_in(leg.s)
         # Real-valued spin-0 leg on a Hermitian sky: scatter half-plane and run c2r (half the cost of c2c)
@@ -378,7 +388,7 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
             _scatter(buf, a_in, n_pos, n_neg)
             maps_[k] = ducc0.fft.c2c(buf, axes=(0, 1), forward=False, inorm=0, nthreads=nt) / box ** 2
         if sky_herm[i]:
-            by_spin.setdefault(leg.s, []).append((cw, maps_[k]))
+            by_spin.setdefault((leg.s, leg.data), []).append((cw, maps_[k]))
         return maps_[k]
 
     def product(e_, tm):
@@ -411,7 +421,7 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
         k = (id(e2), id(l2), id(e1), id(l1))
         if k not in conj_cache:
             sig = 0
-            if herm_all and l2.s == -l1.s:
+            if herm_all and l2.data == l1.data and l2.s == -l1.s:
                 cw1, cw2 = e1.cW(l1), e2.cW(l2)
                 if len(cw1) == len(cw2) and all(-b in cw1 for b in cw2):
                     sg = (-1.0) ** l2.s
@@ -730,12 +740,13 @@ def normalize_flat(rec, xbar, box, norm="kappa", shift=0.5, response=None):
     return np.where(ok, xbar * f / np.where(ok, r, 1.0), 0.0)
 
 
-def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response):
+def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, splits=False):
     """power(X, Y, sx, sy), the band (cross-)powers (annular_power) of the normalized symmetrized estimates of two
-    skies for a Reconstruction or CrossReconstruction, and store(), a new leg-map store for one sky (None without
-    cache)."""
+    skies for a Reconstruction or CrossReconstruction, and store(X), a new leg-map store for the sky X (None without
+    cache).  splits: each sky is a sequence of splits, and the power is that of maps._split_power."""
     cross = hasattr(rec, "a") and hasattr(rec, "b")
     a, b = (rec.a, rec.b) if cross else (rec, rec)
+    own = cross and getattr(rec, "separate_maps", False)
     response = _resolve_response(response)          # one table per reconstruction for all simulations
     Lmax = max(a.Lmax, b.Lmax)
     if np.max(edges) > min(a.Lmax, b.Lmax) + 0.5:
@@ -744,30 +755,69 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response):
     grids = {}
     sizes = set()
 
-    def estimate(r, X, Y, sx, sy):
-        n = np.shape(next(x for x in X if x is not None))[0]
+    def estimate(i, X, Y, sx, sy):
+        r = (a, b)[i]
+        if own:                       # the skies are pairs: the data maps of a, those of b
+            if len(X) != 2 or len(Y) != 2:
+                raise ValueError("the two reconstructions use different data maps: each sky must be a pair (sky for the "
+                                 "first, sky for the second), each (T, E, B)")
+            X, Y = X[i], Y[i]
+        flat = [m for x in X for m in (x if isinstance(x, (tuple, list)) else (x,)) if m is not None]
+        n = np.shape(flat[0])[0]
         sizes.add(n)
         if len(sizes) != 1:
             raise ValueError("all simulations must use the same lattice")
         if (r.lmax, n) not in grids:
             grids[r.lmax, n] = FlatGrid(n, box, r.lmax, Lmax, shift=shift, nthreads=nthreads)
-        legs = None if sx is None else (sx.setdefault(r.lmax, ({}, {})), sy.setdefault(r.lmax, ({}, {})))
+        legs = None if sx is None else tuple(s.setdefault((r.lmax, own and i), ({}, {})) for s in (sx, sy))
         x = qe_flat(r, *X, box, Lmax=Lmax, shift=shift, nthreads=nthreads, fields2=Y, grid=grids[r.lmax, n],
                     _legs=legs)
         return normalize_flat(r, x, box, norm, shift, response)
 
-    def power(X, Y, sx, sy):
-        xa = estimate(a, X, Y, sx, sy)
-        return annular_power(xa, box, edges, b=None if a is b else estimate(b, X, Y, sx, sy), shift=shift)
+    def both(X, Y, sx, sy):
+        xa = estimate(0, X, Y, sx, sy)
+        return (xa,) if a is b else (xa, estimate(1, X, Y, sx, sy))
 
-    def store():
-        # leg maps of one sky, by the lmax of the grid they are on
-        return {} if cache else None
+    def bands(x):
+        return annular_power(x[0], box, edges, b=x[1] if len(x) > 1 else None, shift=shift)
+
+    def power(X, Y, sx, sy):
+        if not splits:
+            return bands(both(X, Y, sx, sy))
+        L = []
+
+        def P(x):
+            Lc, p = bands(x)
+            L.append(Lc)
+            return p
+        return (lambda p: (L[0], p))(_split_power(both, P, X, Y, sx, sy))
+
+    def store(X):
+        # leg maps of one sky, by the lmax of the grid they are on (and the estimator, when the data maps differ)
+        return None if not cache else [{} for _ in X] if splits else {}
 
     return power, store
 
 
-def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True, response=None):
+def mean_field_flat(rec, sims, box, norm="kappa", nthreads=None, response=None):
+    """Monte Carlo mean field on a periodic box, the flat-sky counterpart of maps.mean_field: the means of the normalized
+    estimates (qe_flat, normalize_flat) over the two halves of the simulations sims (T, E, B)."""
+    return _mean_halves(normalize_flat(rec, qe_flat(rec, *s, box, nthreads=nthreads), box, norm=norm, response=response)
+                        for s in sims)
+
+
+def split_power_flat(rec, splits, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True, response=None):
+    """Band powers of a reconstruction without noise bias, from at least 4 splits (T, E, B) of the data on a periodic box
+    with independent noise, the flat-sky counterpart of maps.split_power (which has the details).  Returns the mean multipoles
+    of the annuli and the band powers."""
+    splits = list(splits)
+    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, splits=True)
+    s = store(splits)
+    return power(splits, splits, s, s)
+
+
+def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True, response=None,
+                 splits=False):
     """Monte Carlo realization-dependent N0 on a periodic box, the flat-sky counterpart of maps.mc_rdn0: band powers
     (annular_power in the annuli `edges`) of 4 <C[d, S]> - 2 <C[S, S']>, where C[X, Y] is the power (for rec =
     a.cross(b) the cross-power) of the normalized symmetrized estimates of skies X and Y (qe_flat with fields2,
@@ -776,16 +826,21 @@ def mc_rdn0_flat(rec, data, sims, box, edges, norm="kappa", shift=0.5, nthreads=
     gaussian_teb(rec.Ctot, n, box)).  Returns the mean multipoles of the annuli, the mean over pairs and its standard
     error. Compare with FlatSkyBiases.RDN0u using the same normalization and converged mode sampling.
     response is passed to normalize_flat.
-    cache: keep the leg maps of the data and of the simulations of a pair over the three products (as maps.mc_rdn0)."""
-    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response)
+    cache: keep the leg maps of the data and of the simulations of a pair over the three products (as maps.mc_rdn0).
+    splits=True: the RDN0 of split_power_flat: the data and every simulation are sequences of the same number of splits."""
+    if splits:
+        data = list(data)
+    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, splits)
 
     est, Lc = [], None
-    sd = store()
+    sd = store(data)
     for pair in sims:
         if len(pair) != 2:
             raise ValueError("sims must be pairs (S, S') of simulations, each (T, E, B)")
         S1, S2 = pair
-        s1, s2 = store(), store()
+        if splits:
+            S1, S2 = list(S1), list(S2)
+        s1, s2 = store(S1), store(S2)
         (Lc, p1), (_, p2), (_, p12) = power(data, S1, sd, s1), power(data, S2, sd, s2), power(S1, S2, s1, s2)
         est.append(2 * (p1 + p2) - 2 * p12)
     if not est:
@@ -831,7 +886,7 @@ def mc_n1_flat(rec, same, diff, box, edges, norm="kappa", shift=0.5, nthreads=No
             # not reused)
             hit = stores.get(id(X))
             if hit is None or hit[0] is not X:
-                hit = stores[id(X)] = (X, store())
+                hit = stores[id(X)] = (X, store(X))
             return hit[1]
 
         def mean_power(pairs):

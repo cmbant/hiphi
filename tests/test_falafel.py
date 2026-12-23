@@ -62,3 +62,13 @@ def test_vs_falafel(lmax=96, tol=1e-9):
     check(qe.qe_mask(px, resp, Lmax, pT), es.quadratic(lmax, Cw, F, "amp", "T", Lmax=Lmax))
     check(qe.qe_source(px, Lmax, pT), es.quadratic(lmax, Cw, F, "src", "T", Lmax=Lmax))
     check(qe.qe_rot(px, resp, Lmax, pE, pB), es.quadratic(lmax, Cw, F, "rot", pairs="EB", Lmax=Lmax))
+    # shear: the unfiltered temperature times the spin-2 derivatives of the other leg, in falafel without the factor of L
+    f = 1 / (TT + 0.1)
+    f[:2] = 0
+    s = es.squeezed(lmax, Cw, f[:, None, None] * np.eye(3), Lmax=Lmax)
+    fT = np.pad(l * np.gradient(TT) * f ** 2 / np.maximum(l * (l + 1), 1), (0, Lmax - lmax))
+    a2m = px.alm2map                 # (qe_shear passes two alms for one map, which pixell refuses)
+    px.alm2map = lambda a, spin, ncomp, mlmax: a2m(a[:ncomp], spin, ncomp, mlmax)
+    fal = qe.qe_shear(px, Lmax, Talm=pT, fTalm=pT * fT[LO])
+    b = np.sqrt(np.maximum((LO - 1.0) * LO * (LO + 1) * (LO + 2), 0)) / 8
+    check(fal * b, s)

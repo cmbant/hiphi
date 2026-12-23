@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import test_dense as td
+import qebias as qb
 from qebias import FullSkyBiases, Reconstruction, Experiment
 from qebias import estimators as E
 from qebias import maps as qm
@@ -18,6 +19,9 @@ def field_matrices(dofs, Lp, field):
     grid = qm.GLGrid(2 * lmax + Lp, max(lmax, Lp))
     Y = td.harmonic_matrices(grid, lmax, (-2, 0, 2))
     T, Eb, B = (dofs.full_basis(i) for i in range(3))
+    src = field == "src" or isinstance(field, E.Profile)
+    if src:                                   # the map of the sources convolved with their profile
+        T = T * E._source_profile(field, lmax)[:, None, None]
     X = {0: T, 2: -(Eb + 1j * B), -2: -(Eb - 1j * B)}
     flat = lambda a: a.reshape((lmax + 1) * (2 * lmax + 1), -1)  # noqa: E731
     Xm = {s: Y[s] @ flat(X[s]) for s in X}
@@ -25,7 +29,7 @@ def field_matrices(dofs, Lp, field):
     out = []
     for _, phi in td.phi_dofs(Lp):
         f = grid.synth(phi, 0)
-        if field == "src":
+        if src:
             Tm = Xm[0].real
             out.append((Tm * (f.real * grid.wpix)[:, None]).T @ Tm)
             continue
@@ -43,12 +47,13 @@ def test_fields_dense(lmax=4, Lp=6, tol=1e-10):
     dense = td.Dense(lmax, Ctot, Clen, Lp)
     C = dense.dofs.cov(Clen)
     Rf = {"lens": dense.R}
-    for field in ("amp", "tau", "rot", "src"):
+    prof = E.Profile([1.0, 0.9, -0.7, 0.5, 0.2])
+    for field in ("amp", "tau", "rot", "src", prof):
         M = field_matrices(dense.dofs, Lp, field)
-        Rf[field] = M if field == "src" else M @ C + C @ np.transpose(M, (0, 2, 1))
+        Rf[field] = M if field in ("src", prof) else M @ C + C @ np.transpose(M, (0, 2, 1))
     ests = [E.quadratic(lmax, Cw, Fj, "amp"), E.quadratic(lmax, Cw, Fd, "tau", pairs="TT,TE,EE"),
             E.quadratic(lmax, Cw, Fd, "rot", pairs="EB"), E.quadratic(lmax, Cw, Fj, "rot"),
-            E.quadratic(lmax, Cw, Fd, "src", "T"), E.lensing(lmax, Cw, Fd, pairs="EB"),
+            E.quadratic(lmax, Cw, Fd, "src", "T"), E.quadratic(lmax, Cw, Fd, prof, "T"), E.lensing(lmax, Cw, Fd, pairs="EB"),
             E.lensing(lmax, Cw, Fd, pairs="TE"), E.lensing(lmax, Cw, Fj, "TEB")]
     lpp = np.arange(Lp + 1.0)
     clpp = np.where(lpp > 0, 1.0 / (lpp + 1) ** 2, 0.0)
@@ -154,3 +159,32 @@ def test_n2_default_spectra_and_L0_for_non_lensing_fields():
         n2, n2m = r.N2([0, 1], dl=30.0), r.N2_M([0, 1])
     assert np.all(n2 > 0) and np.all(n2m > 0)
     assert abs(n2m[0] / n2m[1] - 1) < 0.05 and abs(n2[0] / n2[1] - 1) < 0.05
+
+
+def test_profile(cmb):
+    """Sources with a profile: u_l = 1 is "src"; flat against full sky; hardening against point sources and a profile at
+    once nulls both responses."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=600, lmax_P=600)
+    l = np.arange(601.0)
+    one, prof = qb.Profile(np.ones(601)), qb.Profile(1 / (1 + (l / 300) ** 2), "clusters")
+    assert prof == qb.Profile(np.array(prof.u)) and prof != one and "clusters" in repr(prof)
+    kw = dict(spec=cmb, Lmax=1000)
+    src, p1 = (qb.Reconstruction(exp, "T", field=f, **kw) for f in ("src", one))
+    assert np.allclose(src.N0(), p1.N0(), rtol=1e-13) and np.allclose(src.response(), p1.response(), rtol=1e-13)
+    p, r = qb.Reconstruction(exp, "T", field=prof, **kw), qb.Reconstruction(exp, "T", **kw)
+    assert np.allclose(p.N0()[2:990], 1 / p.response()[2:990], rtol=1e-10)      # optimal weights: N0 = 1 / R
+    # the cross-response is symmetric for optimal weights: here with the lens response at the same (lensed) weights
+    Ls = [60, 400, 900]
+    assert np.allclose(p.flat.response(Ls), p.response()[Ls], rtol=2e-3)
+    assert np.allclose(r.flat.response(Ls, field=prof), r.response(field=prof)[Ls], rtol=2e-3)
+    h = r.hardened(("src", prof))
+    for f in ("src", prof):
+        assert np.abs(h.response(field=f)[2:900] / r.response(field=f)[2:900]).max() < 1e-7
+    assert np.all(h.N0()[2:900] > r.N0()[2:900])
+    assert np.allclose(r.hardened(prof).N0(), r.hardened(qb.Profile(3 * prof.u)).N0(), rtol=1e-9)
+    with pytest.raises(ValueError, match="own field"):
+        p.hardened(qb.Profile(prof.u))
+    with pytest.raises(ValueError, match="ends at"):
+        r.hardened(qb.Profile(np.ones(100)))
+    with pytest.raises(ValueError, match="or a Profile"):
+        qb.Reconstruction(exp, "T", field="sources", **kw)
