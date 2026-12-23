@@ -26,7 +26,7 @@ import warnings
 import numpy as np
 
 from . import spectra as _spectra
-from .estimators import (Estimator, Profile, _check_field, _check_psd, _data_cov_maps, _is_source, _joint_cov, _used_fields, field_pairs,
+from .estimators import (Estimator, Profile, _check_field, _data_cov_maps, _is_source, _used_fields, field_pairs,
                          harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
 from .flatsky import FlatSkyBiases, FlatN2
 from .flatsky.biases import _check_Ls
@@ -248,7 +248,11 @@ class Reconstruction:
         if exp_grad is not None:
             C01 = _maps_cov(spec, lmax, exp, exp_grad, used, used, noise_cross)
             self.Ctot = np.array([[Cmaps[0], C01], [np.swapaxes(C01, 1, 2), Cmaps[1]]])
-            _check_maps_cov(*(C[None, None] for C in (Cmaps[0], Cmaps[1], C01)))
+        self._noise = np.array([[_common_noise(lmax, e, g, used, used, None if i == j else noise_cross) for j, g in enumerate(self.exps)]
+                                for i, e in enumerate(self.exps)])          # (map, map, T or P, l)
+        self._uses = np.array([[est.filter(d)[:, :, i].any(axis=(1, 2)) for i in ([0], [1, 2])] for d in range(len(self.exps))])
+        if exp_grad is not None:
+            _check_noise(self._noise, self._uses)
         self.one_map = exp_grad is None or noise_cross is None            # one data map (with one set of cuts or two)
         self.est = est
         self._full = self._lb = None
@@ -431,13 +435,15 @@ class Reconstruction:
             parts = a * np.array([resp(s, self.field) for s in srcs])
             scale = np.abs(self._response()) + np.sum(np.abs(parts), axis=0)
             lost = (scale > 0) & (np.abs(rec._response()) <= 1e-12 * scale)
-            # Even parity: there is only one pair of T multipoles at the last two L, so nothing is left without the other response
-            hi = np.flatnonzero(self.est.F[..., 0, 0].reshape(-1, self.lmax + 1).any(0))
-            if self.used == "T" and self.est.nmaps == 1 and self.field not in ("curl", "rot") and len(hi):
-                hi = hi[-1]
-                for L in range(max(2 * hi - 1, 0), min(2 * hi, self.Lmax) + 1):
-                    lost[L] |= L not in bad and any(f not in ("curl", "rot") and (not isinstance(f, Profile) or f.u[hi] * f.u[L - hi] != 0)
-                                                    for f in against)
+            # Even parity and one field: there is only one pair of multipoles at the last L (or two), so nothing is left without the
+            # response to the other field, where it responds at all
+            if self.used in ("T", "E", "B") and self.field not in ("curl", "rot"):
+                i = "TEB".index(self.used)
+                h0, h1 = (int(np.max(np.flatnonzero(self.est.filter(d)[:, i, i]), initial=0)) for d in (0, self.est.nmaps - 1))
+                for L in range(max(h0 + h1 - int(h0 == h1), 0), min(h0 + h1, self.Lmax) + 1):
+                    lost[L] |= L not in bad and any(
+                        f not in ("curl", "rot") and np.abs(Rx[k, L]) ** 2 > 1e-20 * np.abs(self._response()[L] * Rs[k, k, L])
+                        for k, f in enumerate(against))
             if np.any(lost):
                 warnings.warn(f"null target response after hardening at L={np.flatnonzero(lost)}", stacklevel=2)
                 rec._R[lost] = 0
@@ -592,9 +598,9 @@ class Reconstruction:
                            resp=resp, **kw)
 
 
-def _maps_cov(spec, lmax, e1, e2, used1, used2, noise_cross=None):
-    """(lmax + 1, 3, 3) covariance of the data maps of the Experiments e1 and e2: the lensed spectra plus the noise that they
-    have in common (noise_cross, see Reconstruction)."""
+def _common_noise(lmax, e1, e2, used1, used2, noise_cross=None):
+    """(N_T, N_P), l = 0..lmax, the noise power common to the data maps of the Experiments e1 and e2 (noise_cross, see Reconstruction);
+    zero where one of the two has infinite noise."""
     N1, N2 = e1.noise(lmax, fields=used1), e2.noise(lmax, fields=used2)
     if noise_cross is None:             # the same map: the noise must be the same where both use it
         N = [np.minimum(a, b) for a, b in zip(N1, N2)]
@@ -611,52 +617,43 @@ def _maps_cov(spec, lmax, e1, e2, used1, used2, noise_cross=None):
     else:
         if len(noise_cross) != 2:
             raise ValueError("noise_cross must be None (the same map), 0 (independent noise) or (N_T, N_P)")
+        if any(np.iscomplexobj(x) for x in noise_cross):
+            raise ValueError("noise_cross must be real")
         N = noise_cross
-    if noise_cross is not None and not (np.all(np.isfinite(N[0])) and np.all(np.isfinite(N[1]))):
-        raise ValueError("noise_cross must be finite")
-    C = _spectra.matrices(spec, lmax, *N)[0]
-    if noise_cross is not None:
-        # A common CMB can hide an impossible negative noise correlation.
-        for i, fields in enumerate(("T", "EB")):
-            if not (set(fields) & set(used1) & set(used2)):
-                continue
-            lo = max(2, e1.lmin, e2.lmin) if i == 0 else max(2, e1.lmin_pol, e2.lmin_pol)
-            hi = min(e1.lmax_T, e2.lmax_T) if i == 0 else min(e1.lmax_P, e2.lmax_P)
-            sl = slice(lo, min(hi, lmax) + 1)
-            a, b = N1[i][sl], N2[i][sl]
-            ok = np.isfinite(a) & np.isfinite(b)
-            if np.any(a[ok] < 0) or np.any(b[ok] < 0):
-                raise ValueError("the noise power of a data map is negative")
-            cross = np.broadcast_to(np.atleast_1d(N[i])[:lmax + 1], (lmax + 1,))[sl]
-            if np.any(np.abs(cross[ok]) > (1 + 1e-12) * np.sqrt(a[ok]) * np.sqrt(b[ok])):
-                raise ValueError("noise_cross is not possible for data maps with this noise")
+    out = []
+    for n, a, b in zip(N, N1, N2):
+        n = np.array(np.broadcast_to(n, (lmax + 1,)) if np.ndim(n) == 0 else np.asarray(n, float)[:lmax + 1], float)
+        if len(n) <= lmax:
+            raise ValueError(f"noise_cross must reach l = {lmax}")
+        n[~(np.isfinite(a) & np.isfinite(b))] = 0
+        if not np.all(np.isfinite(n[2:])):
+            raise ValueError("noise_cross must be finite where the noise of the data maps is")
+        out.append(np.where(np.isfinite(n), n, 0.0))
+    return out
+
+
+def _maps_cov(spec, lmax, e1, e2, used1, used2, noise_cross=None):
+    """(lmax + 1, 3, 3) covariance of the data maps of the Experiments e1 and e2: the lensed spectra plus the noise that they
+    have in common (noise_cross, see Reconstruction)."""
+    C = _spectra.matrices(spec, lmax, *_common_noise(lmax, e1, e2, used1, used2, noise_cross))[0]
+    N1, N2 = e1.noise(lmax, fields=used1), e2.noise(lmax, fields=used2)
     for i, k in enumerate((0, 1, 1)):                # infinite noise: modes that no filter uses, zero as in Ctot
         C[np.isposinf(N1[k]), i, :] = 0
         C[np.isposinf(N2[k]), :, i] = 0
     return np.where(np.isfinite(C), C, 0.0)
 
 
-def _check_maps_cov(Caa, Cbb, Cab):
-    """Raise unless the covariance of all the data maps of two estimators, with blocks (na, na, l, 3, 3), (nb, nb, l, 3, 3),
-    (na, nb, l, 3, 3), is non-negative definite (modes that a map does not use have zero variance)."""
-    n = min(C.shape[2] for C in (Caa, Cbb, Cab))
-    C = np.concatenate([np.concatenate([Caa[:, :, :n], Cab[:, :, :n]], axis=1),
-                        np.concatenate([np.transpose(Cab[:, :, :n], (1, 0, 2, 4, 3)), Cbb[:, :, :n]], axis=1)], axis=0)
-    C = _joint_cov(C)
-    d = np.einsum("...ii->...i", C)
+def _check_noise(N, uses):
+    """Raise unless the noise N (map, map, T or P, l) of the data maps can be a covariance, at the multipoles that they use (map, T or P,
+    l).  (The total can be non-negative definite when this is not, as the common CMB can hide a negative noise.)"""
+    K = np.moveaxis(np.where(uses[:, None] & uses[None], N, 0.0), (0, 1), (-2, -1))
+    d = np.einsum("...ii->...i", K)
     if np.any(d < 0):
-        raise ValueError("the total spectrum of a data map is negative")
-    ok = d > 0
-    try:
-        _check_psd(np.where(ok[..., :, None] & ok[..., None, :], C, 0.0))
-    except ValueError as err:
-        raise ValueError("noise_cross is not possible for data maps with this noise: their joint covariance is not "
-                         "non-negative definite") from err
-
-
-def _blocks(C, n):
-    """Ctot of a reconstruction of n data maps as (n, n, lmax + 1, 3, 3)."""
-    return C if C.ndim == 5 else np.broadcast_to(C, (n, n) + C.shape)
+        raise ValueError("the noise power of a data map is negative")
+    s = np.sqrt(np.where(d > 0, d, 1.0))
+    K = K / s[..., :, None] / s[..., None, :]                    # correlations (a map without noise has none)
+    if np.any(np.abs(K[d == 0]) > 0) or np.min(np.linalg.eigvalsh(K)) < -1e-10:
+        raise ValueError("noise_cross is not possible for data maps with this noise")
 
 
 def _check_spectra(a, b):
@@ -808,7 +805,12 @@ class CrossReconstruction:
                                  f"{sorted(set(nc) - set(pairs), key=str)}")
             self.Ctot = np.array([[_maps_cov(self.spec, self.lmax, e1, e2, a.used, b.used, nc.get((i, j)))
                                    for j, e2 in enumerate(b.exps)] for i, e1 in enumerate(a.exps)])
-            _check_maps_cov(_blocks(a.Ctot, len(a.exps)), _blocks(b.Ctot, len(b.exps)), self.Ctot)
+            n = min(a.lmax, b.lmax) + 1
+            c = np.array([[_common_noise(n - 1, e1, e2, a.used, b.used, nc.get((i, j))) for j, e2 in enumerate(b.exps)]
+                          for i, e1 in enumerate(a.exps)])
+            _check_noise(np.block([[a._noise[..., :n].transpose(2, 3, 0, 1), c.transpose(2, 3, 0, 1)],
+                                   [c.transpose(2, 3, 1, 0), b._noise[..., :n].transpose(2, 3, 0, 1)]]).transpose(2, 3, 0, 1),
+                         np.concatenate([a._uses[..., :n], b._uses[..., :n]]))
         self._full = self._lb = None
 
     @property

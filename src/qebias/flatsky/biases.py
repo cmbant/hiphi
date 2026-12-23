@@ -640,7 +640,7 @@ class FlatSkyBiases:
         at Lswitch, +5, +10, +15, joined by a cubic spline of N1u in units of sum_tu |h_t(L) h_u(L)| over the terms
         of x and y (for "points": of the N0 below), which carries the steep dependence on L (L(L+1) for lensing; multipoles where it vanishes are
         zero): <~1e-4 for the lensing N1 of temperature, polarization and GMV.  Estimators that are not marked standard
-        (hardened or custom) have every L < Lswitch as a node, which is slower.  Lswitch <= 0: two-centre at all L.
+        (hardened or custom) have every L < Lswitch as a node, which is slower.  Lswitch <= 0: the method for L >= Lswitch at all L.
         Single matrix elements are unreliable towards L = 2 lmax (errors of several % of the row maximum at 1.7 lmax
         for amp, tau and rot); their sum with a smooth clpp stays accurate.
         self.info holds the timings."""
@@ -690,7 +690,8 @@ class FlatSkyBiases:
             mat = np.zeros((top + 1, Lp + 1), complex) if matrix else None
             L = np.arange(L0, top + 1)[scale[L0:] > 0]              # the others are zero
             if len(L):
-                kn = np.intersect1d(l_nodes(L[0], L[-1], step=int(np.clip(self.lmax // 40, 1, 40))), L)
+                kn = l_nodes(L[0], L[-1], step=int(np.clip(self.lmax // 40, 1, 40)))
+                kn = np.intersect1d(np.concatenate([kn, L[-1] - 2 ** np.arange(1, 5)]), L)      # (it goes to zero at the end)
                 v = self.N1u_points(kn, clpp, dl=dl_points, Lpmax=Lp, matrix=matrix)
                 if matrix:
                     mat[L] = join(kn, v[1], scale, L)

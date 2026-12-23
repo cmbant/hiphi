@@ -238,3 +238,20 @@ def test_source_tail_and_monopole(cmb):
     got = src.flat.N1u(src.clpp, method="points", Lswitch=0, dl=5)[0]
     ref = src.flat.N1u_points([0], src.clpp, dl=5)[0]
     assert abs(ref) > 0 and np.isclose(got, ref, rtol=1e-10, atol=0)
+
+
+def test_wide_beam(cmb):
+    """Many multipoles with almost no signal: the fitted functions follow the steep weights, without large rounding errors"""
+    e = qb.Experiment(30, 10.0, 30, 2500, 2500)
+    ref, r, src = (qb.Reconstruction(e, "T", spec=cmb, Lmax=5000, perp=False, weights="shear", weights_kw=k)
+                   for k in (dict(basis="full"), {}, dict(sources="src")))
+    L = [2, 50, 200, 500]
+    assert np.all(r.N0()[L] < 1.12 * ref.N0()[L]) and np.all(src.N0()[L] < 1.15 * ref.N0()[L])
+    for x in (r, src):
+        v = x.full.N0u().real
+        assert np.all(v >= 0) and np.all(v[2:np.flatnonzero(v)[-1]] > 0)          # and no gaps
+    assert np.all(np.abs(src.full.response(field="src")[L]) < 1e-10 * np.abs(src.response()[L]))
+    lim = np.flatnonzero(src.est.terms[2].A.w[0])[-1]
+    assert src.Cresp[lim, 0, 0] > 0.05 * src.Ctot[lim, 0, 0] and np.all(src.Cresp[lim + 1:, 0, 0] <= 0.05 * src.Ctot[lim + 1:, 0, 0])
+    k = qb.Reconstruction(e, "T", spec=cmb, Lmax=500, perp=False, weights="shear", weights_kw=dict(sources="src", min_signal=0.3))
+    assert np.flatnonzero(k.est.terms[2].A.w[0])[-1] < lim

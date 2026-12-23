@@ -163,15 +163,16 @@ foregrounds. There are two kinds. For both, the response, N0, N1 and map-level f
 - `Reconstruction(exp, "T", weights="shear")` or `"dilation"`: the angular moments m = 2 and 0 of the full-sky weights at fixed
   `l1 + l2`, orthogonal in `l1 - l2` on the sphere (Carron & Lewis 2024) apart from the effect of the band limits at L near lmax. `moments.moment`
   writes them as sums of 21 (shear) or 17 (dilation) separable terms, with no flat-sky or `L << l` approximation in the angular
-  dependence. The sum approximates only the best dependence on `l1 + l2`, which affects the noise: `rec.est.efficiency` is the least possible variance
-  for this moment over that of the sum, about 0.9 or more for `L <= lmax / 2` and lmax of 600 to 4500 (`weights_kw=dict(basis="full")` is closer to 1, and slower).
+  dependence. The sum approximates only the best dependence on `l1 + l2`, which affects the noise. Its functions are fitted to the spectra: `rec.est.efficiency` is the least possible variance
+  for this moment over that of the sum, about 0.9 or more for lmax of 600 to 5000, noise of 0.5 to 30 uK arcmin and beams of 1 to 7 arcmin (`weights_kw=dict(basis="full")` is closer to 1, and slower).
   `weights_kw=dict(sources="src")` (or a `Profile`) gives shear weights whose response to these sources vanishes, in total and at
   each `l1 + l2` away from the band limits; it is zero at the highest L (above 1.4 to 1.9 lmax), where cancelling the response to sources leaves less
-  than 1% of the information. At low L this is much less sensitive to errors in the assumed profile than
+  than 1% of the information. They use only the multipoles up to the last one with signal above 5% of the total (`min_signal`), as
+  more multipoles would increase the noise. At low L this is much less sensitive to errors in the assumed profile than
   hardening, `Reconstruction(exp, "T", weights="shear").hardened("src")`, which only cancels the total response but often has a lower noise.
 - `weights="squeezed-shear"` or `"squeezed-dilation"`: the approximate weights of the flat-sky limit `L << l`, with `C_l` a continuous
   function (its slope enters), applied to full-sky maps (Schaan & Ferraro 2019; for the shear on the full sky Qu, Challinor & Sherwin 2023;
-  the dilation is written by analogy; `estimators.squeezed`). They have 2 terms and 1, so they are faster (flat-sky N1 at lmax 3000 in 14 s, against 38 s for the 21 terms of `"shear"`, on 4 cores), and at low L their noise is similar to that of the moments (within
+  the dilation is written by analogy; `estimators.squeezed`). They have 2 terms and 1, so they are faster (flat-sky N1 at lmax 3000 in 13 s, against 41 s for the 21 terms of `"shear"`, on 4 cores), and at low L their noise is similar to that of the moments (within
   about 6%). At higher L they are not orthogonal to isotropic signals, and the noise is infinite where the response goes through zero.
 
 **Dependence on the CMB spectra.** `qb.cmb_derivatives(rec, edges)` returns the derivatives of ln R^2 (the response squared, as it enters

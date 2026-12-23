@@ -398,7 +398,7 @@ def _check_field(field):
         raise ValueError(f"field must be one of {', '.join(FIELDS)} or a Profile, not {field!r}")
 
 
-def _sky_top(F, pairs, field, Cw=None, Cp=None):
+def _sky_top(F, pairs, field, Cw=None, Cp=None, symmetrize=False):
     """Conservative upper support of a standard spherical auto or symmetrized QE."""
     b = np.array([False, False, True])
     odd = b[:, None] ^ b[None, :]
@@ -406,6 +406,8 @@ def _sky_top(F, pairs, field, Cw=None, Cp=None):
               (Cp is None or not np.any(np.asarray(Cp)[:, ~odd])))
     maps_ = (F, F) if F.ndim == 3 else F                         # two maps: the plain leg from the first
     n0, n1 = ([np.flatnonzero(np.any(f[:, i] != 0, axis=1)) for i in range(3)] for f in maps_)
+    # The two legs have the same field, up to the filter function
+    same = F.ndim == 3 or symmetrize or not np.any(F * (1 - np.eye(3)))
     top = -1
     for i, j in pairs:
         if len(n0[i]) and len(n1[j]):
@@ -413,8 +415,8 @@ def _sky_top(F, pairs, field, Cw=None, Cp=None):
             loss = 0
             if parity and ((field in ("curl", "rot")) ^ odd[i, j]):
                 # Odd l1 + l2 + L forbids the edge of the triangle; for one field the response also vanishes at l1 = l2 (it is
-                # antisymmetric in the legs)
-                loss = 1 + int(i == j and a == b)
+                # antisymmetric in the legs; not for two different combinations of T and E)
+                loss = 1 + int(i == j and a == b and same)
             top = max(top, a + b - loss)
     return top
 
@@ -520,7 +522,7 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
                      if m != 0 and np.any(W0[:, COMPS.index(s), COMPS.index(c)] != 0)}
                 if m != 0:
                     terms.append(Term(Leg(-s, A), Leg(s, B), _real(m * np.ones(Lmax + 1))))
-    return build(terms, _sky_top(F, pr, field, Cw, Cperp if use_perp else None))
+    return build(terms, _sky_top(F, pr, field, Cw, Cperp if use_perp else None, symmetrize))
 
 
 def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None, pairs=None):

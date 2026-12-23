@@ -397,3 +397,43 @@ def test_self_cross_blocks_and_cuts(cmb):
     assert np.isfinite(t.cross(b).N0()[2])
     assert not np.any(t.hardened("src").N0()[-2:])
     assert qb.Reconstruction(e, pairs="EB", spec=cmb, exp_grad=e).N0()[-1] == 0
+
+
+def test_noise_of_three_maps(cmb):
+    """The noise of all the maps must be a covariance itself, also where the common CMB hides that it is not; only the multipoles that
+    the filters use matter."""
+    e = qb.Experiment(6, 1.4, 2, 40, 40)
+    n = e.noise(40, "T")[0]
+    one = qb.Reconstruction(e, "T", spec=cmb)
+
+    def three(c):
+        N = (c * np.where(np.isfinite(n), n, 0.0), 0.0)
+        return qb.Reconstruction(e, "T", spec=cmb, exp_grad=e, noise_cross=N).cross(one, noise_cross=N)
+    assert np.isfinite(three(-0.49).N0()[2])
+    with pytest.raises(ValueError, match="noise_cross is not possible"):
+        three(-0.6)
+    m = n.copy()
+    m[:10] = np.inf
+    b = qb.Reconstruction(qb.Experiment(6, 1.4, 10, 40, 40, N_T=m), "T", spec=cmb)
+    ref = b.cross(b, noise_cross=(0.5 * np.where(np.isfinite(m), m, 0.0), 0.0)).N0()
+    assert np.allclose(b.cross(b, noise_cross=(0.5 * m, 0.0)).N0(), ref, rtol=1e-12)
+    z = np.where(np.arange(41) < 10, 0.0, 1000.0)                                  # no noise given below lmin
+    b = qb.Reconstruction(qb.Experiment(6, 1.4, 10, 40, 40, N_T=z), "T", spec=cmb)
+    assert np.isfinite(b.cross(b, noise_cross=(500.0, 0.0)).N0()[2])
+    with pytest.raises(ValueError, match="real"):
+        one.cross(one, noise_cross=(0.5j * np.ones(41), 0.0))
+
+
+def test_end_of_hardened_and_joint(cmb):
+    e, g = qb.Experiment(6, 1.4, 2, 40, 40), qb.Experiment(10, 2.0, 2, 40, 40)
+    with pytest.warns(UserWarning, match="null target"):
+        n = [qb.Reconstruction(e, pairs="EE", spec=cmb).hardened("amp").N0()]
+        n += [qb.Reconstruction(e, "T", spec=cmb, exp_grad=g, noise_cross=0, symmetrize=s).hardened("src").N0() for s in (False, True)]
+    for x in n:
+        assert np.all(x[2:79] > 0) and not np.any(x[79:])
+    # legs with two different combinations of T and E: the curl responds at L = 2 lmax - 1
+    C = qb.Reconstruction(e, "TEB", spec=cmb).Ctot[:13]
+    D = C * np.array([[3.0, 1, 1], [1, 0.5, 1], [1, 1, 1]])
+    F = np.array([qb.estimators.inverse_filter(x, 2, 10, 10) for x in (C, D)])
+    x = qb.quadratic(12, C, F, field="curl", pairs="TT")
+    assert abs(qb.FullSkyBiases(x, x, C, C).response()[19]) > 0
