@@ -24,7 +24,7 @@ import ducc0
 
 from .. import config
 from ..estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _sky_maps, _used_fields
-from ..maps import _mean_halves, _split_mean, _split_power
+from ..maps import _mean_field_pair, _mean_halves, _split_mean, _split_power
 from .biases import _refl2d
 
 
@@ -754,6 +754,7 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, sp
                          "normalized estimate is zero")
     grids = {}
     sizes = set()
+    mf = None if mf is None else _mean_field_pair(mf)
 
     def estimate(i, X, Y, sx, sy):
         r = (a, b)[i]
@@ -779,6 +780,8 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, sp
         if mf is None and a is b and not own:
             return (xa,)
         xb = xa if a is b and not own else estimate(1, X, Y, sx, sy)
+        if mf is not None and any(m.shape != np.shape(xa) for m in mf):
+            raise ValueError(f"the mean fields must be on the lattice of the estimates, with the shape {np.shape(xa)}")
         return (xa, xb) if mf is None else (xa - mf[0], xb - mf[1])
 
     def bands(x):

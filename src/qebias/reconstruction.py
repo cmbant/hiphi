@@ -604,8 +604,8 @@ def _maps_cov(spec, lmax, e1, e2, used1, used2, noise_cross=None):
         if len(noise_cross) != 2:
             raise ValueError("noise_cross must be None (the same map), 0 (independent noise) or (N_T, N_P)")
         N = noise_cross
-    if np.any(np.isnan(N[0])) or np.any(np.isnan(N[1])):
-        raise ValueError("noise_cross has undefined values")
+    if noise_cross is not None and not (np.all(np.isfinite(N[0])) and np.all(np.isfinite(N[1]))):
+        raise ValueError("noise_cross must be finite")
     C = _spectra.matrices(spec, lmax, *N)[0]
     for i, k in enumerate((0, 1, 1)):                # infinite noise: modes that no filter uses, zero as in Ctot
         C[np.isposinf(e1.noise(lmax, fields=used1)[k]), i, :] = 0
@@ -620,7 +620,10 @@ def _check_maps_cov(Caa, Cbb, Cab):
     C = np.concatenate([np.concatenate([Caa[:, :, :n], Cab[:, :, :n]], axis=1),
                         np.concatenate([np.transpose(Cab[:, :, :n], (1, 0, 2, 4, 3)), Cbb[:, :, :n]], axis=1)], axis=0)
     C = _joint_cov(C)
-    ok = np.einsum("...ii->...i", C) > 0
+    d = np.einsum("...ii->...i", C)
+    if np.any(d < 0):
+        raise ValueError("the total spectrum of a data map is negative")
+    ok = d > 0
     try:
         _check_psd(np.where(ok[..., :, None] & ok[..., None, :], C, 0.0))
     except ValueError as err:
@@ -676,7 +679,7 @@ def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, 
         C_L (1 + sum_X,b dlnR[X][L, b] dD^X_b) + N1_L + sum_X,b dN1[X][L, b] dD^X_b
 
     to first order, D_l = l(l+1) C_l / 2pi, dD^X_b its (constant) change in the band edges[b] <= l < edges[b + 1].  dlnR is the
-    derivative of ln |R_L|^2 (of ln(R^a_L R^b_L) for a cross-spectrum), twice that of ln R_L.
+    derivative of ln |R_L|^2 (of ln(R^a_L conj(R^b_L)) for a cross-spectrum), twice that of ln R_L.
 
     rec: a Reconstruction or CrossReconstruction;  spectra: from TT, EE, BB, TE
     (default those of the fields of the estimators);  returns (dlnR, dN1), dicts of arrays (Lmax + 1, number of
@@ -1013,7 +1016,7 @@ class IterativeLensing:
                 raise ValueError(f"{k} cannot be given: each step builds its own from the partially delensed spectra")
         if "exp_grad" in kw or "noise_cross" in kw:
             raise ValueError("iterative lensing is for a single data map (no exp_grad or noise_cross)")
-        rec_keys = ("perp", "weights", "perp_weights", "joint", "pairs", "curl", "field")
+        rec_keys = ("perp", "weights", "perp_weights", "joint", "pairs", "curl", "field", "weights_kw")
         rec_kw = {k: kw.pop(k) for k in rec_keys if k in kw}
         if camb is not None and (camb_pars is not None or kw):
             raise ValueError("pass either camb or CAMB parameters (camb_pars / keywords), not both")

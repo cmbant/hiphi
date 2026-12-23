@@ -48,24 +48,29 @@ def test_direct_sums(cmb):
             assert np.isclose(r.response("src")[L] / r.response()[L], Rs / R, rtol=1e-8, atol=1e-9 * np.sum(np.abs(c * rs)) / abs(R))
 
 
-def test_between_nodes(cmb):
-    """The coefficients are fitted at some L: the noise at others, and its efficiency, against sums over l1 and l2 (closed form)."""
+def efficiency(r, Ls, m, cuts, v):
+    """The efficiency of the reconstruction r at the multipoles Ls from its N0 and sums over l1 and l2 (closed form)"""
     from qebias.moments import _sums
+    C, Ct, n0, e = r.Cresp[:, 0, 0], np.maximum(r.Ctot[:, 0, 0], 1e-30), r.N0("phi"), []
+    for i in Ls:
+        S, q, n, _ = _sums(int(i), m, cuts, v, C, Ct, np.ones(len(C)))
+        e.append(8 * np.pi / n0[i] / np.sum(q[n > 0] ** 2 / n[n > 0]))
+    return e
+
+
+def test_between_nodes(cmb):
+    """The coefficients are fitted at some L: the noise at others, and its efficiency."""
     rng = np.random.default_rng(2)
     for lmin, lmax, Lmax, kind, kw in ((30, 600, 900, "dilation", {}), (30, 600, 900, "dilation", dict(basis="full")),
                                        (30, 600, 900, "shear", {}), (30, 600, 900, "shear", dict(basis="full", sources="src")),
                                        (400, 600, 1190, "dilation", {})):
         e = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=lmin, lmax_T=lmax, lmax_P=lmax)
         r = qb.Reconstruction(e, "T", spec=cmb, Lmax=Lmax, perp=False, weights=kind, weights_kw=kw)
-        C, Ct, u = r.Cresp[:, 0, 0], np.maximum(r.Ctot[:, 0, 0], 1e-30), np.ones(lmax + 1)
-        l, n0 = np.arange(lmax + 1.0), r.N0("phi")
-        v = 2 * l + 1 if "sources" in kw else np.sqrt((2 * l + 1) * Ct)
-        assert np.all(n0[2:] > 0)
+        l = np.arange(lmax + 1.0)
+        v = 2 * l + 1 if "sources" in kw else np.sqrt((2 * l + 1) * np.maximum(r.Ctot[:, 0, 0], 1e-30))
+        assert np.all(r.N0()[2:] > 0)
         L = np.sort(rng.integers(12, Lmax, 60))
-        e = []
-        for i in L:
-            S, q, n, _ = _sums(int(i), 2 if kind == "shear" else 0, (lmin, lmax), v, C, Ct, u)
-            e.append(8 * np.pi / n0[i] / np.sum(q[n > 0] ** 2 / n[n > 0]))
+        e = efficiency(r, L, 2 if kind == "shear" else 0, (lmin, lmax), v)
         assert np.allclose(e, np.interp(L, *r.est.efficiency), atol=0.02)
         assert "sources" in kw or min(e) > 0.95
 
@@ -175,3 +180,37 @@ def test_arguments(cmb):
     assert np.all(np.isfinite(r.N0()[2::2])) and not np.any(r.response()[1::2])
     r = qb.Reconstruction(e, "T", weights="shear", spec=cmb, Lmax=250)
     assert not np.any(r.response()[:2]) and not np.any(r.response()[201:]) and np.all(np.isfinite(r.N0()[2:200]))
+    # source weights: near 2 lmax cancelling the sources leaves nothing
+    for basis in ("fast", "full"):
+        r = qb.Reconstruction(e, "T", weights="shear", spec=cmb, weights_kw=dict(sources="src", basis=basis))
+        n = r.full.N0u().real
+        assert np.all(n >= 0) and np.all(n[2:180] > 0) and n[200] == 0
+        L = np.arange(2, 180)
+        assert np.allclose(efficiency(r, L, 2, (30, 100), 2 * np.arange(101.0) + 1), np.interp(L, *r.est.efficiency), atol=5e-3)
+    for exp, k in ((one, dict(sources="src")), (e, dict(sources="src", basis=[(0, 0), (0, 0)]))):
+        with pytest.raises(ValueError, match="source"):
+            qb.Reconstruction(exp, "T", weights="shear", spec=cmb, Lmax=50, weights_kw=k)
+    F = np.zeros((101, 3, 3))
+    F[50, 0, 0] = 1
+    assert np.allclose(qb.moment(100, F, F, "shear", Lmax=10, basis=[(0.0, 1.0)]).efficiency[1], 1)       # sin(0) = 0 for the only l
+
+
+def test_flat_n1_points(cmb):
+    """The N1 of an estimator of many terms from a spline through N1u_points, against the two-centre method and the points."""
+    e = qb.Experiment(delta_T=20.0, fwhm=6.0, lmin=30, lmax_T=1000, lmax_P=1000)
+    r = qb.Reconstruction(e, "T", weights="shear", spec=cmb, Lmax=700, perp=False)
+    f, n0 = r.hybrid.flat, r.full.N0u().real
+    x = f.N1u(r.clpp)
+    assert "t_points" in f.info
+    L = np.array([5, 14, 100, 333, 512, 700])
+    y = f.N1u_points(L, r.clpp)
+    top = np.max(np.abs(x[2:] / n0[2:]))
+    assert np.allclose(x[L] / n0[L], y / n0[L], atol=5e-3 * top, rtol=0)
+    a, m = f.N1u(r.clpp, matrix=True, Lmax=60)
+    assert np.allclose(a, m @ r.clpp[:m.shape[1]], rtol=1e-10) and np.allclose(a[2:], x[2:61], rtol=5e-3)
+    t = qb.Reconstruction(e, "T", spec=cmb, Lmax=300, perp=False)
+    a, b = t.N1(flat=True, method="points"), t.N1(flat=True, beta_max=np.radians(16.0), rk=np.radians(12.0))
+    assert np.allclose(a[2:], b[2:], rtol=5e-3)
+    for kw in (dict(method="x"), dict(method="points", beta_max=0.1)):
+        with pytest.raises(ValueError, match="method"):
+            t.N1(flat=True, **kw)

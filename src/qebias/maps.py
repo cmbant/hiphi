@@ -596,6 +596,13 @@ def _split_power(estimate, power, X, Y, sx, sy):
     return tot / (m * (m - 1) * (m - 2) * (m - 3))
 
 
+def _mean_field_pair(mf):
+    """The mean fields of the two sides of a power spectrum, as arrays"""
+    if not isinstance(mf, (tuple, list)) or len(mf) != 2 or any(np.ndim(m) != 2 for m in mf):
+        raise ValueError("mean_field must be a pair (mf1, mf2) of mean fields for the two estimates, as from mean_field(..., splits=True)")
+    return [np.asarray(m) for m in mf]
+
+
 def _pair_power(rec, grid, norm, nthreads, cache, splits=False, mf=None):
     """power(X, Y, sx, sy), the (cross-)power C[X, Y] of the normalized symmetrized estimates of two skies for a
     Reconstruction or CrossReconstruction, and store(X), a new leg-map store for the sky X (None without cache).
@@ -636,6 +643,11 @@ def _pair_power(rec, grid, norm, nthreads, cache, splits=False, mf=None):
         xa0, xa = xa, a.normalize(xa, norm)
         xb = xa if xb is xa0 else b.normalize(xb, norm)
         return (xa, xb) if mf is None else (xa - mf[0], xb - mf[1])
+    if mf is not None:                      # (a cross-spectrum has the smaller Lmax of its two sides)
+        mf = [m[:Lmax + 1, (m.shape[1] - 1) // 2 - Lmax:(m.shape[1] - 1) // 2 + Lmax + 1] if m.shape[0] > Lmax + 1 else m
+              for m in _mean_field_pair(mf)]
+        if any(m.shape != (Lmax + 1, 2 * Lmax + 1) for m in mf):
+            raise ValueError(f"the mean fields must reach Lmax = {Lmax}, with the shape (Lmax + 1, 2 Lmax + 1)")
 
     def power(X, Y, sx, sy):
         if splits:

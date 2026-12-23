@@ -151,6 +151,15 @@ def _data_cov_maps(cl, x, y, C0, name="cl_data", margin=0):
     _data_cov (when x is y, (j, i) follows from (i, j))."""
     C0 = np.asarray(C0)
     lmax = x.lmax
+
+    def symmetric(d):
+        """One data map with itself: <T E> and <E T> are the same spectrum"""
+        for a, b in ("TE", "TB", "EB"):
+            if isinstance(d, dict) and a + b in d and b + a in d and not np.allclose(d[a + b], d[b + a], rtol=1e-12, atol=0.0):
+                raise ValueError(f"{name}: {a + b} and {b + a} of one data map must be the same")
+        return d
+    if C0.ndim == 3 and x is y:
+        symmetric(cl)
     if C0.ndim == 3 and not (isinstance(cl, dict) and any(isinstance(k, tuple) for k in cl)):
         return _data_cov(cl, lmax, _cov_ranges(x, y, C0), name, margin)
     B0 = _cov_blocks(C0, x, y)
@@ -177,6 +186,8 @@ def _data_cov_maps(cl, x, y, C0, name="cl_data", margin=0):
                 if need:
                     raise ValueError(f"{name} is missing the spectra of the maps {(i, j)}")
                 continue
+            if x is y and i == j:
+                symmetric(cl[key])
             C = _data_cov(cl[key], lmax, need, f"{name}[{key}]", margin)
             out[i, j] = np.swapaxes(C, 1, 2) if flip else C
     return out
@@ -593,7 +604,7 @@ def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True, lmin_P=None):
     F = np.zeros((n, 3, 3))
     tt, ee, bb, te = Ctot[:, 0, 0], Ctot[:, 1, 1], Ctot[:, 2, 2], Ctot[:, 0, 1]
     with np.errstate(divide="ignore", invalid="ignore"):
-        both = okT & okP & joint & (tt * ee - te ** 2 > 0)
+        both = okT & okP & joint & np.isfinite(tt) & np.isfinite(ee) & (tt * ee - te ** 2 > 0)       # (infinite noise: not observed)
         det = np.where(both, tt * ee - te ** 2, 1.0)
         F[:, 0, 0] = np.where(both, ee / det, np.where(okT, 1 / tt, 0.0))
         F[:, 1, 1] = np.where(both, tt / det, np.where(okP, 1 / ee, 0.0))

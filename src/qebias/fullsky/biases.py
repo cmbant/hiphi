@@ -455,18 +455,53 @@ class FullSkyBiases:
         return 2 * (-1.0) ** (t.S - u.S) * out / (4 * np.pi) ** 2
 
     def N0u(self):
-        """Unnormalized Gaussian power <xbar_LM conj(ybar_LM)>."""
+        """Unnormalized Gaussian power <xbar_LM conj(ybar_LM)>.
+
+        Each distinct correlation function is transformed once, and the products for the pairs of terms (t, u) with the same spins
+        and the same h_t conj(h_u), up to a sign and with d^L_{-S -S'} = (-1)^(S - S') d^L_{S S'}, are added before the transform
+        to L.  For an auto spectrum the pairs (t, u) and (u, t) give complex conjugates."""
         th, w = self._beta_nodes()
-        out = np.zeros(self.Lmax + 1, complex)
-        x, y = self.x, self.y
-        for t in x.terms:
-            for u in y.terms:
-                Xi = (self._xi(x, t.A, y, u.A, th) * self._xi(x, t.B, y, u.B, th)
-                      + self._xi(x, t.A, y, u.B, th) * self._xi(x, t.B, y, u.A, th))
-                I = wigner.wigc(w * Xi, th, t.S, u.S, self.Lmax).astype(complex)
-                if t.S == u.S and abs(t.S) == 1 and self.Lmax >= 1:
-                    I[1:] += self._n0_L1(t, u) - I[1]       # roundoff at small separations, as in `response`
-                out += _h(t, self.Lmax + 1) * np.conj(_h(u, self.Lmax + 1)) * 2 * np.pi * I
+        x, y, n = self.x, self.y, self.Lmax + 1
+        same = x is y
+        hx = [_h(t, n) for t in x.terms]
+        hy = hx if same else [_h(u, n) for u in y.terms]
+        jobs, index, groups = [], {}, {}
+
+        def xi(A, C):
+            """The number in jobs of the correlation function of the legs A and C"""
+            spec = self._xi_spec(x, A, y, C)
+            key = (A.s, C.s, spec.tobytes())
+            if key not in index:
+                index[key] = len(jobs)
+                jobs.append((spec if np.any(spec.imag) else spec.real, A.s, C.s))
+            return index[key]
+        for i, t in enumerate(x.terms):
+            for j in range(i if same else 0, len(y.terms)):
+                u = y.terms[j]
+                hh = hx[i] * np.conj(hy[j])
+                nz = np.flatnonzero(hh)
+                if not len(nz):
+                    continue
+                S1, S2, sign = t.S, u.S, 1.0
+                if S1 < 0 or (S1 == 0 and S2 < 0):
+                    S1, S2, sign = -S1, -S2, (-1.0) ** (S1 - S2)
+                first = hh[nz[0]]
+                if first.real < 0 or (first.real == 0 and first.imag < 0):
+                    hh, sign = -hh, -sign
+                g = groups.setdefault((S1, S2, same and j > i, (hh + 0.0).tobytes()), [hh, []])       # (+ 0.0: no -0.0)
+                g[1].append((sign, t, u, xi(t.A, u.A), xi(t.B, u.B), xi(t.A, u.B), xi(t.B, u.A)))
+        cf = wigner.wig_many(jobs, th)
+        keys = list(groups)
+        sums = wigner.wigc_many([(w * sum(s * (cf[a] * cf[b] + cf[c] * cf[d]) for s, _, _, a, b, c, d in groups[k][1]), k[0], k[1])
+                                 for k in keys], th, self.Lmax)
+        out = np.zeros(n, complex)
+        for k, I in zip(keys, sums):
+            (S1, S2, twice, _), (hh, pairs) = k, groups[k]
+            I = I.astype(complex)
+            if S1 == S2 == 1 and n > 1:
+                I[1:] += sum(s * self._n0_L1(t, u) for s, t, u, *_ in pairs) - I[1]    # roundoff at small separations, as in `response`
+            I = hh * 2 * np.pi * I
+            out += 2 * I.real if twice else I
         out[min(getattr(e, "sky_top", 2 * e.lmax) for e in (x, y)) + 1:] = 0
         return out
 

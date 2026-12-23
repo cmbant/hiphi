@@ -121,3 +121,6 @@ def test_unresolved_E():
     assert np.all((r > 1.05) & (r < 1.2)), r            # 1.07-1.14
     t = [qb.IterativeLensing(deep, "T", unresolved_E=x, **kw).N0()[2:] for x in (True, False)]
     np.testing.assert_array_equal(*t)                                    # no B modes used
+    e = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=800, lmax_P=800)
+    it = qb.IterativeLensing(e, "T", n_iter=1, camb=cam, Lmax=800, weights="shear", weights_kw=dict(basis="full"))
+    assert len(it.rec.est.terms) == 51

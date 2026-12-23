@@ -321,8 +321,23 @@ def test_review_cases(cmb):
     lost = qb.Experiment(delta_T=300.0, fwhm=20.0, N_T=N, N_P=2 * N, lmin=6, lmax_T=40, lmax_P=40)
     r = qb.Reconstruction(lost, "TEB", spec=cmb, Lmax=50, exp_grad=lost, noise_cross=0)
     assert np.all(r.Ctot[:, :, :6, 0] == 0) and maps.gaussian_alm(r.Ctot, rng=1)[0][0].shape
-    with pytest.raises(ValueError, match="undefined"):
-        rT.cross(rT, (np.full(41, np.nan), np.zeros(41)))
+    for x in (np.nan, np.inf, -np.inf):
+        with pytest.raises(ValueError, match="finite"):
+            rT.cross(rT, (np.full(41, x), np.zeros(41)))
+    neg = qb.Experiment(delta_T=300.0, fwhm=20.0, N_T=np.full(41, -1e6), lmin=2, lmax_T=40, lmax_P=40)
+    with pytest.raises(ValueError, match="negative"):
+        qb.Reconstruction(neg, "T", spec=cmb, Lmax=50, exp_grad=neg, noise_cross=0)
+    for k in (0, 1):                                    # T (or E, B) not observed at one multipole: the other fields still are
+        NN = [np.array(x) for x in e.noise(40)]
+        NN[k][10] = np.inf
+        gap = qb.Experiment(delta_T=300.0, fwhm=20.0, N_T=NN[0], N_P=NN[1], lmin=2, lmax_T=40, lmax_P=40)
+        r = qb.Reconstruction(gap, "TEB", spec=cmb, Lmax=50)
+        assert np.isclose(r.est.F[10, 1 - k, 1 - k] * r.Ctot[10, 1 - k, 1 - k], 1) and not np.any(r.est.F[10, k])
+    rG = qb.Reconstruction(e, "TEB", spec=cmb, Lmax=50)
+    d = {a + b: rG.Ctot[:, i, j] for i, a in enumerate("TEB") for j, b in enumerate("TEB")}
+    assert np.allclose(rG.RDN0(d), rG.N0(), rtol=1e-12)
+    with pytest.raises(ValueError, match="must be the same"):
+        rG.RDN0({**d, "ET": 2 * d["ET"]})
     # mean fields: x(S, S) without the products of a split with itself
     sims = [[maps.gaussian_alm(rT.Ctot, rng=10 * i + j) for j in range(4)] for i in range(2)]
     mf = maps.mean_field(rT, sims, splits=True)
@@ -334,11 +349,21 @@ def test_review_cases(cmb):
                   for i in range(4) for j in range(4) if i != j], axis=0)
     want = q - maps.alm_power(x1, mf[0]) - maps.alm_power(x1, mf[1]) + maps.alm_power(mf[0], mf[1])
     assert np.allclose(p[1:], want[1:], atol=1e-10 * np.abs(want).max())
+    low = qb.Reconstruction(e, "T", spec=cmb, Lmax=40)
+    cut = [m[:41, 10:-10] for m in mf]
+    assert np.allclose(maps.split_power(low.cross(rT), sims[1], mean_field=(cut[0], mf[1])),
+                       maps.split_power(low.cross(rT), sims[1], mean_field=cut), rtol=1e-12)
+    for bad in (mf[0], cut):
+        with pytest.raises(ValueError, match="mean"):
+            maps.split_power(rT, sims[1], mean_field=bad)
     n, box, edges = 32, np.radians(60.0), [5, 20, 40]
     fs = [[flatsky.gaussian_teb(rT.Ctot, n, box, rng=10 * i + j) for j in range(4)] for i in range(2)]
     mf = flatsky.mean_field_flat(rT, fs, box, splits=True)
     got = flatsky.split_power_flat(rT, fs[1], box, edges, mean_field=mf)[1]
     y = flatsky.mean_field_flat(rT, [fs[1], fs[1]], box, splits=True)[0]
+    for bad in (mf[0], [m[:20] for m in mf]):
+        with pytest.raises(ValueError, match="mean"):
+            flatsky.split_power_flat(rT, fs[1], box, edges, mean_field=bad)
     P = lambda a, b: flatsky.annular_power(a, box, edges, b=b)[1]  # noqa: E731
     want = flatsky.split_power_flat(rT, fs[1], box, edges)[1] - P(y, mf[1]) - P(mf[0], y) + P(*mf)
     assert np.allclose(got, want, rtol=1e-9)

@@ -64,7 +64,7 @@ correlations in place of the gradient spectra. `rec.N2(Ls, f2="grad")` uses the 
 
 `Reconstruction(exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights=None, perp_weights=False,
 joint=None, est=None, camb_pars=None, spec_lmax=None, field=None, pairs=None, exp_grad=None,
-noise_cross=None, symmetrize=False, **camb_kw)`: `spec` is a dict of spectra
+noise_cross=None, symmetrize=False, weights_kw=None, **camb_kw)`: `spec` is a dict of spectra
 as returned by `spectra.camb_spectra` (or None for CAMB, using `camb_pars` or `camb_kw`); the weights of lensing
 estimators use the lensed gradient spectra (`weights="unl"`, `"len"` for unlensed or lensed); `perp_weights=True`
 also puts the perpendicular spectra in the weights (then N0 = 1/R again); `est` takes any `Estimator` instead.
@@ -170,8 +170,7 @@ foregrounds. There are two kinds; the response, N0, N1 and map-level functions a
   hardening, `Reconstruction(exp, "T", weights="shear").hardened("src")`, which only cancels the total response but often has a lower noise.
 - `weights="squeezed-shear"` or `"squeezed-dilation"`: the approximate weights of the flat-sky limit `L << l`, with `C_l` a continuous
   function (its slope enters), applied to full-sky maps (Schaan & Ferraro 2019; for the shear on the full sky Qu, Challinor & Sherwin 2023;
-  the dilation is written by analogy; `estimators.squeezed`). They have 2 terms and 1, so N0 and N1 are much faster (flat-sky N1 at lmax
-  3000 in 13 s, against 160 s for the 21 terms of `"shear"`, on 4 cores), and at low L their noise is similar to that of the moments (within
+  the dilation is written by analogy; `estimators.squeezed`). They have 2 terms and 1, so they are faster (flat-sky N1 at lmax 3000 in 13 s, against 36 s for the 21 terms of `"shear"`, on 4 cores), and at low L their noise is similar to that of the moments (within
   about 6%). At higher L they are not orthogonal to isotropic signals, and the noise is infinite where the response goes through zero.
 
 **Dependence on the CMB spectra.** `qb.cmb_derivatives(rec, edges)` returns the derivatives of ln R^2 (the response squared, as it enters
@@ -236,7 +235,7 @@ ratio = maps.alm_power(k) / rec.N0()                     # one Gaussian simulati
 `rec.RDN0(cl_data)` is the semi-analytic realization-dependent N0, `N0[Chat, C] + N0[C, Chat] - N0[C, C] = N0[Chat] -
 N0[Chat - C]` (`2 N0[Chat, C] - N0[C, C]` when `N0` is symmetric in its covariance slots),
 from the measured total spectra `Chat` of the data maps entering the estimator (a dict with the active spectra from
-`TT`, `EE`, `BB`, `TE` and optionally `TB`, `EB`, e.g. from `maps.alm_power`, or a TEB matrix; optional `cl_model`
+`TT`, `EE`, `BB`, `TE` and optionally `TB`, `EB`, and for two different data maps `ET`, `BT`, `BE` where they differ, e.g. from `maps.alm_power`, or a TEB matrix; optional `cl_model`
 replaces `rec.Ctot` as the simulation spectra); it equals `rec.N0()` for `Chat = rec.Ctot`
 and removes N0 to first order in the mismatch between the data and model spectra (also `CrossReconstruction.RDN0`,
 and `FlatSkyBiases.RDN0u(Ls, cl_data, cl_model=None)` on the flat sky; a spectrum the estimators use that is missing
@@ -257,7 +256,8 @@ with independent noise, using only products of four different splits (Madhavache
 noise, whatever its spectrum. The Gaussian bias left is that of the sky, `rec.cross(rec, noise_cross=0).N0()`, with the
 realization-dependent `RDN0` of the same object (for the mean cross-spectra of the splits) or
 `maps.mc_rdn0(rec, splits, sims, splits=True)`. `maps.mean_field(rec, sims)` returns the Monte Carlo mean field of
-the normalized estimates in two halves, one for each side of a power spectrum.
+the normalized estimates in two halves, one for each side of a power spectrum; `splits=True` is for simulations of the splits,
+and `split_power(..., mean_field=(mf1, mf2))` subtracts them.
 `maps.mc_n1(rec, same, diff)` (`flatsky.mc_n1_flat` on a box) is the Monte Carlo N1, `2 <|x[S_phi, S'_phi]|^2> -
 2 <|x[S, S']|^2>`, from pairs of simulations with independent CMB and noise that share the lenses (`same`) or do not
 (`diff`). With `X_ak = lens(u_k, phi_a) + n_k`, `same = [(X11, X12), (X21, X22)]`, `diff = [(X11, X22), (X21, X12)]` and
@@ -644,7 +644,7 @@ N0u, R_lens = pb.N0u().real, pb.response(field="lens").real
 | `moments` | `moment()`: shear and dilation estimators from the angular moments of the full-sky weights, as separable sums |
 | `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6), `CambLensing` (partially delensed spectra) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
-| `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations), N0 and semi-analytic RDN0 (`RDN0u`) at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
+| `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations), N0 and semi-analytic RDN0 (`RDN0u`) at chosen L; N1 (with the matrix) at all L (`N1u`: two-centre method, `flatsky.twocentre`, or for estimators of many terms a spline through `N1u_points`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
 | `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response (`R`, scalar or batched in `(L2, L3)`), first-order response of the pair cumulant (`S`), Gaussian triple cumulant (`T0`), normalized and unnormalized loop terms (`pair_kernels` / `pair_loops`, `T2` / `T2loop`), and the second-order mean-squared power bias (`N2_M` / `N2_Mu`) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1; `cmb_derivatives` |

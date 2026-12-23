@@ -51,7 +51,7 @@ BASES = {
     ("shear", "full"): _SMOOTH + [(a, w) for a in (-3.0, 4.0) for w in (0.96, 1.1)],
     ("dilation", "fast"): _SMOOTH + [(a, w) for a in (-3.0, 4.0) for w in (0.96, 1.1)],
     ("dilation", "full"): _WIDE + [(a, w) for a in (-8.0, 0.0, 8.0) for w in (0.93, 1.13)],
-    ("sources", "fast"): _WIDE[:5] + [(-10.0, 0.98), (0.0, 1.03)],
+    ("sources", "fast"): [(a, 0.0) for a in (-12.0, -9.0, -5.0, -3.5, 0.0)] + [(1.0, 1.1), (1.0, 1.0)],
     ("sources", "full"): _WIDE + [(a, w) for a in (-8.0, 0.0, 8.0) for w in (0.93, 1.13)],
 }
 
@@ -106,11 +106,12 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     basis: the functions of l1 + l2 whose sum approximates the optimal c(L, S): "fast", "full" (closer to the least
     variance), or a list of (decay a, frequency w) for exp(-a x) and, for w != 0, its products with cos and sin(2 pi w x),
     x = (l1 + l2) / (2 lmax).  Each smooth function takes 3 separable terms for the shear and 1 for the dilation, and each frequency 3
-    times that: "fast" has 21 (shear; 33 with sources) or 17 (dilation), "full" 51 (78) or 26.  The time of N0 and N1 is
-    quadratic in the number of terms.
+    times that: "fast" has 21 (shear; 33 with sources) or 17 (dilation), "full" 51 (78) or 26.  N1 is much faster on the
+    flat sky (rec.N1(flat=True), whose time is proportional to the number of terms) than on the full sky (quadratic).
 
     The attribute efficiency of the result is (L, e): the variance of the best estimator of this moment (with this v_l, any c(L, S), and
-    no constraint from the band limits with sources) over that of this one, at the multipoles L of the fit and half way between them."""
+    no constraint from the band limits with sources) over that of this one, at the multipoles L of the fit and half way between them.  With sources the estimator is zero at the
+    few L just below 2 lmax where cancelling their response leaves less than 1e-4 of the information."""
     if kind not in ("shear", "dilation"):
         raise ValueError(f"kind must be 'shear' or 'dilation', not {kind!r}")
     if sources is not None and kind != "shear":
@@ -146,9 +147,10 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     if sources is not None:
         if len(fun) == 1 and fun[0][1] == 0:
             raise ValueError("cancelling the response to sources needs a basis of at least two functions")
-        if hi > lo:                                              # an exponential in u_l is a function of l1 + l2: take it into c
-            slope = np.polyfit(l[lo:hi + 1], np.log(u[lo:hi + 1]), 1)[0]
-            fun = [(a - 2 * slope * lmax, w) for a, w in fun]
+        if hi > lo:                    # the optimal c for v = (2l+1) u has a factor of about u^2 / Ctot more than that for the v without
+            s = slice(lo, hi + 1)      # sources: its exponential part goes into the functions
+            slope = np.polyfit(l[s], np.log(u[s] ** 2 / Ctot[s]), 1)[0]
+            fun = [(a - slope * lmax, w) for a, w in fun]
     y = (l - lmax / 2) / lmax                                    # x - 1/2 = (y1 + y2) / 2
 
     def of_S(S):
@@ -175,23 +177,36 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     # Least-variance coefficients at nodes in L, for orthonormal combinations U of the functions (at a reference L).  The functions are
     # nearly degenerate, so the fit has a small penalty on the coefficients: they are then smooth in L and have no large
     # cancellations.  They are interpolated in log L, with more nodes where that would increase the variance
-    top = min(Lmax, 2 * hi)
-    nodes = np.unique(np.concatenate([np.arange(max(m, 1), 12), np.geomspace(12, max(top, 13), 70).astype(int)]))
-    cases = {int(L): problem(int(L)) for L in nodes[nodes <= top]}
+    def usable(L):
+        """Whether l1 + l2 has a value at L, and with sources two values: their response cannot be cancelled with one"""
+        p = L % 2
+        return (2 * hi - p - np.maximum(L, 2 * lo + p)) // 2 + 1 >= (1 if sources is None else 2)
+    L = np.arange(max(m, 1), min(Lmax, 2 * hi) + 1)
+    L = L[usable(L)]
+    top = L[-1] if len(L) else 0
+    nodes = np.unique(np.concatenate([np.arange(max(m, 1), 12), np.geomspace(12, max(top, 13), 70).astype(int), [top]]))
+    cases = {int(L): problem(int(L)) for L in np.intersect1d(nodes, L)}
     nodes = [L for L, x in cases.items() if len(x[1])]
     if not nodes:
-        raise ValueError(f"no pairs of the multipoles {lo} to {hi} contribute at L <= Lmax = {Lmax}")
+        raise ValueError(f"no {'' if sources is None else 'source-free '}{kind} estimator from the multipoles {lo} to {hi} at L <= Lmax = {Lmax}")
     X = cases[min(nodes, key=lambda L: abs(L - hi // 10))][0]
     sc = np.sqrt(np.sum(X ** 2, 0))
+    sc = np.where(sc > 0, sc, 1.0)
     _, w, V = np.linalg.svd(X / sc, full_matrices=False)
     keep = w > PENALTY * w[0]
     U = V[keep].T / w[keep] / sc[:, None]
+    if sources is not None and U.shape[1] < 2:
+        raise ValueError("cancelling the response to sources needs a basis of at least two independent functions, and more than one l1 + l2")
+
+    def without_sources(X, s, c):
+        """The coefficients c with the part that responds to sources removed: z.c = 0, z = U^T X^T s"""
+        z = U.T @ (X.T @ s)
+        return c if sources is None or not np.any(z) else c - z * (z @ c) / (z @ z)
 
     def fit(X, q, s):
         A = X @ U
-        if sources is not None:                                  # in the space of coefficients with no source response, z.c = 0
-            z = A.T @ s
-            Z = np.linalg.svd(z[None])[2][1:].T
+        if sources is not None:                                  # in the space of coefficients with no source response
+            Z = np.linalg.svd((A.T @ s)[None])[2][1:].T
             A = A @ Z
         a, w, V = np.linalg.svd(A, full_matrices=False)
         c = V.T @ (w / (w ** 2 + (PENALTY * w[0]) ** 2) * (a.T @ q)) if w[0] > 0 else np.zeros(A.shape[1])
@@ -206,12 +221,13 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     for step in range(6):                                        # checks half way between the nodes, all again after each change
         k = sorted(c)
         for L in {(a + b) // 2 for a, b in zip(k[:-1], k[1:])} - set(cases):
-            cases[L] = problem(L)
+            if usable(L):
+                cases[L] = problem(L)
         tests = sorted(L for L in set(cases) - set(c) if len(cases[L][1]))
         eff = {L: efficiency(*cases[L][:2], U @ c[L]) for L in c}
         if not tests:
             break
-        eff.update({L: efficiency(*cases[L][:2], U @ x) for L, x in zip(tests, interpolate(tests, c))})
+        eff.update({L: efficiency(*cases[L][:2], U @ without_sources(cases[L][0], cases[L][2], x)) for L, x in zip(tests, interpolate(tests, c))})
         new = {L: fit(*cases[L]) for L in tests}
         new = {L: x for L, x in new.items() if eff[L] < efficiency(*cases[L][:2], U @ x) - 0.003}
         if not new or step == 5:
@@ -219,7 +235,11 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
         c.update(new)
     L = np.arange(Lmax + 1.0)
     a = np.zeros((Lmax + 1, U.shape[1]))
-    sel = (L >= min(c)) & (L <= max(c))
+    sel = (L >= min(c)) & (L <= max(c)) & usable(L.astype(int))
+    if sources is not None:                                      # not where cancelling the sources leaves only round-off (L near 2 lmax)
+        sel &= np.interp(L, sorted(eff), [eff[i] for i in sorted(eff)]) > 1e-4
+        if not np.any(sel):
+            raise ValueError(f"no source-free shear estimator from the multipoles {lo} to {hi} at L <= Lmax = {Lmax}")
     a[sel] = interpolate(L[sel], c)
     bL = np.sqrt(np.maximum((L - 1) * L * (L + 1) * (L + 2), 0))
     grad = np.sqrt(l * (l + 1))
