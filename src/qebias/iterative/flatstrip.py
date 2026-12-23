@@ -29,8 +29,16 @@ class _StripBlockPrecond:
     an octagonal reference.  S: PerMode square root of the signal covariance on the data band.  Acts on stacked
     (nf, n, n) Hermitian Fourier grids; modes outside the blocks are unchanged.
 
+    To save memory (the blocks grow as (lmax box)^3), modes with signal to noise e = S^2 w at the peak weight below
+    SNR_MIN are left out: with the other modes solved exactly the product with the operator of the reference weights
+    has eigenvalues at most (1 + e) (1 + (e / (1 + e))^1/2), 1.43 for e = 0.1, below the limit of 2 of the sweeps.
+    Blocks with a signal to noise below SNR_SINGLE are kept in single precision (with 1e4, rounding errors double the
+    iterations of solves to a tolerance of 1e-9).
+
     A profile f(i + s j) couples (k_x, k_y) to (k_x + q, k_y + s q): the blocks are labelled by j = k_y - s k_x and
     run over k_x, with the same circulant fhat(q) (s = 0 for axis 0)."""
+
+    SNR_MIN, SNR_SINGLE = 0.1, 1e2
 
     def __init__(self, op, noise, S, fields, axis, wT=None, wP=None):
         from .wiener import _blas_single_thread, _get_ring_pool
@@ -56,35 +64,31 @@ class _StripBlockPrecond:
             band = band.T
         fac = n / float(op.box) ** 2
 
+        # signal to noise of each mode and field at the peak weight
+        peak = [fac * n * np.max(w) for w in ([wT] if "T" in fields else []) + ([wP, wP] if "E" in fields else [])]
+        snr = sum(p * (K.real ** 2 + K.imag ** 2) for p, (K, _) in zip(peak, chans))
+        keep = (snr >= self.SNR_MIN) & band[..., None]
         rows = np.arange(n)
 
         def build(j):
             cj = (j + sh * rows) % n                 # k_y of each k_x in block j
-            idx = np.flatnonzero(band[rows, cj])
-            if not len(idx):
+            f, i = np.nonzero(keep[rows, cj].T)
+            if not len(i):
                 return None
-            Ks = [K[idx, cj[idx]] for K, _ in chans]
-            act = [f for f in range(nf) if any(np.any(Kj[:, f]) for Kj in Ks)]
-            if not act:
-                return None
-            nx, na = len(idx), len(act)
-            H = np.zeros((na, nx, na, nx), dtype=np.complex128)
-            dk = (idx[:, None] - idx[None, :]) % n
-            for Kj, (_, wh) in zip(Ks, chans):
-                W = fac * wh[dk]
-                for a, f in enumerate(act):
-                    if not np.any(Kj[:, f]):
-                        continue
-                    L = np.conj(Kj[:, f])[:, None] * W
-                    for b, g in enumerate(act):
-                        H[a, :, b, :] += L * Kj[:, g][None, :]
-            H = H.reshape(na * nx, na * nx)
+            H = np.zeros((len(i), len(i)), dtype=np.complex128)
+            dk = (i[:, None] - i[None, :]) % n
+            for K, wh in chans:
+                v = K[i, cj[i], f]
+                if np.any(v):
+                    H += np.conj(v)[:, None] * (fac * wh)[dk] * v[None, :]
             H = 0.5 * (H + H.conj().T)
             H[np.diag_indices_from(H)] += 1.0
             from scipy.linalg import cho_factor, cho_solve
             Hinv = cho_solve(cho_factor(H, lower=True, overwrite_a=True, check_finite=False),
-                             np.eye(na * nx, dtype=np.complex128), check_finite=False)
-            return j, idx, np.asarray(act), np.ascontiguousarray(0.5 * (Hinv + Hinv.conj().T))
+                             np.eye(len(i), dtype=np.complex128), check_finite=False)
+            Hinv = 0.5 * (Hinv + Hinv.conj().T)
+            single = np.max(snr[i, cj[i], f]) < self.SNR_SINGLE
+            return j, f, i, np.ascontiguousarray(Hinv, dtype=np.complex64 if single else np.complex128)
 
         js = range(n // 2 + 1)
         nt = max(1, int(getattr(noise, "nthreads", 1) or 1))
@@ -94,14 +98,14 @@ class _StripBlockPrecond:
         # flat indices of each block into a raveled (nf, n, n) grid, and of its conjugate block
         neg = (-np.arange(n)) % n
         self._flat = []
-        for j, idx, act, Hinv in self.blocks:
+        for j, f, idx, Hinv in self.blocks:
             cj = (j + sh * idx) % n
             if self.axis == 1:
                 a, b, an, bn = cj, idx, neg[cj], neg[idx]
             else:
                 a, b, an, bn = idx, cj, neg[idx], neg[cj]
-            f = act[:, None] * n * n
-            self._flat.append(((f + a * n + b).ravel(), (f + an * n + bn).ravel() if 0 < j < n - j else None, Hinv))
+            f = f * n * n
+            self._flat.append((f + a * n + b, f + an * n + bn if 0 < j < n - j else None, Hinv))
         # chunks of blocks of similar total size (cost of a block ~ its number of matrix entries), one per thread
         self._nt = nt
         cost = np.cumsum([b[3].size for b in self.blocks])
@@ -123,7 +127,7 @@ class _StripBlockPrecond:
 
         def run(blocks):
             for idx, idx_neg, Hinv in blocks:
-                y = x[:, idx] @ Hinv.T
+                y = x[:, idx].astype(Hinv.dtype, copy=False) @ Hinv.T
                 o[:, idx] = y
                 if idx_neg is not None:
                     o[:, idx_neg] = np.conj(y)

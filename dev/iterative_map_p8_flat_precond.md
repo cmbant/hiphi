@@ -142,8 +142,22 @@ only); a low-l Galerkin solve for a central hole (2.2 to 1.8 s).
 leaves uncoupled, so these solves also stop on |r| / |u|. Close to phi = 0 a warm start is slower than before (`TEB`:
 84 iterations against 15 for a deflection 0.05 of the true one).
 
-Open: real cos/sin strip blocks, per-field caps and HODLR for boxes with lmax * box above about 1000 (`TEB` strips take
-0.7 GB at n = 512, lmax 3000, and would take 5 GB at twice the box); the same algebra on the sphere, with the ring sweep
+**Memory of the strip blocks.** Modes with S/N e < 0.1 in power (per field, at the peak weight) are left out: with the rest
+solved exactly the product with the reference operator has eigenvalues at most (1 + e)(1 + (e / (1 + e))^1/2) = 1.43, below
+the limit of 2 of the sweep. Blocks with S/N below 100 are in single precision (with a limit of 1e4, solves to 1e-9 take
+twice the iterations). Old and new, 1.4' beam, PCG to 1e-6 at phi = 0:
+
+| | set-up | blocks | iterations |
+|---|---|---|---|
+| `EB`, 30 degrees, lmax 3000, 6 muK-arcmin in T, one cut | 26 -> 7 s | 2.5 -> 0.5 GB | 1 -> 5 |
+| `EB`, 20 degrees, lmax 2000, 5 muK-arcmin, one cut | 1.7 -> 1.2 s | 0.22 -> 0.09 GB | 1 -> 5 |
+| `TEB`, 15 degrees, lmax 2000, 5 muK-arcmin, rectangle | 3.1 -> 2.5 s | 0.42 -> 0.27 GB | 4 -> 4 |
+| `T`, 30 degrees, lmax 3000, 6 muK-arcmin, rectangle | 9.7 -> 10 s | 1.25 -> 1.16 GB | 2 -> 2 |
+| `EB`, 45 degrees, lmax 3000, 6 muK-arcmin, rectangle | 58 s | (17 estimated) -> 3.4 GB | 7 |
+
+Full `EB` MAP runs with one cut take the same time as before.
+
+Open: real cos/sin strip blocks and HODLR for boxes with lmax * box above about 2500; the same algebra on the sphere, with the ring sweep
 as the global part; stage 5.
 
 ## 0d. `cg_method="auto"` for polarization alone, and the number of MAP iterations

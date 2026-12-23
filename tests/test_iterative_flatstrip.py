@@ -45,7 +45,9 @@ def _rand(op, rng, nf):
 
 @pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
 @pytest.mark.parametrize("n,axis", [(24, 0), (24, 1), (25, 0)])
-def test_strip_block_exact_inverse(fields, n, axis):
+def test_strip_block_exact_inverse(fields, n, axis, monkeypatch):
+    monkeypatch.setattr(_StripBlockPrecond, "SNR_MIN", 0.0)              # (all modes, in double precision)
+    monkeypatch.setattr(_StripBlockPrecond, "SNR_SINGLE", 0.0)
     rng = np.random.default_rng(7)
     prof = np.where((np.arange(n) > 3) & (np.arange(n) < 0.7 * n), rng.uniform(0.3, 1.0, n), 0.0)   # asymmetric
     w = np.repeat(prof[:, None], n, 1) if axis == 0 else np.repeat(prof[None, :], n, 0)
@@ -199,6 +201,33 @@ def _real_matrices(op, noise, S, M, nf):
         A[:, i] = (np.fft.ifft2(v + S(noise.apply_Ninv(S(v)))).real * n).ravel()
         P[:, i] = (np.fft.ifft2(M(v)).real * n).ravel()
     return A, P
+
+
+@pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
+def test_strip_block_without_weak_modes(fields):
+    """Leaving out the modes of signal to noise below 0.1, and single precision, keep the spectrum of M A within the
+    bound for a cut along one direction, where the full blocks are the exact inverse."""
+    n = 16
+    x = np.arange(n) / n
+    w = np.repeat(((x > 0.2) & (x < 0.8))[:, None] * 1.0, n, 1)
+    for snr in (0.1, 3.0, 300.0):
+        op, noise, S, _ = _setup(n, fields, w, snr=snr)
+        (ax, wT, wP), = strip_axes(noise)
+        M = _StripBlockPrecond(op, noise, S, fields, ax, wT, wP)
+        nf = len(FIELDS[fields])
+        m = sum(len(b[1]) for b in M.blocks)
+        types = {b[3].dtype.name for b in M.blocks}
+        if snr == 3.0:
+            assert 0 < m < nf * np.sum(op.band_dat[:, :n // 2 + 1]) and "complex64" in types
+        elif snr == 300.0:
+            assert "complex128" in types
+        A, P = _real_matrices(op, noise, S, M, nf)
+        ev, V = np.linalg.eigh(A)
+        keep = ev > 0.5
+        Q = V[:, keep] * np.sqrt(ev[keep])
+        assert np.max(np.abs(P - P.T)) < 1e-6 * np.max(np.abs(P))
+        e = np.linalg.eigvalsh(Q.T @ (0.5 * (P + P.T)) @ Q)
+        assert e[0] > 0.6 and e[-1] < 1.44, (snr, e[0], e[-1])
 
 
 @pytest.mark.parametrize("fields,case", [("T", "disc"), ("EB", "QU"), ("TEB", "QU"), ("TEB", "no T")])
