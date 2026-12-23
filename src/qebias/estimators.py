@@ -357,6 +357,7 @@ class Profile:
         self.u = np.array(u, dtype=float)
         if self.u.ndim != 1 or not np.all(np.isfinite(self.u)) or not np.any(self.u):
             raise ValueError("the profile must be a one-dimensional array of finite values u_l from l = 0, not all zero")
+        self.u[self.u == 0] = 0.0                                  # (-0.0 and 0.0: equal, but with different hashes)
         self.u.setflags(write=False)
         self.name = str(name)
 
@@ -377,6 +378,8 @@ def _is_source(field):
 
 def _source_profile(field, lmax):
     """u_l, l = 0..lmax, of a source field."""
+    if not _is_source(field):
+        raise ValueError("sources must be 'src' or a Profile")
     if not isinstance(field, Profile):
         return np.ones(lmax + 1)
     if len(field.u) < lmax + 1:
@@ -397,23 +400,22 @@ def _check_field(field):
 
 def _sky_top(F, pairs, field, Cw=None, Cp=None):
     """Conservative upper support of a standard spherical auto or symmetrized QE."""
-    if F.ndim == 4:                                   # two maps: the plain leg from the first
-        n0, n1 = ([np.flatnonzero(np.any(f[:, i] != 0, axis=1)) for i in range(3)] for f in F)
-        return max((int(n0[i][-1] + n1[j][-1]) for i, j in pairs if len(n0[i]) and len(n1[j])), default=-1)
     b = np.array([False, False, True])
     odd = b[:, None] ^ b[None, :]
     parity = ((Cw is None or not np.any(Cw[:, odd])) and
               (Cp is None or not np.any(np.asarray(Cp)[:, ~odd])))
-    tops = [np.flatnonzero(np.any(F[:, i] != 0, axis=1)) for i in range(3)]
+    maps_ = (F, F) if F.ndim == 3 else F                         # two maps: the plain leg from the first
+    n0, n1 = ([np.flatnonzero(np.any(f[:, i] != 0, axis=1)) for i in range(3)] for f in maps_)
     top = -1
     for i, j in pairs:
-        if len(tops[i]) and len(tops[j]):
+        if len(n0[i]) and len(n1[j]):
+            a, b = int(n0[i][-1]), int(n1[j][-1])
             loss = 0
             if parity and ((field in ("curl", "rot")) ^ odd[i, j]):
-                # Odd l1+l2+L forbids the triangle edge. Identical legs
-                # also exclude l1=l2 by exchange antisymmetry.
-                loss = 1 + int(i == j)
-            top = max(top, int(tops[i][-1] + tops[j][-1]) - loss)
+                # Odd l1 + l2 + L forbids the edge of the triangle; for one field the response also vanishes at l1 = l2 (it is
+                # antisymmetric in the legs)
+                loss = 1 + int(i == j and a == b)
+            top = max(top, a + b - loss)
     return top
 
 
@@ -611,6 +613,34 @@ def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True, lmin_P=None):
         F[:, 0, 1] = F[:, 1, 0] = np.where(both, -te / det, 0.0)
         F[:, 2, 2] = np.where(okP, 1 / bb, 0.0)
     return np.nan_to_num(F, nan=0.0, posinf=0.0, neginf=0.0)       # vanishing spectra: mode not used
+
+
+def _up_to_sign(h):
+    """(sign, sign * h) with the first nonzero element of sign * h positive (or positive imaginary), and no negative zeros: the
+    same array for h and -h"""
+    nz = np.flatnonzero(h)
+    first = complex(h[nz[0]]) if len(nz) else 0j
+    sign = -1.0 if first.real < 0 or (first.real == 0 and first.imag < 0) else 1.0
+    return sign, sign * h + 0.0
+
+
+def _signed_groups(terms, Lmax, key):
+    """The terms grouped by spin and h up to a sign, for one transform of the sum of the products of each group: a list of
+    (S, h, signs, terms, name), the sum being h_L times that of sign x product.  name identifies the summed product, from
+    key(term), which identifies the product of a term; its overall sign is chosen so that groups with opposite sums agree."""
+    groups = {}
+    for t in terms:
+        sign, h = _up_to_sign(np.asarray(t.h)[:Lmax + 1])
+        if not len(h):
+            continue
+        groups.setdefault((t.S, h.tobytes()), [h, []])[1].append((key(t), sign, t))
+    out = []
+    for (S, _), (h, g) in groups.items():
+        g.sort(key=lambda x: x[:2])
+        s0 = g[0][1]
+        signs = [s0 * s for _, s, _ in g]
+        out.append((S, s0 * h, signs, [t for *_, t in g], (S, tuple(k for k, *_ in g), tuple(signs))))
+    return out
 
 
 def pad(est, lmax):

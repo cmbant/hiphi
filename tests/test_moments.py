@@ -184,8 +184,9 @@ def test_arguments(cmb):
     for basis in ("fast", "full"):
         r = qb.Reconstruction(e, "T", weights="shear", spec=cmb, weights_kw=dict(sources="src", basis=basis))
         n = r.full.N0u().real
-        assert np.all(n >= 0) and np.all(n[2:180] > 0) and n[200] == 0
-        L = np.arange(2, 180)
+        top = np.flatnonzero(n)[-1]
+        assert np.all(n >= 0) and np.all(n[2:top + 1] > 0) and 120 < top < 200
+        L = np.arange(2, top)
         assert np.allclose(efficiency(r, L, 2, (30, 100), 2 * np.arange(101.0) + 1), np.interp(L, *r.est.efficiency), atol=5e-3)
     for exp, k in ((one, dict(sources="src")), (e, dict(sources="src", basis=[(0, 0), (0, 0)]))):
         with pytest.raises(ValueError, match="source"):
@@ -214,3 +215,26 @@ def test_flat_n1_points(cmb):
     for kw in (dict(method="x"), dict(method="points", beta_max=0.1)):
         with pytest.raises(ValueError, match="method"):
             t.N1(flat=True, **kw)
+
+
+def test_source_tail_and_monopole(cmb):
+    e = qb.Experiment(6, 1.4, 30, 1000, 1000)
+    r = qb.Reconstruction(e, "T", spec=cmb, weights="shear", weights_kw=dict(basis="full", sources="src"))
+    v = r.full.N0u().real
+    assert np.all(v >= 0) and v[1700] > 0 and v[1996] == 0
+    # the variance against sums over l1 and l2, for the function c(L, S) in the scalar terms
+    from qebias.moments import _sums
+    l, Ct = np.arange(1001.0), np.maximum(r.Ctot[:, 0, 0], 1e-30)
+    for L in (2, 500, 1000, 1500, 1800):
+        S, _, n, _ = _sums(L, 2, (30, 1000), 2 * l + 1, r.Cresp[:, 0, 0], Ct, np.ones(1001))
+        l1, l2, c = (S - L % 2) // 2, (S + L % 2) // 2, 0
+        for t in r.est.terms:
+            if t.S == 0:
+                a, b = ((2 * l + 1) / Ct * x.w[0] for x in (t.A, t.B))
+                c = c + (a[l1] * b[l2] + a[l2] * b[l1]) / 2 * t.h[L]
+        c *= 4 / ((L - 1) * L * (L + 1) * (L + 2)) * ((S + 1.0) ** 2 - L * (L + 1) / 2)
+        assert np.isclose(v[L], np.sum(c ** 2 * n) / (8 * np.pi), rtol=1e-4, atol=0)
+    src = qb.Reconstruction(qb.Experiment(6, 1.4, 2, 40, 40), "T", field="src", spec=cmb, Lmax=0)
+    got = src.flat.N1u(src.clpp, method="points", Lswitch=0, dl=5)[0]
+    ref = src.flat.N1u_points([0], src.clpp, dl=5)[0]
+    assert abs(ref) > 0 and np.isclose(got, ref, rtol=1e-10, atol=0)

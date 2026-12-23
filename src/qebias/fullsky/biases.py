@@ -22,7 +22,7 @@ import ducc0
 
 from .. import config
 from .. import wigner
-from ..estimators import COMPS, MODULATIONS, _check_field, _cov_blocks, _is_source, _output_lmax, _source_profile, conj_leg, cov_to_spin, lens_lmax
+from ..estimators import COMPS, MODULATIONS, _check_field, _cov_blocks, _is_source, _output_lmax, _source_profile, _up_to_sign, conj_leg, cov_to_spin, lens_lmax
 from ._clib import check_alloc, lib as _clib
 
 _U = lambda a: np.asarray(a, dtype=np.uint64)  # noqa: E731
@@ -226,8 +226,6 @@ class FullSkyBiases:
             if arr is not None and len(arr) < self.lmax + 1:
                 raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
         self.Clen = None if Clen is None else cov_to_spin(np.asarray(Clen)[:self.lmax + 1])
-        self._Cresp_teb = np.asarray(Cresp)[:self.lmax + 1]
-        self._Cperp_teb = None if Cperp is None or not np.any(Cperp) else np.asarray(Cperp)[:self.lmax + 1]
         self.Ct = _spin_blocks(Ctot, self.lmax)
         self.Cg = cov_to_spin(np.asarray(Cresp)[:self.lmax + 1])
         if Cperp is not None and np.any(Cperp):
@@ -291,7 +289,12 @@ class FullSkyBiases:
         l1 + 1 (the harmonic form of the real-space integral, checked against dense and 3j references in the tests)."""
         lmax = self.lmax
         l = np.arange(lmax + 1)
-        Cg, Cp = self._Cresp_teb, self._Cperp_teb
+        Cd, Cu = self.Cg if isinstance(self.Cg, tuple) else (self.Cg, self.Cg)
+
+        def coupling(s, t, ell):
+            i, j = COMPS.index(s), COMPS.index(-t)
+            return Cu[ell, i, j], Cd[ell, i, j]
+
         aL = np.sqrt(2.0) / 2
         up = lambda ll, s: np.sqrt(np.maximum((ll - s) * (ll + s + 1.0), 0.0))  # noqa: E731
         dn = lambda ll, s: -np.sqrt(np.maximum((ll + s) * (ll - s + 1.0), 0.0))  # noqa: E731
@@ -317,11 +320,11 @@ class FullSkyBiases:
                         wab = np.asarray(wa)[l1] * np.asarray(wb)[l2]
                         if not np.any(wab):
                             continue
-                        cm1, cp1 = _c_mp(a, b, Cg, Cp, l2)
+                        cm1, cp1 = coupling(a, b, l2)
                         mm1 = aL * _w3j_1(-1, a, d, lmax)[l1] * dn(l2, a)
                         mp1 = aL * _w3j_1(1, a, d, lmax)[l1] * up(l2, a)
                         d1 = 1j * (mm1 * cm1 + mp1 * cp1) if curl else mm1 * cm1 - mp1 * cp1
-                        cm2, cp2 = _c_mp(b, a, Cg, Cp, l1)
+                        cm2, cp2 = coupling(b, a, l1)
                         mm2 = aL * _w3j_1(-1, b, -d, lmax)[l2] * dn(l1, b)
                         mp2 = aL * _w3j_1(1, b, -d, lmax)[l2] * up(l1, b)
                         d2 = 1j * (mm2 * cm2 + mp2 * cp2) if curl else mm2 * cm2 - mp2 * cp2
@@ -462,7 +465,8 @@ class FullSkyBiases:
         to L.  For an auto spectrum the pairs (t, u) and (u, t) give complex conjugates."""
         th, w = self._beta_nodes()
         x, y, n = self.x, self.y, self.Lmax + 1
-        same = x is y
+        same = x is y and all(np.array_equal(c, self.Ct[j][i].conj().swapaxes(-1, -2))
+                              for i, row in enumerate(self.Ct) for j, c in enumerate(row))
         hx = [_h(t, n) for t in x.terms]
         hy = hx if same else [_h(u, n) for u in y.terms]
         jobs, index, groups = [], {}, {}
@@ -479,17 +483,14 @@ class FullSkyBiases:
             for j in range(i if same else 0, len(y.terms)):
                 u = y.terms[j]
                 hh = hx[i] * np.conj(hy[j])
-                nz = np.flatnonzero(hh)
-                if not len(nz):
+                if not np.any(hh):
                     continue
                 S1, S2, sign = t.S, u.S, 1.0
                 if S1 < 0 or (S1 == 0 and S2 < 0):
                     S1, S2, sign = -S1, -S2, (-1.0) ** (S1 - S2)
-                first = hh[nz[0]]
-                if first.real < 0 or (first.real == 0 and first.imag < 0):
-                    hh, sign = -hh, -sign
-                g = groups.setdefault((S1, S2, same and j > i, (hh + 0.0).tobytes()), [hh, []])       # (+ 0.0: no -0.0)
-                g[1].append((sign, t, u, xi(t.A, u.A), xi(t.B, u.B), xi(t.A, u.B), xi(t.B, u.A)))
+                s, hh = _up_to_sign(hh)
+                g = groups.setdefault((S1, S2, same and j > i, hh.tobytes()), [hh, []])
+                g[1].append((s * sign, t, u, xi(t.A, u.A), xi(t.B, u.B), xi(t.A, u.B), xi(t.B, u.A)))
         cf = wigner.wig_many(jobs, th)
         keys = list(groups)
         sums = wigner.wigc_many([(w * sum(s * (cf[a] * cf[b] + cf[c] * cf[d]) for s, _, _, a, b, c, d in groups[k][1]), k[0], k[1])
@@ -1076,28 +1077,6 @@ def _w3j_1(m, m1, d, lmax):
         out.setflags(write=False)           # (shared: read-only)
         _W3J1[key] = out
     return _W3J1[key]
-
-
-def _c_mp(s, t, Cg, Cp, l):
-    """(C^-(s, t), C^+(s, t)) at multipoles l of the lowering and raising response spectra between sky spin
-    components s and t (TEB matrices Cg of the gradient spectra and Cp of the perpendicular ones, or None)."""
-    tt, ee, bb, te = Cg[l, 0, 0], Cg[l, 1, 1], Cg[l, 2, 2], Cg[l, 0, 1]
-    eb_p = Cp[l, 1, 2] if Cp is not None else 0.0
-    tb_p = Cp[l, 0, 2] if Cp is not None else 0.0
-    if (s, t) == (0, 0):
-        cpar, cperp = tt, 0.0
-    elif (s, t) in ((2, -2), (-2, 2)):
-        cpar, cperp = ee + bb, 0.0
-    elif (s, t) == (2, 2):
-        cpar, cperp = ee - bb, 2.0 * eb_p
-    elif (s, t) == (-2, -2):
-        cpar, cperp = ee - bb, -2.0 * eb_p
-    elif (s, t) in ((2, 0), (0, 2)):
-        cpar, cperp = te, tb_p
-    else:
-        cpar, cperp = te, -tb_p
-    sgn = -1.0 if ((s == 0) != (t == 0)) else 1.0
-    return sgn * (cpar + cperp), sgn * (cpar - cperp)
 
 
 def _h(t, n):

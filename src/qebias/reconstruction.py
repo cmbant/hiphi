@@ -431,6 +431,13 @@ class Reconstruction:
             parts = a * np.array([resp(s, self.field) for s in srcs])
             scale = np.abs(self._response()) + np.sum(np.abs(parts), axis=0)
             lost = (scale > 0) & (np.abs(rec._response()) <= 1e-12 * scale)
+            # Even parity: there is only one pair of T multipoles at the last two L, so nothing is left without the other response
+            hi = np.flatnonzero(self.est.F[..., 0, 0].reshape(-1, self.lmax + 1).any(0))
+            if self.used == "T" and self.est.nmaps == 1 and self.field not in ("curl", "rot") and len(hi):
+                hi = hi[-1]
+                for L in range(max(2 * hi - 1, 0), min(2 * hi, self.Lmax) + 1):
+                    lost[L] |= L not in bad and any(f not in ("curl", "rot") and (not isinstance(f, Profile) or f.u[hi] * f.u[L - hi] != 0)
+                                                    for f in against)
             if np.any(lost):
                 warnings.warn(f"null target response after hardening at L={np.flatnonzero(lost)}", stacklevel=2)
                 rec._R[lost] = 0
@@ -473,9 +480,9 @@ class Reconstruction:
     def N1(self, norm="kappa", matrix=False, clpp=None, flat=False, **kw):
         """N1 bias (full sky, LensingBiases.N1u), L = 0..Lmax; matrix=True also returns dN1_L / dC^phiphi_L'
         (in the same normalization for N1, per unit C^phiphi_L').  clpp: the lensing spectrum in the trispectrum
-        (default the model's, self.clpp; e.g. a residual spectrum after delensing); flat=True: the flat-sky
-        two-centre N1 with exact full-sky rows for L <= Lswitch = 30 (LensingBiases.N1u_flat, same output, more
-        than twice as fast).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax.
+        (default the model's, self.clpp; e.g. a residual spectrum after delensing); flat=True: the flat-sky N1
+        with exact full-sky rows for L <= Lswitch = 30 (LensingBiases.N1u_flat, same output, more than twice as fast, and much
+        faster still for estimators of many terms).  kw: LensingBiases.N1u (or N1u_flat) arguments, e.g. Lmax.
 
         N1 is the bias of first order in C^phiphi (with the non-perturbative response spectra); the terms of second
         order are N2 (pair) and N2_M (mean).  For an amplitude estimator ("amp", "tau") with BB pairs N2 is
@@ -588,15 +595,16 @@ class Reconstruction:
 def _maps_cov(spec, lmax, e1, e2, used1, used2, noise_cross=None):
     """(lmax + 1, 3, 3) covariance of the data maps of the Experiments e1 and e2: the lensed spectra plus the noise that they
     have in common (noise_cross, see Reconstruction)."""
+    N1, N2 = e1.noise(lmax, fields=used1), e2.noise(lmax, fields=used2)
     if noise_cross is None:             # the same map: the noise must be the same where both use it
-        N1, N2 = e1.noise(lmax, fields=used1), e2.noise(lmax, fields=used2)
         N = [np.minimum(a, b) for a, b in zip(N1, N2)]
         for a, b, f, c in zip(N1, N2, ("T", "EB"), ("lmax_T", "lmax_P")):
             top = min(getattr(e1, c), getattr(e2, c), lmax) + 1
-            if set(f) & set(used1) and set(f) & set(used2) and not np.allclose(a[:top], b[:top], rtol=1e-12, atol=0.0):
+            lo = max(2, e1.lmin, e2.lmin) if f == "T" else max(2, e1.lmin_pol, e2.lmin_pol)
+            if set(f) & set(used1) and set(f) & set(used2) and not np.allclose(a[lo:top], b[lo:top], rtol=1e-12, atol=0.0):
                 raise ValueError("the data maps have different noise: give the noise that they have in common, "
                                  "noise_cross=0 (independent) or (N_T, N_P)")
-    elif np.ndim(noise_cross) == 0:
+    elif np.isscalar(noise_cross) or (isinstance(noise_cross, np.ndarray) and noise_cross.ndim == 0):
         if noise_cross != 0:
             raise ValueError("noise_cross must be None (the same map), 0 (independent noise) or (N_T, N_P)")
         N = (0.0, 0.0)
@@ -607,9 +615,24 @@ def _maps_cov(spec, lmax, e1, e2, used1, used2, noise_cross=None):
     if noise_cross is not None and not (np.all(np.isfinite(N[0])) and np.all(np.isfinite(N[1]))):
         raise ValueError("noise_cross must be finite")
     C = _spectra.matrices(spec, lmax, *N)[0]
+    if noise_cross is not None:
+        # A common CMB can hide an impossible negative noise correlation.
+        for i, fields in enumerate(("T", "EB")):
+            if not (set(fields) & set(used1) & set(used2)):
+                continue
+            lo = max(2, e1.lmin, e2.lmin) if i == 0 else max(2, e1.lmin_pol, e2.lmin_pol)
+            hi = min(e1.lmax_T, e2.lmax_T) if i == 0 else min(e1.lmax_P, e2.lmax_P)
+            sl = slice(lo, min(hi, lmax) + 1)
+            a, b = N1[i][sl], N2[i][sl]
+            ok = np.isfinite(a) & np.isfinite(b)
+            if np.any(a[ok] < 0) or np.any(b[ok] < 0):
+                raise ValueError("the noise power of a data map is negative")
+            cross = np.broadcast_to(np.atleast_1d(N[i])[:lmax + 1], (lmax + 1,))[sl]
+            if np.any(np.abs(cross[ok]) > (1 + 1e-12) * np.sqrt(a[ok]) * np.sqrt(b[ok])):
+                raise ValueError("noise_cross is not possible for data maps with this noise")
     for i, k in enumerate((0, 1, 1)):                # infinite noise: modes that no filter uses, zero as in Ctot
-        C[np.isposinf(e1.noise(lmax, fields=used1)[k]), i, :] = 0
-        C[np.isposinf(e2.noise(lmax, fields=used2)[k]), :, i] = 0
+        C[np.isposinf(N1[k]), i, :] = 0
+        C[np.isposinf(N2[k]), :, i] = 0
     return np.where(np.isfinite(C), C, 0.0)
 
 
@@ -709,9 +732,13 @@ def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, 
     if "Lmax" in kw:
         raise ValueError("the derivatives are at L = 0..Lmax of rec")
 
+    clpp = kw.pop("clpp", None)
+    if kw.pop("matrix", False):
+        raise ValueError("cmb_derivatives returns derivatives in CMB bands, use rec.N1(matrix=True) for lens bands")
+
     def n1u(C):
         h = LensingBiases(*ests, rec.Ctot, C, Lmax, Cperp=m.Cperp, Clen=m.Clen)
-        return (h.N1u_flat if flat else h.N1u)(m.clpp, **kw)
+        return (h.N1u_flat if flat else h.N1u)(m.clpp if clpp is None else clpp, **kw)
     dN1 = {k: np.zeros((Lmax + 1, nb)) for k in spectra}
     for k in spectra:
         i, j = index[k]
@@ -765,7 +792,8 @@ class CrossReconstruction:
         # spectra matrices are those of the larger; the cross-spectrum is to the smaller Lmax
         self.lmax, self.Lmax, self.spec = max(a.lmax, b.lmax), min(a.Lmax, b.Lmax), a.spec
         self._m = a if a.lmax >= b.lmax else b
-        self.ea, self.eb = pad(a.est, self.lmax), pad(b.est, self.lmax)
+        self.ea = pad(a.est, self.lmax)
+        self.eb = self.ea if a is b and noise_cross is None else pad(b.est, self.lmax)
         single = len(a.exps) == len(b.exps) == 1
         if noise_cross is None and _same_maps(a, b):
             self.separate_maps, self.Ctot = False, self._m.Ctot
@@ -1062,7 +1090,11 @@ class IterativeLensing:
                 spec = {**spec, "len_BB": self._unres.add(spec["len_BB"], clpp[:Ld + 1] * W)}
             elif self._unres is not None:
                 spec, R = self._unres.solver_band(spec, clpp[:Ld + 1] * W, res)
-                R = R if eb else 0.0
+                # Above lmax_P + n the extra EB pairs have no support.
+                if not eb:
+                    R = 0.0
+                elif np.ndim(R) and len(R) < Ld + 1:
+                    R = np.pad(R, (0, Ld + 1 - len(R)))
         self.rec, self.spec, self.Lmax, self.Lmax_delens = self.steps[-1], spec, Lmax, Ld
         self.W = self.Ws[-1]
 

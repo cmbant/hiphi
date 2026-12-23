@@ -624,7 +624,7 @@ class FlatSkyBiases:
             out[:, 1:, nh:] += src[:, :0:-1, :]
 
     def N1u(self, clpp, matrix=False, Lmax=None, Lpmax=None, Lswitch=30, nodes=None, dl=None, verbose=False, method=None,
-            _Lmin=1, **kw):
+            _Lmin=0, **kw):
         """Unnormalized flat-sky N1 for L = 0..Lmax (complex in general; default Lmax = self.Lmax), and with
         matrix=True also the (Lmax + 1, Lpmax + 1) array of its derivative with respect to C^phiphi_L' (N1u = matrix
         @ clpp): the flat-sky counterpart of LensingBiases.N1u, with the same interface and output.
@@ -632,12 +632,13 @@ class FlatSkyBiases:
         L >= Lswitch: the two-centre method (flatsky.twocentre.n1u, which takes the other keywords: separations to
         beta_max = 8 deg, lens cap rk = 6 deg, ...; the default angles are for lmax >~ 2000 and scale as 1/lmax).
         method="points" has instead N1u_points on a grid (spacing dl, default 10) at multipoles from Lswitch in steps of 8%, at most
-        40 (about 70 of them to L = 2000), joined by a cubic spline: its time grows only in proportion to the number of terms of the
+        40 or lmax / 40 (about 70 of them to L = 2000), joined by a cubic spline in units of the N0 of the
+        two estimators for a simple model of the maps, (N0_x N0_y)^(1/2) (zero where that is): its time grows only in proportion to the number of terms of the
         estimators, where that of the two-centre method is quadratic, and N1 / N0 agrees to about 0.5% of its largest value or better.  It is the
         default (method=None) when an estimator has more than 16 terms, as the spherical shear and dilation do.
-        L < Lswitch: N1u_points (grid spacing dl, default 5) at nodes (default 0, 1, 3, 8, 18) and the two-centre values
+        L < Lswitch: N1u_points (grid spacing dl, default 5) at nodes (default 0, 1, 3, 8, 18, and more for "points") and the values above
         at Lswitch, +5, +10, +15, joined by a cubic spline of N1u in units of sum_tu |h_t(L) h_u(L)| over the terms
-        of x and y, which carries the steep dependence on L (L(L+1) for lensing; multipoles where it vanishes are
+        of x and y (for "points": of the N0 below), which carries the steep dependence on L (L(L+1) for lensing; multipoles where it vanishes are
         zero): <~1e-4 for the lensing N1 of temperature, polarization and GMV.  Estimators that are not marked standard
         (hardened or custom) have every L < Lswitch as a node, which is slower.  Lswitch <= 0: two-centre at all L.
         Single matrix elements are unreliable towards L = 2 lmax (errors of several % of the row maximum at 1.7 lmax
@@ -668,7 +669,7 @@ class FlatSkyBiases:
                 F = np.reshape(e.F, (-1,) + np.shape(e.F)[-3:])
                 C = np.zeros((len(F),) + F.shape)
                 for k, f in enumerate(F):
-                    d = np.einsum("lii->li", f)
+                    d = np.abs(np.einsum("lii->li", f))
                     np.einsum("lii->li", C[k, k])[...] = np.divide(1.0, d, out=np.zeros_like(d), where=d > 0)
                 n0 = FullSkyBiases(e, e, C if len(F) > 1 else C[0, 0], C[0, 0], top).N0u().real
                 out = out * np.maximum(n0, 0.0)
@@ -684,12 +685,12 @@ class FlatSkyBiases:
         if points and (Lswitch == 0 or Lswitch <= Lmax):
             from ..hybrid import l_nodes
             top = max([Lmax] + anchors)
-            scale, L0 = noise(top), max(Lswitch, _Lmin, 1)
+            scale, L0 = noise(top), max(Lswitch, _Lmin)
             res = np.zeros(top + 1, complex)
             mat = np.zeros((top + 1, Lp + 1), complex) if matrix else None
             L = np.arange(L0, top + 1)[scale[L0:] > 0]              # the others are zero
             if len(L):
-                kn = np.intersect1d(l_nodes(L[0], L[-1], step=40), L)
+                kn = np.intersect1d(l_nodes(L[0], L[-1], step=int(np.clip(self.lmax // 40, 1, 40))), L)
                 v = self.N1u_points(kn, clpp, dl=dl_points, Lpmax=Lp, matrix=matrix)
                 if matrix:
                     mat[L] = join(kn, v[1], scale, L)
@@ -715,11 +716,11 @@ class FlatSkyBiases:
             Ltop = max([len(Llo) - 1] + anchors)
             # sum |h_t h_u| carries the steep dependence on L (L(L+1) for lensing)
             from ..fullsky.biases import _h
-            scale = noise(Ltop) if points else sum(
+            scale = (scale if anchors else noise(Ltop)) if points else sum(
                 (np.abs(_h(t, Ltop + 1) * _h(u, Ltop + 1)) for t in self.x.terms for u in self.y.terms), np.zeros(Ltop + 1))
             if nodes is None:
                 standard = all(getattr(e, "standard", False) for e in (self.x, self.y))
-                nodes = [0, 1, 3, 8, 18] if standard else Llo
+                nodes = ([*range(9), 12, 18, 24] if points else [0, 1, 3, 8, 18]) if standard else Llo
             nodes = {int(L) for L in nodes if 0 <= L < len(Llo) and scale[int(L)] > 0}
             if not anchors and scale[Llo[-1]] > 0:
                 nodes.add(int(Llo[-1]))                       # Lmax < Lswitch: the last multipole is a node

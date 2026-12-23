@@ -379,3 +379,19 @@ def test_lensed_solve_with_tiles(cmb, fields):
     y, _, _, info = wf.solve(st, d, tol=1e-6, maxiter=400, method="whitened")
     assert info["converged"]
     assert op.dot(x - y, x - y) < 1e-6 * op.dot(y, y)
+
+
+def test_holes_shifted_longitude_and_tile_pickle():
+    import pickle
+    from types import SimpleNamespace
+    geom = dict(nphi=np.array([20, 20]), ringstart=np.array([0, 20]), theta=np.array([1.2, 1.4]),
+                phi0=np.array([0., np.pi]))
+    noise = SimpleNamespace(npix=40, nside=None, geom=geom, wpix=np.ones(40))
+    w = np.ones(40)
+    w[5], w[35] = 0., 0.1
+    assert np.array_equal(np.flatnonzero(_hole_pixels(noise, w)[0]), [5, 35])
+    t = curvedtiles._Tiles(1, 2, 1)
+    t.BLOCK = 16
+    t.add(np.arange(2), np.array([[1., 2.]], np.float32))
+    u = pickle.loads(pickle.dumps(t.finish()))
+    assert u.ptr[0] == u._V[0].ctypes.data

@@ -367,3 +367,33 @@ def test_review_cases(cmb):
     P = lambda a, b: flatsky.annular_power(a, box, edges, b=b)[1]  # noqa: E731
     want = flatsky.split_power_flat(rT, fs[1], box, edges)[1] - P(y, mf[1]) - P(mf[0], y) + P(*mf)
     assert np.allclose(got, want, rtol=1e-9)
+
+
+def test_asymmetric_cross_reuses_weights():
+    from copy import deepcopy
+    F = np.tile(np.eye(3), (11, 1, 1))
+    F[:2] = 0
+    a = qb.Leg(0, {0: np.ones(11)})
+    b = qb.Leg(0, {2: -0.5 * np.ones(11), -2: -0.5 * np.ones(11)})
+    x = qb.Estimator([qb.Term(t, t, np.ones(11)) for t in (a, b)], F)
+    C = np.zeros_like(F)
+    C[:, 0, 1] = 0.6
+    auto, ref = (qb.FullSkyBiases(x, y, C, F).N0u() for y in (x, deepcopy(x)))
+    assert np.allclose(auto, ref, rtol=1e-12, atol=1e-12)
+
+
+def test_self_cross_blocks_and_cuts(cmb):
+    e = qb.Experiment(6, 1.4, 2, 40, 40)
+    g = qb.Experiment(6, 1.4, 2, 30, 30)
+    r = qb.Reconstruction(e, "T", spec=cmb, exp_grad=g, noise_cross=0)
+    data = {k: r.Ctot[k] for k in ((0, 0), (0, 1), (1, 1))}
+    assert np.allclose(r.cross(r).RDN0(data), r.N0(), rtol=1e-10, atol=0)
+    t = qb.Reconstruction(e, "T", spec=cmb)
+    n = e.noise()[0].copy()
+    with pytest.raises(ValueError, match="noise_cross is not possible"):
+        t.cross(t, (-2 * n, 0.0))
+    n[:10] = np.inf
+    b = qb.Reconstruction(qb.Experiment(6, 1.4, 10, 40, 40, N_T=n), "T", spec=cmb)
+    assert np.isfinite(t.cross(b).N0()[2])
+    assert not np.any(t.hardened("src").N0()[-2:])
+    assert qb.Reconstruction(e, pairs="EB", spec=cmb, exp_grad=e).N0()[-1] == 0

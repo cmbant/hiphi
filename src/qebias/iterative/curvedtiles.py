@@ -311,6 +311,11 @@ class _Tiles:
         self._pix = self._scale = None
         return self
 
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if hasattr(self, "ptr"):
+            self.ptr = np.array([v.ctypes.data for v in self._V], np.uintp)
+
     def __call__(self, m):
         """Sum over tiles of V^T V m for the map m, which is overwritten if in single precision."""
         m = np.require(m, np.float32, ["C", "W"])

@@ -1563,7 +1563,11 @@ def _hole_pixels(noise, ninv, edge=0.3, empty=0.03):
         elif np.all(nphi == nphi[0]):
             from scipy.ndimage import label
             order = np.argsort(noise.geom["theta"])
-            idx = (rs[order, None] + np.arange(nphi[0])[None]).astype(int)
+            # Align longitudes before joining adjacent rings. The first pixel
+            # of a custom grid need not have the same longitude on every ring.
+            phi = np.asarray(noise.geom["phi0"])[order]
+            shift = np.rint((phi - phi[0]) * nphi[0] / (2 * np.pi)).astype(int)
+            idx = rs[order, None] + (np.arange(nphi[0])[None] - shift[:, None]) % nphi[0]
             lab = label(low[idx], np.ones((3, 3)))[0]
             up = np.arange(lab.max() + 1)                                   # join across phi = 0
             for d in (-1, 0, 1):

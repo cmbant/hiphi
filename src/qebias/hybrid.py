@@ -140,8 +140,8 @@ class LensingBiases:
         return res
 
     def N1u_flat(self, clpp, matrix=False, Lswitch=30, Lpmax=None, Lmax=None, **kw):
-        """Unnormalized N1 for L = 0..Lmax (and its matrix) from the flat-sky two-centre method (FlatSkyBiases.N1u,
-        with the same truncations as the full sky; keywords go there, beta_hi and rk_hi as beta_max and rk), with the multipoles up to Lswitch from the
+        """Unnormalized N1 for L = 0..Lmax (and its matrix) from FlatSkyBiases.N1u
+        (points or two-centre, with beta_hi and rk_hi mapped to beta_max and rk), with the multipoles up to Lswitch from the
         exact full-sky rows of FullSkyBiases.N1u_lowL (Lswitch <= 2: flat sky at all L).  The flat-sky N1 is
         24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10 for lmax = 3000, from the curvature of the sky; at
         L >= 30 it is within about 0.3% of the full sky.  self.info["mismatch"]: the relative difference of the two at

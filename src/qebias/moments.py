@@ -51,12 +51,13 @@ BASES = {
     ("shear", "full"): _SMOOTH + [(a, w) for a in (-3.0, 4.0) for w in (0.96, 1.1)],
     ("dilation", "fast"): _SMOOTH + [(a, w) for a in (-3.0, 4.0) for w in (0.96, 1.1)],
     ("dilation", "full"): _WIDE + [(a, w) for a in (-8.0, 0.0, 8.0) for w in (0.93, 1.13)],
-    ("sources", "fast"): [(a, 0.0) for a in (-12.0, -9.0, -5.0, -3.5, 0.0)] + [(1.0, 1.1), (1.0, 1.0)],
-    ("sources", "full"): _WIDE + [(a, w) for a in (-8.0, 0.0, 8.0) for w in (0.93, 1.13)],
+    ("sources", "fast"): [(a, 0.0) for a in (-15.3, -10.7, -4.8, -1.8, 0.0)] + [(1.5, 1.1), (1.3, 0.99)],
+    ("sources", "full"): [(a, 0.0) for a in (-14.0, -11.0, -8.0, -5.0, -3.0, -1.0, 2.0, 5.0)] + [
+        (a, w) for a in (-5.0, 0.0, 5.0) for w in (0.93, 1.13)],
 }
 
 
-PENALTY = 1e-4                           # of the coefficients, relative to the largest singular value of the fit
+PENALTY = 1e-3                           # of the coefficients, relative to the largest singular value of the fit
 
 
 def _a(n):
@@ -68,7 +69,7 @@ def _sums(L, m, l_cut, v, Cw, Ctot, u):
     """At one L: S, and for the weights q = P_m(M) / (v v) (c = 1) the sums over M at fixed S of G^2 q f (response to lensing),
     G^2 q^2 Ctot Ctot (variance) and G^2 q u u (response to sources of profile u)."""
     lo, hi = l_cut
-    M = np.arange(L % 2, L + 1, 2)                                   # (the sums are even in M)
+    M = np.arange(L % 2, min(L, hi - lo, 2 * hi - L) + 1, 2)         # (the sums are even in M)
     S = np.arange(max(L, 2 * lo) + (max(L, 2 * lo) - L) % 2, 2 * hi + 1, 2)
     if not len(S):
         return S, S * 0.0, S * 0.0, S * 0.0
@@ -107,11 +108,11 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     variance), or a list of (decay a, frequency w) for exp(-a x) and, for w != 0, its products with cos and sin(2 pi w x),
     x = (l1 + l2) / (2 lmax).  Each smooth function takes 3 separable terms for the shear and 1 for the dilation, and each frequency 3
     times that: "fast" has 21 (shear; 33 with sources) or 17 (dilation), "full" 51 (78) or 26.  N1 is much faster on the
-    flat sky (rec.N1(flat=True), whose time is proportional to the number of terms) than on the full sky (quadratic).
+    flat sky (rec.N1(flat=True), whose time grows slower than the number of terms) than on the full sky (quadratic).
 
     The attribute efficiency of the result is (L, e): the variance of the best estimator of this moment (with this v_l, any c(L, S), and
     no constraint from the band limits with sources) over that of this one, at the multipoles L of the fit and half way between them.  With sources the estimator is zero at the
-    few L just below 2 lmax where cancelling their response leaves less than 1e-4 of the information."""
+    high L (above 1.4 to 1.9 lmax) where cancelling their response leaves less than 1% of the information."""
     if kind not in ("shear", "dilation"):
         raise ValueError(f"kind must be 'shear' or 'dilation', not {kind!r}")
     if sources is not None and kind != "shear":
@@ -206,7 +207,8 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     def fit(X, q, s):
         A = X @ U
         if sources is not None:                                  # in the space of coefficients with no source response
-            Z = np.linalg.svd((A.T @ s)[None])[2][1:].T
+            z = A.T @ s
+            Z = np.linalg.svd(z[None])[2][1:].T if np.any(z) else np.eye(len(z))
             A = A @ Z
         a, w, V = np.linalg.svd(A, full_matrices=False)
         c = V.T @ (w / (w ** 2 + (PENALTY * w[0]) ** 2) * (a.T @ q)) if w[0] > 0 else np.zeros(A.shape[1])
@@ -236,8 +238,8 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     L = np.arange(Lmax + 1.0)
     a = np.zeros((Lmax + 1, U.shape[1]))
     sel = (L >= min(c)) & (L <= max(c)) & usable(L.astype(int))
-    if sources is not None:                                      # not where cancelling the sources leaves only round-off (L near 2 lmax)
-        sel &= np.interp(L, sorted(eff), [eff[i] for i in sorted(eff)]) > 1e-4
+    if sources is not None:                                      # not where cancelling the sources leaves almost nothing (and round-off)
+        sel &= np.interp(L, sorted(eff), [eff[i] for i in sorted(eff)]) > 0.01
         if not np.any(sel):
             raise ValueError(f"no source-free shear estimator from the multipoles {lo} to {hi} at L <= Lmax = {Lmax}")
     a[sel] = interpolate(L[sel], c)

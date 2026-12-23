@@ -24,7 +24,7 @@ import numpy as np
 import ducc0
 
 from . import config
-from .estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _sky_maps
+from .estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _signed_groups, _sky_maps
 
 
 def _u64(a):
@@ -432,8 +432,8 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
             by_spin.setdefault((leg.s, leg.data), []).append((w_clean, m))
         return m
 
-    def add_product(acc, t):
-        """acc + the product of the leg maps of term t (symmetrized over the two skies), in place when acc exists."""
+    def add_product(acc, t, sign):
+        """acc + sign times the product of the leg maps of term t (symmetrized over the two skies), in place when acc exists."""
         if len(skies) == 1:
             p = leg_map(t.A) * leg_map(t.B)
         else:
@@ -441,22 +441,19 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
             p += leg_map(t.A, 1) * leg_map(t.B, 0)
             p *= 0.5
         if acc is None:
-            return p
-        acc += p
+            return p if sign > 0 else -p
+        if sign > 0:
+            acc += p
+        else:
+            acc -= p
         return acc
 
-    # group terms sharing spin and h (one analysis per group); groups of different estimators with the same leg
+    # group terms sharing spin and h up to a sign (one analysis per group); groups of different estimators with the same leg
     # products share the analysis
     work = {}
     for ie, e in enumerate(ests):
-        groups = {}
-        for t in e.terms:
-            h = np.asarray(t.h)[:Lmax + 1]
-            h = np.pad(h, (0, Lmax + 1 - len(h)))
-            groups.setdefault((t.S, h.tobytes()), [h, []])[1].append(t)
-        for (S, _), (h, terms) in groups.items():
-            key = (S, tuple(sorted((leg_key(t.A), leg_key(t.B)) for t in terms)))
-            work.setdefault(key, [terms, []])[1].append((ie, h))
+        for S, h, signs, terms, key in _signed_groups(e.terms, Lmax, lambda t: (leg_key(t.A), leg_key(t.B))):
+            work.setdefault(key, [(terms, signs), []])[1].append((ie, np.pad(h, (0, Lmax + 1 - len(h)))))
     # A group whose terms are, leg by leg, sigma times the complex conjugates of the terms of an earlier group (the
     # +-S halves of the lensing estimators) has the conjugate product map: its coefficients follow from the earlier
     # ones, and neither its leg maps nor its products are made.
@@ -478,14 +475,15 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
             conj_cache[k] = sig
         return conj_cache[k]
 
-    def group_conj(terms2, terms1):
-        """sigma = +-1 if the product map of terms2 is sigma conj(that of terms1), term by term; else 0."""
+    def group_conj(group2, group1):
+        """sigma = +-1 if the product map of the (terms, signs) group2 is sigma conj(that of group1), term by term; else 0."""
+        (terms2, signs2), (terms1, signs1) = group2, group1
         if len(terms2) != len(terms1):
             return 0
         sig, used = 0, set()
-        for t2 in terms2:
+        for t2, s2 in zip(terms2, signs2):
             for j, t1 in enumerate(terms1):
-                sg = 0 if j in used else leg_conj(t2.A, t1.A) * leg_conj(t2.B, t1.B)
+                sg = 0 if j in used else s2 * signs1[j] * leg_conj(t2.A, t1.A) * leg_conj(t2.B, t1.B)
                 if sg and sig in (0, sg):
                     sig = sg
                     used.add(j)
@@ -516,7 +514,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     last = {}
     if _legs is None:
         legs = {}
-        for j, t in enumerate(t for key, (terms, _) in work.items() if key not in partner for t in terms):
+        for j, t in enumerate(t for key, ((terms, _), _) in work.items() if key not in partner for t in terms):
             for leg in (t.A, t.B):
                 k = leg_key(leg)
                 legs.setdefault(k, leg)
@@ -538,7 +536,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     kept = {}             # coefficients of the groups that have a conjugate partner
     M_arr = np.arange(-Lmax, Lmax + 1)
     outs = [np.zeros((Lmax + 1, 2 * Lmax + 1), complex) for _ in ests]
-    for key, (terms, uses) in work.items():
+    for key, ((terms, signs), uses) in work.items():
         S = key[0]
         if key in partner:
             k1, sig = partner[key]
@@ -546,8 +544,8 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         else:
             rem_spin[S] -= 1
             pmap = None
-            for t in terms:
-                pmap = add_product(pmap, t)
+            for t, sign in zip(terms, signs):
+                pmap = add_product(pmap, t, sign)
                 if _legs is None:
                     drop_legs(done)
                 done += 1
@@ -729,7 +727,7 @@ def _split_mean(qe, X):
     def add(f):
         if f[0] is None:
             return None
-        return tuple(sum(c) for c in zip(*f)) if isinstance(f[0], (tuple, list)) else sum(f)
+        return tuple(add(c) for c in zip(*f)) if isinstance(f[0], (tuple, list)) else sum(f)
     return (qe(tuple(add(f) for f in zip(*X))) - sum(qe(x) for x in X)) / (m * (m - 1))
 
 

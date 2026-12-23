@@ -840,10 +840,13 @@ class MAPLensing:
                              "call qebias.IterativeLensing with the Experiment that describes that noise")
         from ..reconstruction import IterativeLensing
         it = IterativeLensing(self.exp, self.fields, n_iter=n_iter, Lmax=self.Lmax, Lmax_delens=self.Lmax, **kw)
-        a, b = it.clpp[2:self.Lmax + 1], np.asarray(self.spec["pp"], float)[2:self.Lmax + 1]
-        if np.any(np.abs(a - b) > 0.05 * b):
-            warnings.warn("the lensing spectrum of the forecast's CAMB model differs from the solver's by more than 5%: "
-                          "pass camb= or CAMB parameters for the model of the solver's spectra", stacklevel=2)
+        ref = {**it.spec, "pp": it.clpp}
+        for k, top in [("pp", self.Lmax)] + [("unl_" + 2 * f, self.lmax) for f in "TE" if f in self.fields]:
+            a, b = (np.asarray(s[k], float)[2:top + 1] for s in (ref, self.spec))
+            if np.any(np.abs(a - b) > 0.05 * b):
+                warnings.warn(f"the {'lensing' if k == 'pp' else 'unlensed ' + k[4:]} spectrum of the forecast's CAMB model differs "
+                              "from the solver's by more than 5%: pass camb= or CAMB parameters for the model of the solver's spectra",
+                              stacklevel=2)
         return it
 
     def describe(self):

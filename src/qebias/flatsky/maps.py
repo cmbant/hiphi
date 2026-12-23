@@ -23,7 +23,7 @@ import numpy as np
 import ducc0
 
 from .. import config
-from ..estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _sky_maps, _used_fields
+from ..estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _signed_groups, _sky_maps, _used_fields
 from ..maps import _mean_field_pair, _mean_halves, _split_mean, _split_power
 from .biases import _refl2d
 
@@ -396,19 +396,12 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
             return leg_map(e_, tm.A) * leg_map(e_, tm.B)
         return 0.5 * (leg_map(e_, tm.A, 0) * leg_map(e_, tm.B, 1) + leg_map(e_, tm.A, 1) * leg_map(e_, tm.B, 0))
 
-    # Group terms sharing spin and h across estimators; identical groups share the analysis FFT, and
+    # Group terms sharing spin and h up to a sign across estimators; identical groups share the analysis FFT, and
     # opposite-spin conjugate product groups share one FFT via Q_{-S}(L) = sigma * (-1)^S * conj(Q_S(-L))
     work = {}
     for ie, e_ in enumerate(ests):
-        groups = {}
-        for tm in e_.terms:
-            h_arr = np.asarray(tm.h)[:Lmax + 1]
-            if len(h_arr) == 0:
-                continue
-            groups.setdefault((tm.S, h_arr.tobytes()), [h_arr, []])[1].append(tm)
-        for (S, _), (h_arr, terms) in groups.items():
-            k = (S, tuple(sorted((leg_key(e_, tm.A), leg_key(e_, tm.B)) for tm in terms)))
-            work.setdefault(k, [e_, terms, []])[2].append((ie, h_arr))
+        for S, h, signs, terms, k in _signed_groups(e_.terms, Lmax, lambda t: (leg_key(e_, t.A), leg_key(e_, t.B))):  # noqa: B023
+            work.setdefault(k, [e_, (terms, signs), []])[2].append((ie, h))
 
     # A group whose terms are, leg by leg, sigma times the complex conjugates of the terms of an earlier group (the
     # +-S halves of the lensing estimators, on Hermitian skies) has the conjugate product map: its transform follows
@@ -432,14 +425,15 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
             conj_cache[k] = sig
         return conj_cache[k]
 
-    def group_conj(e2, terms2, e1, terms1):
-        """sigma = +-1 if the product map of terms2 is sigma conj(that of terms1), term by term; else 0."""
+    def group_conj(e2, group2, e1, group1):
+        """sigma = +-1 if the product map of the (terms, signs) group2 is sigma conj(that of group1), term by term; else 0."""
+        (terms2, signs2), (terms1, signs1) = group2, group1
         if len(terms2) != len(terms1):
             return 0
         sig, used = 0, set()
-        for t2 in terms2:
+        for t2, s2 in zip(terms2, signs2):
             for j, t1 in enumerate(terms1):
-                sg = 0 if j in used else leg_conj(e2, t2.A, e1, t1.A) * leg_conj(e2, t2.B, e1, t1.B)
+                sg = 0 if j in used else s2 * signs1[j] * leg_conj(e2, t2.A, e1, t1.A) * leg_conj(e2, t2.B, e1, t1.B)
                 if sg and sig in (0, sg):
                     sig = sg
                     used.add(j)
@@ -467,14 +461,14 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
     saved_by_spin = {}    # S -> list of (pmap, Q_conj_in) where Q_conj_in is the exact -S transform of conj(pmap)
     kept = {}             # Q_conj_in of the groups that have a conjugate partner
     outs = [np.zeros((n, n), complex) for _ in ests]
-    for key, (e_, terms, uses) in work.items():
+    for key, (e_, (terms, signs), uses) in work.items():
         S = key[0]
         if key in partner:
             k1, sig = partner[key]
             Q_in = kept[k1] if sig == 1 else -kept[k1]
         else:
             rem_spin[S] -= 1
-            pmap = sum(product(e_, tm) for tm in terms)
+            pmap = sum(s * product(e_, tm) for tm, s in zip(terms, signs))
             Q_in = None
             if S != 0 and -S in saved_by_spin and key not in keep:
                 for prev_m, prev_Q_conj in saved_by_spin[-S]:
@@ -814,7 +808,7 @@ def mean_field_flat(rec, sims, box, norm="kappa", nthreads=None, response=None, 
     response, grids = _resolve_response(response), {}
 
     def qe(s):
-        n = next(np.shape(m)[0] for f in s if f is not None for m in (f if isinstance(f, (tuple, list)) else (f,)))
+        n = next(np.shape(m)[0] for f in s if f is not None for m in (f if isinstance(f, (tuple, list)) else (f,)) if m is not None)
         if n not in grids:
             grids[n] = FlatGrid(n, box, rec.lmax, rec.Lmax, shift=shift, nthreads=nthreads)
         x = qe_flat(rec, *s, box, Lmax=rec.Lmax, shift=shift, nthreads=nthreads, grid=grids[n])

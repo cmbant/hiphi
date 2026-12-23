@@ -40,3 +40,13 @@ def test_low_L_against_3j(fields):
                     s += np.sum((2 * l1 + 1) * (2 * l2 + 1) * w ** 2 * f[l1] * f[l2]
                                 * ((d + a - c) / 2 * C[l1] + (d + c - a) / 2 * C[l2]) ** 2)
                 assert R[L] == pytest.approx(s / (8 * np.pi), rel=1e-6)
+
+
+def test_dipole_is_local_with_odd_spectra():
+    C = teb_matrix(12, *(np.full(13, v) for v in (5., 4., 2., .3, .8, .6)))
+    x = lensing(12, C, inverse_filter(C, 2, 12, 12), "TEB")
+    b = FullSkyBiases(x, x, C, C)
+    R = b.response()
+    for term in x.terms:
+        term.h[1] = 0
+    assert np.allclose(R[2:], b.response()[2:], rtol=1e-10, atol=0)
