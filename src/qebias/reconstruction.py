@@ -28,7 +28,7 @@ import numpy as np
 from . import spectra as _spectra
 from .estimators import (Estimator, Profile, _check_field, _data_cov_maps, _is_source, _used_fields, field_pairs,
                          harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
-from .flatsky import FlatSkyBiases, FlatN2
+from .flatsky import FlatN2, FlatN32, FlatSkyBiases, TabulatedBispectrum
 from .flatsky.biases import _check_Ls
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
@@ -548,6 +548,33 @@ class Reconstruction:
         out = k.N2_M(Ls, self.clpp, norm=norm, nq=nq, qmin=qmin, qmax=qmax)
         return np.where(np.abs(self._response()[Ls]) > 0, out, 0.0)
 
+    def N32(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, tabulate=False, parts=False, dl=None, nq=(24, 12),
+            nq_mean=(40, 32), qmin=2.0, qmax=None, nthreads=None):
+        """N^(3/2) bias of the power spectrum at the multipoles Ls (flat sky): the terms of first order in the bispectrum of the
+        lenses (large-scale structure and post-Born), which RDN0 does not remove (flatsky.n32): the mean term,
+        FlatKernels.N32_M, plus the pair term, FlatN32.
+
+        bispectrum: B(L1, L2, L3), a symmetric function of three one-dimensional arrays of (non-integer) multipoles, of the
+        convergence (bnorm="kappa"; "phi" or "deflection" for these fields); the package has no model for it.  tabulate=True
+        interpolates it from a table (flatsky.n32.TabulatedBispectrum) from qmin - 1/2 to qmax, worthwhile for a function
+        slower than about a microsecond a triangle, as it is evaluated at 10^7-10^8 triangles; the function must then be
+        defined to 2 qmax.  parts=True returns (mean, pair) in place of the sum.  f2: the second-order response, as for N2.
+        qmin, qmax: range of the lens modes (default to lmax + 2000).  dl, nq: lattice spacing (default lmax / 70, at most 40)
+        and polar grid of the pair term, as N2; nq_mean: polar grid of the mean term."""
+        return _n32(self, self, self, self.est, self.est, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, nq, nq_mean,
+                    qmin, qmax, nthreads)
+
+    def N32_cross(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
+        """N^(3/2) bias of the cross-spectrum of this reconstruction with an external field a, e.g. galaxies, at the multipoles
+        Ls (flat sky, FlatKernels.N32_cross).  bispectrum: B(L1, L2, L3) of two lens modes (L1 and L2, in the normalization bnorm) and a
+        (L3), a function of arrays of multipoles.  kw: FlatKernels grid options."""
+        Ls = _check_Ls(Ls)
+        if np.any(Ls > self.Lmax):
+            raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
+        k = self.bispectrum(f2=f2, _noise=False, **kw)
+        qmax = self.lmax + 2000.0 if qmax is None else qmax
+        out = k.N32_cross(Ls, bispectrum, norm=norm, bnorm=bnorm, nq=nq, qmin=qmin, qmax=qmax)
+        return np.where(np.abs(self._response()[Ls]) > 0, out, 0.0)
 
     def bispectrum(self, y=None, z=None, f2=None, resp=None, _noise=True, **kw):
         """Flat-sky kernels of the bispectrum biases of this estimator (at L1) with the reconstructions y (at L2)
@@ -705,6 +732,29 @@ def _rdn0u(x, y, Ctot, cl_data, Cresp, Lmax, cl_model=None):
     return n_d - n_dd
 
 
+def _n32(a, b, m, ea, eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, nq, nq_mean, qmin, qmax, nthreads):
+    """N^(3/2) of the reconstructions a, b (estimators ea, eb padded to the lmax of m): Reconstruction.N32."""
+    Ls = _check_Ls(Ls)
+    if np.any(Ls > min(a.Lmax, b.Lmax)):
+        raise ValueError(f"multipoles must be in 0..Lmax = {min(a.Lmax, b.Lmax)}")
+    for r in (a, b):
+        field_norm(Ls, norm, r.field)
+    qmax = m.lmax + 2000.0 if qmax is None else float(qmax)
+    resp = m._n2_resp(qmax)
+    if tabulate:
+        bispectrum = TabulatedBispectrum(bispectrum, max(qmax, float(np.max(Ls, initial=0)) + 1),
+                                         max(min(qmin - 0.5, float(np.min(Ls, initial=qmin))), 0.5))
+    k = a.bispectrum(b, f2=f2, _noise=False, **({} if nthreads is None else dict(nthreads=nthreads)))
+    mean = k.N32_M(Ls, bispectrum, norm=norm, bnorm=bnorm, nq=nq_mean, qmin=qmin, qmax=qmax)
+    p = FlatN32(ea, eb, resp, bispectrum, bnorm=bnorm, Cperp=m.Cperp, dl=dl, qmax=qmax, qmin=qmin, nthreads=nthreads,
+                gradgrad=m._n2_gradgrad(f2, len(resp) - 1))
+    RR = a._response()[Ls] * b._response()[Ls]
+    pair = _flat_normalize(p.N32u(Ls, nq=nq), a._n2_response(Ls, p.shift), b._n2_response(Ls, p.shift), Ls, norm, a.field,
+                           b.field, RR)
+    mean = np.where(np.abs(RR) > 0, mean, 0.0)
+    return (mean, pair) if parts else mean + pair
+
+
 def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, **kw):
     """Derivatives of the response and of N1 with respect to the CMB spectra, for a fixed estimator (weights, filter and
     normalization), as used to propagate the uncertainty of the CMB spectra to a measured lensing spectrum: for a true sky with
@@ -782,6 +832,75 @@ def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, 
                 dN1[k] = dN1[k].astype(np.result_type(dN1[k], d))
                 dN1[k][:, b] = d
     return dlnR, (dN1 if n1 else None)
+
+
+def lensing_derivatives(rec, edges, camb, norm="kappa", n1=True, step=0.05, **kw):
+    """Total derivatives of the response and of N1 with respect to the lensing spectrum, for a fixed estimator (weights, filter
+    and normalization): the counterpart of cmb_derivatives for a true sky with C^phiphi_L' (1 + a_b) in the band
+    edges[b] <= L' < edges[b + 1].  The mean spectrum of the reconstruction normalized with rec (after RDN0) is, to first order,
+
+        C_L (1 + a_b(L) + sum_b dlnR[L, b] a_b) + N1_L + sum_b dN1[L, b] a_b.
+
+    dlnR is the derivative of ln |R_L|^2 (of ln(R^a_L conj(R^b_L)) for a cross-spectrum) from the lensing of the response spectra
+    (the lensed gradient spectra for lensing).  dN1 has the direct dependence on C^phiphi (that of rec.N1(matrix=True)), and that
+    of the response spectra.  Both second terms are of first order in the lenses relative to the first, so a likelihood that
+    varies C^phiphi needs them at the same order as N2.
+
+    rec: a Reconstruction or CrossReconstruction;  camb: a CambLensing with the model of the spectra of rec (its C^phiphi is
+    checked), to lmax at least;  returns (dlnR, dN1), arrays (Lmax + 1, number of bands), dN1 in the normalization norm (None for
+    n1=False).  step: the relative change of each band in the central differences.  Takes two CAMB lensing calculations
+    for each band, and two flat-sky N1 (kw: as for LensingBiases.N1u_flat)."""
+    cross = isinstance(rec, CrossReconstruction)
+    recs = (rec.a, rec.b) if cross else (rec,)
+    m = rec._m if cross else rec
+    edges = np.asarray(edges, int)
+    if edges.ndim != 1 or len(edges) < 2 or np.any(np.diff(edges) <= 0) or edges[0] < 0:
+        raise ValueError("edges must be increasing multipoles (edges[b] <= L < edges[b + 1])")
+    if not 0 < step < 1:
+        raise ValueError("step must be between 0 and 1")
+    if set(kw) & {"Lmax", "matrix", "clpp"}:
+        raise ValueError("Lmax, matrix and clpp are set by lensing_derivatives")
+    if camb.lmax < rec.lmax:
+        raise ValueError(f"the spectra of camb end at {camb.lmax} < lmax = {rec.lmax}")
+    pp = np.asarray(camb.results.get_lens_potential_cls(raw_cl=True))[:, 0]
+    ref = np.asarray(m.clpp, float)
+    n = min(len(pp), len(ref))
+    if not np.allclose(pp[2:n], ref[2:n], rtol=1e-2, atol=0):
+        raise ValueError("camb and rec have different C^phiphi: make the CambLensing with the parameters of the spectra of rec")
+    ests = (rec.ea, rec.eb) if cross else (rec.est, rec.est)
+    L, nb = np.arange(rec.Lmax + 1), len(edges) - 1
+
+    def sky(b, sign):
+        def scale(c):
+            c = np.array(c, float)
+            c[edges[b]:edges[b + 1]] *= 1 + sign * step
+            return c
+        sp = camb.spectra(scale(pp), gradgrad=False)
+        _, Cresp, Cperp = _spectra.matrices(sp, rec.lmax, perp=True)
+        Clen = _spectra.matrices(sp, rec.lmax, response="len")[1]
+        R = []
+        for r in recs:
+            k = r.lmax + 1
+            R.append(FullSkyBiases(r.est, r.est, r.Ctot, Cresp[:k], rec.Lmax, Cperp=None if r.Cperp is None else Cperp[:k],
+                                   Clen=Clen[:k]).response(field=r.field))
+        N = None
+        if n1:
+            N = LensingBiases(*ests, rec.Ctot, Cresp, rec.Lmax, Cperp=None if m.Cperp is None else Cperp,
+                              Clen=Clen).N1u_flat(scale(ref), **kw)
+        return R, N
+
+    dlnR, dN1 = [], []
+    for b in range(nb):
+        (Rp, Np), (Rm, Nm) = sky(b, 1), sky(b, -1)
+        x = []
+        for r, p, q in zip(recs, Rp, Rm):
+            R0 = r._response()[:rec.Lmax + 1]
+            x.append(np.divide(p - q, 2 * step * R0, out=np.zeros(len(L), complex), where=np.abs(R0) > 0))
+        dlnR.append(np.real_if_close(x[0] + np.conj(x[-1])))
+        if n1:
+            d = rec._normalize((Np - Nm) / (2 * step), L, norm)
+            dN1.append(d[1] if cross else d)
+    return np.stack(dlnR, 1), np.stack(dN1, 1) if n1 else None
 
 
 class CrossReconstruction:
@@ -905,6 +1024,12 @@ class CrossReconstruction:
         return _flat_normalize(m.N2u(Ls, nq=nq, **ukw), self.a._n2_response(Ls, m.shift),
                                self.b._n2_response(Ls, m.shift), Ls, norm,
                                self.a.field, self.b.field, self.a._response()[Ls] * self.b._response()[Ls])
+
+    def N32(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, tabulate=False, parts=False, dl=None, nq=(24, 12),
+            nq_mean=(40, 32), qmin=2.0, qmax=None, nthreads=None):
+        """N^(3/2) bias of the cross-spectrum of the two reconstructions; arguments as Reconstruction.N32."""
+        return _n32(self.a, self.b, self._m, self.ea, self.eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, nq,
+                    nq_mean, qmin, qmax, nthreads)
 
     def bispectrum(self, z=None, **kw):
         """Flat-sky kernels of the bispectrum biases of the two estimators (at L1, L2) with the reconstruction z (at
