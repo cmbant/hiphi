@@ -795,6 +795,7 @@ class IterativeLensing:
         if camb is not None and (camb_pars is not None or kw):
             raise ValueError("pass either camb or CAMB parameters (camb_pars / keywords), not both")
         used = pairs_fields(field_pairs(fields, rec_kw.get("pairs")))
+        eb = (1, 2) in field_pairs(fields, rec_kw.get("pairs"))
         lmax = max(exp.lmax_T if "T" in used else 0, exp.lmax_P if ("E" in used or "B" in used) else 0)
         Lmax = 2 * lmax if Lmax is None else int(Lmax)
         Ld = max(Lmax, 2 * lmax) if Lmax_delens is None else int(Lmax_delens)
@@ -835,6 +836,7 @@ class IterativeLensing:
                 spec = {**spec, "len_BB": self._unres.add(spec["len_BB"], clpp[:Ld + 1] * W)}
             elif self._unres is not None:
                 spec, R = self._unres.solver_band(spec, clpp[:Ld + 1] * W, res)
+                R = R if eb else 0.0
         self.rec, self.spec, self.Lmax, self.Lmax_delens = self.steps[-1], spec, Lmax, Ld
         self.W = self.Ws[-1]
 

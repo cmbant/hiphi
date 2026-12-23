@@ -303,9 +303,10 @@ field is not band limited (order k in the deflection reaches `lmax_unl + k Lmax`
 (their default band `lmax_dat + lmax_unl` gives lensed B modes wrong by tens of percent). `mp.forecast()` is the
 `IterativeLensing` model with `Lmax_delens=mp.Lmax`, needed whenever `mp.Lmax < 2 * mp.lmax` so that both delens the
 same range of L. `mp.expected_response()`, the default of `res.normalized()`, is the same model for the sky that the
-solver assumes, without E modes above `lmax_unl` and lenses above `Lmax`. It matters for deep polarization at low `lmax`,
-where it is closer to simulations than `it.W` but still too low at high L (for EB at `lmax=1000` by up to 10% at
-4.2 μK′ polarization noise, and by 8% at L = 500-700 and 24% at 700-1000 at 1.4 μK′): use `mp.empirical_response` there. Note that `res.b_template()` is built from the same
+solver assumes, without E modes above `lmax_unl` and lenses above `Lmax`, and with the E modes above `lmax` that the solver
+recovers from the lensed B modes. It matters for deep polarization at low `lmax`: for `EB` at `lmax=1000` and 1.4-4.2 μK′
+polarization noise the response in simulations is within 6% of it for L < 700 and 10% up to L = 1000, and up to 55%
+above `it.W`; at 0.7 μK′ it is 14% below at L = 700-1000. Use `mp.empirical_response` if that is not enough. Note that `res.b_template()` is built from the same
 B map used to reconstruct `phi`, so subtracting it from that map carries the usual internal-delensing bias.
 
 For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` (`CurvedPixelNoise.healpix`,
@@ -351,8 +352,9 @@ correlation functions of the signal; a smooth projection does the same deep insi
 the same problem at half the resolution, down to a dense matrix at `l <= 48`. `prec="multigrid"`, which `MAPLensing` selects
 by default at high S/N (`WienerFilter` does not: pass it there), takes it when the mask has regions that the ring blocks do
 not describe and that contain a circle of radius `pi / l`, with `l` the highest multipole with `C_l/N_l > 2`: edges that
-wave by more than that, holes in a tilted cut or between two cuts, separate patches with holes. Round patches covering less than half the sky get
-ring blocks each, unless blocks about a common axis describe them to that accuracy. Holes in a cut about the
+wave by more than that, holes in a tilted cut or between two cuts, separate patches with holes. Round patches get
+ring blocks each; if they are within 10 degrees of a common axis, but not to that accuracy, only with S/N above 1000 at the
+cap of the blocks and less than half of the sky observed, as this needs more memory than the tiles. Holes in a cut about the
 axis of the map stay with the ring blocks up to a radius of `14 pi / l` and about 3000 modes in all. The two-axis sweep is
 also replaced for `T` with sharp edges, and for all fields from `l = 1000`, where it needs much more memory, but not if the
 S/N per mode at the cap of the blocks is above 3000, where the tiles are slow or fail; in that case, and for polarization alone,

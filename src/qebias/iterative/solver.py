@@ -97,9 +97,9 @@ class MAPResult:
         """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, an object with W, or by default, for the
         last step only, MAPLensing.expected_response; zero where W = 0): an estimate with unit response, whose error power is the
         reconstruction noise.  The default is within a few per cent of the response measured in simulations for
-        lmax >= 2000, but still too low at high L for deep polarization with lmax <= 1000 (for EB at lmax 1000 by up to
-        10% at 4.2 muK-arcmin polarization noise, and by 8% at L = 500-700 and 24% at 700-1000 at 1.4): measure W on
-        simulations there (MAPLensing.empirical_response).
+        lmax >= 1500.  For EB at lmax 1000 with 1.4-4.2 muK-arcmin polarization noise the response is within 6% of it for
+        L < 700 and 10% up to L = 1000 (0.7 muK-arcmin: 14% below it at L = 700-1000), and at lmax 500 within 10%: measure W on simulations if
+        that is not enough (MAPLensing.empirical_response).
         It needs the isotropic noise of an Experiment; otherwise give W.
         norm: "kappa" (default: times L(L+1)/2, comparable to the defaults of IterativeLensing.N0 / N1), "phi" or
         "deflection" (times sqrt(L(L+1)))."""
@@ -117,7 +117,7 @@ class MAPResult:
             if arr is not self.phi[-1]:
                 raise ValueError("the default W is that of the final estimate: give W for other steps (for the quadratic "
                                  "estimator phi[1], MAPLensing.forecast().Ws[1])")
-            if len(self.phi) < 3:
+            if len(self.phi) < 3 and not self.converged:
                 raise ValueError("the default W is that of a converged estimate, but this run has no MAP iterations (n_iter)")
             if self.solver._W is None:
                 self.solver._W = self.solver.expected_response()
@@ -848,7 +848,8 @@ class MAPLensing:
 
     def describe(self):
         """One line on how the Wiener filter is solved: sky, fields, band, and the method and (for pixel noise) the
-        preconditioner in use, with the memory of its factors.  The preconditioner is set up if it has not been yet, and is
+        preconditioner in use, with the memory of its factors where that is large (not for "multigrid" and "two levels",
+        whose data are small).  The preconditioner is set up if it has not been yet, and is
         then kept for run."""
         nside = getattr(self.noise, "nside", None)
         grid = (f" on {self.op.n} x {self.op.n} pixels" if self.sky == "flat" else

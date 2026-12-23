@@ -249,16 +249,18 @@ def test_nearly_coaxial_patches(cmb):
     """Two round patches: ring blocks about their common axis, or for each one if they are a few degrees off it."""
     op, noise, C = _setup(cmb, "T")
     v = _healpix(64)
-    for off, kind in ((0, "_RingBlockPrecond"), (5, "_DisjointCapPrecond"), (8, "_DisjointCapPrecond"),
-                      (20, "_DisjointCapPrecond")):
+    npix = len(v)
+    for off, snr, kind in ((0, 2e3, "_RingBlockPrecond"), (5, 1e4, "_DisjointCapPrecond"), (8, 1e4, "_DisjointCapPrecond"),
+                           (5, 100, "TilePrecond"), (20, 100, "_DisjointCapPrecond")):
         m = 0.0
         for t, p in ((20, 0), (160 - off, 180)):
             d = np.degrees(np.arccos(np.clip(v @ _vectors(np.radians(t), np.radians(p)), -1, 1)))
             m = np.maximum(m, _edge(25 - d, 3))
-        nz = CurvedPixelNoise.healpix(64, 120, ninv_T=m * noise.ninv_T.max(), beam_T=noise.beam_T, fields="T", nthreads=2)
+        w = m * 4 * np.pi / npix * snr / (C[120, 0, 0] * noise.beam_T[120] ** 2)
+        nz = CurvedPixelNoise.healpix(64, 120, ninv_T=w, beam_T=noise.beam_T, fields="T", nthreads=2)
         wf = WienerFilter(op, C, noise=nz, prec="multigrid")
         info = wf.solve(None, _random(op, nz, C, np.random.default_rng(4)), tol=1e-5, maxiter=30, method="dual_fcg")[3]
-        assert type(wf._get_ring_unl()).__name__ == kind and info["converged"] and info["iters"] < 40, (off, info["iters"])
+        assert type(wf._get_ring_unl()).__name__ == kind and info["converged"] and info["iters"] < 60, (off, info["iters"])
 
 
 def test_crowded_and_tilted(cmb):

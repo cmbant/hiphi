@@ -3999,6 +3999,9 @@ class _DisjointCapPrecond:
                                     auto_rotate=True, hole_correction=False)
             self.patches.append((cm, nm_c, M_c))
 
+    def factor_nbytes(self):
+        return sum(M_c.factor_nbytes() for _, _, M_c in self.patches) if self.active else 0
+
     def apply_dual_bj(self, r_pix, S_use, tol_in, maxiter_in=150, cong_fn=None):
         """Strictly SPD Dual Block-Jacobi CG-Woodbury preconditioner across disjoint patches."""
         out = [np.zeros_like(x) for x in r_pix]
@@ -4271,13 +4274,17 @@ def _make_curved_ring_precond(op, noise, C, fields, M_iso=None, l_mb_max=None, k
         return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
     caps = _auto_l_mb_fields(noise, C, fields, noise.lmax_dat, l_mb_max)
     comps = _detect_disjoint_caps(noise)
+    # signal to noise at the highest multipoles of the blocks: the tiles are slow where it is high
+    Ninv = noise.mean_Ninv_spec("obs")
+    snr = max(float(C[caps[f], i, i] * Ninv[caps[f], i, i]) for i, f in enumerate("TEB"))
 
     def no_tiles():
         warnings.warn("the mask has an irregular shape, for which the ring-block preconditioner converges slowly, "
                       "and the tile preconditioner cannot be used: " + TilePrecond.REQUIRES, RuntimeWarning, stacklevel=3)
-    if comps is None and kind != "ring":
+    if comps is None and kind != "ring" and (snr > 1000 or not tiles):
         # round patches about nearly the same axis, but not to pi / l: ring blocks for each, unless they cover most of the
-        # sky (the two sides of a slightly tilted cut: these are coupled more, and the tiles are faster)
+        # sky (the two sides of a slightly tilted cut: these are coupled more, and the tiles are faster).  At lower S/N the
+        # tiles are nearly as fast and need a third of the memory
         axis = _find_mask_axis(noise)
         if _ring_blocks_fail(noise, caps, [(0.0, 0.0, 1.0) if axis is None else axis[1]]):
             near = _detect_disjoint_caps(noise, coaxial=True)
@@ -4294,9 +4301,7 @@ def _make_curved_ring_precond(op, noise, C, fields, M_iso=None, l_mb_max=None, k
     if kind != "ring":
         axis = _find_mask_axis(noise)
         two = len(axes) >= 2
-        # the tiles are slow with a high S/N at the highest multipole, also where the sweep over two axes is not
-        Ninv = noise.mean_Ninv_spec("obs")
-        deep = any(C[caps[f], i, i] * Ninv[caps[f], i, i] > 3000 for i, f in enumerate("TEB"))
+        deep = snr > 3000                                   # (where the sweep over two axes is not slow, as the tiles are)
         # that sweep is slow for T with sharp edges, and needs much memory (7 GB for EB at lmax = 1000)
         if tiles and two and not deep and (max(caps.values()) >= 1000 or ("T" in fields and _is_mask_sharp(noise))):
             return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
