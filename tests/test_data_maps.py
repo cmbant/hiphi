@@ -239,3 +239,106 @@ def test_split_power(cmb):
     assert np.allclose(pf, want, rtol=1e-9) and len(Lc) == 2
     fs = [[flatsky.gaussian_teb(r.Ctot, n, box, rng=rng) for _ in range(4)] for _ in range(2)]
     assert np.all(np.isfinite(flatsky.mc_rdn0_flat(r, fd, [fs], box, edges, splits=True)[1]))
+
+
+def test_checks_and_self_cross(cmb):
+    """A cross of a reconstruction with itself for two independent maps takes pairs of skies; impossible or misplaced
+    noise_cross; formats of RDN0; estimators of one map with two cuts are one map in a cross."""
+    e = qb.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
+    r = qb.Reconstruction(e, "T", spec=cmb, Lmax=50)
+    b = qb.Reconstruction(e, "TEB", spec=cmb, Lmax=50)
+    x = r.cross(r, noise_cross=0)
+    s = [maps.gaussian_alm(r.Ctot, rng=i) for i in range(6)]
+    p = [(s[0], s[1]), (s[2], s[3]), (s[4], s[5])]
+    est = lambda u, v: r.normalize(maps.qe_alm(r, *u, fields2=v, Lmax=50))  # noqa: E731
+    C = lambda i, j: maps.alm_power(est(p[i][0], p[j][0]), est(p[i][1], p[j][1]))  # noqa: E731
+    want = 2 * (C(0, 1) + C(0, 2)) - 2 * C(1, 2)
+    assert np.allclose(maps.mc_rdn0(x, p[0], [p[1:]])[0][1:], want[1:], atol=1e-10 * np.abs(want).max())
+    with pytest.raises(ValueError, match="pair"):
+        maps.mc_rdn0(x, s[0], [(s[1], s[2])])
+    n, box, edges = 32, np.radians(60.0), [5, 20, 40]
+    f = [flatsky.gaussian_teb(r.Ctot, n, box, rng=i) for i in range(6)]
+    q = [(f[0], f[1]), (f[2], f[3]), (f[4], f[5])]
+    fest = lambda u, v: flatsky.normalize_flat(r, flatsky.qe_flat(r, *u, box, fields2=v), box)  # noqa: E731
+    D = lambda i, j: flatsky.annular_power(fest(q[i][0], q[j][0]), box, edges, b=fest(q[i][1], q[j][1]))[1]  # noqa: E731
+    assert np.allclose(flatsky.mc_rdn0_flat(x, q[0], [q[1:]], box, edges)[1], 2 * (D(0, 1) + D(0, 2)) - 2 * D(1, 2), rtol=1e-9)
+    # one pair of maps: RDN0 takes plain spectra too
+    assert np.allclose(x.RDN0({"TT": x.Ctot[0, 0, :, 0, 0]}), x.N0(), rtol=1e-12)
+    assert np.allclose(x.RDN0(x.Ctot[0, 0]), x.N0(), rtol=1e-12)
+    for bad in ((1.0, 1.0), (-1.0, -1.0)):
+        with pytest.raises(ValueError, match="noise_cross is not possible"):
+            r.cross(r, bad)
+        with pytest.raises(ValueError, match="noise_cross is not possible"):
+            qb.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=e, noise_cross=bad)
+    with pytest.raises(ValueError, match="keys are pairs"):
+        r.cross(b, {(0, 1): 0})
+    cut = qb.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=30, lmax_P=30)
+    two = qb.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=cut)
+    y = two.cross(b)
+    assert two.one_map and not y.separate_maps
+    assert np.all(np.isfinite(maps.mc_rdn0(y, s[0], [(s[1], s[2])])[0]))
+    split = qb.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=e, noise_cross=0)
+    with pytest.raises(ValueError, match="tuple of the 2 data maps"):
+        maps.qe_alm(split, *s[0])
+    with pytest.raises(ValueError, match="noise_cross is not possible"):      # b cannot have all the noise of both maps
+        split.cross(b)
+    with pytest.raises(TypeError, match="each side"):
+        maps.mean_field(x, s)
+    with pytest.raises(ValueError, match="single data map"):
+        qb.IterativeLensing(e, "T", exp_grad=e)
+    # sources do not respond to the CMB spectra
+    src = qb.Reconstruction(e, "T", spec=cmb, Lmax=50, field="src")
+    assert not np.any(qb.cmb_derivatives(src, [2, 20, 41], n1=False)[0]["TT"])
+    d = [qb.cmb_derivatives(z, [2, 20, 41], "TT", n1=False)[0]["TT"] for z in (r, r.cross(src))]
+    assert np.allclose(d[1], d[0] / 2, rtol=1e-12)
+
+
+def test_review_cases(cmb):
+    """RDN0 with cross-spectra that are not symmetric in the fields, and from only the spectra that enter; mean fields of
+    split estimates; infinite noise; kernels that are not available."""
+    e = qb.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
+    rT, rE = (qb.Reconstruction(e, f, spec=cmb, Lmax=50) for f in ("T", "EB"))
+    x = rE.cross(rT, noise_cross=0)
+    C = np.array(rT.Clen)
+    C[:, 0, 1] *= 2                                                      # <T_0 E_1>, which does not enter E x T
+    C[:, 1, 0] *= 1.5
+    want = x.RDN0(C[None, None])
+    assert np.allclose(x.RDN0({"TE": C[:, 0, 1], "ET": C[:, 1, 0]}), want, rtol=1e-12)
+    assert np.allclose(x.RDN0({"TE": C[:, 1, 0]}), want, rtol=1e-12)
+    assert np.allclose(want[2:], 1.5 ** 2 * x.N0()[2:] - 0.5 ** 2 * x.N0()[2:], rtol=1e-9)
+    with pytest.raises(ValueError, match="missing required spectra \\['TE'\\]"):
+        x.RDN0({"TT": C[:, 0, 0]})
+    cut = qb.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=30, lmax_P=30)
+    two = qb.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=cut)
+    d = {k: {"TT": two.Ctot[k][:n, 0, 0]} for k, n in (((0, 0), 41), ((0, 1), 31), ((1, 1), 31))}
+    assert np.allclose(two.RDN0(d), two.N0(), rtol=1e-12)
+    with pytest.raises(NotImplementedError):
+        rT.cross(rT, noise_cross=0).bispectrum()
+    with pytest.raises(NotImplementedError, match="profile"):
+        qb.Reconstruction(e, "T", spec=cmb, Lmax=50, field=qb.Profile(np.ones(41))).N2_M([10])
+    N = e.noise(40)[0].copy()
+    N[:6] = np.inf
+    lost = qb.Experiment(delta_T=300.0, fwhm=20.0, N_T=N, N_P=2 * N, lmin=6, lmax_T=40, lmax_P=40)
+    r = qb.Reconstruction(lost, "TEB", spec=cmb, Lmax=50, exp_grad=lost, noise_cross=0)
+    assert np.all(r.Ctot[:, :, :6, 0] == 0) and maps.gaussian_alm(r.Ctot, rng=1)[0][0].shape
+    with pytest.raises(ValueError, match="undefined"):
+        rT.cross(rT, (np.full(41, np.nan), np.zeros(41)))
+    # mean fields: x(S, S) without the products of a split with itself
+    sims = [[maps.gaussian_alm(rT.Ctot, rng=10 * i + j) for j in range(4)] for i in range(2)]
+    mf = maps.mean_field(rT, sims, splits=True)
+    ref = np.mean([rT.normalize(maps.qe_alm(rT, *sims[0][i], fields2=sims[0][j], Lmax=50))
+                   for i in range(4) for j in range(4) if i != j], axis=0)
+    assert np.allclose(mf[0], ref, atol=1e-10 * np.abs(ref).max())
+    p, q = maps.split_power(rT, sims[1], mean_field=mf), maps.split_power(rT, sims[1])
+    x1 = np.mean([rT.normalize(maps.qe_alm(rT, *sims[1][i], fields2=sims[1][j], Lmax=50))
+                  for i in range(4) for j in range(4) if i != j], axis=0)
+    want = q - maps.alm_power(x1, mf[0]) - maps.alm_power(x1, mf[1]) + maps.alm_power(mf[0], mf[1])
+    assert np.allclose(p[1:], want[1:], atol=1e-10 * np.abs(want).max())
+    n, box, edges = 32, np.radians(60.0), [5, 20, 40]
+    fs = [[flatsky.gaussian_teb(rT.Ctot, n, box, rng=10 * i + j) for j in range(4)] for i in range(2)]
+    mf = flatsky.mean_field_flat(rT, fs, box, splits=True)
+    got = flatsky.split_power_flat(rT, fs[1], box, edges, mean_field=mf)[1]
+    y = flatsky.mean_field_flat(rT, [fs[1], fs[1]], box, splits=True)[0]
+    P = lambda a, b: flatsky.annular_power(a, box, edges, b=b)[1]  # noqa: E731
+    want = flatsky.split_power_flat(rT, fs[1], box, edges)[1] - P(y, mf[1]) - P(mf[0], y) + P(*mf)
+    assert np.allclose(got, want, rtol=1e-9)

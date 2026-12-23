@@ -64,30 +64,32 @@ def _used_fields(ests, data=None):
     return used
 
 
-def _required_spectra(ests, C, data=None):
-    """Spectra keys from {TT, EE, BB, TE, TB, EB} actively used by `ests` where the model covariance C is nonzero."""
-    lmax = ests[0].lmax
-    C = np.asarray(C)[:lmax + 1]
-    used = _used_fields(ests, data)
-    req = set()
-    for i, k in ((0, "TT"), (1, "EE"), (2, "BB")):
-        if np.any(used[i] & (C[:, i, i] != 0)):
-            req.add(k)
-    for i, j, k in ((0, 1, "TE"), (0, 2, "TB"), (1, 2, "EB")):
-        if np.any(used[i] & used[j] & ((C[:, i, j] != 0) | (C[:, j, i] != 0))):
-            req.add(k)
-    return req
+def _cov_ranges(x, y, C, data=(None, None)):
+    """{(a, b): largest l} for the field pairs <X_a Y_b> (a, b in 0..2 for T, E, B) that enter N0 of the estimators x and y: a used by
+    x (in its data map data[0], None: any) and b by y (data[1]), where the model covariance C is nonzero."""
+    ux, uy = (_used_fields([e], None if d is None else [d]) for e, d in ((x, data[0]), (y, data[1])))
+    C = np.asarray(C)[:x.lmax + 1]
+    out = {}
+    for a in range(3):
+        for b in range(3):
+            l = np.flatnonzero(ux[a] & uy[b] & (C[:, a, b] != 0))
+            if len(l):
+                out[a, b] = int(np.flatnonzero(ux[a] & uy[b])[-1])
+    return out
 
 
-def _sky_maps(sky, nmaps, names="TEB"):
+def _sky_maps(sky, nmaps, names="TEB", ests=()):
     """[(T, E, B) of each data map] from the fields of a sky, each an array (or None), or a tuple or list of one array per
-    data map for an estimator of several maps (a single array or None: the same for all the maps)."""
-    out = []
+    data map for an estimator of several maps (a single array or None: the same for all the maps, not allowed if one of ests is a
+    Reconstruction of maps with different noise)."""
+    out, differ = [], not all(getattr(e, "one_map", True) for e in ests)
     for a, n in zip(sky, names):
         if isinstance(a, (tuple, list)):
             if len(a) != nmaps:
                 raise ValueError(f"{n} has {len(a)} maps, and the estimator uses {nmaps}")
             out.append(tuple(a))
+        elif differ and a is not None:
+            raise ValueError(f"{n} must be a tuple of the {nmaps} data maps, whose noise differs (noise_cross)")
         else:
             out.append((a,) * nmaps)
     return list(zip(*out))
@@ -150,8 +152,13 @@ def _data_cov_maps(cl, x, y, C0, name="cl_data", margin=0):
     C0 = np.asarray(C0)
     lmax = x.lmax
     if C0.ndim == 3 and not (isinstance(cl, dict) and any(isinstance(k, tuple) for k in cl)):
-        return _data_cov(cl, lmax, required=_required_spectra((x, y), C0), name=name, ests=(x, y), margin=margin)
+        return _data_cov(cl, lmax, _cov_ranges(x, y, C0), name, margin)
     B0 = _cov_blocks(C0, x, y)
+    if x.nmaps == y.nmaps == 1:                       # one pair of maps: also the formats of _data_cov
+        if isinstance(cl, dict) and not any(isinstance(k, tuple) for k in cl):
+            cl = {(0, 0): cl}
+        elif not isinstance(cl, dict) and np.ndim(cl) == 3:
+            cl = np.asarray(cl)[None, None]
     if not isinstance(cl, dict):
         cl = np.asarray(cl)
         if cl.ndim != 5 or cl.shape[:2] != (x.nmaps, y.nmaps) or cl.shape[3:] != (3, 3) or cl.shape[2] < lmax + 1:
@@ -165,50 +172,49 @@ def _data_cov_maps(cl, x, y, C0, name="cl_data", margin=0):
         for j in range(y.nmaps):
             flip = (i, j) not in cl and x is y and (j, i) in cl
             key = (j, i) if flip else (i, j)
-            req = _required_spectra((x, y), B0[i][j], (i, j))
+            need = _cov_ranges(x, y, B0[key[0]][key[1]], key)
             if key not in cl:
-                if req:
+                if need:
                     raise ValueError(f"{name} is missing the spectra of the maps {(i, j)}")
                 continue
-            M = _data_cov(cl[key], lmax, required=req, name=f"{name}[{key}]", ests=(x, y), margin=margin, data=(i, j))
-            out[i, j] = np.swapaxes(M, 1, 2) if flip else M
+            C = _data_cov(cl[key], lmax, need, f"{name}[{key}]", margin)
+            out[i, j] = np.swapaxes(C, 1, 2) if flip else C
     return out
 
 
-def _data_cov(cl, lmax, required=None, name="cl_data", ests=None, margin=0, data=None):
-    """(lmax + 1, 3, 3) TEB matrix of measured spectra: an array of that shape (or longer), or a dict with any of
-    TT, EE, BB, TE, TB, EB (missing ones zero; if `required` is given, missing keys in `required` raise ValueError).
-    A dict spectrum must reach lmax, or, when the estimators `ests` are given, the largest multipole at which they
-    use its fields plus `margin` (e.g. the polarization cut when it is below the temperature one; the flat sky
-    interpolates to half a multipole above the cut and needs 1); it is zero beyond its end."""
-    if isinstance(cl, dict):
-        bad = set(cl) - {"TT", "EE", "BB", "TE", "TB", "EB"}
-        if bad:
-            raise ValueError(f"unknown spectra {sorted(bad)} (expected TT, EE, BB, TE, TB, EB)")
-        if required:
-            missing = sorted(set(required) - set(cl))
-            if missing:
-                raise ValueError(f"{name} is missing required spectra {missing} used by the estimator")
-        used = _used_fields(ests, data) if ests is not None else None
-        M = np.zeros((lmax + 1, 3, 3))
-        for (i, j), k in (((0, 0), "TT"), ((1, 1), "EE"), ((2, 2), "BB"), ((0, 1), "TE"), ((0, 2), "TB"),
-                          ((1, 2), "EB")):
-            if k in cl:
-                c = np.asarray(cl[k], float)
-                need = lmax
-                if used is not None:
-                    top = int(np.max(np.nonzero(used[i] & used[j])[0], initial=-1))
-                    need = min(lmax, top + margin) if top >= 0 else -1
-                if c.ndim != 1 or len(c) < need + 1:
-                    raise ValueError(f"{name}[{k!r}] must be one-dimensional to at least " + (
-                        f"lmax = {lmax}" if need == lmax else f"l = {need}, the estimator's cut for these fields"))
-                n = min(len(c), lmax + 1)
-                M[:n, i, j] = M[:n, j, i] = c[:n]
-        return M
-    M = np.asarray(cl)
-    if M.ndim != 3 or M.shape[1:] != (3, 3) or len(M) < lmax + 1:
-        raise ValueError(f"{name} must be a dict of spectra or an (lmax + 1, 3, 3) TEB matrix to lmax = {lmax}")
-    return M[:lmax + 1]
+def _data_cov(cl, lmax, need, name="cl_data", margin=0):
+    """(lmax + 1, 3, 3) TEB matrix <X_a Y_b> of measured spectra: an array of that shape (or longer), or a dict with any of
+    TT, EE, BB, TE, TB, EB, and, when X and Y are different maps, ET, BT, BE: TE is the spectrum of T of the first map
+    with E of the second, and ET (default TE) of E of the first with T of the second.  need: _cov_ranges, the largest multipole at
+    which the estimators use each pair; those must be given, and reach it plus `margin` (the flat sky interpolates to half
+    a multipole above the cut and needs 1).  Other spectra are optional, and all are zero beyond their end."""
+    if not isinstance(cl, dict):
+        C = np.asarray(cl)
+        if C.ndim != 3 or C.shape[1:] != (3, 3) or len(C) < lmax + 1:
+            raise ValueError(f"{name} must be a dict of spectra or an (lmax + 1, 3, 3) TEB matrix to lmax = {lmax}")
+        return C[:lmax + 1]
+    keys = {a + b: (i, j) for i, a in enumerate("TEB") for j, b in enumerate("TEB")}
+    bad = set(cl) - set(keys)
+    if bad:
+        raise ValueError(f"unknown spectra {sorted(bad)} (expected TT, EE, BB, TE, TB, EB, and ET, BT, BE for different maps)")
+    C = np.zeros((lmax + 1, 3, 3))
+    missing = set()
+    for k, (i, j) in keys.items():
+        given = k if k in cl else k[::-1]
+        if given not in cl:
+            if (i, j) in need:
+                missing.add(k if i <= j else k[::-1])
+            continue
+        c = np.asarray(cl[given], float)
+        top = min(lmax, need[i, j] + margin) if (i, j) in need else -1
+        if c.ndim != 1 or len(c) < top + 1:
+            raise ValueError(f"{name}[{given!r}] must be one-dimensional to at least " + (
+                f"lmax = {lmax}" if top == lmax else f"l = {top}, the estimator's cut for these fields"))
+        n = min(len(c), lmax + 1)
+        C[:n, i, j] = c[:n]
+    if missing:
+        raise ValueError(f"{name} is missing required spectra {sorted(missing)} used by the estimator")
+    return C
 
 
 def _output_lmax(lmax, *ests):
@@ -333,8 +339,8 @@ class Profile:
     u(n - m) u(n' - m), with the harmonic profile u_l, l = 0.., so that delta <T_l1 T_l2> is that of point sources times
     u_l1 u_l2.  E.g. for clusters u_l can be the square root of the shape of their power spectrum.  The data are
     deconvolved, so the beam does not enter u_l.  The normalization of u_l sets that of S; hardened estimators do not
-    depend on it.  Use it wherever a field is asked for: Reconstruction(exp, "T", field=Profile(u)),
-    rec.hardened(Profile(u)), rec.response(field=Profile(u))."""
+    depend on it.  Use it as a field: Reconstruction(exp, "T", field=Profile(u)),
+    rec.hardened(Profile(u)), rec.response(field=Profile(u)) (the bispectrum kernels and N2_M are not available for the first)."""
 
     def __init__(self, u, name="profile"):
         self.u = np.array(u, dtype=float)
@@ -429,8 +435,10 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
         raise ValueError(f"F ends at {F.shape[-3] - 1} < lmax = {lmax}")
     F = F[..., :lmax + 1, :, :]
     two = F.ndim == 4
-    if two and len(F) != 2:
+    if F.ndim not in (3, 4) or two and len(F) != 2:
         raise ValueError("F must be one filter (lmax + 1, 3, 3) or two (2, lmax + 1, 3, 3)")
+    if symmetrize and not two:
+        raise ValueError("symmetrize is for an estimator of two data maps")
 
     def build(terms, top):
         if two:                                       # (plain leg A from map 0, weighted leg B from map 1)
@@ -521,16 +529,25 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None, pairs=
 
 
 def squeezed(lmax, Cw, F, kind="shear", Lmax=None, symmetrize=False):
-    """Temperature estimators of the lensing potential with the weights of the large-scale-lens limit L << l, split by
-    their dependence on the angle between L and l: kind="shear" (cos 2 theta), which responds little to
-    foregrounds that are locally isotropic, or "dilation" (no angular dependence, also called magnification; Schaan & Ferraro
-    2019, arXiv:1804.06403; on the full sky Qu, Challinor & Sherwin 2023, arXiv:2208.14988):
+    """Approximate shear and dilation estimators of the lensing potential from the temperature: the flat-sky limit L << l of
+    the optimal weights with C_l a continuous function of l (its logarithmic slope enters), split by the dependence on the angle theta
+    between L and l (Schaan & Ferraro 2019, arXiv:1804.06403).  To leading order in L / l the lensing response is
+
+        (L.l1) C_l1 + (L.l2) C_l2 -> (L^2 / 2) [2 C_l + dC_l/dln l + dC_l/dln l cos 2 theta],
+
+    and kind="shear" keeps the cos 2 theta part, and "dilation" (or magnification) the rest.  Only this choice of weights is flat-sky: they
+    are applied to a full-sky map with spherical transforms, where l is the multipole of one of the two legs (the other has
+    no dependence on l apart from the band limits), and L^2 and l^2 are replaced by products of spin factors:
 
         xbar_LM = (b_L / 8) ([_2 V_+]_LM + [_-2 V_-]_LM),  V_+- = T sum_lm g_l T_lm _+-2 Y_lm,
-            g_l = b_l / (l(l+1)) dC_l/dln l F_l^2,  b_l = sqrt((l-1) l (l+1) (l+2))    (shear);
-        xbar_LM = (L(L+1) / 4) [T sum_lm g_l T_lm Y_lm]_LM,  g_l = (dC_l/dln l + 2 C_l) F_l^2    (dilation),
+            g_l = b_l / (l(l+1)) dC_l/dln l F_l^2,  b_l = sqrt((l-1) l (l+1) (l+2))    (shear, as Qu, Challinor & Sherwin
+            2023, arXiv:2208.14988);
+        xbar_LM = (L(L+1) / 4) [T sum_lm g_l T_lm Y_lm]_LM,  g_l = (dC_l/dln l + 2 C_l) F_l^2    (dilation, by analogy),
 
-    with C_l = Cw[l, 0, 0] and F_l = F[l, 0, 0] (the inverse total spectrum) for the T multipoles that the filter uses.  The
+    with C_l = Cw[l, 0, 0] and F_l = F[l, 0, 0] (the inverse total spectrum) for the T multipoles that the filter uses.
+    The response, N0 and N1 of these weights are computed without the approximation, so the estimates are correctly normalized at every
+    L.  What the limit costs is the variance at higher L and, for the shear, the exact orthogonality to isotropic signals, which holds only to
+    leading order in L / l.  moments.moment has the exact spherical decomposition.  The
     normalization is that of quadratic(): N0 is close to the response at low L.  At L near l the weights are far from optimal, and
     the response goes through zero, where the noise of the normalized estimate is infinite.  The shear has no L < 2.
     F of shape (2, lmax + 1, 3, 3) and symmetrize: as for quadratic, with g_l applied to map 1."""
@@ -540,6 +557,8 @@ def squeezed(lmax, Cw, F, kind="shear", Lmax=None, symmetrize=False):
     if min(F.shape[-3], len(Cw)) < lmax + 1:
         raise ValueError(f"F and Cw must reach lmax = {lmax}")
     two = F.ndim == 4
+    if F.ndim not in (3, 4) or two and len(F) != 2:
+        raise ValueError("F must be one filter (lmax + 1, 3, 3) or two (2, lmax + 1, 3, 3)")
     if not two and symmetrize:
         raise ValueError("symmetrize is for an estimator of two data maps")
     f = [np.array(a[:lmax + 1, 0, 0]) for a in (F if two else [F])]

@@ -26,12 +26,13 @@ import warnings
 import numpy as np
 
 from . import spectra as _spectra
-from .estimators import (Estimator, Profile, _check_field, _data_cov_maps, _is_source, _used_fields, field_pairs,
+from .estimators import (Estimator, Profile, _check_field, _check_psd, _data_cov_maps, _is_source, _joint_cov, _used_fields, field_pairs,
                          harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
 from .flatsky import FlatSkyBiases, FlatN2
 from .flatsky.biases import _check_Ls
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
+from .moments import moment
 
 
 N2_RESP_MARGIN = 2000   # N2 needs the response spectra to lmax + N2_RESP_MARGIN (FlatN2 sets them to zero beyond)
@@ -127,6 +128,11 @@ class Reconstruction:
     max(Lmax, 2 lmax, lmax + 2500): N1 needs C^phiphi to 2 lmax, N2 C^phiphi and the response spectra beyond
     lmax + 2000).
 
+    weights: the CMB spectra in the weights: "grad" (lensed gradient spectra, the default for lensing and curl), "len" (lensed,
+    the default for other fields) or "unl"; or, for fields="T", a part of the lensing information: "shear" or "dilation", the
+    angular moments m = 2 and 0 of the full-sky weights (moments.moment, with options weights_kw, e.g. dict(sources="src")),
+    or "squeezed-shear" or "squeezed-dilation", their approximation in the flat-sky limit L << l (estimators.squeezed).
+
     exp_grad: the Experiment (noise and multipole cuts) of a second data map from which the gradient leg (for the other fields
     the weighted leg) is made, e.g. a map cleaned of foregrounds, or cut at a lower lmax; exp is then the map of the other
     leg.  noise_cross: the noise common to the two maps: None: they are the same map, with different cuts (the noise
@@ -137,7 +143,7 @@ class Reconstruction:
 
     def __init__(self, exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights=None,
                  perp_weights=False, joint=None, est=None, camb_pars=None, spec_lmax=None, field=None, pairs=None,
-                 exp_grad=None, noise_cross=None, symmetrize=False, **camb_kw):
+                 exp_grad=None, noise_cross=None, symmetrize=False, weights_kw=None, **camb_kw):
         if curl is not None and not isinstance(curl, (bool, int, np.bool_, np.integer)):   # e.g. spectra as 3rd argument
             raise TypeError(f"curl must be True or False, not a {type(curl).__name__} (pass spectra as spec=)")
         if "lmax" in camb_kw:
@@ -163,10 +169,16 @@ class Reconstruction:
             weights = "grad" if lensing_field else "len"
         if est is None:
             used = pairs_fields(field_pairs(fields, pairs))
-        squeeze = weights in ("shear", "dilation")
-        if est is None and not squeeze and weights not in ("grad", "unl", "len"):
-            raise ValueError(f"weights must be 'grad', 'unl', 'len', 'shear' or 'dilation', not {weights!r}")
-        if est is None and squeeze and (field != "lens" or used != "T"):
+        squeeze = weights in ("squeezed-shear", "squeezed-dilation")
+        moments = weights in ("shear", "dilation")
+        if est is None and not (squeeze or moments) and weights not in ("grad", "unl", "len"):
+            raise ValueError("weights must be 'grad', 'unl', 'len', 'shear', 'dilation', 'squeezed-shear' or "
+                             f"'squeezed-dilation', not {weights!r}")
+        if weights_kw and not (moments and est is None):
+            raise ValueError("weights_kw has options of weights='shear' and 'dilation'")
+        if est is None and moments and exp_grad is not None:
+            raise ValueError(f"weights={weights!r} is for one data map (weights='squeezed-{weights}' can use two)")
+        if est is None and (squeeze or moments) and (field != "lens" or used != "T"):
             raise ValueError(f"weights={weights!r} is a temperature estimator of lensing (fields='T', field='lens')")
         if est is None and perp_weights and weights != "grad":
             raise ValueError("perp_weights adds the perpendicular gradient spectra to gradient weights (weights='grad')")
@@ -214,7 +226,9 @@ class Reconstruction:
                 Fs.append(F)
             F = Fs[0] if len(Fs) == 1 else np.array(Fs)
             if squeeze:
-                est = squeezed(lmax, self.Clen, F, weights, Lmax=self.Lmax, symmetrize=symmetrize)
+                est = squeezed(lmax, self.Clen, F, weights.split("-")[1], Lmax=self.Lmax, symmetrize=symmetrize)
+            elif moments:
+                est = moment(lmax, self.Cresp, F, weights, Lmax=self.Lmax, **(weights_kw or {}))
             else:
                 est = quadratic(lmax, Cw, F, field, fields, pairs, Lmax=self.Lmax,
                                 Cperp=Cperp if perp_weights else None, symmetrize=symmetrize)
@@ -234,6 +248,8 @@ class Reconstruction:
         if exp_grad is not None:
             C01 = _maps_cov(spec, lmax, exp, exp_grad, used, used, noise_cross)
             self.Ctot = np.array([[Cmaps[0], C01], [np.swapaxes(C01, 1, 2), Cmaps[1]]])
+            _check_maps_cov(*(C[None, None] for C in (Cmaps[0], Cmaps[1], C01)))
+        self.one_map = exp_grad is None or noise_cross is None            # one data map (with one set of cuts or two)
         self.est = est
         self._full = self._lb = None
         self._R = None
@@ -446,7 +462,8 @@ class Reconstruction:
         measured total spectra Chat of the data maps that enter the estimator (beam-deconvolved signal plus noise, as
         maps.alm_power of tlm, elm, blm), a dict with the active spectra from TT, EE, BB, TE and optionally TB, EB
         (each at least to the cut of its fields), or an (lmax + 1, 3, 3) TEB matrix; cl_model: the total spectra C of the simulations (same formats; default
-        self.Ctot), when they differ from the filter model.  Subtracting it from the data
+        self.Ctot), when they differ from the filter model.  For an estimator of two data maps: a dict {(i, j): spectra} of the map i
+        with the map j, (0, 0), (0, 1) and (1, 1), each in these formats, or an array like self.Ctot.  Subtracting it from the data
         power spectrum removes N0 to first order in Chat - C (the isotropic part of the Monte Carlo RDN0 with
         simulations of spectrum C); equal to N0 for Chat = C."""
         L = np.arange(self.Lmax + 1)
@@ -535,9 +552,12 @@ class Reconstruction:
         from .flatsky.bispectrum import FlatKernels
         y = self if y is None else y
         z = y if z is None else z
+        if any(isinstance(r.field, Profile) for r in (self, y, z)):
+            raise NotImplementedError("the bispectrum kernels and N2_M are not available for the estimator of a source field "
+                                      "with a profile (they are for estimators hardened against one)")
+        if _noise and any(len(r.exps) > 1 for r in (self, y, z)):
+            raise NotImplementedError("the bispectrum kernels are for estimators of a single data map")
         for a, b in ((self, y), (self, z), (y, z)):
-            if _noise and len(a.exps) > 1:
-                raise NotImplementedError("the bispectrum kernels are for estimators of a single data map")
             if a is not b:
                 (_check_compatible if _noise else _check_spectra)(a, b)
         lmax = max(r.lmax for r in (self, y, z))
@@ -584,8 +604,33 @@ def _maps_cov(spec, lmax, e1, e2, used1, used2, noise_cross=None):
         if len(noise_cross) != 2:
             raise ValueError("noise_cross must be None (the same map), 0 (independent noise) or (N_T, N_P)")
         N = noise_cross
+    if np.any(np.isnan(N[0])) or np.any(np.isnan(N[1])):
+        raise ValueError("noise_cross has undefined values")
     C = _spectra.matrices(spec, lmax, *N)[0]
-    return np.where(np.isfinite(C), C, 0.0)          # (infinite noise: modes that no filter uses)
+    for i, k in enumerate((0, 1, 1)):                # infinite noise: modes that no filter uses, zero as in Ctot
+        C[np.isposinf(e1.noise(lmax, fields=used1)[k]), i, :] = 0
+        C[np.isposinf(e2.noise(lmax, fields=used2)[k]), :, i] = 0
+    return np.where(np.isfinite(C), C, 0.0)
+
+
+def _check_maps_cov(Caa, Cbb, Cab):
+    """Raise unless the covariance of all the data maps of two estimators, with blocks (na, na, l, 3, 3), (nb, nb, l, 3, 3),
+    (na, nb, l, 3, 3), is non-negative definite (modes that a map does not use have zero variance)."""
+    n = min(C.shape[2] for C in (Caa, Cbb, Cab))
+    C = np.concatenate([np.concatenate([Caa[:, :, :n], Cab[:, :, :n]], axis=1),
+                        np.concatenate([np.transpose(Cab[:, :, :n], (1, 0, 2, 4, 3)), Cbb[:, :, :n]], axis=1)], axis=0)
+    C = _joint_cov(C)
+    ok = np.einsum("...ii->...i", C) > 0
+    try:
+        _check_psd(np.where(ok[..., :, None] & ok[..., None, :], C, 0.0))
+    except ValueError as err:
+        raise ValueError("noise_cross is not possible for data maps with this noise: their joint covariance is not "
+                         "non-negative definite") from err
+
+
+def _blocks(C, n):
+    """Ctot of a reconstruction of n data maps as (n, n, lmax + 1, 3, 3)."""
+    return C if C.ndim == 5 else np.broadcast_to(C, (n, n) + C.shape)
 
 
 def _check_spectra(a, b):
@@ -608,9 +653,9 @@ def _same_maps(a, b):
 
 def _check_compatible(a, b):
     """Two reconstructions must share the spectra, the observed covariance and the perp setting."""
-    _check_spectra(a, b)
     if not _same_maps(a, b):
         raise ValueError("the two reconstructions must have the same observed covariance Ctot (same Experiment noise/beam)")
+    _check_spectra(a, b)
 
 
 def _rdn0u(x, y, Ctot, cl_data, Cresp, Lmax, cl_model=None):
@@ -630,12 +675,14 @@ def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, 
 
         C_L (1 + sum_X,b dlnR[X][L, b] dD^X_b) + N1_L + sum_X,b dN1[X][L, b] dD^X_b
 
-    to first order, D_l = l(l+1) C_l / 2pi, dD^X_b its (constant) change in the band edges[b] <= l < edges[b + 1].
+    to first order, D_l = l(l+1) C_l / 2pi, dD^X_b its (constant) change in the band edges[b] <= l < edges[b + 1].  dlnR is the
+    derivative of ln |R_L|^2 (of ln(R^a_L R^b_L) for a cross-spectrum), twice that of ln R_L.
 
-    rec: a Reconstruction or CrossReconstruction (dlnR is then the sum for the two estimators);  spectra: from TT, EE, BB, TE
+    rec: a Reconstruction or CrossReconstruction;  spectra: from TT, EE, BB, TE
     (default those of the fields of the estimators);  returns (dlnR, dN1), dicts of arrays (Lmax + 1, number of
-    bands), dN1 in the normalization norm (None for n1=False).  The spectra are the response spectra (the lensed gradient
-    spectra for lensing, the lensed spectra for other fields); the small perpendicular gradient spectra are held fixed.
+    bands), dN1 in the normalization norm (None for n1=False).  The spectra of dlnR are those of the
+    response (the lensed gradient spectra for lensing, the lensed spectra for a modulation or rotation; zero for sources),
+    and of dN1, which is always from lensing, the lensed gradient spectra; the small perpendicular gradient spectra are held fixed.
     The response is linear and N1 quadratic in the spectra, so that the differences used are exact up to round-off.  Takes one
     response, and two N1, for each band and spectrum: use bands as wide as the spectra allow.  flat and kw: as for rec.N1 (flat=True by default, for speed).  The derivative of N1 in C^phiphi is
     rec.N1(matrix=True)."""
@@ -654,41 +701,46 @@ def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, 
         raise ValueError(f"spectra must be from {', '.join(index)}, not {spectra}")
     l = np.arange(rec.lmax + 1)
     nb, Lmax = len(edges) - 1, rec.Lmax
-    dlnR = {k: np.zeros((Lmax + 1, nb), complex) for k in spectra}
-    dN1 = {k: None for k in spectra}
+    dlnR = {k: np.zeros((Lmax + 1, nb)) for k in spectra}
     ests = (rec.ea, rec.eb) if cross else (rec.est, rec.est)
+    if "Lmax" in kw:
+        raise ValueError("the derivatives are at L = 0..Lmax of rec")
 
     def n1u(C):
         h = LensingBiases(*ests, rec.Ctot, C, Lmax, Cperp=m.Cperp, Clen=m.Clen)
         return (h.N1u_flat if flat else h.N1u)(m.clpp, **kw)
+    dN1 = {k: np.zeros((Lmax + 1, nb)) for k in spectra}
     for k in spectra:
         i, j = index[k]
         for b in range(nb):
             E = np.zeros((rec.lmax + 1, 3, 3))
             band = (l >= max(edges[b], 1)) & (l < edges[b + 1])
-            E[band, i, j] = E[band, j, i] = 2 * np.pi / (l[band] * (l[band] + 1.0))
             if not np.any(band):
                 continue
+            E[band, i, j] = E[band, j, i] = 2 * np.pi / (l[band] * (l[band] + 1.0))
+            x = []
             for r in recs:
+                if _is_source(r.field):                      # (its response does not depend on the CMB spectra)
+                    x.append(np.zeros(Lmax + 1))
+                    continue
                 n = r.lmax + 1
                 R = FullSkyBiases(r.est, r.est, r.Ctot, E[:n], Lmax, Clen=E[:n]).response(field=r.field)
                 R0 = r._response()[:Lmax + 1]
-                x = np.divide(R, R0, out=np.zeros(Lmax + 1, complex), where=np.abs(R0) > 0)
-                dlnR[k][:, b] += x if r is recs[0] else np.conj(x)
-            if not cross:
-                dlnR[k][:, b] *= 2
+                x.append(np.divide(R, R0, out=np.zeros(Lmax + 1, complex), where=np.abs(R0) > 0))
+            dlnR[k] = dlnR[k].astype(np.result_type(dlnR[k], np.real_if_close(x[0] + np.conj(x[-1]))))
+            dlnR[k][:, b] = np.real_if_close(x[0] + np.conj(x[-1]))
             if n1:
                 # a step like the spectrum itself, against round-off: the central difference is exact for any step
-                step = np.max(np.abs(m.Cresp[band, i, j] if np.any(m.Cresp[band, i, j]) else
-                                     m.Cresp[band, 0, 0]) / E[band, i, j])
+                step = max((np.max(np.abs(c[band]) / E[band, i, j]) for c in (m.Cresp[:, i, j], m.Cresp[:, 0, 0])
+                            if np.any(c[band])), default=0.0)
+                if step == 0:
+                    step = np.max(np.abs(m.Cresp)) / np.max(E)
                 d = (n1u(m.Cresp + step * E) - n1u(m.Cresp - step * E)) / (2 * step)
-                d = rec._normalize(d, np.arange(len(d)), norm)
+                d = rec._normalize(d, np.arange(Lmax + 1), norm)
                 d = d[1] if cross else d
-                if dN1[k] is None:
-                    dN1[k] = np.zeros((len(d), nb), d.dtype)
                 dN1[k] = dN1[k].astype(np.result_type(dN1[k], d))
                 dN1[k][:, b] = d
-    return {k: np.real_if_close(v) for k, v in dlnR.items()}, (dN1 if n1 else None)
+    return dlnR, (dN1 if n1 else None)
 
 
 class CrossReconstruction:
@@ -717,11 +769,15 @@ class CrossReconstruction:
         elif noise_cross is None and single:            # (the same map, with noise that differs only where it is not used)
             self.separate_maps, self.Ctot = False, _maps_cov(self.spec, self.lmax, a.exp, b.exp, a.used, b.used)
         else:
-            self.separate_maps = True
-            nc = noise_cross if isinstance(noise_cross, dict) else {(i, j): noise_cross for i in range(len(a.exps))
-                                                                    for j in range(len(b.exps))}
+            self.separate_maps = not (noise_cross is None and a.one_map and b.one_map)
+            pairs = [(i, j) for i in range(len(a.exps)) for j in range(len(b.exps))]
+            nc = noise_cross if isinstance(noise_cross, dict) else dict.fromkeys(pairs, noise_cross)
+            if set(nc) - set(pairs):
+                raise ValueError(f"noise_cross: the keys are pairs (map of the first, map of the second) from {pairs}, not "
+                                 f"{sorted(set(nc) - set(pairs), key=str)}")
             self.Ctot = np.array([[_maps_cov(self.spec, self.lmax, e1, e2, a.used, b.used, nc.get((i, j)))
                                    for j, e2 in enumerate(b.exps)] for i, e1 in enumerate(a.exps)])
+            _check_maps_cov(_blocks(a.Ctot, len(a.exps)), _blocks(b.Ctot, len(b.exps)), self.Ctot)
         self._full = self._lb = None
 
     @property
@@ -767,7 +823,9 @@ class CrossReconstruction:
         return self._normalize(self.full.N0u(), L, norm)[1]
 
     def RDN0(self, cl_data, norm="kappa", cl_model=None):
-        """Semi-analytic realization-dependent N0 of the cross-spectrum (Reconstruction.RDN0), L = 0..Lmax."""
+        """Semi-analytic realization-dependent N0 of the cross-spectrum (Reconstruction.RDN0), L = 0..Lmax.  When the
+        data maps differ (separate_maps), cl_data are the cross-spectra of the map of the first with that of the second (for
+        several maps a dict {(i, j): spectra})."""
         L = np.arange(self.Lmax + 1)
         return self._normalize(_rdn0u(self.ea, self.eb, self.Ctot, cl_data, self._m.Cresp, self.Lmax, cl_model),
                                L, norm)[1]
@@ -804,6 +862,8 @@ class CrossReconstruction:
     def bispectrum(self, z=None, **kw):
         """Flat-sky kernels of the bispectrum biases of the two estimators (at L1, L2) with the reconstruction z (at
         L3; default the second estimator): Reconstruction.bispectrum(b, z, **kw) of the first."""
+        if self.separate_maps:
+            raise NotImplementedError("the bispectrum kernels are for estimators of the same data map")
         return self.a.bispectrum(self.b, z, **kw)
 
     def N2_M(self, Ls, norm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
@@ -951,6 +1011,8 @@ class IterativeLensing:
         for k in ("est", "spec"):
             if k in kw:
                 raise ValueError(f"{k} cannot be given: each step builds its own from the partially delensed spectra")
+        if "exp_grad" in kw or "noise_cross" in kw:
+            raise ValueError("iterative lensing is for a single data map (no exp_grad or noise_cross)")
         rec_keys = ("perp", "weights", "perp_weights", "joint", "pairs", "curl", "field")
         rec_kw = {k: kw.pop(k) for k in rec_keys if k in kw}
         if camb is not None and (camb_pars is not None or kw):

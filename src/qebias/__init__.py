@@ -5,7 +5,8 @@ pairs, other fields: amplitude modulation or patchy tau, polarization rotation, 
 estimators).
 
   estimators   Leg, Term, Estimator (general separable estimators); lensing(), quadratic() (any FIELDS),
-               inverse_filter(), teb_matrix()
+               inverse_filter(), teb_matrix(); squeezed(): shear and dilation weights of the flat-sky limit L << l
+  moments      moment(): shear and dilation estimators from the angular moments of the full-sky weights
   spectra      white noise, observed and response TEB matrices, optional CAMB interface
   FullSkyBiases   response, N0 and N1 (and the N1 matrix) on the full sky
   FlatSkyBiases   the same on the flat sky
@@ -28,13 +29,14 @@ from .estimators import FIELDS, Estimator, Leg, Profile, Term, inverse_filter, l
 from .flatsky import FlatKernels, FlatN2, FlatSkyBiases
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases, l_nodes
+from .moments import moment
 from .reconstruction import (CrossReconstruction, IterativeLensing, Reconstruction, cmb_derivatives, field_norm,
                              iterative_N0, norm_factor)
 from .spectra import CambLensing, Experiment
 
 __version__ = "0.1.0"
 
-__all__ = ["FIELDS", "Estimator", "Leg", "Term", "Profile", "lensing", "quadratic", "squeezed", "inverse_filter", "teb_matrix",
+__all__ = ["FIELDS", "Estimator", "Leg", "Term", "Profile", "lensing", "quadratic", "moment", "squeezed", "inverse_filter", "teb_matrix",
            "FullSkyBiases", "FlatSkyBiases", "LensingBiases", "FlatN2", "FlatKernels", "Reconstruction",
            "CrossReconstruction", "IterativeLensing", "iterative_N0", "cmb_derivatives", "Experiment", "CambLensing", "norm_factor",
            "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "iterative", "maps", "spectra", "wigner"]

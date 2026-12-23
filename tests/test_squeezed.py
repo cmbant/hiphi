@@ -1,4 +1,4 @@
-"""Shear and dilation estimators of lensing (estimators.squeezed)."""
+"""Approximate shear and dilation estimators of lensing, from the flat-sky limit L << l (estimators.squeezed)."""
 import numpy as np
 import pytest
 
@@ -31,11 +31,11 @@ def test_flat_weights(cmb):
     th = np.linspace(0, 2 * np.pi, 1440, endpoint=False)
     out = {}
     for kind in ("shear", "dilation"):
-        r = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights=kind)
+        r = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights=f"squeezed-{kind}")
         C, dC = r.Clen[:, 0, 0], np.arange(1501) * np.gradient(r.Clen[:, 0, 0])
         G, F = r.Cresp[:, 0, 0], 1 / np.maximum(r.Ctot[:, 0, 0], 1e-30)
         want = []
-        r0 = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights=kind, perp=False)
+        r0 = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights=f"squeezed-{kind}", perp=False)
         for L in Ls + 0.5:                             # (the spectra at |l| - 1/2, as in the package)
             l, t = l1[:, None] + 0.5, th[None]
             l2 = np.sqrt(L ** 2 + l ** 2 - 2 * L * l * np.cos(t)) - 0.5
@@ -58,10 +58,10 @@ def test_flat_weights(cmb):
     # a much smaller response to sources than the usual estimator (zero for L << l)
     rs = [np.abs(x.response("src")[20:100] / x.response()[20:100]) for x in (out["shear"], qe)]
     assert np.all(rs[0] < 0.35 * rs[1])
-    two = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights="shear", exp_grad=e, symmetrize=True)
+    two = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights="squeezed-shear", exp_grad=e, symmetrize=True)
     assert np.allclose(two.N0()[2:], out["shear"].N0()[2:], rtol=1e-10)
     for kw in (dict(fields="TEB"), dict(field="amp"), dict(curl=True)):
         with pytest.raises(ValueError, match="temperature estimator"):
-            qb.Reconstruction(e, **{"fields": "T", **kw}, spec=cmb, weights="shear")
+            qb.Reconstruction(e, **{"fields": "T", **kw}, spec=cmb, weights="squeezed-shear")
     with pytest.raises(ValueError, match="kind"):
         qb.squeezed(10, np.zeros((11, 3, 3)), np.zeros((11, 3, 3)), "m4")

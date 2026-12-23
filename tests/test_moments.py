@@ -1,0 +1,147 @@
+"""Spherical shear and dilation estimators (moments.moment)."""
+import numpy as np
+import pytest
+
+import qebias as qb
+import test_dense as td
+from qebias import estimators as E
+from qebias import maps
+
+
+def direct(L, lo, hi, m, v, C, Ctot):
+    """By sums over l1 and l2, with the 3j symbols from integrals of Legendre polynomials: S = l1 + l2 for each pair, and for the
+    weights P_m / (v v) (c = 1) the terms of the lensing response, of the response to point sources and of the variance; and
+    those of the information of the usual estimator."""
+    x, w = np.polynomial.legendre.leggauss((L + 2 * hi) // 2 + 1)
+    P = np.polynomial.legendre.legvander(x, max(L, hi))
+    l = np.arange(lo, hi + 1)
+    l1, l2 = np.meshgrid(l, l, indexing="ij")
+    w3 = np.einsum("i,ij,ik->jk", w * P[:, L] / 2, P[:, l], P[:, l])                 # (L l1 l2; 0 0 0)^2
+    w3 = np.where((np.abs(l1 - l2) <= L) & (l1 + l2 >= L) & ((l1 + l2 + L) % 2 == 0), w3, 0)
+    G2 = w3 * (2 * l1 + 1) * (2 * l2 + 1) / (4 * np.pi)
+    a, a1, a2 = L * (L + 1), l1 * (l1 + 1), l2 * (l2 + 1)
+    f = (a + a1 - a2) / 2 * C[l1] + (a + a2 - a1) / 2 * C[l2]
+    q = (2 * (l2 - l1) ** 2 - a if m == 2 else 1.0) / (v[l1] * v[l2])
+    CC = Ctot[l1] * Ctot[l2]
+    return l1 + l2, G2 * q * f / 2, G2 * q / 2, G2 * q ** 2 * CC / 2, G2 * f ** 2 / CC / 2
+
+
+def by_sum(S, *x):
+    return [np.bincount(S.ravel(), np.asarray(a).ravel()) for a in x]
+
+
+def test_direct_sums(cmb):
+    """The angular dependence is exact for any function of l1 + l2: N0 and the source response against sums over l1 and l2."""
+    # (one function of l1 + l2 leaves no freedom to cancel the source response: sources need more)
+    lo, hi = 20, 150
+    e = qb.Experiment(delta_T=60.0, fwhm=10.0, lmin=lo, lmax_T=hi, lmax_P=hi)
+    l = np.arange(hi + 1.0)
+    for kind, m, fun in (("shear", 2, (-3.0, 0)), ("shear", 2, (2.0, 0)), ("dilation", 0, (1.0, 0))):
+        r = qb.Reconstruction(e, "T", spec=cmb, Lmax=200, perp=False, weights=kind, weights_kw=dict(basis=[fun]))
+        C, Ct = r.Cresp[:, 0, 0], r.Ctot[:, 0, 0]
+        v = np.sqrt((2 * l + 1) * np.maximum(Ct, 1e-30))
+        for L in (2, 3, 20, 101, 180):
+            S, rl, rs, n, _ = direct(L, lo, hi, m, v, C, Ct)
+            c = np.exp(-fun[0] * S / (2 * hi)) * ((S + 1.0) ** 2 - L * (L + 1) / 2 if m == 2 else 1)
+            R, Rs, N = np.sum(c * rl), np.sum(c * rs), np.sum(c ** 2 * n)
+            assert np.isclose(r.N0("phi")[L], N / R ** 2, rtol=1e-8)
+            assert np.isclose(r.response("src")[L] / r.response()[L], Rs / R, rtol=1e-8, atol=1e-9 * np.sum(np.abs(c * rs)) / abs(R))
+
+
+def test_dense(lmax=6, Lp=3, tol=1e-9):
+    """Response, N0 and N1 against brute-force matrices."""
+    rng = np.random.default_rng(3)
+    Cw, Ctot, Cresp, S = (td.rand_teb(lmax, rng) for _ in range(4))
+    F = E.inverse_filter(Ctot, 2, lmax, lmax)
+    dense = td.Dense(lmax, Ctot, Cresp, Lp)
+    L, clpp = np.arange(2, 9), np.array([0, 1.0, 0.5, 0.2])
+    for kind in ("shear", "dilation"):
+        x = qb.moment(lmax, Cw, F, kind, basis=[(0, 0), (1, 0.4)])
+        fb = qb.FullSkyBiases(x, x, Ctot, Cresp, dense.Lmax)
+        for a, b in ((fb.response()[2:Lp + 1], td.m_stats(dense.response(x)[0], dense.Lmax)[0][2:Lp + 1]),
+                     (fb.N0u()[L], td.m_stats(dense.N0u(x, x), dense.Lmax)[0][L]),
+                     (fb.N1u_exact(clpp, Lpmax=Lp)[L], td.m_stats(dense.N1u(x, x, clpp), dense.Lmax)[0][L])):
+            assert np.abs(b).max() > 0 and np.abs(a - b).max() < tol * np.abs(b).max()
+
+
+def test_optimal(cmb):
+    """The fitted function of l1 + l2 is close to the optimal one, whose variance is a sum over l1 + l2, and the two moments have
+    nearly all the information at low L (the band limits, where they are not orthogonal, change it by 1% at L = 40)."""
+    lo, hi = 10, 500
+    e = qb.Experiment(delta_T=10.0, fwhm=5.0, lmin=lo, lmax_T=hi, lmax_P=hi)
+    l, Ls = np.arange(hi + 1.0), (2, 5, 40, 160, 400)
+    info, full = np.zeros(len(Ls)), np.zeros(len(Ls))
+    for kind, m, least in (("shear", 2, 0.95), ("dilation", 0, 0.85)):
+        r = qb.Reconstruction(e, "T", spec=cmb, Lmax=600, perp=False, weights=kind)
+        C, Ct = r.Cresp[:, 0, 0], r.Ctot[:, 0, 0]
+        assert np.allclose(r.full.N0u()[2:5].real / r.response()[2:5], 1, atol=0.12)          # normalized as quadratic()
+        eff = np.interp(Ls, *r.est.efficiency)
+        for i, L in enumerate(Ls):
+            S, rl, _, n, usual = direct(L, lo, hi, m, np.sqrt((2 * l + 1) * np.maximum(Ct, 1e-30)), C, Ct)
+            a, b = by_sum(S, rl, n)
+            best = np.sum(a[b > 0] ** 2 / b[b > 0])                                          # 1 / N0 for the optimal c(S)
+            assert np.isclose(1 / r.N0("phi")[L] / best, eff[i], rtol=5e-3) and least < eff[i] <= 1 + 1e-9
+            info[i] += best
+            full[i] = np.sum(usual)
+    qe = qb.Reconstruction(e, "T", spec=cmb, Lmax=600, perp=False)
+    assert np.allclose(full, 1 / qe.N0("phi")[list(Ls)], rtol=1e-8)
+    assert np.allclose(info[:3], full[:3], rtol=0.02)
+
+
+def test_sources(cmb):
+    """Weights without a response to sources of a given profile."""
+    lo, hi, l = 10, 150, np.arange(151.0)
+    for L in (2, 17, 60):                          # none at each l1 + l2 where the limits allow all values of l1 - l2
+        for prof in (np.ones(151), 1 / (1 + (l / 80.0) ** 2)):
+            S, _, rs, _, _ = direct(L, lo, hi, 2, (2 * l + 1) * prof, l, l)
+            l1, l2 = np.meshgrid(*[np.arange(lo, hi + 1)] * 2, indexing="ij")
+            rs = rs * prof[l1] * prof[l2]
+            q, scale = by_sum(S, rs, np.abs(rs))
+            inside = (np.arange(len(q)) >= 2 * lo + L) & (np.arange(len(q)) <= 2 * hi - L) & (scale > 0)
+            assert np.sum(inside) > 50 and np.all(np.abs(q[inside]) < 1e-11 * scale[inside])
+    e = qb.Experiment(delta_T=10.0, fwhm=2.0, lmin=30, lmax_T=1500, lmax_P=1500)
+    kw = dict(spec=cmb, Lmax=600, perp=False)
+    L = np.arange(10, 400)
+    u = qb.Profile(1 / (1 + (np.arange(1501) / 800.0) ** 2), "clusters")
+    qe = qb.Reconstruction(e, "T", **kw)
+    ratio = lambda r, f: np.abs(r.response(f)[L] / r.response()[L])  # noqa: E731
+    approx = qb.Reconstruction(e, "T", weights="squeezed-shear", **kw).N0()
+    minvar = qb.Reconstruction(e, "T", weights="shear", weights_kw=dict(basis="full"), **kw)
+    n = minvar.N0()
+    assert np.allclose(n[2:20], approx[2:20], rtol=0.03) and np.all(n[40:400] < approx[40:400])
+    assert np.all(qe.N0()[L] < n[L])
+    for f in ("src", u):
+        r = qb.Reconstruction(e, "T", weights="shear", weights_kw=dict(sources=f), **kw)
+        assert np.max(ratio(r, f) / ratio(qe, f)) < 1e-9
+        assert np.all(r.N0()[L] > 0.98 * n[L]) and np.all(r.N0()[L] < 1.4 * n[L])
+        hard = minvar.hardened(f).N0()[L]                                # a lower noise, from the cross-terms with the source estimator
+        assert np.all(hard < 1.01 * n[L])
+
+
+def test_flat_and_simulations(cmb):
+    """Flat sky against full sky, and the power of estimates from simulated maps."""
+    e = qb.Experiment(delta_T=20.0, fwhm=6.0, lmin=30, lmax_T=600, lmax_P=600)
+    L = np.arange(60, 500)
+    for kind in ("shear", "dilation"):
+        r = qb.Reconstruction(e, "T", spec=cmb, Lmax=500, weights=kind, weights_kw=dict(basis=[(-4, 0), (3, 0)]))
+        assert np.allclose(r.flat.response(L).real / r.response()[L], 1, atol=0.05)
+        assert np.allclose(r.flat.N0u(L).real / r.full.N0u()[L].real, 1, atol=0.05)
+        assert np.all(np.isfinite(r.N1(flat=True)[2:]))
+        n0, l = r.N0(), np.arange(501)
+        p = np.mean([maps.alm_power(r.normalize(maps.qe_alm(r, *maps.gaussian_alm(r.Ctot, rng=i)))) for i in range(6)], 0)
+        w = (2 * l[L] + 1)
+        z = np.sum(w * p[L] / n0[L]) / np.sum(w) - 1
+        assert abs(z) < 5 * np.sqrt(2 / 6 / np.sum(w))
+
+
+def test_arguments(cmb):
+    e = qb.Experiment(delta_T=20.0, fwhm=6.0, lmin=30, lmax_T=100, lmax_P=100)
+    kw = dict(spec=cmb, Lmax=100)
+    for bad, match in ((dict(fields="TEB"), "temperature estimator"), (dict(field="amp"), "temperature estimator"),
+                       (dict(exp_grad=e), "one data map"), (dict(weights_kw=dict(basis="x")), "basis"),
+                       (dict(weights="dilation", weights_kw=dict(sources="src")), "only the shear"),
+                       (dict(weights="grad", weights_kw=dict(sources="src")), "weights_kw"), (dict(weights="m4"), "weights")):
+        with pytest.raises(ValueError, match=match):
+            qb.Reconstruction(e, **{"fields": "T", "weights": "shear", **bad}, **kw)
+    r = qb.Reconstruction(e, "T", weights="shear", spec=cmb, Lmax=250)
+    assert not np.any(r.response()[:2]) and not np.any(r.response()[201:]) and np.all(np.isfinite(r.N0()[2:200]))

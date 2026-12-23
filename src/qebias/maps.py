@@ -359,7 +359,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     nmaps, names = ests[0].nmaps, ("tlm", "elm", "blm")
     if fields2 is not None and len(fields2) != 3:
         raise ValueError("fields2 must be (tlm2, elm2, blm2)")
-    skies = [_sky_maps(sky, nmaps, names) for sky in ((tlm, elm, blm), *(() if fields2 is None else (fields2,)))]
+    skies = [_sky_maps(sky, nmaps, names, raw) for sky in ((tlm, elm, blm), *(() if fields2 is None else (fields2,)))]
     for sky in skies:
         for d in range(nmaps):
             _check_fields(ests, sky[d], names, (d,) * len(ests))
@@ -578,7 +578,7 @@ def _split_power(estimate, power, X, Y, sx, sy):
     k, l, with x_ij the symmetrized estimate of the split i of the sky X and the split j of Y (of X and Y exchanged too).
     estimate(X_i, Y_j, store_i, store_j) -> a tuple of estimates, power(estimates) -> their (cross-)power.  With
     A_i = sum_j x_ij (j != i) and A = sum_i A_i, the sum over distinct i, j, k, l is C(A, A) - 4 sum_i C(A_i, A_i)
-    + 4 sum_(i<j) C(x_ij, x_ij) (Madhavacheril et al. 2020)."""
+    + 4 sum_(i<j) C(x_ij, x_ij) (Madhavacheril et al. 2021)."""
     m = len(X)
     if m < 4 or len(Y) != m:
         raise ValueError("a power spectrum without noise bias needs at least 4 splits (the same number for every sky)")
@@ -596,10 +596,11 @@ def _split_power(estimate, power, X, Y, sx, sy):
     return tot / (m * (m - 1) * (m - 2) * (m - 3))
 
 
-def _pair_power(rec, grid, norm, nthreads, cache, splits=False):
+def _pair_power(rec, grid, norm, nthreads, cache, splits=False, mf=None):
     """power(X, Y, sx, sy), the (cross-)power C[X, Y] of the normalized symmetrized estimates of two skies for a
     Reconstruction or CrossReconstruction, and store(X), a new leg-map store for the sky X (None without cache).
-    splits: each sky is a sequence of splits, and the power is that of _split_power."""
+    splits: each sky is a sequence of splits, and the power is that of _split_power.  mf: mean fields to subtract from the
+    estimates of the two sides."""
     cross = hasattr(rec, "ea") and hasattr(rec, "a")
     a, b = (rec.a, rec.b) if cross else (rec, rec)
     Lmax, own = rec.Lmax, cross and getattr(rec, "separate_maps", False)
@@ -609,7 +610,7 @@ def _pair_power(rec, grid, norm, nthreads, cache, splits=False):
         if not own:
             return X
         if len(X) != 2:
-            raise ValueError("the two reconstructions use different data maps: each sky must be a pair (sky for the "
+            raise ValueError("the data maps of the two reconstructions differ (noise_cross): each sky must be a pair (sky for the "
                              "first, sky for the second), each (tlm, elm, blm)")
         return X[i]
     lmax = max(a.lmax, b.lmax)
@@ -625,15 +626,16 @@ def _pair_power(rec, grid, norm, nthreads, cache, splits=False):
 
     def estimate(X, Y, sx, sy):
         legs = [None, None] if sx is None else [(sx[0], sy[0]), (sx[1], sy[1])]
-        if a is b:
+        if a is b and not own:
             xa = xb = qe_alm(a, *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[0])
         elif shared:
             xa, xb = qe_alm([a, b], *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=legs[0])
         else:
             xa = qe_alm(a, *of(X, 0), Lmax=Lmax, grid=grid, fields2=of(Y, 0), _legs=legs[0])
             xb = qe_alm(b, *of(X, 1), Lmax=Lmax, grid=grid, fields2=of(Y, 1), _legs=legs[1])
-        xa = a.normalize(xa, norm)
-        return xa, xa if a is b else b.normalize(xb, norm)
+        xa0, xa = xa, a.normalize(xa, norm)
+        xb = xa if xb is xa0 else b.normalize(xb, norm)
+        return (xa, xb) if mf is None else (xa - mf[0], xb - mf[1])
 
     def power(X, Y, sx, sy):
         if splits:
@@ -643,17 +645,19 @@ def _pair_power(rec, grid, norm, nthreads, cache, splits=False):
     return power, store
 
 
-def split_power(rec, splits, grid=None, norm="kappa", nthreads=None, cache=True):
+def split_power(rec, splits, grid=None, norm="kappa", nthreads=None, cache=True, mean_field=None):
     """Power spectrum of a reconstruction (for rec = a.cross(b) the cross-spectrum) without noise bias, from m >= 4 splits of
-    the data with independent noise (Madhavacheril et al. 2020, arXiv:2011.02475): the mean of the cross-spectra of
+    the data with independent noise (Madhavacheril et al. 2021, arXiv:2011.02475): the mean of the cross-spectra of
     the estimates x_ij and x_kl over all distinct i, j, k, l, L = 0..Lmax in the normalization norm.  splits: a sequence of the
     data maps (tlm, elm, blm) of the splits.  The noise of the splits, whatever its spectrum, enters the variance
-    alone.  The Gaussian bias left is that of the sky, without noise: rec.cross(rec, noise_cross=0).N0(), or
+    alone.  The Gaussian bias left is that of the sky, without noise: rec.cross(rec, noise_cross=0).N0() (a.cross(b, noise_cross=0) for a cross-spectrum), or
     realization-dependent RDN0(cl_data) of the same object with the mean cross-spectra of the splits, or
     mc_rdn0(rec, splits, sims, splits=True); N1 is unchanged.  The filter of rec should be that for the noise of the sum of the
-    splits.  Takes m (m - 1) / 2 estimates; cache: keep the leg maps of all the splits."""
+    splits.  Takes m (m - 1) / 2 estimates; cache: keep the leg maps of all the splits.
+    mean_field: (mf1, mf2), subtracted from the estimates of the two sides, in the same normalization: the two halves of
+    mean_field(rec, sims, splits=True) (for a cross-spectrum, one of rec.a and one of rec.b)."""
     splits = list(splits)
-    power, store = _pair_power(rec, grid, norm, nthreads, cache, splits=True)
+    power, store = _pair_power(rec, grid, norm, nthreads, cache, splits=True, mf=mean_field)
     s = store(splits)
     return power(splits, splits, s, s)
 
@@ -703,16 +707,40 @@ def _mean_halves(estimates):
     return tot[0] / n[0], tot[1] / n[1]
 
 
-def mean_field(rec, sims, grid=None, norm="kappa", nthreads=None):
-    """Monte Carlo mean field of a Reconstruction: the means of its normalized estimates (L, Lmax + M) over the two
+def _split_mean(qe, X):
+    """Mean of the estimates x(X_i, X_j) over different splits i, j: [x(S, S) - sum_i x(X_i, X_i)] / (m (m - 1)), S = sum_i X_i."""
+    X = list(X)
+    m = len(X)
+    if m < 2:
+        raise ValueError("the estimates of different splits need at least 2 splits")
+
+    def add(f):
+        if f[0] is None:
+            return None
+        return tuple(sum(c) for c in zip(*f)) if isinstance(f[0], (tuple, list)) else sum(f)
+    return (qe(tuple(add(f) for f in zip(*X))) - sum(qe(x) for x in X)) / (m * (m - 1))
+
+
+def mean_field(rec, sims, grid=None, norm="kappa", nthreads=None, splits=False):
+    """Monte Carlo mean field of a Reconstruction: the means of its normalized estimates [L, Lmax + M] over the two
     halves of the simulations sims (an iterable of skies (tlm, elm, blm), with the mask, filter and inhomogeneous noise of the
     data and independent lenses).  Subtract the mean of the two from an estimate for a map, and a different one from each side
     of a power spectrum, C[x - mf1, x - mf2], which has then no bias from the noise of the mean field:
 
         mf1, mf2 = maps.mean_field(rec, sims)
         x = rec.normalize(maps.qe_alm(rec, tlm, elm, blm))
-        cl = maps.alm_power(x - mf1, x - mf2)"""
-    return _mean_halves(rec.normalize(qe_alm(rec, *s, grid=grid, nthreads=nthreads), norm) for s in sims)
+        cl = maps.alm_power(x - mf1, x - mf2)
+
+    splits=True: that of the estimates from two different splits, which has no contribution from the noise of the splits, for
+    split_power(..., mean_field=(mf1, mf2)); each simulation is then a sequence of splits (tlm, elm, blm)."""
+    if not hasattr(rec, "normalize"):
+        raise TypeError("mean_field is for a Reconstruction: call it for each side of a cross-spectrum")
+    if grid is None:
+        grid = GLGrid(2 * rec.lmax + rec.Lmax, max(rec.lmax, rec.Lmax), nthreads=nthreads, thin=True)
+
+    def qe(s):
+        return rec.normalize(qe_alm(rec, *s, grid=grid, nthreads=nthreads), norm)
+    return _mean_halves(_split_mean(qe, s) if splits else qe(s) for s in sims)
 
 
 def _chunks(it, n):

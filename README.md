@@ -63,7 +63,8 @@ correlations in place of the gradient spectra. `rec.N2(Ls, f2="grad")` uses the 
 (as before); for the SO-like example that changes N2 by up to 4% at 100 <= L <= 2000 (1-2% at most L) and is 1.2-1.5 times faster.
 
 `Reconstruction(exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights=None, perp_weights=False,
-joint=None, est=None, camb_pars=None, spec_lmax=None, field=None, pairs=None, **camb_kw)`: `spec` is a dict of spectra
+joint=None, est=None, camb_pars=None, spec_lmax=None, field=None, pairs=None, exp_grad=None,
+noise_cross=None, symmetrize=False, **camb_kw)`: `spec` is a dict of spectra
 as returned by `spectra.camb_spectra` (or None for CAMB, using `camb_pars` or `camb_kw`); the weights of lensing
 estimators use the lensed gradient spectra (`weights="unl"`, `"len"` for unlensed or lensed); `perp_weights=True`
 also puts the perpendicular spectra in the weights (then N0 = 1/R again); `est` takes any `Estimator` instead.
@@ -151,17 +152,29 @@ functions then take a tuple of maps for each field (`qe_alm(rec, (t1, t2), (e1, 
 pair of skies.
 
 ```python
-cut = qb.Experiment(delta_T=1.0, fwhm=1.4, lmin=30, lmax_T=2000, lmax_P=3000)
+cut = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=2000, lmax_P=3000)
 rec2 = qb.Reconstruction(exp, "T", spec=rec.spec, exp_grad=cut)              # gradient leg to l = 2000
 splits = rec.cross(rec, noise_cross=0)                                       # two maps with independent noise
 ```
 
-**Shear and dilation.** `Reconstruction(exp, "T", weights="shear")` is the shear-only estimator (Schaan & Ferraro 2019; full
-sky: Qu, Challinor & Sherwin 2023), less sensitive to foregrounds than the usual weights, and `weights="dilation"` the isotropic
-part (`estimators.squeezed`); all the biases and the map-level functions follow as for any estimator. Their weights are those
-of the limit `L << l`; at higher L the noise is larger, and infinite where the response goes through zero.
+**Shear and dilation.** Estimators from a part of the angular dependence of the temperature weights, which can be less sensitive to
+foregrounds. There are two kinds; the response, N0, N1 and map-level functions are exact for both, as for any estimator.
 
-**Dependence on the CMB spectra.** `qb.cmb_derivatives(rec, edges)` returns the derivatives of the response and of N1 with respect to the CMB
+- `Reconstruction(exp, "T", weights="shear")` or `"dilation"`: the angular moments m = 2 and 0 of the full-sky weights at fixed
+  `l1 + l2`, orthogonal in `l1 - l2` on the sphere (Carron & Lewis 2024). `moments.moment` writes them as sums of 21 (shear) or
+  17 (dilation) separable terms, with no flat-sky or `L << l` approximation in the angular dependence. The sum approximates only the
+  best dependence on `l1 + l2`, which affects the noise: the variance of the shear is within 10% of the least possible for lmax of 600 to
+  4500 (`rec.est.efficiency`; `weights_kw=dict(basis="full")` is closer, and slower). `weights_kw=dict(sources="src")` (or a
+  `Profile`) gives shear weights whose response to these sources vanishes, in total and at each `l1 + l2` away from the band
+  limits. Where a zero total response is enough, `rec.hardened("src")` of the usual shear estimator has a lower noise.
+- `weights="squeezed-shear"` or `"squeezed-dilation"`: the approximate weights of the flat-sky limit `L << l`, with `C_l` a continuous
+  function (its slope enters), applied to full-sky maps (Schaan & Ferraro 2019; for the shear on the full sky Qu, Challinor & Sherwin 2023;
+  the dilation is written by analogy; `estimators.squeezed`). They have 2 terms and 1, so N0 and N1 are much faster, and the same noise
+  as the moments at low L. At higher L they are not orthogonal to isotropic signals, and the noise is infinite where the response goes
+  through zero.
+
+**Dependence on the CMB spectra.** `qb.cmb_derivatives(rec, edges)` returns the derivatives of ln R^2 (the response squared, as it enters
+the power spectrum) and of N1 with respect to the CMB
 spectra in bands of `l(l+1) C_l / 2 pi`, for a fixed estimator and normalization, as needed to marginalize over the
 CMB spectra in a lensing likelihood (`n1=False`: the response only, a fraction of a second for each band and spectrum;
 N1 takes two evaluations of `rec.N1(flat=True)` for each). `Reconstruction(exp, est=rec.est, spec=other)` gives the
@@ -239,7 +252,7 @@ estimate at the per-mille level supply a lattice calibration from simulations vi
 the flat normalization and MC helpers. Spherical noise curves can differ substantially at low L. The lattice must reach the estimator's lmax
 (`normalize_flat` warns otherwise) and the annuli must stay within the output band.
 `maps.split_power(rec, [d1, d2, ...])` (`flatsky.split_power_flat` on a box) is the power spectrum from at least 4 splits of the data
-with independent noise, using only products of four different splits (Madhavacheril et al. 2020): it has no bias from the
+with independent noise, using only products of four different splits (Madhavacheril et al. 2021): it has no bias from the
 noise, whatever its spectrum. The Gaussian bias left is that of the sky, `rec.cross(rec, noise_cross=0).N0()`, with the
 realization-dependent `RDN0` of the same object (for the mean cross-spectra of the splits) or
 `maps.mc_rdn0(rec, splits, sims, splits=True)`. `maps.mean_field(rec, sims)` returns the Monte Carlo mean field of
@@ -626,7 +639,8 @@ N0u, R_lens = pb.N0u().real, pb.response(field="lens").real
 
 | module | contents |
 |---|---|
-| `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `squeezed()` (shear and dilation), `Profile` (sources with a shape), `inverse_filter()`, `teb_matrix()` |
+| `estimators` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic()` (any field of `FIELDS`, T / EB / TEB or Hu-Okamoto pairs), `lensing()`, `squeezed()` (approximate shear and dilation), `Profile` (sources with a shape), `inverse_filter()`, `teb_matrix()` |
+| `moments` | `moment()`: shear and dilation estimators from the angular moments of the full-sky weights, as separable sums |
 | `spectra` | white noise, `Experiment`, `matrices()` (observed, response and perpendicular TEB matrices), `camb_spectra()` (lensed, gradient and perpendicular spectra; full-sky gradient spectra with CAMB >= 2.0.6), `CambLensing` (partially delensed spectra) |
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations), N0 and semi-analytic RDN0 (`RDN0u`) at chosen L; N1 (with the matrix) at all L (`N1u`, two-centre method, `flatsky.twocentre`) or at chosen L (`N1u_points`) |
@@ -649,7 +663,8 @@ Please cite the papers behind the parts you use, as well as this package.
   for pairs of fields, on the flat and full sky.
 - A. S. Maniyar et al., PRD 103, 083524 (2021), [2101.12193](https://arxiv.org/abs/2101.12193): the global
   minimum-variance (GMV) estimator.
-- J. Carron & A. Lewis (2024), [2404.16797](https://arxiv.org/abs/2404.16797): spherical bispectra and quadratic estimators.
+- J. Carron & A. Lewis (2024), [2404.16797](https://arxiv.org/abs/2404.16797): spherical bispectra and quadratic
+  estimators, and the shear and dilation moments on the full sky.
 - A. Lewis, A. Challinor & D. Hanson, JCAP 03 (2011) 018, [1101.2234](https://arxiv.org/abs/1101.2234): the
   non-perturbative response with the lensed gradient spectra.
 - M. Kesden, A. Cooray & M. Kamionkowski, PRD 67, 123507 (2003),
@@ -658,7 +673,7 @@ Please cite the papers behind the parts you use, as well as this package.
 - T. Namikawa, D. Hanson & R. Takahashi, MNRAS 431, 609 (2013), [1209.0091](https://arxiv.org/abs/1209.0091): bias hardening;
   N. Sailer, E. Schaan & S. Ferraro, PRD 102, 063517 (2020), [2007.04325](https://arxiv.org/abs/2007.04325): sources with a profile.
 - E. Schaan & S. Ferraro, PRL 122, 181301 (2019), [1804.06403](https://arxiv.org/abs/1804.06403), and F. J. Qu, A. Challinor &
-  B. D. Sherwin, PRD 108, 063518 (2023), [2208.14988](https://arxiv.org/abs/2208.14988): the shear estimator.
+  B. D. Sherwin, PRD 108, 063518 (2023), [2208.14988](https://arxiv.org/abs/2208.14988): the shear estimator for `L << l`.
 - M. S. Madhavacheril et al., [2011.02475](https://arxiv.org/abs/2011.02475): power spectra without noise bias from data splits.
 - A. Cooray, M. Kamionkowski & R. R. Caldwell, PRD 71, 123527 (2005),
   [astro-ph/0503002](https://arxiv.org/abs/astro-ph/0503002), and M. Robertson & A. Lewis (2023),

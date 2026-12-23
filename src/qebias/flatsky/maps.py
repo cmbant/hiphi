@@ -24,7 +24,7 @@ import ducc0
 
 from .. import config
 from ..estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _sky_maps, _used_fields
-from ..maps import _mean_halves, _split_power
+from ..maps import _mean_halves, _split_mean, _split_power
 from .biases import _refl2d
 
 
@@ -312,7 +312,7 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
     if any(e.nmaps != nmaps for e in ests):
         raise ValueError("the estimators must use the same data maps")
     # the skies, for each data map in turn: skies_raw[i][d] = (T, E, B)
-    skies_raw = [_sky_maps(sky, nmaps) for sky in ((T, E, B), *(() if fields2 is None else (fields2,)))]
+    skies_raw = [_sky_maps(sky, nmaps, ests=raw) for sky in ((T, E, B), *(() if fields2 is None else (fields2,)))]
     shapes = {np.shape(a) for sky in skies_raw for m_ in sky for a in m_ if a is not None}
     if len(shapes) != 1 or len(next(iter(shapes))) != 2 or len(set(next(iter(shapes)))) != 1:
         raise ValueError("T, E, B (and fields2) must be (n, n) arrays (or None)")
@@ -740,7 +740,7 @@ def normalize_flat(rec, xbar, box, norm="kappa", shift=0.5, response=None):
     return np.where(ok, xbar * f / np.where(ok, r, 1.0), 0.0)
 
 
-def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, splits=False):
+def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, splits=False, mf=None):
     """power(X, Y, sx, sy), the band (cross-)powers (annular_power) of the normalized symmetrized estimates of two
     skies for a Reconstruction or CrossReconstruction, and store(X), a new leg-map store for the sky X (None without
     cache).  splits: each sky is a sequence of splits, and the power is that of maps._split_power."""
@@ -759,7 +759,7 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, sp
         r = (a, b)[i]
         if own:                       # the skies are pairs: the data maps of a, those of b
             if len(X) != 2 or len(Y) != 2:
-                raise ValueError("the two reconstructions use different data maps: each sky must be a pair (sky for the "
+                raise ValueError("the data maps of the two reconstructions differ (noise_cross): each sky must be a pair (sky for the "
                                  "first, sky for the second), each (T, E, B)")
             X, Y = X[i], Y[i]
         flat = [m for x in X for m in (x if isinstance(x, (tuple, list)) else (x,)) if m is not None]
@@ -776,7 +776,10 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, sp
 
     def both(X, Y, sx, sy):
         xa = estimate(0, X, Y, sx, sy)
-        return (xa,) if a is b else (xa, estimate(1, X, Y, sx, sy))
+        if mf is None and a is b and not own:
+            return (xa,)
+        xb = xa if a is b and not own else estimate(1, X, Y, sx, sy)
+        return (xa, xb) if mf is None else (xa - mf[0], xb - mf[1])
 
     def bands(x):
         return annular_power(x[0], box, edges, b=x[1] if len(x) > 1 else None, shift=shift)
@@ -799,19 +802,30 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, sp
     return power, store
 
 
-def mean_field_flat(rec, sims, box, norm="kappa", nthreads=None, response=None):
+def mean_field_flat(rec, sims, box, norm="kappa", shift=0.5, nthreads=None, response=None, splits=False):
     """Monte Carlo mean field on a periodic box, the flat-sky counterpart of maps.mean_field: the means of the normalized
-    estimates (qe_flat, normalize_flat) over the two halves of the simulations sims (T, E, B)."""
-    return _mean_halves(normalize_flat(rec, qe_flat(rec, *s, box, nthreads=nthreads), box, norm=norm, response=response)
-                        for s in sims)
+    estimates (qe_flat, normalize_flat) over the two halves of the simulations sims (T, E, B); splits=True: of the estimates
+    from two different splits, each simulation a sequence of splits."""
+    if not hasattr(rec, "est"):
+        raise TypeError("mean_field_flat is for a Reconstruction: call it for each side of a cross-spectrum")
+    response, grids = _resolve_response(response), {}
+
+    def qe(s):
+        n = next(np.shape(m)[0] for f in s if f is not None for m in (f if isinstance(f, (tuple, list)) else (f,)))
+        if n not in grids:
+            grids[n] = FlatGrid(n, box, rec.lmax, rec.Lmax, shift=shift, nthreads=nthreads)
+        x = qe_flat(rec, *s, box, Lmax=rec.Lmax, shift=shift, nthreads=nthreads, grid=grids[n])
+        return normalize_flat(rec, x, box, norm, shift, response)
+    return _mean_halves(_split_mean(qe, s) if splits else qe(s) for s in sims)
 
 
-def split_power_flat(rec, splits, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True, response=None):
+def split_power_flat(rec, splits, box, edges, norm="kappa", shift=0.5, nthreads=None, cache=True, response=None,
+                     mean_field=None):
     """Band powers of a reconstruction without noise bias, from at least 4 splits (T, E, B) of the data on a periodic box
     with independent noise, the flat-sky counterpart of maps.split_power (which has the details).  Returns the mean multipoles
     of the annuli and the band powers."""
     splits = list(splits)
-    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, splits=True)
+    power, store = _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, splits=True, mf=mean_field)
     s = store(splits)
     return power(splits, splits, s, s)
 

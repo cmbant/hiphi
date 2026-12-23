@@ -78,3 +78,27 @@ def test_mean_field(cmb):
     a, b = flatsky.mean_field_flat(r, fs, box)
     for f, m in zip(fs, (a, b)):
         assert np.allclose(m, flatsky.normalize_flat(r, flatsky.qe_flat(r, *f, box), box), atol=1e-12 * np.abs(a).max())
+
+
+def test_derivative_edge_cases(cmb):
+    """Complex responses, bands without power or beyond lmax."""
+    from qebias import estimators as E
+    e = qb.Experiment(delta_T=6.0, fwhm=30.0, lmin=2, lmax_T=20, lmax_P=20)
+    r = qb.Reconstruction(e, "T", spec=cmb, Lmax=30, perp=False)
+    kw = dict(flat=False, beta_max=np.pi, rk=np.pi)
+    dR, dN = qb.cmb_derivatives(r, [0, 2, 21, 30], "TT", **kw)
+    assert np.all(np.isfinite(dN["TT"])) and dN["TT"].shape == dR["TT"].shape == (31, 3)
+    assert not np.any(dN["TT"][:, 2]) and not np.any(dN["TT"][:, 0])
+    t = r.est.terms                                         # a different phase for each term, and weight for each l
+    l = np.arange(21.0)
+    x = E.Estimator([E.Term(t[0].A, E.Leg(t[0].B.s, {0: t[0].B.w[0] * (1 + 0.1j * l)}), t[0].h), t[1]], r.est.F, "lens")
+    z = qb.Reconstruction(e, est=x, spec=cmb, Lmax=30, perp=False)
+    assert np.iscomplexobj(z.response())
+    eps = 1.0
+    d = np.where((np.arange(21) >= 5) & (np.arange(21) < 12), eps * 2 * np.pi / np.maximum(l * (l + 1), 1), 0)
+    s = [qb.Reconstruction(e, est=x, spec=_changed(cmb, "TT", g * d), Lmax=30, perp=False).response() for g in (1, -1)]
+    L = np.arange(2, 31)
+    want = 2 * ((s[0] - s[1]) / (2 * eps) / z.response())[L].real
+    for y in (z, z.cross(z)):
+        got = qb.cmb_derivatives(y, [5, 12], "TT", n1=False)[0]["TT"]
+        assert np.isrealobj(got) and np.allclose(got[L, 0], want, rtol=1e-9, atol=1e-12)
