@@ -716,8 +716,8 @@ class FlatSkyBiases:
         exactly by a non-uniform FFT onto rings.  Rings are taken at every L' up to Lp_dense and every Lp_step
         above, with a cubic spline in between (the matrix rows are smooth in L').
 
-        Memory: grows as lmax^2 at fixed dl and Lpmax / lmax: about 2 GB at lmax = 2500 for an auto spectrum with dl = 5 and
-        Lpmax = 2 lmax."""
+        Memory: grows as lmax^2 at fixed dl and Lpmax / lmax: about 2 GB at lmax = 2500 and 8 GB at
+        lmax = 5000 for an auto spectrum with dl = 5 and Lpmax = 2 lmax."""
         Ls = self._check_out(Ls, self.x, self.y)
         Lp = lens_lmax(clpp, Lpmax, self.lmax)
         clpp = np.asarray(clpp, dtype=float)
