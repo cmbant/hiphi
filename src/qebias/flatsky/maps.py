@@ -802,7 +802,7 @@ def _pair_power_flat(rec, box, edges, norm, shift, nthreads, cache, response, sp
     return power, store
 
 
-def mean_field_flat(rec, sims, box, norm="kappa", shift=0.5, nthreads=None, response=None, splits=False):
+def mean_field_flat(rec, sims, box, norm="kappa", nthreads=None, response=None, splits=False, shift=0.5):
     """Monte Carlo mean field on a periodic box, the flat-sky counterpart of maps.mean_field: the means of the normalized
     estimates (qe_flat, normalize_flat) over the two halves of the simulations sims (T, E, B); splits=True: of the estimates
     from two different splits, each simulation a sequence of splits."""

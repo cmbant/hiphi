@@ -48,6 +48,28 @@ def test_direct_sums(cmb):
             assert np.isclose(r.response("src")[L] / r.response()[L], Rs / R, rtol=1e-8, atol=1e-9 * np.sum(np.abs(c * rs)) / abs(R))
 
 
+def test_between_nodes(cmb):
+    """The coefficients are fitted at some L: the noise at others, and its efficiency, against sums over l1 and l2 (closed form)."""
+    from qebias.moments import _sums
+    rng = np.random.default_rng(2)
+    for lmin, lmax, Lmax, kind, kw in ((30, 600, 900, "dilation", {}), (30, 600, 900, "dilation", dict(basis="full")),
+                                       (30, 600, 900, "shear", {}), (30, 600, 900, "shear", dict(basis="full", sources="src")),
+                                       (400, 600, 1190, "dilation", {})):
+        e = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=lmin, lmax_T=lmax, lmax_P=lmax)
+        r = qb.Reconstruction(e, "T", spec=cmb, Lmax=Lmax, perp=False, weights=kind, weights_kw=kw)
+        C, Ct, u = r.Cresp[:, 0, 0], np.maximum(r.Ctot[:, 0, 0], 1e-30), np.ones(lmax + 1)
+        l, n0 = np.arange(lmax + 1.0), r.N0("phi")
+        v = 2 * l + 1 if "sources" in kw else np.sqrt((2 * l + 1) * Ct)
+        assert np.all(n0[2:] > 0)
+        L = np.sort(rng.integers(12, Lmax, 60))
+        e = []
+        for i in L:
+            S, q, n, _ = _sums(int(i), 2 if kind == "shear" else 0, (lmin, lmax), v, C, Ct, u)
+            e.append(8 * np.pi / n0[i] / np.sum(q[n > 0] ** 2 / n[n > 0]))
+        assert np.allclose(e, np.interp(L, *r.est.efficiency), atol=0.02)
+        assert "sources" in kw or min(e) > 0.95
+
+
 def test_dense(lmax=6, Lp=3, tol=1e-9):
     """Response, N0 and N1 against brute-force matrices."""
     rng = np.random.default_rng(3)
@@ -140,8 +162,16 @@ def test_arguments(cmb):
     for bad, match in ((dict(fields="TEB"), "temperature estimator"), (dict(field="amp"), "temperature estimator"),
                        (dict(exp_grad=e), "one data map"), (dict(weights_kw=dict(basis="x")), "basis"),
                        (dict(weights="dilation", weights_kw=dict(sources="src")), "only the shear"),
+                       (dict(weights_kw=dict(basis=[])), "no functions"),
+                       (dict(weights_kw=dict(basis=[(0, 0)], sources="src")), "at least two"),
                        (dict(weights="grad", weights_kw=dict(sources="src")), "weights_kw"), (dict(weights="m4"), "weights")):
         with pytest.raises(ValueError, match=match):
             qb.Reconstruction(e, **{"fields": "T", "weights": "shear", **bad}, **kw)
+    for kind, Lmax in (("shear", 1), ("dilation", 0)):
+        with pytest.raises(ValueError, match="needs Lmax"):
+            qb.Reconstruction(e, "T", weights=kind, spec=cmb, Lmax=Lmax)
+    one = qb.Experiment(delta_T=20.0, fwhm=6.0, lmin=100, lmax_T=100, lmax_P=100)
+    r = qb.Reconstruction(one, "T", weights="shear", spec=cmb, Lmax=8)            # l1 = l2 = 100: even L only
+    assert np.all(np.isfinite(r.N0()[2::2])) and not np.any(r.response()[1::2])
     r = qb.Reconstruction(e, "T", weights="shear", spec=cmb, Lmax=250)
     assert not np.any(r.response()[:2]) and not np.any(r.response()[201:]) and np.all(np.isfinite(r.N0()[2:200]))

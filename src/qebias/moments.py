@@ -13,10 +13,11 @@ are orthogonal in M with the weight w_M; they become 1 and L^2 cos(2 phi), cos(p
     xbar_LM' = (1/2) sum_{l1 l2} G(L l1 l2) c(L, S) P_m(M) [T_l1 / v_l1] [T_l2 / v_l2],
 
 with G the Gaunt integral and v_l one of
-    v_l = sqrt((2l+1) Ctot_l):  the moments m = 0 and 2 of the minimum-variance weights, with uncorrelated noise (eq. 38 there);
+    v_l = sqrt((2l+1) Ctot_l):  the moments m = 0 and 2 of the minimum-variance weights, with uncorrelated noise;
     v_l = (2l+1) u_l:           the response to sources of profile u_l vanishes for m = 2 at every S where the band limits allow
                                 all M; what is left from S near 2 lmin + L and 2 lmax - L is cancelled here with c (below).
-The first two statements hold for any function c(L, S); the optimal one has the least variance.  It is what makes the estimator not
+These hold for any function c(L, S) (the first also only where the band limits allow all M: the noise of the two moments is correlated for L near
+lmax); the optimal one has the least variance.  It is what makes the estimator not
 separable.
 
 Separable form.  Two facts are used here:
@@ -55,6 +56,9 @@ BASES = {
 }
 
 
+PENALTY = 1e-4                           # of the coefficients, relative to the largest singular value of the fit
+
+
 def _a(n):
     """binom(2n, n) / 4^n"""
     return np.exp(gammaln(2 * n + 1) - 2 * gammaln(n + 1) - n * np.log(4))
@@ -64,7 +68,7 @@ def _sums(L, m, l_cut, v, Cw, Ctot, u):
     """At one L: S, and for the weights q = P_m(M) / (v v) (c = 1) the sums over M at fixed S of G^2 q f (response to lensing),
     G^2 q^2 Ctot Ctot (variance) and G^2 q u u (response to sources of profile u)."""
     lo, hi = l_cut
-    M = np.arange(-L, L + 1, 2)
+    M = np.arange(L % 2, L + 1, 2)                                   # (the sums are even in M)
     S = np.arange(max(L, 2 * lo) + (max(L, 2 * lo) - L) % 2, 2 * hi + 1, 2)
     if not len(S):
         return S, S * 0.0, S * 0.0, S * 0.0
@@ -72,7 +76,7 @@ def _sums(L, m, l_cut, v, Cw, Ctot, u):
     ok = (np.minimum(l1, l2) >= lo) & (np.maximum(l1, l2) <= hi)
     l1, l2 = np.where(ok, l1, lo), np.where(ok, l2, lo)
     # (L l1 l2; 0 0 0)^2 = A((S-L)/2) A((L+M)/2) A((L-M)/2) / [A((S+L)/2) (S+L+1)], a function of S times one of M
-    G2 = ok * (2 * l1 + 1.0) * (2 * l2 + 1.0) * _a((L + M) / 2) * _a((L - M) / 2)
+    G2 = ok * np.where(M > 0, 2, 1) * (2 * l1 + 1.0) * (2 * l2 + 1.0) * _a((L + M) / 2) * _a((L - M) / 2)
     G2 *= (_a((S - L) / 2) / _a((S + L) / 2) / (S + L + 1))[:, None]
     lam = L * (L + 1.0)
     d = (S[:, None] + 1.0) * M                                               # l2(l2+1) - l1(l1+1)
@@ -96,7 +100,7 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     kind="shear" (m = 2) or "dilation" (m = 0).
 
     Cw: weight spectra (lmax + 1, 3, 3) (the lensed gradient spectra for the optimal weights); F: the filter, whose TT element is
-    the inverse of the total spectrum in the range of l used.  sources (for the shear): None for the moment of the
+    the inverse of the total spectrum in the range of l used (for a filter with T and E, inverse_filter(..., joint=False)).  sources (for the shear): None for the moment of the
     minimum-variance weights, which responds little to sources at low L; "src" or a Profile for weights with no response to these
     sources at any L, at a higher variance.
     basis: the functions of l1 + l2 whose sum approximates the optimal c(L, S): "fast", "full" (closer to the least
@@ -105,8 +109,8 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     times that: "fast" has 21 (shear; 33 with sources) or 17 (dilation), "full" 51 (78) or 26.  The time of N0 and N1 is
     quadratic in the number of terms.
 
-    The attribute efficiency of the result is (L, e): the variance of the best estimator of this moment over that of
-    this one, at the multipoles L of the fit."""
+    The attribute efficiency of the result is (L, e): the variance of the best estimator of this moment (with this v_l, any c(L, S), and
+    no constraint from the band limits with sources) over that of this one, at the multipoles L of the fit and half way between them."""
     if kind not in ("shear", "dilation"):
         raise ValueError(f"kind must be 'shear' or 'dilation', not {kind!r}")
     if sources is not None and kind != "shear":
@@ -118,6 +122,8 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     if min(len(F), len(Cw)) < lmax + 1:
         raise ValueError(f"F and Cw must reach lmax = {lmax}")
     Lmax = 2 * lmax if Lmax is None else int(Lmax)
+    if Lmax < max(m, 1):
+        raise ValueError(f"the {kind} estimator needs Lmax >= {max(m, 1)}")
     f, C, l = np.array(F[:lmax + 1, 0, 0]), Cw[:lmax + 1, 0, 0], np.arange(lmax + 1.0)
     used = np.flatnonzero(f)
     if not len(used):
@@ -135,6 +141,14 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
             raise ValueError("the source profile must be positive over the multipoles used")
         v = (2 * l + 1) * np.where(u > 0, u, 1.0)
     fun = _basis(basis, lmax, kind, sources is not None)
+    if not fun:
+        raise ValueError("the basis has no functions of l1 + l2")
+    if sources is not None:
+        if len(fun) == 1 and fun[0][1] == 0:
+            raise ValueError("cancelling the response to sources needs a basis of at least two functions")
+        if hi > lo:                                              # an exponential in u_l is a function of l1 + l2: take it into c
+            slope = np.polyfit(l[lo:hi + 1], np.log(u[lo:hi + 1]), 1)[0]
+            fun = [(a - 2 * slope * lmax, w) for a, w in fun]
     y = (l - lmax / 2) / lmax                                    # x - 1/2 = (y1 + y2) / 2
 
     def of_S(S):
@@ -145,43 +159,68 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
             out += [g] if w == 0 else [g * np.cos(2 * np.pi * w * x), g * np.sin(2 * np.pi * w * x)]
         return np.array(out).T
 
-    # least-variance coefficients at nodes in L, for orthonormal combinations U of the functions (interpolated smoothly in L)
-    top = min(Lmax, 2 * hi)
-    nodes = np.unique(np.concatenate([np.arange(max(m, 1), 12), np.geomspace(12, max(top, 13), 70).astype(int)]))
-    nodes = nodes[nodes <= top]
-    fits, U, sc = [], None, None
-    ref = int(nodes[np.argmin(np.abs(nodes - hi // 10))])
-    for L in np.concatenate([[ref], nodes]):
+    def problem(L):
+        """The functions times sqrt(n), r / sqrt(n) and s at the values of S at this L"""
         S, r, n, s = _sums(int(L), m, (lo, hi), v, C, Ctot, u)
         k = n > 0
         S, r, n, s = S[k], r[k], np.sqrt(n[k]), s[k]
         X = of_S(S) * ((S + 1.0) ** 2 - L * (L + 1.0) / 2)[:, None] / (2.0 * hi) ** 2 if m == 2 else of_S(S)
-        if U is None:
-            sc = np.sqrt(np.sum((X * n[:, None]) ** 2, 0))
-            _, w, V = np.linalg.svd(X * n[:, None] / sc, full_matrices=False)
-            keep = w > 1e-7 * w[0]
-            U = V[keep].T / w[keep] / sc[:, None]
-            continue
-        if not len(S):
-            fits.append((np.zeros(U.shape[1]), 0.0))
-            continue
-        A = X @ U * n[:, None]
-        if sources is None:
-            c = np.linalg.lstsq(A, r / n, rcond=1e-6)[0]
-        else:                                                    # in the space of c with no source response, z.c = 0
-            z = (X @ U).T @ s
+        return X * n[:, None], r / n, s / n
+
+    def efficiency(X, q, c):
+        x = X @ c
+        d = np.sum(x ** 2) * np.sum(q ** 2)
+        return (q @ x) ** 2 / d if d > 0 else 0.0
+
+    # Least-variance coefficients at nodes in L, for orthonormal combinations U of the functions (at a reference L).  The functions are
+    # nearly degenerate, so the fit has a small penalty on the coefficients: they are then smooth in L and have no large
+    # cancellations.  They are interpolated in log L, with more nodes where that would increase the variance
+    top = min(Lmax, 2 * hi)
+    nodes = np.unique(np.concatenate([np.arange(max(m, 1), 12), np.geomspace(12, max(top, 13), 70).astype(int)]))
+    cases = {int(L): problem(int(L)) for L in nodes[nodes <= top]}
+    nodes = [L for L, x in cases.items() if len(x[1])]
+    if not nodes:
+        raise ValueError(f"no pairs of the multipoles {lo} to {hi} contribute at L <= Lmax = {Lmax}")
+    X = cases[min(nodes, key=lambda L: abs(L - hi // 10))][0]
+    sc = np.sqrt(np.sum(X ** 2, 0))
+    _, w, V = np.linalg.svd(X / sc, full_matrices=False)
+    keep = w > PENALTY * w[0]
+    U = V[keep].T / w[keep] / sc[:, None]
+
+    def fit(X, q, s):
+        A = X @ U
+        if sources is not None:                                  # in the space of coefficients with no source response, z.c = 0
+            z = A.T @ s
             Z = np.linalg.svd(z[None])[2][1:].T
-            c = Z @ np.linalg.lstsq(A @ Z, r / n, rcond=1e-6)[0]
-        fits.append((c, (r / n) @ (A @ c) / np.sum((r / n) ** 2) if np.any(r) else 0.0))
-    c, eff = np.array([a for a, _ in fits]), np.array([e for _, e in fits])
+            A = A @ Z
+        a, w, V = np.linalg.svd(A, full_matrices=False)
+        c = V.T @ (w / (w ** 2 + (PENALTY * w[0]) ** 2) * (a.T @ q)) if w[0] > 0 else np.zeros(A.shape[1])
+        return c if sources is None else Z @ c
+
+    def interpolate(L, c):
+        k = sorted(c)
+        if len(k) < 4:
+            return np.array([np.interp(L, k, y) for y in np.array([c[i] for i in k]).T]).T
+        return CubicSpline(np.log(k), np.array([c[i] for i in k]))(np.log(L))
+    c = {L: fit(*cases[L]) for L in nodes}
+    for step in range(6):                                        # checks half way between the nodes, all again after each change
+        k = sorted(c)
+        for L in {(a + b) // 2 for a, b in zip(k[:-1], k[1:])} - set(cases):
+            cases[L] = problem(L)
+        tests = sorted(L for L in set(cases) - set(c) if len(cases[L][1]))
+        eff = {L: efficiency(*cases[L][:2], U @ c[L]) for L in c}
+        if not tests:
+            break
+        eff.update({L: efficiency(*cases[L][:2], U @ x) for L, x in zip(tests, interpolate(tests, c))})
+        new = {L: fit(*cases[L]) for L in tests}
+        new = {L: x for L, x in new.items() if eff[L] < efficiency(*cases[L][:2], U @ x) - 0.003}
+        if not new or step == 5:
+            break
+        c.update(new)
     L = np.arange(Lmax + 1.0)
     a = np.zeros((Lmax + 1, U.shape[1]))
-    good = eff > 0
-    if np.sum(good) >= 2:
-        i0, i1 = nodes[good][0], nodes[good][-1]
-        sel = (L >= i0) & (L <= i1)
-        a[sel] = CubicSpline(np.log(nodes[good]), c[good])(np.log(L[sel])) if np.sum(good) > 3 else np.array(
-            [np.interp(L[sel], nodes[good], x) for x in c[good].T]).T
+    sel = (L >= min(c)) & (L <= max(c))
+    a[sel] = interpolate(L[sel], c)
     bL = np.sqrt(np.maximum((L - 1) * L * (L + 1) * (L + 2), 0))
     grad = np.sqrt(l * (l + 1))
     plain = np.where(f != 0, Ctot / v, 0.0)                      # on the filtered map: T / v
@@ -216,5 +255,5 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast"):
     est = Estimator([Term(t.A, t.B, t.h * a[:, k]) for k, p in enumerate(parts) for t in p], F, "lens")
     est.sky_top = _sky_top(est.F, {(0, 0)}, "lens")
     est.standard = True
-    est.efficiency = (nodes, eff)
+    est.efficiency = (np.array(sorted(eff)), np.array([eff[i] for i in sorted(eff)]))
     return est
