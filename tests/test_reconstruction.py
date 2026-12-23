@@ -149,7 +149,7 @@ def test_spectra_ranges_and_cross(cmb):
     assert any("truncation angles" in str(m.message) for m in w)
 
 
-def test_review_guards(cmb):
+def test_argument_guards(cmb):
     """Structural zeros of the response, N1 with a smaller Lmax, and a filter longer than lmax."""
     from qebias import estimators as es
     exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=2, lmax_T=40, lmax_P=40)
@@ -163,6 +163,18 @@ def test_review_guards(cmb):
     F = np.broadcast_to(np.eye(3), (60, 3, 3))
     Cw = es.teb_matrix(40, TT=np.ones(41))
     assert es.quadratic(40, Cw, F, fields="T").lmax == 40
+    # arguments that would otherwise be silently misread
+    with pytest.raises(TypeError, match="spec="):
+        qb.Reconstruction(exp, "T", cmb)
+    with pytest.raises(TypeError, match="no lmax argument"):
+        qb.Reconstruction(exp, "T", spec=cmb, lmax=40)
+    with pytest.raises(ValueError, match="index the result"):
+        r.N0([10, 20])
+    for bad in (dict(delta_T=-6.0, fwhm=1.4), dict(delta_T=6.0, fwhm=np.nan), dict(delta_T=6.0, fwhm=1.4, lmin=4000)):
+        with pytest.raises(ValueError):
+            qb.Experiment(**bad)
+    with pytest.warns(UserWarning, match="arcmin"):
+        qb.Experiment(delta_T=6.0, fwhm=4e-4)
 
 
 def test_flat_linear_responses(cmb):

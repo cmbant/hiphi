@@ -1,5 +1,5 @@
 """
-Full-sky response, N0 and N1 of quadratic estimators by the two-centre real-space method (see the package README and the method note).
+Full-sky response, N0 and N1 of quadratic estimators by the two-centre real-space method (see the package README).
 
 For estimator terms t = (A, B) of x at n and t' = (C, D) of y at n', separation beta:
 

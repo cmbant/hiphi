@@ -1,5 +1,5 @@
 """
-Wiener filter of lensed CMB data at fixed lensing potential (method note, "Iterative reconstruction from maps").
+Wiener filter of lensed CMB data at fixed lensing potential.
 
 With data d = P B D(phi) X + n, X ~ N(0, C) (unlensed, or partially delensed, CMB to lmax_unl) and a noise model
 (IsotropicNoise with diagonal harmonic inverse noise Ninv, or CurvedPixelNoise / FlatPixelNoise with masks, beams

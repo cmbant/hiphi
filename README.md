@@ -18,15 +18,22 @@ The full-sky N1 at all L costs about as much as a flat-sky calculation: the two 
 their separation, the lens position over the sphere (truncated where that is harmless), with exact rows from
 one-dimensional Wigner transforms at low L. The flat-sky N1 at all L (`FlatSkyBiases.N1u`, same interface and
 output as `LensingBiases.N1u`) uses the same method in the plane, with fast Fourier and Hankel transforms in place of
-spherical transforms (more than twice as fast), and the per-multipole flat-sky calculation at a few low L. The method and its accuracy are described in the note
-`lensing_bispectrum/fullsky_biases.tex` of the repository this package lives in.
+spherical transforms (more than twice as fast), and the per-multipole flat-sky calculation at a few low L.
 
 ## Install
 
 ```bash
-pip install -e .            # numpy, scipy, ducc0; builds the OpenMP kernels (or compiles them at first use)
+pip install -e .[camb]      # numpy, scipy, ducc0 and camb (used for the CMB spectra unless you give your own)
+pip install -e .[examples]  # with camb, matplotlib and jupyter, for the example notebook
 pip install -e .[test]      # with pytest and camb
 ```
+
+Python >= 3.10. The OpenMP C kernels are built at install time, or compiled at first use, so a C compiler (gcc or
+clang) is needed at one of the two (tested on Linux). The install-time build uses `-march=native`: set
+`QEBIAS_NATIVE=0` when installing for a different CPU (e.g. a cluster whose compute nodes differ from the login
+node). The full-sky gradient spectra and the exact second-order response of N2 need a CAMB with
+[PR 238](https://github.com/cmbant/CAMB/pull/238) (2.0.6), which may not yet be on PyPI: with CAMB 2.0.5 or older the
+flat-sky gradient spectra are used, and N2 uses the lensed gradient spectra.
 
 ## Quick start
 
@@ -36,7 +43,7 @@ import qebias as qb
 exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=3000, lmax_P=3000)
 rec = qb.Reconstruction(exp, "TEB", Lmax=3000)   # GMV lensing; CAMB spectra are computed (and cached) if none given
 R = rec.response()                        # true response, including the perpendicular spectra
-N0, N1 = rec.N0(), rec.N1()               # kappa normalization (norm="phi" for phi), L = 0..Lmax
+N0, N1 = rec.N0(), rec.N1()               # kappa normalization (norm="phi" for phi), L = 0..Lmax; N1: minutes
 N2 = rec.N2([100, 300, 1000])             # flat-sky N2 at chosen L
 
 pol = qb.Reconstruction(exp, "EB", Lmax=3000, spec=rec.spec)
@@ -44,7 +51,7 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 ```
 
 `Lmax` (the largest reconstruction multipole) defaults to 2 lmax. With lmax = 3000 the full-sky N1 at all L <= 3000
-takes about 0.7, 1.6 and 3 minutes for T, polarization and GMV on three threads (Table II of the note), and N2 at two
+takes about 0.7, 1.6 and 3 minutes for T, polarization and GMV on three threads (longer with `matrix=True`), and N2 at two
 multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30 at this lmax). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
 and N2_M and plots them, and runs map-level quadratic and MAP reconstructions and the Monte Carlo RDN0 and N1 on
 simulations.
@@ -258,7 +265,7 @@ T2u = k.T2loop(v1, v2, rec.clpp)
 
 **Iterative (MAP) reconstruction from maps.** `qebias.iterative.MAPLensing` finds the maximum a posteriori lensing
 potential of T, E, B data on the full sky (packed alm) or a periodic flat box (`sky="flat"`, n x n Fourier grids in
-the `flatsky.maps` conventions). The remapping uses ducc0 (spin synthesis with deflected angles on the
+the `flatsky.maps` conventions), as in Hirata & Seljak (2003) and Carron & Lewis (2017). The remapping uses ducc0 (spin synthesis with deflected angles on the
 sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradients (`cg_method="auto"`, for isotropic noise: when the
 largest C_lensed / N at the cut of the used T or E data exceeds 30, the Jacobian-weighted delensing preconditioner
 `"delens"` in data space if polarization is used, or `"data"` with isotropic `(C_lensed + N)^-1` for T alone;
@@ -564,6 +571,20 @@ N1 = n1u.real * norm
 All bias methods return unnormalized quantities: for estimators x and y the bias of the normalized cross spectrum is
 N_L / (R^x_L conj(R^y_L)).
 
+Any other separable estimator can be written as a sum of products of two filtered maps ("legs", see
+`qebias/estimators.py`) and used in the same way. For example, continuing from the above, an estimator of sources with a
+Gaussian profile from temperature, and its response to lensing:
+
+```python
+l = np.arange(lmax + 1)
+u = np.exp(-l * (l + 1) * np.radians(2 / 60) ** 2 / (16 * np.log(2)))   # profile of FWHM 2 arcmin
+F_T = qb.inverse_filter(Ctot, exp.lmin, exp.lmax_T, 0)                  # temperature only
+leg = qb.Leg(0, {0: u})                                                 # spin 0, u_l times the filtered T
+prof = qb.Estimator([qb.Term(leg, leg, 0.5 * np.ones(2 * lmax + 1))], F_T)
+pb = qb.FullSkyBiases(prof, prof, Ctot, Cg, Cperp=Cp)
+N0u, R_lens = pb.N0u().real, pb.response(field="lens").real
+```
+
 ## Modules
 
 | module | contents |
@@ -580,6 +601,48 @@ N_L / (R^x_L conj(R^y_L)).
 | `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies; `normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
 | `iterative` | map-level MAP lensing reconstruction (`MAPLensing`, `curl=True` joint gradient+curl): exact lensing operators on the sphere and flat sky (`CurvedLensingOp`, `FlatLensingOp`), isotropic and masked/anisotropic pixel noise (`CurvedPixelNoise`, `FlatPixelNoise`), Wiener filters with Eisenstat–Walker adaptive CG tolerance, analytic and MC mean fields (gradient and curl), and MAP power-spectrum debiasing (`calibrate_debias`, `MAPDebiasCalibration`, `map_response`, `map_n0`, `map_wiener`, `map_rdn0`, `map_mc_n1`, `empirical_response`, `split_half_mf`, `mf_noise_bias`, `debiased_spectrum`) |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
+
+## References and related codes
+
+Please cite the papers behind the parts you use, as well as this package.
+
+**Quadratic estimators and their biases**
+- W. Hu & T. Okamoto, ApJ 574, 566 (2002), [astro-ph/0111606](https://arxiv.org/abs/astro-ph/0111606), and
+  T. Okamoto & W. Hu, PRD 67, 083002 (2003), [astro-ph/0301031](https://arxiv.org/abs/astro-ph/0301031): the estimators
+  for pairs of fields, on the flat and full sky.
+- A. S. Maniyar et al., PRD 103, 083524 (2021), [2101.12193](https://arxiv.org/abs/2101.12193): the global
+  minimum-variance (GMV) estimator.
+- J. Carron & A. Lewis (2024), [2404.16797](https://arxiv.org/abs/2404.16797): spherical bispectra and quadratic estimators.
+- A. Lewis, A. Challinor & D. Hanson, JCAP 03 (2011) 018, [1101.2234](https://arxiv.org/abs/1101.2234): the
+  non-perturbative response with the lensed gradient spectra.
+- M. Kesden, A. Cooray & M. Kamionkowski, PRD 67, 123507 (2003),
+  [astro-ph/0302536](https://arxiv.org/abs/astro-ph/0302536): N1; D. Hanson et al., PRD 83, 043005 (2011),
+  [1008.4403](https://arxiv.org/abs/1008.4403): N2.
+- T. Namikawa, D. Hanson & R. Takahashi, MNRAS 431, 609 (2013), [1209.0091](https://arxiv.org/abs/1209.0091): bias hardening.
+- A. Cooray, M. Kamionkowski & R. R. Caldwell, PRD 71, 123527 (2005),
+  [astro-ph/0503002](https://arxiv.org/abs/astro-ph/0503002), and M. Robertson & A. Lewis (2023),
+  [2303.13313](https://arxiv.org/abs/2303.13313): the curl.
+
+**Iterative (MAP) reconstruction and delensing**
+- C. M. Hirata & U. Seljak, PRD 68, 083002 (2003), [astro-ph/0306354](https://arxiv.org/abs/astro-ph/0306354), and
+  J. Carron & A. Lewis, PRD 96, 063510 (2017), [1704.08230](https://arxiv.org/abs/1704.08230): the likelihood, its
+  gradient and mean field, and the maximization that `qebias.iterative` follows.
+- L. Legrand & J. Carron, PRD 105, 123519 (2022), [2112.05764](https://arxiv.org/abs/2112.05764), and PRD 108, 103516 (2023),
+  [2304.02584](https://arxiv.org/abs/2304.02584): the power spectrum of the MAP estimate, its N0 and N1, and its debiasing.
+- S. Belkner et al., ApJ 964, 148 (2024), [2310.06729](https://arxiv.org/abs/2310.06729): the curved-sky method
+  with masks of [delensalot](https://github.com/NextGenCMB/delensalot).
+- K. M. Smith et al., JCAP 06 (2012) 014, [1010.0048](https://arxiv.org/abs/1010.0048): iterative delensing forecasts.
+- K. M. Smith, O. Zahn & O. Dore, PRD 76, 043510 (2007), [0705.3980](https://arxiv.org/abs/0705.3980): multigrid
+  preconditioning of masked Wiener filters.
+- M. Reinecke, S. Belkner & J. Carron, A&A 678, A165 (2023), [2304.10431](https://arxiv.org/abs/2304.10431): fast lensing
+  and its adjoint with general spherical harmonic transforms.
+
+**Codes.** All spherical harmonic and non-uniform transforms are those of [ducc0](https://gitlab.mpcdf.mpg.de/mtr/ducc)
+(M. Reinecke), and the spectra come from [CAMB](https://camb.info)
+([astro-ph/9911177](https://arxiv.org/abs/astro-ph/9911177)). Results were checked against
+[plancklens](https://github.com/carronj/plancklens), [lensitbiases](https://github.com/NextGenCMB/lensitbiases),
+[LensIt](https://github.com/carronj/lensit), [lenspyx](https://github.com/carronj/lenspyx), delensalot,
+[tempura](https://github.com/simonsobs/tempura) and [falafel](https://github.com/simonsobs/falafel).
 
 ## Tests
 

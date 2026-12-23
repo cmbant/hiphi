@@ -912,7 +912,7 @@ def test_slow_masked_flat_paired_debias_unbiased():
     assert np.all(np.abs(z) < 3.5), f"Masked paired debias z={z}, n_ratio={n_ratio}"
 
 
-def test_debias_review_h():
+def test_debias_guards():
     """Data outside the cuts do not enter the semi-analytic RD-N0; simulations and MC N1 with lenses beyond Lmax; the
     mean-field noise of matched calibrations is subtracted once."""
     from qebias.iterative.solver import MAPResult

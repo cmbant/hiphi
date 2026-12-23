@@ -1,7 +1,7 @@
 """
-Monte Carlo N1 of lensing and curl estimators against the analytic N1, on the full sky or a flat-sky box (method note,
-test "Polarization simulations"), with maps.mc_n1 / flatsky.mc_n1_flat and skies from MAPLensing.simulate; also the
-lensing N1 of the other estimators and of cross-spectra (test "Simulations of other estimators").
+Monte Carlo N1 of lensing and curl estimators against the analytic N1, on the full sky or a flat-sky box, with
+maps.mc_n1 / flatsky.mc_n1_flat and skies from MAPLensing.simulate; also the lensing N1 of the other estimators and of
+cross-spectra.
 
 Each set g has two lensing potentials and two unlensed skies with noise: X_ak = lens(u_k, scale * phi_a) + n_k.  The
 pairs with the same lenses, (X11, X12), (X21, X22), minus those with different lenses, (X11, X22), (X21, X12), give

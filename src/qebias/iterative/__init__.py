@@ -1,8 +1,8 @@
-"""Map-level iterative (maximum a posteriori) lensing reconstruction on the full sky and the flat sky (method note,
-"Iterative reconstruction from maps"): lensing operators, noise models (isotropic harmonic and masked/anisotropic
-pixel noise), Wiener filters, analytic and MC mean fields, the MAP solver (gradient and optional joint curl),
-and power-spectrum debiasing (`calibrate_debias`, `MAPDebiasCalibration`, `map_response`, `map_n0`, `map_wiener`,
-`map_rdn0`, `map_mc_n1`, `empirical_response`, `split_half_mf`, `mf_noise_bias`, `debiased_spectrum`)."""
+"""Map-level iterative (maximum a posteriori) lensing reconstruction on the full sky and the flat sky (references in
+the README): lensing operators, noise models (isotropic harmonic and masked/anisotropic pixel noise), Wiener filters,
+analytic and MC mean fields, the MAP solver (gradient and optional joint curl), and power-spectrum debiasing
+(`calibrate_debias`, `MAPDebiasCalibration`, `map_response`, `map_n0`, `map_wiener`, `map_rdn0`, `map_mc_n1`,
+`empirical_response`, `split_half_mf`, `mf_noise_bias`, `debiased_spectrum`)."""
 from .operators import CurvedLensingOp, FlatLensingOp, alm_dot, flat_dot
 from .noise import IsotropicNoise, CurvedPixelNoise, FlatPixelNoise, gaussian_beam
 from .wiener import WienerFilter

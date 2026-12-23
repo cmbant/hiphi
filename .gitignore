@@ -1,5 +1,7 @@
 *.so
 *.egg-info/
 build/
+dist/
+.ipynb_checkpoints/
 __pycache__/
 .pytest_cache/

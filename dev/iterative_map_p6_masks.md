@@ -426,7 +426,7 @@ and exact per-$m$ ring-block Cholesky:
   Evaluating a fresh Monte Carlo mean field at every MAP iteration multiplies the cost by $(1 + N_{\rm mf})$. In
   practice `delensalot` computes the dominant $\phi = 0$ mask/anisotropy mean field $g^{\rm MF}(0)$ once from an
   ensemble of simulations (reusable across data realizations) and subtracts it as a constant across iterations.
-  However, as established in `qebias`'s isotropic validation (`fullsky_biases.tex`, Sec. "Iterative reconstruction from
+  However, as established in `qebias`'s isotropic validation (the method note, Sec. "Iterative reconstruction from
   maps"), omitting the $\phi$-dependent mean-field response $g^{\rm MF}(\phi) - g^{\rm MF}(0) \approx R^{\rm MF}\phi$
   biases the MAP amplitude low by ~15–20% for $T$ and ~1–5% for $EB$.
 

@@ -2,8 +2,7 @@
 
 Script: `tests/delensalot_compare.py` (same lenspyx simulation and spectra for both codes; delensalot and plancklens
 installed from GitHub, NextGenCMB/delensalot and carronj/plancklens). Default case: 1.5 muK-arcmin polarization,
-1 arcmin beam, lmax_unl = lmax + 300, Lmax = lmax, 4 threads. Raw outputs of the runs below were in
-`/home/user/runs/mfstudy` (not in the repository).
+1 arcmin beam, lmax_unl = lmax + 300, Lmax = lmax, 4 threads.
 
 ## 1. The two codes find the same MAP
 
@@ -65,7 +64,7 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
   estimates), and it reproduces the flat-sky table above to 0.05
   of the linear response up to lmax 2000 (0.1 at lmax 3000, where R^MF is small). Adding only the lensed power from
   lmax < l <= lmax_unl to the noise gives most of the effect; the rest is that the B data also measure those E modes.
-  Derivation in `meanfield.py` and `lensing_bispectrum/fullsky_biases.tex`.
+  Derivation in `meanfield.py`.
 - **Masked skies** (`mf="hybrid"`): the term added to the Monte Carlo g_MF(0) now uses the same functional, at the mean
   depth of the observed area and with the power of phi per observed area. It used the phi = 0 response at the
   full-sky-averaged depth, i.e. times fsky, although a MAP phi is already confined to the observed area. Simulated /
@@ -177,7 +176,28 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   nor the time. On flat-sky T, EB and TEB cases (lmax 500-2000) the scaling is clearly faster for deep polarization and
   about equal otherwise; for T it can cost one more iteration. Neither code has converged at high L after 10 iterations.
 
-## 6. lenspyx
+- **Repeated with the package after these changes** (delensalot fd870bb, December 2026; 1.5 muK-arcmin, 1 arcmin, lmax 1000,
+  10 iterations, same linear mean field, 4 threads): qebias 131 s with the evaluation at the start (99 CG iterations in the
+  run), delensalot 197 s (371). The correlations with the input agree to 0.002 for L >= 30.
+
+## 6. Masked Wiener filter at a lensed phi
+
+`EB`, HEALPix, cut |b| < 20 deg (fsky 0.66), white noise, unlensed CMB to lmax + 300, lenses to lmax, zero starting guess, 2 threads (another
+job was running). delensalot: `MAP_opfilt_aniso_p` with the one-stage `diag_cl` chain of its masked example; its multigrid
+chain was not tried. qebias: the default (`"dual_fcg"`, ring blocks), tolerance 1e-3. Both solve the same system: delensalot's operator has a relative residual
+of 6e-5 and 3e-4 on tight qebias solutions. Error: rms of E_WF relative to that solution.
+
+| case | solver | iterations | time | error, l = 2-30 | l > 30 |
+|---|---|---|---|---|---|
+| nside 128, lmax 250, 1.5 muK-arcmin, 1' | qebias | 25 | 18 s | 7e-3 | 6e-5 to 8e-5 |
+| | delensalot | 160 | 37 s | 1e-2 | 1e-3 to 2e-3 |
+| nside 512, lmax 1000, 3 muK-arcmin, 3' | qebias | 13 | 90 s | 2e-2 | 2e-4 to 3e-4 |
+| | delensalot | 80 | 111 s | 4e-2 | 1e-3 to 4e-3 |
+| | delensalot | 160 | 235 s | 2e-2 | 3e-4 to 9e-4 |
+
+The qebias times include the set-up of the preconditioner, needed once per `MAPLensing`.
+
+## 7. lenspyx
 
 qebias does not import lenspyx (optional `sims` extra). `CurvedLensingOp` calls the ducc0 routines that lenspyx's
 `deflection.lensgclm` wraps:

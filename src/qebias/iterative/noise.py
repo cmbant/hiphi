@@ -225,7 +225,8 @@ class IsotropicNoise:
         raw = (t, e, b)
         for i in used:
             if raw[i] is None:
-                raise ValueError(f"fields={self.fields!r} needs the {'TEB'[i]} data")
+                raise ValueError(f"fields={self.fields!r} needs the {'TEB'[i]} data (the order is t, e, b: "
+                                 "pass them by name, e.g. e=e, b=b)")
             if not np.all(np.isfinite(raw[i])):
                 raise ValueError(f"the {'TEB'[i]} data are not finite")
         maps_ = tuple(raw[i] if i in used else None for i in range(3))

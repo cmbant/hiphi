@@ -1,5 +1,5 @@
 """
-Maximum a posteriori (MAP) lensing reconstruction (method note, "Iterative reconstruction from maps"): minimizes
+Maximum a posteriori (MAP) lensing reconstruction (Hirata & Seljak 2003; Carron & Lewis 2017): minimizes
 
     J(phi) = (1/2) d^T Cov(phi)^-1 d + (1/2) ln det Cov(phi) + (1/2) phi^T Cpp^-1 phi,
 

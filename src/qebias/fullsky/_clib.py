@@ -68,7 +68,12 @@ def library(module, src, compile):
     try:
         path = importlib.import_module(module).__file__
     except ImportError:
-        return compile()
+        try:
+            return compile()
+        except (subprocess.CalledProcessError, OSError) as exc:
+            raise ImportError(f"{module} was not built at install time and compiling {os.path.basename(src)} failed: a C "
+                              "compiler (gcc or clang; set CC) and a writable cache directory (set QEBIAS_CACHE) are "
+                              "needed") from exc
     try:
         with open(src, "rb") as f:
             tag = hashlib.sha1(f.read()).hexdigest()

@@ -112,7 +112,7 @@ def test_T2loop_symmetry(kern):
     assert np.isclose(a, b, rtol=3e-2)
 
 
-def test_review_bugfixes_and_c_rounding(cmb):
+def test_bugfixes_and_c_rounding(cmb):
     """Regression tests for resp= parsing, _check_L with resp, zero response handling, pair_loops S3 with
     non-lensing kinds, y-z compatibility check, R_of sharing, and C-kernel rounding identity vs NumPy."""
     exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)

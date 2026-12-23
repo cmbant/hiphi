@@ -1347,7 +1347,7 @@ def test_dual_fallback_and_cap_classification(cmb):
         assert found is not None and len(found) == 2
 
 
-def test_review_edge_cases(cmb):
+def test_masked_edge_cases(cmb):
     """degrade with a coarse nside that does not divide the map's; forecast refuses a separate noise model."""
     import qebias as qb
     from qebias.iterative import CurvedPixelNoise, IsotropicNoise, MAPLensing, gaussian_beam
@@ -1971,7 +1971,7 @@ def test_per_hole_kl_lowrank_woodbury_T_and_P(cmb):
 
 
 def test_curved_holes_common_colatitude_and_cbb(cmb):
-    """Regression test for review Finding 1:
+    """Regression test:
     1. Many holes at a common colatitude (strong ring coupling) stay coupled and converge fast for T, TEB and EB
        (both exact per-pixel <= max_hole_modes and colatitude-clustered KL > max_hole_modes_P).
     2. Pure-E spin-2 hole Woodbury stays strictly SPD with no overshoot when C_BB > 0 (beating no-holes)."""
@@ -2044,8 +2044,8 @@ def test_curved_holes_common_colatitude_and_cbb(cmb):
     assert inf6_h["converged"] and inf6_h["iters"] < inf6_n["iters"]
 
 
-def test_review_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_path):
-    """Regression tests for review Findings 2, 4, and 5:
+def test_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_path):
+    """Regression tests:
     - _CongruenceRingPrecond C fast path matches Python path for C_unl^BB > 0 and nonzero TB/EB cross terms.
     - PerMode.__call__ C path matches Python path without holding a per-instance _call_cache.
     - Inactive _RingBlockPrecond.factor_nbytes() returns 0.
@@ -2164,8 +2164,8 @@ def test_review_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_pa
     assert list(cache_sub.glob("*.so")) == []
 
 
-def test_review_deep_pol_adaptive_inner_tol(cmb):
-    """Regression test for review Finding 3: ultra-deep polarization (dP=1.5 uK', snr_B_obs > 5) scales
+def test_deep_pol_adaptive_inner_tol(cmb):
+    """Regression test: ultra-deep polarization (dP=1.5 uK', snr_B_obs > 5) scales
     perturbation-FGMRES inner tolerances inversely with (1 + snr_B_obs) and disables float32 inner SHTs when
     snr_E_peak * 1e-7 exceeds half the inner tolerance, keeping outer iteration counts low and accurate."""
     rng = np.random.default_rng(923)

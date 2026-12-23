@@ -113,7 +113,8 @@ def norm_factor(L, norm):
         return (L * (L + 1)) ** 2 / 4
     if norm == "deflection":
         return L * (L + 1)
-    raise ValueError(f"norm must be 'phi', 'kappa' or 'deflection', not {norm!r}")
+    raise ValueError(f"norm must be 'phi', 'kappa' or 'deflection', not {norm!r}" + (
+        "" if isinstance(norm, str) else " (N0, RDN0 and N1 are always at all L = 0..Lmax: index the result)"))
 
 
 class Reconstruction:
@@ -129,6 +130,12 @@ class Reconstruction:
     def __init__(self, exp, fields="TEB", curl=False, spec=None, Lmax=None, perp=True, weights=None,
                  perp_weights=False, joint=None, est=None, camb_pars=None, spec_lmax=None, field=None, pairs=None,
                  **camb_kw):
+        if curl is not None and not isinstance(curl, (bool, int, np.bool_, np.integer)):   # e.g. spectra as 3rd argument
+            raise TypeError(f"curl must be True or False, not a {type(curl).__name__} (pass spectra as spec=)")
+        if "lmax" in camb_kw:
+            raise TypeError("Reconstruction has no lmax argument: the CMB multipoles are cut by the Experiment (lmax_T, "
+                            "lmax_P), Lmax is the largest reconstruction multipole and spec_lmax the range of the CAMB "
+                            "spectra")
         if field is None:
             field = "curl" if curl else (getattr(est, "field", None) or "lens")
         elif curl and field != "curl":
@@ -262,7 +269,8 @@ class Reconstruction:
             raise ValueError("xbar must have at least one multipole along axis 0")
         L = np.arange(xbar.shape[0])
         if L[-1] > self.Lmax:
-            raise ValueError(f"xbar extends to L = {L[-1]} > Lmax = {self.Lmax}")
+            raise ValueError(f"xbar extends to L = {L[-1]} > Lmax = {self.Lmax} (its first axis is L, as in the output "
+                             "of maps.qe_alm)")
         R = self._response()[L]
         with np.errstate(divide="ignore", invalid="ignore"):
             f = np.where(np.abs(R) > 0, field_norm(L, norm, self.field) / np.where(np.abs(R) > 0, R, 1.0), 0.0)

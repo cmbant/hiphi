@@ -17,6 +17,7 @@ import hashlib
 import os
 import re
 import threading
+import warnings
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -54,6 +55,14 @@ class Experiment:
     N_P: tuple = None
 
     def __post_init__(self):
+        for k in ("delta_T", "fwhm", "pol_factor"):
+            if not (np.isfinite(getattr(self, k)) and getattr(self, k) >= 0):
+                raise ValueError(f"{k} must be a finite number >= 0, not {getattr(self, k)!r}")
+        if 0 < self.fwhm < 0.01:
+            warnings.warn(f"fwhm = {self.fwhm:g} arcmin is a very small beam: fwhm is in arcmin, not radians", stacklevel=3)
+        if self.lmin > self.lmax_T and self.lmin_pol > self.lmax_P:
+            raise ValueError(f"no multipoles are left: lmin = {self.lmin} > lmax_T = {self.lmax_T} and lmin_P = "
+                             f"{self.lmin_pol} > lmax_P = {self.lmax_P}")
         for k in ("N_T", "N_P"):        # stored as tuples, so that the experiment stays hashable and comparable
             v = getattr(self, k)
             if v is not None:
@@ -171,6 +180,18 @@ def _version_tuple(v):
     return tuple(out + [0] * (3 - len(out)))
 
 
+def _import_camb():
+    """The camb module, with a message saying what to do when it is not installed."""
+    try:
+        import camb
+    except ModuleNotFoundError as e:
+        if e.name != "camb":
+            raise
+        raise ModuleNotFoundError("camb is needed to compute spectra: pip install camb (or pip install -e .[camb]), or "
+                                  "pass your own spectra (spec=)", name="camb") from e
+    return camb
+
+
 def camb_full_sky_available():
     """True if the installed CAMB computes full-sky lensed gradient spectra (get_lensed_gradient_cls(full_sky=...))."""
     import inspect
@@ -245,7 +266,7 @@ class CambLensing:
     the residual C^phiphi clpp_res (pp stays the full C^phiphi; pp_res is added).  Arguments as camb_spectra."""
 
     def __init__(self, lmax, pars=None, lens_potential_accuracy=4, full_sky=None, **kw):
-        import camb
+        camb = _import_camb()
         has_full = camb_full_sky_available()
         self.full_sky = has_full if full_sky is None else bool(full_sky)
         if self.full_sky and not has_full:
@@ -285,7 +306,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
     full_sky: full-sky gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation of LCH; default: when
     available.  The result has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
     full-sky perpendicular spectra at l < 30 change by up to 50% without it (they are small there)."""
-    import camb
+    camb = _import_camb()
     has_full = camb_full_sky_available()
     if full_sky is None:
         full_sky = has_full
