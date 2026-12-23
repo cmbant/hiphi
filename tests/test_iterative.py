@@ -37,6 +37,9 @@ def test_iterative_N0():
     W = mp.expected_response(n_iter=2, camb=c)
     W0 = mp.forecast(n_iter=2, camb=c).W
     assert len(W) == 601 and np.all(W[2:] > W0[2:]) and np.all(W[2:] < 1) and W[600] > 1.05 * W0[600]
+    assert np.array_equal(W, qb.IterativeLensing(exp, "EB", n_iter=2, camb=c, Lmax=600, Lmax_delens=600,
+                                                 solver_lmax_unl=mp.lmax_unl).W)
+    assert np.all(it.spec["pp_res"][601:] > 0)                   # (forecast: with the lenses above Lmax)
     # with a band that leaves nothing out it is the forecast
     a, b = (qb.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=3500, solver_lmax_unl=lu).W
             for lu in (None, 3500))
@@ -44,13 +47,14 @@ def test_iterative_N0():
     # the residual B modes: E to solver_lmax_unl by the residual lenses, unmeasured E by the reconstructed ones
     from qebias.iterative.meanfield import _ScatterEB
     it = qb.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=600, solver_lmax_unl=1500)
+    assert not np.any(it.spec["pp_res"][601:])
     K, EE, pp = _ScatterEB(1000, 1500, 600), s0["unl_EE"][:1501].copy(), s0["pp"][:601].copy()
     EE[:2] = pp[:2] = 0
     N = np.full(1501, np.inf)
     N[30:1001] = exp.noise(1000)[1][30:1001]
     un = EE / (1 + EE / N)
     BB = K.forward(EE, K.lenses(pp * (1 - it.W))) + K.forward(un, K.lenses(pp * it.W))
-    assert np.allclose(it.spec["len_BB"][2:1001], BB[2:1001], rtol=1e-8)
+    assert np.allclose(it.spec["len_BB"][2:1001], BB[2:1001], rtol=1e-8, atol=0)
     short = spectra.CambLensing(1400)
     with pytest.raises(ValueError, match="solver_lmax_unl"):
         qb.IterativeLensing(exp, "EB", n_iter=1, camb=short, Lmax=600, Lmax_delens=600, solver_lmax_unl=1500)

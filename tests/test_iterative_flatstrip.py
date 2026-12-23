@@ -227,7 +227,7 @@ def test_strip_block_without_weak_modes(fields):
         Q = V[:, keep] * np.sqrt(ev[keep])
         assert np.max(np.abs(P - P.T)) < 1e-6 * np.max(np.abs(P))
         e = np.linalg.eigvalsh(Q.T @ (0.5 * (P + P.T)) @ Q)
-        assert e[0] > 0.6 and e[-1] < 1.44, (snr, e[0], e[-1])
+        assert e[0] > 0.6 and e[-1] < 1.56, (snr, e[0], e[-1])
 
 
 @pytest.mark.parametrize("fields,case", [("T", "disc"), ("EB", "QU"), ("TEB", "QU"), ("TEB", "no T")])

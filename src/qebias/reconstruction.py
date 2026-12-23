@@ -717,8 +717,8 @@ class IterativeLensing:
     (all of it outside the cuts of the experiment) are added to the residual spec["len_BB"] of each step, to first
     order in C^phiphi: a B-mode residual K[C^E, C^phiphi] - K[W^E C^E, W C^phiphi].  They matter for deep polarization
     with a low lmax (they raise N0 by 12-17% for EB at 1.4 muK-arcmin and lmax 1000), and little when lmax reaches
-    the noise.  False: the residual lenses act alone, as in other codes.  solver_lmax_unl: take the residual B
-    modes in the filter to come only from E up to this multipole and lenses up to Lmax_delens, which gives the W that a
+    the noise.  False: the residual lenses act alone, as in other codes.  solver_lmax_unl: leave out all lenses above
+    Lmax_delens from the spectra of the filter, and take its residual B modes only from E up to this multipole, which gives the W that a
     map-level solver of that band assumes, rather than that of a real sky (N1 and clpp_res still have all lenses).
 
     N0 + N1 predicts the correlation of the MAP estimate with the lenses, rho^2 = C / (C + N0 + N1).  W is only an
@@ -785,7 +785,8 @@ class IterativeLensing:
             W[L < 2] = 0
             self.Ws.append(W)
             res = clpp[:Ld + 1] * (1 - W)
-            spec = camb.spectra(clpp_res=res, gradgrad=False)
+            # (CAMB takes the full C^phiphi beyond the length of clpp_res: zeros leave those lenses out)
+            spec = camb.spectra(clpp_res=res if solver_lmax_unl is None else np.append(res, np.zeros(50000)), gradgrad=False)
             if self._unres is not None:
                 spec = {**spec, "len_BB": self._unres.add(spec["len_BB"], clpp[:Ld + 1] * W, res)}
         self.rec, self.spec, self.Lmax, self.Lmax_delens = self.steps[-1], spec, Lmax, Ld

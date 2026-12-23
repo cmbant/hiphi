@@ -13,7 +13,7 @@ Implemented:
   assembled from the circulant of the weight profile and stored as explicit inverses. Exact for a weight depending
   on one axis (2 iterations).
 - `_StripSweepPrecond`: x, y, x sweep of the strips of the column-wise and row-wise *peak* weights. With references
-  that dominate the weight each strip has spectrum in (0, 1], so the sweep is SPD without damping (the plan's "mean
+  that dominate the weight each strip has spectrum in (0, 1] (up to 1.56 with the weak modes left out, below), so the sweep is SPD without damping (the plan's "mean
   over observed pixels" would have needed damping).
 - Flat `"dual_fcg"`: harmonic PCG with these at `phi = 0`, and at a lensed `phi` the perturbation FGMRES of the
   sphere (with its polarization delensing correction), which needed only three flat-specific changes. Without a
@@ -142,9 +142,10 @@ only); a low-l Galerkin solve for a central hole (2.2 to 1.8 s).
 leaves uncoupled, so these solves also stop on |r| / |u|. Close to phi = 0 a warm start is slower than before (`TEB`:
 84 iterations against 15 for a deflection 0.05 of the true one).
 
-**Memory of the strip blocks.** Modes with S/N e < 0.1 in power (per field, at the peak weight) are left out: with the rest
-solved exactly the product with the reference operator has eigenvalues at most (1 + e)(1 + (e / (1 + e))^1/2) = 1.43, below
-the limit of 2 of the sweep. Blocks with S/N below 100 are in single precision (with a limit of 1e4, solves to 1e-9 take
+**Memory of the strip blocks.** Modes with S/N < 0.1 in power (per field, at the peak weight) are left out. The left-out part of
+the operator has norm e <= 0.2 (both T and E of a mode, fully correlated; close to 0.1 for CMB spectra). With the rest solved
+exactly, the product with the reference operator has eigenvalues at most 1 + e/2 + (e + e^2/4)^1/2 = 1.56, below the
+limit of 2 of the sweep. Blocks with S/N below 100 are in single precision (with a limit of 1e4, solves to 1e-9 take
 twice the iterations). Old and new, 1.4' beam, PCG to 1e-6 at phi = 0:
 
 | | set-up | blocks | iterations |
@@ -155,7 +156,7 @@ twice the iterations). Old and new, 1.4' beam, PCG to 1e-6 at phi = 0:
 | `T`, 30 degrees, lmax 3000, 6 muK-arcmin, rectangle | 9.7 -> 10 s | 1.25 -> 1.16 GB | 2 -> 2 |
 | `EB`, 45 degrees, lmax 3000, 6 muK-arcmin, rectangle | 58 s | (17 estimated) -> 3.4 GB | 7 |
 
-Full `EB` MAP runs with one cut take the same time as before.
+MAP runs with one cut apply the strips about 1.5 times more often and take the same time to 10% more.
 
 Open: real cos/sin strip blocks and HODLR for boxes with lmax * box above about 2500; the same algebra on the sphere, with the ring sweep
 as the global part; stage 5.

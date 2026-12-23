@@ -394,7 +394,7 @@ sphere. On a 15-degree box (n = 256, 4' beam, lmax 1500, tolerance 1e-6, four co
 | annulus | `T`, 3 muK-arcmin | 16 s | 69, 4 s | 8, 10 s |
 
 The set-up (for the unlensed and the lensed covariance) is done once per `MAPLensing`. The strip blocks are dense: 21 MB
-for `T` and 130 to 190 MB for `TEB` at this size, growing as the cube of `lmax * box` (3.4 GB for `EB` on a 45-degree box
+for `T` and 80 to 190 MB for `TEB` at this size, growing as the cube of `lmax * box` (3.4 GB for `EB` on a 45-degree box
 at 6 muK-arcmin and lmax 3000); the tiles take 30 to 160 MB,
 growing with the length of the edges. For `T` on a disc at n = 512 and lmax 3000 the solves take 53 iterations (12 s)
 and 20 outer iterations (62 s). `prec="iso"` selects the earlier pixel-dual solver, which does not converge on
