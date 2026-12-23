@@ -544,7 +544,7 @@ class _Level:
         reach = 2.9 * cell + REACH * unit
         K0, K1 = (_Kernel(f, self.spin, lmax, 2 * reach) for f in (G * self.F, G * self.F * t))
         far = self._distant(G * self.F * t, REACH * unit, REACH * unit + 2 * cell) * np.sum(self.w) / (4 * np.pi)
-        far[:, :lmax + 1] += G * (self.F * t) ** 2
+        far[:self.nc, :lmax + 1] += G * (self.F * t) ** 2
         K2 = _Kernel(far, self.spin, lmax, 2 * reach)
         sub = np.arange(1 << (2 * k))
 
@@ -674,10 +674,11 @@ class _ScalarOrSpin2:
         while 2 * ns < lmax:
             ns *= 2
         w = noise.ninv_T if spin == 0 else 0.5 * (noise.ninv_P[0] + noise.ninv_P[2])
-        # The sweep needs F A < 2, so that the few pixels much deeper than the reference count as less deep.  Above
-        # lmax = 2 nside the quadrature of the pixels exceeds one, which the reference depth then includes
+        # The sweep needs F A < 2, so that the few pixels much deeper than the reference count as less deep.  For HEALPix
+        # above lmax = 2 nside, and other grids too coarse for an exact quadrature, the reference depth includes the norm
+        # of the quadrature, which exceeds one
         points, top = None, 1.5 * w0
-        if noise.nside is not None and lmax > 2 * noise.nside:
+        if noise.nside is None or lmax > 2 * noise.nside:
             w0 = w0 * max(1.0, noise.dual_quad_norm())
         data = noise.geom, np.minimum(w, top * noise.wpix) / w0
         nested = noise.nside is not None and noise.nside & (noise.nside - 1) == 0

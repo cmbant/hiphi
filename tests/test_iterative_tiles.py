@@ -1,13 +1,16 @@
 """Tile preconditioner of the curved-sky Wiener filter (qebias.iterative.curvedtiles)."""
+import warnings
+
 import ducc0
 import numpy as np
 import pytest
 
 from qebias import spectra
+from qebias.maps import GLGrid
 from qebias.iterative import CurvedLensingOp, CurvedPixelNoise, WienerFilter
 from qebias.iterative import _clib, curvedtiles
 from qebias.iterative.operators import _pixel_angles
-from qebias.iterative.wiener import _make_curved_ring_precond
+from qebias.iterative.wiener import _hole_pixels, _make_curved_ring_precond
 
 
 @pytest.fixture(scope="module")
@@ -173,6 +176,99 @@ def test_choice_of_preconditioner(cmb):
         kind(gal, np.where(l < 10, 0.0, 1.0), "tiles")
 
 
+def _edge(x, width):
+    """0 for x < 0 rising to 1 at x = width (degrees)."""
+    return 0.5 - 0.5 * np.cos(np.pi * np.clip(x / width, 0, 1))
+
+
+@pytest.mark.parametrize("case, kind", [("tilted cut, holes", "TilePrecond"), ("clouds", "_RingBlockPrecond"),
+                                        ("large clouds", "TilePrecond"), ("two caps", "_DisjointCapPrecond"),
+                                        ("sharp cuts", "TilePrecond"), ("deep cuts, holes", "_MultiAxisRingPrecond")])
+def test_choice_converges(cmb, case, kind):
+    """The automatic choice for apodized cuts, holes and caps, and that it converges."""
+    lmax, ns = 120, 64
+    v = _healpix(ns)
+
+    def dist(theta, phi):
+        return np.degrees(np.arccos(np.clip(v @ _vectors(np.radians(theta), np.radians(phi)), -1, 1)))
+
+    def lat(theta, phi):
+        return np.abs(90 - dist(theta, phi))
+    spots = [(35, 20), (145, 140), (140, 270)]
+    depth, fwhm = 20.0, 6.5
+    if case == "tilted cut, holes":
+        m = _edge(lat(60, 20) - 20, 3)
+        for c in ((100, 30), (45, 250), (130, 190), (20, 100)):
+            m = m * _edge(dist(*c) - 4, 3)
+    elif "clouds" in case:
+        m = _edge(lat(0, 0) - 20, 3)
+        for c in spots:
+            m = m * _edge(dist(*c) - (6 if case == "clouds" else 22), 3)
+    elif case == "two caps":
+        m = np.maximum(_edge(25 - dist(140, 30), 4), _edge(25 - dist(60, 200), 4))
+    else:
+        dec, gal = 90 - dist(0, 0), lat(62, 200)
+        if case == "sharp cuts":
+            m = 1.0 * ((dec > -60) & (dec < 20) & (gal > 15))
+        else:
+            m = _edge(dec + 60, 3) * _edge(20 - dec, 3) * _edge(gal - 15, 3)
+            for c in ((110, 100), (120, 330)):
+                m = m * _edge(dist(*c) - 2.5, 0.5)
+            depth, fwhm = 5.0, 1.0
+    l = np.arange(lmax + 1)
+    beam = np.exp(-0.5 * l * (l + 1) * (fwhm / lmax) ** 2 / (8 * np.log(2))) * (l > 1)
+    op, _, C = _setup(cmb, "T")
+    noise = CurvedPixelNoise.healpix(ns, lmax, ninv_T=m * 4 * np.pi / len(v) / (depth * np.pi / 10800) ** 2, beam_T=beam,
+                                     fields="T", nthreads=2)
+    wf = WienerFilter(op, C, noise=noise, prec="multigrid")
+    assert type(wf.M).__name__ == kind
+    info = wf.solve(None, _random(op, noise, C, np.random.default_rng(3)), tol=1e-5, maxiter=60, method="dual_fcg")[3]
+    print(case, info["iters"])
+    assert info["converged"] and info["iters"] < (250 if "deep" in case else 80)
+
+
+@pytest.mark.parametrize("gl", [False, True])
+def test_hole_pixels(cmb, gl):
+    """Compact holes of the ring blocks: with their apodized edges, also across phi = 0, but not depth variations."""
+    noise = _setup(cmb, "T", lmax=60, ns=32, gl=gl)[1]
+    v = _vectors(*_pixel_angles(noise.geom))
+    lat, lon = np.degrees(np.arcsin(v[:, 2])), np.arctan2(v[:, 1], v[:, 0])
+    depth = np.where(np.abs(lat) > 15, 1 + np.sin(np.radians(lat)) ** 2, 0) * noise.wpix
+    d = np.degrees(np.arccos(np.clip(v @ _vectors(np.radians(50), 0.0), -1, 1)))
+    hole, dens = _hole_pixels(noise, depth * _edge(d - 8, 6))
+    assert np.array_equal(hole, (_edge(d - 8, 6) < 0.3) & (depth > 0))
+    np.testing.assert_allclose(dens, (depth / noise.wpix)[noise.geom["ringstart"].astype(int)], rtol=0.15)
+    for m in (1 + 0.8 * np.cos(lon), np.where(d < 10, 0.2, 1.0), np.where(d < 10, 30.0, 1.0)):
+        assert not np.any(_hole_pixels(noise, depth * m)[0])
+    # a small hole in a region of low depth does not take the region with it
+    small = d < 6
+    assert np.array_equal(_hole_pixels(noise, depth * (1 - 0.8 * np.cos(lon)) * ~small)[0], small & (depth > 0))
+
+
+def test_crowded_and_tilted(cmb):
+    """Apodized holes that fill most of a ring keep their correction, and a slightly tilted cut is not one about z."""
+    op, noise, C = _setup(cmb, "T")
+    v = _healpix(64)
+
+    def dist(theta, phi):
+        return np.degrees(np.arccos(np.clip(v @ _vectors(np.radians(theta), np.radians(phi)), -1, 1)))
+    m = (np.abs(v[:, 2]) > np.sin(np.radians(15))) * 1.0
+    for k in range(20):
+        m = m * _edge(dist(70, 18 * k) - 5, 2)
+    w = m * noise.ninv_T.max()
+    nz = CurvedPixelNoise.healpix(64, 120, ninv_T=w, beam_T=noise.beam_T, fields="T", nthreads=2)
+    wf = WienerFilter(op, C, noise=nz, prec="ring")
+    info = wf.solve(None, _random(op, nz, C, np.random.default_rng(4)), tol=1e-5, maxiter=30, method="dual_fcg")[3]
+    assert info["converged"] and info["iters"] < 150
+    op, noise, C = _setup(cmb, "EB")
+    kinds = []
+    for tilt in (0, 2.5):
+        cut = np.abs(90 - dist(tilt, 40)) > 20
+        nz = CurvedPixelNoise.healpix(64, 120, ninv_P=cut * noise.ninv_P[0].max(), beam_P=noise.beam_P, fields="EB", nthreads=2)
+        kinds.append(type(_make_curved_ring_precond(op, nz, C, "EB")).__name__)
+    assert kinds == ["_RingBlockPrecond", "TilePrecond"]
+
+
 def _solve(op, noise, C, d, **kw):
     wf = WienerFilter(op, C, noise=noise, prec="tiles")
     return wf.solve(None, d, tol=1e-6, maxiter=20, method="dual_fcg", **kw)[3]
@@ -202,6 +298,30 @@ def test_unusual_input(cmb):
     op, noise, C = _setup(cmb, "EB", lmax=60, ns=32)
     C[2:, 1, 2] = C[2:, 2, 1] = 0.1 * np.sqrt(C[2:, 1, 1] * C[2:, 2, 2])
     assert not curvedtiles.TilePrecond.supported(noise, C, "EB")
+
+
+def test_coarse_grid(cmb):
+    """Grids without an exact quadrature: a warning if they do not carry the band, and tiles that stay positive."""
+    lmax = 60
+    op, _, C = _setup(cmb, "T", lmax=lmax)
+    beam = np.exp(-6.5 ** 2 / (16 * np.log(2)) * (np.arange(lmax + 1) / lmax) ** 2) * (np.arange(lmax + 1) > 1)
+    for band, coarse in ((lmax, True), (2 * lmax, False)):
+        g = GLGrid(band, lmax, nthreads=2)
+        w = (_irregular(_vectors(*_pixel_angles(g.geom))) > 0) * g.wpix / (20 * np.pi / 10800) ** 2
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            noise = CurvedPixelNoise.gl(band, lmax, ninv_T=w, beam_T=beam, fields="T", nthreads=2)
+        assert any("too coarse" in str(r.message) for r in rec) == coarse
+        assert (noise.dual_quad_norm() > 1.5) == coarse
+        M = _make_curved_ring_precond(op, noise, C, "T", kind="tiles")
+        F = M.parts[0][2].level.F[0][curvedtiles._alm_l(lmax)]
+        x = np.random.default_rng(8).standard_normal((1, len(F))) + 0j
+        x[:, curvedtiles._alm_l(lmax) < 2] = 0
+        for _ in range(40):                             # largest eigenvalue of F A, which the sweep needs below 2
+            x = F * (x + M.S_d(noise.apply_Ninv(M.S_d(x))))
+            x /= np.sqrt(op.dot(x, x))
+        Ax = x + M.S_d(noise.apply_Ninv(M.S_d(x)))
+        assert op.dot(x, Ax) < 1.6 * op.dot(x, x / F)
 
 
 def test_order_of_rings(cmb):

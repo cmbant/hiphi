@@ -259,7 +259,7 @@ T2u = k.T2loop(v1, v2, rec.clpp)
 **Iterative (MAP) reconstruction from maps.** `qebias.iterative.MAPLensing` finds the maximum a posteriori lensing
 potential of T, E, B data on the full sky (packed alm) or a periodic flat box (`sky="flat"`, n x n Fourier grids in
 the `flatsky.maps` conventions). The remapping uses ducc0 (spin synthesis with deflected angles on the
-sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradients (`cg_method="auto"`: when the
+sphere, NUFFT on the flat sky), the Wiener filter is solved by conjugate gradients (`cg_method="auto"`, for isotropic noise: when the
 largest C_lensed / N at the cut of the used T or E data exceeds 30, the Jacobian-weighted delensing preconditioner
 `"delens"` in data space if polarization is used, or `"data"` with isotropic `(C_lensed + N)^-1` for T alone;
 otherwise `"whitened"` in the unlensed frame), the
@@ -313,7 +313,8 @@ pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver choose
 - flat-sky `"EB"` with every pixel observed to at least 1% of the peak weight (smooth depth variation, no cut):
   `"whitened"`, 2 to 10 times faster there than the two dual methods;
 - other shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
-- other deep flat-sky `"EB"`: Jacobian-weighted delensing dual `"delens"`;
+- other deep flat-sky `"EB"`: `"dual_fcg"` with strip blocks for a cut along one direction without large holes (2 to 4 times faster there), and
+  the Jacobian-weighted delensing dual `"delens"` otherwise;
 - high-S/N flat-sky `"T"`/`"TEB"`: `"dual_fcg"` with strip-block and tile preconditioners (below);
 - high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside`,
   `"whitened"` if `lmax_unl = lmax_dat` and otherwise `"delens"`) with a per-m ring-block preconditioner
@@ -326,8 +327,9 @@ The ring-block preconditioner factors the azimuthally averaged noise coupling pe
 hierarchical low-rank (HODLR) factorization above (packed into a lower-triangular C/OpenMP forest for fast batched and
 single-vector solves). Each field gets its own multipole cap, covering all multipoles with C_l/N_l > 2 up to
 `lmax_dat`; `ring_lmax` (an `int`, a `(l_T, l_P)` tuple or a dict) caps them to save memory. Masks that are
-axisymmetric about some axis, including tilted cuts, use one ring-block axis, with compact point-source holes added
-through low-rank Woodbury corrections (spin 0 for `T`, and pure-E spin 2 for `Q`/`U` when the holes are deep and
+axisymmetric about some axis, including tilted cuts, use one ring-block axis. If it is the axis of the map, compact holes are added
+through low-rank Woodbury corrections; a hole includes its apodized edge, up to 0.3 of the typical weight of the ring, but has
+to contain unobserved pixels, so that variations of the depth do not count (spin 0 for `T`, and pure-E spin 2 for `Q`/`U` when the holes are deep and
 resolved; large HEALPix hole masks automatically switch to an orthonormal per-hole Karhunen-Loève low-rank basis with
 colatitude-clustered capacitance preserving cross-hole ring coupling). Two intersecting circular cuts, such as a tilted
 declination band intersected with a Galactic cut, use a two-axis multiplicative Schwarz sweep (with a corner correction
@@ -345,12 +347,14 @@ correlation functions of the signal; a smooth projection does the same deep insi
 the same problem at half the resolution, down to a dense matrix at `l <= 48`. `prec="multigrid"`, which `MAPLensing` selects
 by default at high S/N (`WienerFilter` does not: pass it there), takes it when the mask has regions that the ring blocks do
 not describe and that contain a circle of radius `pi / l`, with `l` the highest multipole with `C_l/N_l > 2`: edges that
-wave by more than that, large holes between two cuts, separate patches with holes. Unless
-the S/N per mode at `lmax_dat` is above 3000, it also replaces the two-axis sweep for `T` where sharp edges are less regular
-than those of two cuts, and for all fields from `l = 1000`, where the sweep needs much more memory.
+wave by more than that, holes in a tilted cut or between two cuts, separate patches with holes. Holes in a cut about the
+axis of the map stay with the ring blocks up to a radius of `14 pi / l` and about 3000 modes in all. The two-axis sweep is
+also replaced for `T` with sharp edges, and for all fields from `l = 1000`, where it needs much more memory, but not if the
+S/N per mode at the cap of the blocks is above 3000, where the tiles are slow or fail; in that case, and for polarization alone,
+masked regions that the blocks do not describe are allowed up to a radius of `2 pi / l`.
 Variations of the depth without masked pixels are left to the ring blocks. `prec="tiles"` always uses it (if there are
 masked pixels or varying depth) and `prec="ring"` never; `ring_lmax` caps it as it caps the ring blocks. It needs beams and
-spectra without zeros between `l = 2` and the cap, and no T-B or E-B correlation; without these a warning says that an
+spectra without zeros between `l = 2` and the cap, no signal in `T` below `l = 2`, and no T-B or E-B correlation; without these a warning says that an
 irregular mask is left to the ring blocks. `Q` and `U` enter by their mean weight only, so that very unequal weights cost
 iterations. The set-up time and memory grow with the length of the edges in units of the smallest wavelength. On 4 cores, for a footprint
 with an irregular edge (`fsky` 0.44) and 3000 holes at nside 2048, 6 muK-arcmin in `T` and a 1.4' beam, to a tolerance of 1e-5:
@@ -390,7 +394,8 @@ The set-up (for the unlensed and the lensed covariance) is done once per `MAPLen
 for `T` and up to 190 MB for `TEB` at this size, growing as the cube of `lmax * box`; the tiles take 30 to 160 MB,
 growing with the length of the edges. For `T` on a disc at n = 512 and lmax 3000 the solves take 53 iterations (12 s)
 and 20 outer iterations (62 s). `prec="iso"` selects the earlier pixel-dual solver, which does not converge on
-high-S/N patches. Deep masked `"EB"` keeps `"delens"`, which is faster there at a lensed `phi`. At `phi = 0`,
+high-S/N patches. Deep `"EB"` on a patch bounded along both axes keeps `"delens"`, whose
+iterations are cheap on the flat sky: it takes several times more of them but less time at a lensed `phi`. At `phi = 0`,
 mean-field simulations are batched as on the sphere. A masked MAP run for `T` on the disc, with its mean-field
 simulations, converges in 42 s.
 

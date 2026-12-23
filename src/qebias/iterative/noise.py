@@ -309,6 +309,12 @@ class CurvedPixelNoise:
             ringstart=np.ascontiguousarray(geom["ringstart"], dtype=np.uint64),
         )
         self.npix = int(np.sum(self.geom["nphi"]))
+        th = np.sort(self.geom["theta"])
+        if nside is None and (np.max(self.geom["nphi"]) < 2 * self.lmax_dat + 1
+                              or (len(th) > 1 and np.median(np.diff(th)) > 1.05 * np.pi / (self.lmax_dat + 0.5))):
+            warnings.warn(f"the pixels are too coarse for lmax_dat = {self.lmax_dat} (2 lmax + 1 pixels per ring and rings "
+                          "pi / lmax apart are needed): the Wiener filter converges slowly or not at all",
+                          RuntimeWarning, stacklevel=2)
         if wpix is None:
             raise ValueError("wpix (the solid angle of each pixel, or one value for equal-area pixels) is needed for a "
                              "custom geometry")

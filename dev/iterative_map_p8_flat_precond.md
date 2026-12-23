@@ -167,6 +167,10 @@ muK-arcmin row, where neither method always converged):
 
 So "auto" takes `"whitened"` for R < 100. With a patch edge, holes or apodization (R infinite) it does not converge in 200
 iterations at 1 muK-arcmin, where `"delens"` takes 3 to 6 s a solve; `"dual_fcg"` needs a sixth of the iterations but 5 to 50 s.
+A cut along one direction is the exception, as one set of strip blocks describes it: `"dual_fcg"` takes 5, 9 and 31 s for `EB` MAP
+runs of 8 iterations with 5, 2 and 0.7 muK-arcmin in T, against 10, 27 and 117 s with `"delens"` (9, 13 and 67 s against 10, 23 and 131 s
+with 15 holes; n = 256, 15 deg, 2' beam, lmax 1500, lmax_unl 2000, 2 threads), so "auto" takes it there. On the sphere every iteration costs
+transforms that dominate, so fewer iterations win and deep `EB` always uses `"dual_fcg"`.
 The S/N in the rule uses the typical peak weight, so that a few very deep pixels do not change the choice.
 
 **L-BFGS on deep polarization** (1.4 muK-arcmin polarization noise, 1' beam, lmax 1000) takes 24 (`EB`) and 32 (`TEB`)
@@ -232,6 +236,18 @@ iterations and 0.9 s against 64 and 10 s, nside 64), for apodized edges, and abo
 the tiles fail (`T`, apodized, nside 32, S/N 1e4: 81 iterations against no convergence in 150); for `T` with sharp edges
 at lower S/N the tiles take half its iterations (39 against 69 at an S/N of 10, nside 64).
 
+A second review found six more kinds of mask with a poor choice, each reproduced (iterations of the choice before and now):
+holes in a tilted, apodized cut (the hole correction only works about the z axis of the map; no convergence, 36); apodized
+clouds of 6 and 10 deg in a cut (no convergence, 37 and 42); two caps 159 deg apart, which were taken for a
+single cut because the test for coaxial patches allowed 25 deg (now 10; no convergence, 5); `T` with sharp cuts (148, 44); small holes
+between two cuts for polarization (tiles 7 times slower in all than the sweep) and at a high S/N at the cut (no convergence,
+201 with the sweep). Apodized holes also failed with the ring blocks, since only pixels of zero weight
+counted as part of a hole. A hole now is a connected region below 0.3 of the median weight of the ring that contains pixels
+below 0.03 of it (`_hole_pixels`); a threshold alone also took scan-strategy depth variation for holes, with up to 8 times
+the set-up time and twice the iterations. The ring profile is that of the pixels outside the holes. With up to 400 modes a hole
+(before 64), an apodized hole of 8 deg at lmax 256 takes 14 iterations (before 150). Ring blocks need 4 to 11 iterations for sharp holes of
+radius 14 pi / l, about 400 modes, and more than 100 at 18 to 20 pi / l, where the tiles take 23, hence the limit of 14 pi / l.
+
 **Depth.** Variations by a factor of up to 4 inside the footprint change the count by one or two (`EB` 12 to 13, `T` 40 to 42).
 
 **Against ring blocks** (first version). `T`, nside 64, lmax 120, irregular mask, iterations (error) for tiles and for ring blocks: 360 (2e-4) and 360
@@ -256,22 +272,32 @@ The last two lines show that pixels much smaller than the band needs do not chan
 the correlation with the input rises from 0.832 (QE) to 0.869 at L = 30-150 and from 0.740 to 0.787 at L = 150-400.
 
 **Precision.** The maps of the tiles and of the interior term, and all maps of polarization, are in single precision without a
-change in the count. The operator of the finest `T` level is not: single precision costs 10% more iterations at 40
+change in the count. The operator of the `T` levels (its transforms) is not: single precision costs 10% more iterations at 40
 muK-arcmin and stalls at an S/N of 1e4 at the cut.
+
+**Tried and not used.** An independent scan of all constants (irregular masks, nside 256, lmax 500; `T` with an S/N of 4 and 5000 at
+the cut, `EB` at 1 and 2 muK-arcmin) found no combination with clearly fewer iterations. Two steps with F before and after the tiles on the
+finest level give 27 iterations instead of 36 for `EB` at 2 muK-arcmin, but the same time (26 and 27 s), and 62 instead of 65 for `T` at
+6 muK-arcmin (31 and 28 s). Steps of 1.3 F save 10% of the `EB` iterations and none for `T`, and leave little margin below the
+limit of 2 for the largest eigenvalue of F A on coarse grids. At a high S/N at the cut the slowest modes are those near
+lmax deep inside the mask, which the taper of the interior term leaves out; without it that term leaks into the observed area.
 
 ## 1. Where the two skies stand
 
 | | sphere | flat box |
 |---|---|---|
-| `phi = 0`, high-S/N `T`/`TEB` | harmonic PCG with per-m ring blocks (`_RingBlockPrecond`), HODLR, C kernel | pixel dual PCG with the peak-depth Woodbury, up to 1500 iterations |
-| compact holes | low-rank Woodbury (per pixel or per-hole KL basis) | left to CG |
-| two cuts / separate patches | two-axis Schwarz sweep with corner term; block-Jacobi | none |
-| lensed `phi` | perturbation FGMRES about the cached `phi = 0` solution, delensing correction for P | flexible CG, inner capped dual PCG on `A_0(C_len)` |
-| mean-field simulations | batched through the shared ring factorization (`solve_zero_batch`) | one at a time |
-| depth variation | ring profile exact; the rest left to CG | left to CG |
+| `phi = 0`, cuts along one axis | per-m ring blocks (HODLR), about any axis | strip blocks (dense), along a pixel axis or a diagonal |
+| two cuts, separate patches | two-axis sweep with corner term; block-Jacobi | two-strip sweep; tiles for patches |
+| any other footprint | multilevel tiles (`curvedtiles.py`) | tiles between the strips (`flatstrip.py`) |
+| compact holes | low-rank correction about the z axis, otherwise tiles | left to CG if small, otherwise tiles |
+| lensed `phi`, `T`/`TEB` | perturbation FGMRES about the cached `phi = 0` solution | the same |
+| lensed `phi`, deep masked `EB` | the same | `"delens"` (cheap iterations), `"dual_fcg"` for one cut |
+| depth variation without a mask, deep `EB` | `"dual_fcg"` | `"whitened"` |
+| mean-field simulations | batched (`solve_zero_batch`) | batched |
+| cap of the block memory | `ring_lmax` | none (up to 0.7 GB for `TEB` at n = 512, lmax 3000) |
 
-The flat sky therefore fails on the patch edge (over 2000 iterations at 3 muK-arcmin), and separately on depth
-variation (about 1900).
+Before this work the flat sky had none of the blocks: it failed on the patch edge (over 2000 iterations at 3 muK-arcmin), and
+separately on depth variation (about 1900). Sections 2 to 4 are the plan made at that time.
 
 ## 2. Three results from the prototypes
 
