@@ -252,6 +252,21 @@ def test_wide_beam(cmb):
         assert np.all(v >= 0) and np.all(v[2:np.flatnonzero(v)[-1]] > 0)          # and no gaps
     assert np.all(np.abs(src.full.response(field="src")[L]) < 1e-10 * np.abs(src.response()[L]))
     lim = np.flatnonzero(src.est.terms[2].A.w[0])[-1]
-    assert src.Cresp[lim, 0, 0] > 0.05 * src.Ctot[lim, 0, 0] and np.all(src.Cresp[lim + 1:, 0, 0] <= 0.05 * src.Ctot[lim + 1:, 0, 0])
+    x = src.Cresp[:, 0, 0] / np.maximum(src.Ctot[:, 0, 0], 1e-30)
+    x = x / np.max(x[30:])
+    assert x[lim] > 0.05 and np.all(x[lim + 1:] <= 0.05)
     k = qb.Reconstruction(e, "T", spec=cmb, Lmax=500, perp=False, weights="shear", weights_kw=dict(sources="src", min_signal=0.3))
     assert np.flatnonzero(k.est.terms[2].A.w[0])[-1] < lim
+
+
+def test_even_and_odd(cmb):
+    """The source response comes from the ends of the range of l1 + l2, which differ for even and odd L"""
+    e = qb.Experiment(6, 1.4, 30, 2500, 2500)
+    kw = dict(sources=qb.Profile(np.maximum(np.arange(2501.0), 1), "steep"))
+    n = qb.Reconstruction(e, "T", spec=cmb, Lmax=20, perp=False, weights="shear", weights_kw=kw).N0()
+    L = np.arange(2.0, 9.0)
+    n = n[2:9] * (L - 1) * (L + 2) / L / (L + 1)                                   # constant for L << l
+    assert np.all(np.abs(n / n[0] - 1) < 0.01)
+    # almost no signal: the same relative cut, and no overflow of the functions beyond it
+    r = qb.Reconstruction(qb.Experiment(4e4, 7.0, 30, 2500, 2500), "T", spec=cmb, Lmax=20, perp=False, weights="shear", weights_kw=dict(sources="src"))
+    assert np.isfinite(r.N0()[2]) and r.N0()[2] > 0 and all(np.all(np.isfinite(t.A.w[k])) for t in r.est.terms for k in t.A.w)

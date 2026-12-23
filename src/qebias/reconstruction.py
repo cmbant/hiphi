@@ -156,7 +156,7 @@ class Reconstruction:
             raise ValueError(f"curl=True with field={field!r}")
         _check_field(field)
         self.field, self.curl = field, field == "curl"
-        self.exp, self.fields, self.pairs = exp, fields, pairs
+        self.exp, self.fields, self.pairs, self.custom = exp, fields, pairs, est is not None
         self.exps = [exp] if exp_grad is None else [exp, exp_grad]
         self.symmetrize = bool(symmetrize)
         if exp_grad is None and (noise_cross is not None or symmetrize):
@@ -434,16 +434,16 @@ class Reconstruction:
             # Cancellation of the target itself leaves no stable normalization.
             parts = a * np.array([resp(s, self.field) for s in srcs])
             scale = np.abs(self._response()) + np.sum(np.abs(parts), axis=0)
-            lost = (scale > 0) & (np.abs(rec._response()) <= 1e-12 * scale)
-            # Even parity and one field: there is only one pair of multipoles at the last L (or two), so nothing is left without the
-            # response to the other field, where it responds at all
-            if self.used in ("T", "E", "B") and self.field not in ("curl", "rot"):
-                i = "TEB".index(self.used)
-                h0, h1 = (int(np.max(np.flatnonzero(self.est.filter(d)[:, i, i]), initial=0)) for d in (0, self.est.nmaps - 1))
-                for L in range(max(h0 + h1 - int(h0 == h1), 0), min(h0 + h1, self.Lmax) + 1):
-                    lost[L] |= L not in bad and any(
-                        f not in ("curl", "rot") and np.abs(Rx[k, L]) ** 2 > 1e-20 * np.abs(self._response()[L] * Rs[k, k, L])
-                        for k, f in enumerate(against))
+            lost = (scale > 0) & (np.abs(rec._response()) <= 1e-8 * scale)            # (round-off can be 1e-9)
+            rec._R[scale == 0] = 0
+            # Near the end of the range of L there are few pairs of multipoles.  If there are no more of them than fields to which the
+            # response is cancelled, the response to the target is cancelled too
+            if not self.custom:
+                pr = field_pairs(self.fields, self.pairs)
+                for L in range(self.est.sky_top - 2 * n - 2, min(self.est.sky_top, self.Lmax) + 1):
+                    if L > 0 and scale[L] > 0 and L not in bad:
+                        respond = np.abs(Rx[:, L]) ** 2 > 1e-20 * np.abs(self._response()[L] * np.einsum("kk->k", Rs[:, :, L]))
+                        lost[L] |= _count_pairs(self.est, pr, L, self.field in ("curl", "rot")) <= np.sum(respond)
             if np.any(lost):
                 warnings.warn(f"null target response after hardening at L={np.flatnonzero(lost)}", stacklevel=2)
                 rec._R[lost] = 0
@@ -596,6 +596,20 @@ class Reconstruction:
         gg = self._n2_gradgrad(f2, lr)
         return FlatKernels(*ests, Ctot=rec.Ctot if _noise else rec.Clen, Cresp=Cresp, Cperp=rec.Cperp, Clen=rec.Clen, gradgrad=gg,
                            resp=resp, **kw)
+
+
+def _count_pairs(est, pairs, L, odd):
+    """The number of different pairs of CMB modes (field, l1), (field, l2) that contribute at L to a quadratic estimator of these pairs
+    of fields.  odd: for a field of odd parity (curl, rot).  For L near the end of its range."""
+    use = [[set(np.flatnonzero(est.filter(d)[:, i, i])) for i in range(3)] for d in (0, est.nmaps - 1)]
+    out = set()
+    for i, j in pairs:
+        p = int(odd) ^ int((i == 2) != (j == 2))                 # the parity of l1 + l2 + L
+        for l1 in use[0][i]:
+            for l2 in use[1][j]:
+                if abs(l1 - l2) <= L <= l1 + l2 and (l1 + l2 + L) % 2 == p and not (p and (i, l1) == (j, l2)):
+                    out.add(tuple(sorted([(i, l1), (j, l2)])))
+    return len(out)
 
 
 def _common_noise(lmax, e1, e2, used1, used2, noise_cross=None):

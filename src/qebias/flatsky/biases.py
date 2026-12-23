@@ -691,7 +691,7 @@ class FlatSkyBiases:
             L = np.arange(L0, top + 1)[scale[L0:] > 0]              # the others are zero
             if len(L):
                 kn = l_nodes(L[0], L[-1], step=int(np.clip(self.lmax // 40, 1, 40)))
-                kn = np.intersect1d(np.concatenate([kn, L[-1] - 2 ** np.arange(1, 5)]), L)      # (it goes to zero at the end)
+                kn = np.intersect1d(np.concatenate([kn, L[-1] - 2 ** np.arange(5)]), L)      # (it goes to zero at the end)
                 v = self.N1u_points(kn, clpp, dl=dl_points, Lpmax=Lp, matrix=matrix)
                 if matrix:
                     mat[L] = join(kn, v[1], scale, L)

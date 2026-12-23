@@ -1,6 +1,8 @@
 """Estimators whose legs come from different data maps (Leg.data: one filter for each map, N0 from the covariances of the
 maps): brute-force matrices, equivalent estimators of a single map, Reconstruction(exp_grad=...), crosses of
 reconstructions of different maps, and simulations."""
+import warnings
+
 import numpy as np
 import pytest
 
@@ -437,3 +439,15 @@ def test_end_of_hardened_and_joint(cmb):
     F = np.array([qb.estimators.inverse_filter(x, 2, 10, 10) for x in (C, D)])
     x = qb.quadratic(12, C, F, field="curl", pairs="TT")
     assert abs(qb.FullSkyBiases(x, x, C, C).response()[19]) > 0
+
+
+@pytest.mark.parametrize("field, against, pairs, lost", [
+    ("curl", "rot", "EE", (77, 78)), ("rot", "curl", "BB", (77, 78)), ("lens", "amp", "TE", (80,)), ("lens", "rot", "EB", (80,)),
+    ("amp", "curl", "EB", (80,)), ("curl", "rot", "EE,EB,BB", (1, 79, 80))])
+def test_end_of_hardened(cmb, field, against, pairs, lost):
+    """No spurious noise where the response is cancelled completely, as there are too few pairs of multipoles"""
+    r = qb.Reconstruction(qb.Experiment(6, 1.4, 2, 40, 40), pairs=pairs, field=field, spec=cmb)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        n = r.hardened(against).N0()
+    assert not np.any(n[list(lost)]) and np.all(n >= 0) and np.all(np.delete(n, lost)[2:-3] > 0)
