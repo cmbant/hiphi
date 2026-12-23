@@ -93,13 +93,16 @@ class MAPResult:
     mf0_n: int = None
     converged: bool = None
 
-    def normalized(self, W, step=-1, norm="kappa", field="lens"):
-        """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, e.g. IterativeLensing.W, or the
-        IterativeLensing itself; zero where W = 0): an estimate with unit response, whose error power is the
-        reconstruction noise.  IterativeLensing.W is within 3-5% of the response measured in simulations for
-        lmax >= 2000, but tens of per cent too low at high L for deep polarization with lmax <= 1000 (where the noise
-        forecast itself is still good at lmax 1000): measure W on simulations there.  norm: "kappa" (default: times L(L+1)/2, comparable to the defaults of
-        IterativeLensing.N0 / N1), "phi" or "deflection" (times sqrt(L(L+1)))."""
+    def normalized(self, W=None, step=-1, norm="kappa", field="lens"):
+        """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, an object with W, or by default, for the
+        last step only, MAPLensing.expected_response; zero where W = 0): an estimate with unit response, whose error power is the
+        reconstruction noise.  The default is within a few per cent of the response measured in simulations for
+        lmax >= 2000, but still too low at high L for deep polarization with lmax <= 1000 (for EB at lmax 1000 by up to
+        10% at 4.2 muK-arcmin polarization noise, and by 8% at L = 500-700 and 24% at 700-1000 at 1.4): measure W on
+        simulations there (MAPLensing.empirical_response).
+        It needs the isotropic noise of an Experiment; otherwise give W.
+        norm: "kappa" (default: times L(L+1)/2, comparable to the defaults of IterativeLensing.N0 / N1), "phi" or
+        "deflection" (times sqrt(L(L+1)))."""
         if field == "lens":
             arr = self.phi[step]
         elif field == "curl":
@@ -108,6 +111,15 @@ class MAPResult:
             arr = self.omega[step]
         else:
             raise ValueError("field must be 'lens' or 'curl'")
+        if W is None:
+            if field == "curl":
+                raise ValueError("the default W is that of the lensing potential: give W for the curl")
+            if arr is not self.phi[-1]:
+                raise ValueError("the default W is that of the final estimate: give W for other steps (for the quadratic "
+                                 "estimator phi[1], MAPLensing.forecast().Ws[1])")
+            if self.solver._W is None:
+                self.solver._W = self.solver.expected_response()
+            W = self.solver._W
         out = self.solver._per_L_divide(arr, np.asarray(getattr(W, "W", W)))
         if norm != "phi":
             out = out * self.solver._norm_scale(norm)
@@ -294,7 +306,7 @@ class MAPLensing:
             raise ValueError("sky must be 'full' or 'flat'")
 
         # Build or attach NoiseModel
-        self._noise_from_exp = noise is None
+        self._noise_from_exp, self._W = noise is None, None
         if noise is None:
             NT, NP = exp.noise(ld, fields=fields)
             l = np.arange(ld + 1)
@@ -817,8 +829,8 @@ class MAPLensing:
     def forecast(self, n_iter=6, **kw):
         """The IterativeLensing model of this reconstruction: the same experiment and fields, with the outputs and
         the delensing both to the solver's Lmax (IterativeLensing alone delenses to max(Lmax, 2 lmax), more than a
-        solver with a smaller Lmax can).  Its W normalizes the estimate (MAPResult.normalized(it.W)), whose noise is
-        then it.N0() + it.N1().  kw: IterativeLensing keywords (camb= or CAMB parameters when the solver's spectra
+        solver with a smaller Lmax can), whose N0() + N1() is the noise of the normalized estimate
+        (MAPResult.normalized, by expected_response).  kw: IterativeLensing keywords (camb= or CAMB parameters when the solver's spectra
         are not those of the fiducial model).  For isotropic noise from an Experiment."""
         if self.exp is None or not self.noise.is_isotropic:
             raise ValueError("forecast needs the isotropic noise of an Experiment (exp=)")
@@ -832,6 +844,13 @@ class MAPLensing:
             warnings.warn("the lensing spectrum of the forecast's CAMB model differs from the solver's by more than 5%: "
                           "pass camb= or CAMB parameters for the model of the solver's spectra", stacklevel=2)
         return it
+
+    def expected_response(self, n_iter=6, **kw):
+        """W_L, L = 0..Lmax, by which the MAP estimate is low: that of an iterated forecast (IterativeLensing) of the sky the
+        solver assumes, without E modes above lmax_unl and lenses above Lmax.  It is what MAPResult.normalized uses by
+        default.  The response hardly depends on whether the real sky has them, but its noise does: use forecast() for
+        that.  kw as forecast."""
+        return self.forecast(n_iter=n_iter, solver_lmax_unl=self.lmax_unl, **kw).W[:self.Lmax + 1]
 
     def _lens_band(self, x, name):
         """A lensing or curl potential given to simulate as a complex array, and its band."""

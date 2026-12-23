@@ -664,7 +664,7 @@ class _UnresolvedB:
 
     MARGIN = 2500           # E modes to lmax_P + MARGIN
 
-    def __init__(self, exp, used, spec, Lmax_delens=None):
+    def __init__(self, exp, used, spec, Lmax_delens=None, lmax_unl=None):
         from .iterative.meanfield import _ScatterEB
         lb = exp.lmax_P
         n = min(len(spec["unl_EE"]) - 1, lb + self.MARGIN)
@@ -684,14 +684,25 @@ class _UnresolvedB:
         self.E = np.linalg.solve(np.swapaxes(np.eye(2) + Ni @ C, 1, 2), np.swapaxes(C, 1, 2))[:, 1, 1]
         self.E[:2] = 0
         self.n, self.lb, self.K = n, lb, _ScatterEB(lb, n, Ld)
+        self.EE = None
+        if lmax_unl is not None:                                            # (no E above lmax_unl)
+            if len(spec["unl_EE"]) - 1 < min(lmax_unl, lb + self.MARGIN):
+                raise ValueError(f"the CAMB spectra end at l = {len(spec['unl_EE']) - 1} < solver_lmax_unl = {lmax_unl}")
+            self.E[l > lmax_unl] = 0
+            self.EE = np.where((l >= 2) & (l <= lmax_unl), EE, 0.0)
 
-    def add(self, BB, clpp):
-        """BB plus the B modes made from the unresolved E by lenses of spectrum clpp."""
+    def add(self, BB, clpp, clpp_res=None):
+        """BB plus the B modes made from the unresolved E by lenses of spectrum clpp.  With lmax_unl, BB is replaced by the B
+        modes that lenses of spectrum clpp_res make from E up to it, also to first order."""
         out = np.array(BB, float)
         c = np.zeros(self.K.Lmax + 1)
         m = min(len(clpp), len(c))
         c[:m] = clpp[:m]
-        out[2:self.lb + 1] += self.K.forward(self.E, self.K.lenses(c))[2:]
+        B = self.K.forward(self.E, self.K.lenses(c))[2:]
+        if self.EE is not None:
+            c[:m] = clpp_res[:m]
+            out[2:self.lb + 1] = self.K.forward(self.EE, self.K.lenses(c))[2:]
+        out[2:self.lb + 1] += B
         return out
 
 
@@ -706,10 +717,13 @@ class IterativeLensing:
     (all of it outside the cuts of the experiment) are added to the residual spec["len_BB"] of each step, to first
     order in C^phiphi: a B-mode residual K[C^E, C^phiphi] - K[W^E C^E, W C^phiphi].  They matter for deep polarization
     with a low lmax (they raise N0 by 12-17% for EB at 1.4 muK-arcmin and lmax 1000), and little when lmax reaches
-    the noise.  False: the residual lenses act alone, as in other codes.
+    the noise.  False: the residual lenses act alone, as in other codes.  solver_lmax_unl: take the residual B
+    modes in the filter to come only from E up to this multipole and lenses up to Lmax_delens, which gives the W that a
+    map-level solver of that band assumes, rather than that of a real sky (N1 and clpp_res still have all lenses).
 
     N0 + N1 predicts the correlation of the MAP estimate with the lenses, rho^2 = C / (C + N0 + N1).  W is only an
-    approximation to the normalization of the MAP estimate, whose filter does not know about the residual lensing.
+    approximation to the normalization of the MAP estimate: a solver assumes a sky without E modes above its lmax_unl and
+    without lenses above its Lmax, and so a B-mode residual without those (solver_lmax_unl; MAPLensing.expected_response).
 
     exp, fields and the Reconstruction keywords (perp, weights, perp_weights, joint, pairs) as Reconstruction
     (lensing).  Lmax: largest multipole of the outputs (N0, N1, response; default 2 lmax); Lmax_delens: largest
@@ -723,7 +737,7 @@ class IterativeLensing:
     (with those from unmeasured E to l = lmax_P) and spec["pp_res"] the residual lensing spectrum, for n_iter > 0)."""
 
     def __init__(self, exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, camb_pars=None,
-                 Lmax_delens=None, unresolved_E=True, **kw):
+                 Lmax_delens=None, unresolved_E=True, solver_lmax_unl=None, **kw):
         if n_iter < 0:
             raise ValueError(f"n_iter must be >= 0, not {n_iter}")
         if camb is not None and spec_lmax is not None:
@@ -753,7 +767,9 @@ class IterativeLensing:
             raise ValueError(f"the CAMB spectra end at L = {len(clpp) - 1} < Lmax_delens = {Ld}")
         L = np.arange(Ld + 1)
         nf = norm_factor(L[:Lmax + 1], "kappa")
-        self._unres = (_UnresolvedB(exp, used, spec, Ld)
+        if solver_lmax_unl is not None and not unresolved_E:
+            raise ValueError("solver_lmax_unl needs unresolved_E=True")
+        self._unres = (_UnresolvedB(exp, used, spec, Ld, solver_lmax_unl)
                        if unresolved_E and n_iter > 0 and "B" in used else None)
         self.steps, self.N0s = [], []
         self.Ws = [np.zeros(Ld + 1)]
@@ -768,9 +784,10 @@ class IterativeLensing:
                 W = np.where(n0 > 0, clpp[:Ld + 1] / (clpp[:Ld + 1] + n0), 0.0)
             W[L < 2] = 0
             self.Ws.append(W)
-            spec = camb.spectra(clpp_res=clpp[:Ld + 1] * (1 - W), gradgrad=False)
+            res = clpp[:Ld + 1] * (1 - W)
+            spec = camb.spectra(clpp_res=res, gradgrad=False)
             if self._unres is not None:
-                spec = {**spec, "len_BB": self._unres.add(spec["len_BB"], clpp[:Ld + 1] * W)}
+                spec = {**spec, "len_BB": self._unres.add(spec["len_BB"], clpp[:Ld + 1] * W, res)}
         self.rec, self.spec, self.Lmax, self.Lmax_delens = self.steps[-1], spec, Lmax, Ld
         self.W = self.Ws[-1]
 

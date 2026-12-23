@@ -33,6 +33,29 @@ def test_iterative_N0():
     mp = MAPLensing(exp, "EB", spec=s0, Lmax=600, sky="flat", n=64, box=np.radians(5.0))
     it = mp.forecast(n_iter=1, camb=c)
     assert it.Lmax == it.Lmax_delens == 600 and len(it.W) == 601 and np.all((it.W[2:] > 0) & (it.W[2:] < 1))
+    # the response the solver should have: larger than the W of the forecast, without E above lmax_unl and lenses above Lmax
+    W = mp.expected_response(n_iter=2, camb=c)
+    W0 = mp.forecast(n_iter=2, camb=c).W
+    assert len(W) == 601 and np.all(W[2:] > W0[2:]) and np.all(W[2:] < 1) and W[600] > 1.05 * W0[600]
+    # with a band that leaves nothing out it is the forecast
+    a, b = (qb.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=3500, solver_lmax_unl=lu).W
+            for lu in (None, 3500))
+    assert np.allclose(a, b, rtol=0.01, atol=1e-6)               # (B modes from CAMB and to first order)
+    # the residual B modes: E to solver_lmax_unl by the residual lenses, unmeasured E by the reconstructed ones
+    from qebias.iterative.meanfield import _ScatterEB
+    it = qb.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=600, solver_lmax_unl=1500)
+    K, EE, pp = _ScatterEB(1000, 1500, 600), s0["unl_EE"][:1501].copy(), s0["pp"][:601].copy()
+    EE[:2] = pp[:2] = 0
+    N = np.full(1501, np.inf)
+    N[30:1001] = exp.noise(1000)[1][30:1001]
+    un = EE / (1 + EE / N)
+    BB = K.forward(EE, K.lenses(pp * (1 - it.W))) + K.forward(un, K.lenses(pp * it.W))
+    assert np.allclose(it.spec["len_BB"][2:1001], BB[2:1001], rtol=1e-8)
+    short = spectra.CambLensing(1400)
+    with pytest.raises(ValueError, match="solver_lmax_unl"):
+        qb.IterativeLensing(exp, "EB", n_iter=1, camb=short, Lmax=600, Lmax_delens=600, solver_lmax_unl=1500)
+    with pytest.raises(ValueError, match="unresolved_E"):
+        qb.IterativeLensing(exp, "EB", camb=c, unresolved_E=False, solver_lmax_unl=1500)
     noise = CurvedPixelNoise.healpix(8, 16, ninv_T=np.full(768, 1e3), fields="T")
     with pytest.raises(ValueError, match="Experiment"):
         MAPLensing(spec=s0, Lmax=16, lmax_unl=20, noise=noise, mf="none").forecast()

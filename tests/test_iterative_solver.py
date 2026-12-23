@@ -100,6 +100,15 @@ def test_flat_run_improves_on_qe(cmb):
     it = _It()
     it.W = W
     assert np.array_equal(res.normalized(it, norm="kappa"), res.normalized(W, norm="kappa"))
+    calls = []
+    mp.expected_response = lambda: calls.append(1) or W          # the default W, of the last step only, kept by the solver
+    for _ in range(2):
+        assert np.array_equal(res.normalized(), res.normalized(W))
+    assert len(calls) == 1
+    with pytest.raises(ValueError, match="final estimate"):
+        res.normalized(step=1)
+    with pytest.raises(ValueError, match="curl"):
+        type(res).normalized(type("R", (), dict(omega=res.phi, solver=mp))(), field="curl")
     with pytest.raises(ValueError):
         mp.run(*d, n_iter=1, init=res.phi[-1][:10])
 

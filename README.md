@@ -281,7 +281,7 @@ mp = MAPLensing(exp, "TEB", sky="flat", n=n, box=box)                 # lmax_unl
 
 res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
 it = mp.forecast(n_iter=6)                # IterativeLensing(exp, "TEB", 6, Lmax=mp.Lmax, Lmax_delens=mp.Lmax)
-kappa_hat = res.normalized(it.W, norm="kappa")   # (the default norm) approximate unit response using the forecast (about 3% at lmax >= 2000)
+kappa_hat = res.normalized()              # final step: kappa with approximately unit response (mp.expected_response(); a few % at lmax >= 2000)
 b_tmpl = res.b_template()                        # lensing B-mode template [D(phi) (0, E_wf, 0)]_B
 Lb, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   # rho^2 ~ C^pp / (C^pp + N0 + N1)
 ```
@@ -302,7 +302,10 @@ field is not band limited (order k in the deflection reaches `lmax_unl + k Lmax`
 `lmax + lmax_unl + Lmax`, and a `CurvedLensingOp` or `FlatLensingOp` used directly for simulations needs the same
 (their default band `lmax_dat + lmax_unl` gives lensed B modes wrong by tens of percent). `mp.forecast()` is the
 `IterativeLensing` model with `Lmax_delens=mp.Lmax`, needed whenever `mp.Lmax < 2 * mp.lmax` so that both delens the
-same range of L. Note that `res.b_template()` is built from the same
+same range of L. `mp.expected_response()`, the default of `res.normalized()`, is the same model for the sky that the
+solver assumes, without E modes above `lmax_unl` and lenses above `Lmax`. It matters for deep polarization at low `lmax`,
+where it is closer to simulations than `it.W` but still too low at high L (for EB at `lmax=1000` by up to 10% at
+4.2 μK′ polarization noise, and by 8% at L = 500-700 and 24% at 700-1000 at 1.4 μK′): use `mp.empirical_response` there. Note that `res.b_template()` is built from the same
 B map used to reconstruct `phi`, so subtracting it from that map carries the usual internal-delensing bias.
 
 For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` (`CurvedPixelNoise.healpix`,
@@ -372,7 +375,7 @@ matters: 27 iterations at 2 muK-arcmin in `T` (nside 1024, `lmax_dat=2000`, 1.4'
 On the flat sky `"dual_fcg"` handles any footprint, holes, apodization and depth map with two kinds of block
 (`iterative/flatstrip.py`), chosen automatically. *Strip blocks* are the counterpart of the ring blocks: for a weight
 that depends on one pixel axis (or one diagonal) only modes along that axis couple, and each block, over T, E and B
-together, is inverted exactly; a patch bounded along both axes (a rectangle or a diamond) uses the two strips of its
+together, is inverted exactly (up to modes of S/N below 0.1 in power, which are left out); a patch bounded along both axes (a rectangle or a diamond) uses the two strips of its
 peak weights in a symmetric sweep. When the strips leave out part of the unobserved area (more than 5% of the bounding
 rectangle, or a hole of radius above 2 pi / l, with l the highest multipole of S/N above 1), overlapping square *tiles* of pixels around
 the edges and holes are added between the strips. Smaller holes and moderate depth variation are left to the conjugate
@@ -391,7 +394,8 @@ sphere. On a 15-degree box (n = 256, 4' beam, lmax 1500, tolerance 1e-6, four co
 | annulus | `T`, 3 muK-arcmin | 16 s | 69, 4 s | 8, 10 s |
 
 The set-up (for the unlensed and the lensed covariance) is done once per `MAPLensing`. The strip blocks are dense: 21 MB
-for `T` and up to 190 MB for `TEB` at this size, growing as the cube of `lmax * box`; the tiles take 30 to 160 MB,
+for `T` and 130 to 190 MB for `TEB` at this size, growing as the cube of `lmax * box` (3.4 GB for `EB` on a 45-degree box
+at 6 muK-arcmin and lmax 3000); the tiles take 30 to 160 MB,
 growing with the length of the edges. For `T` on a disc at n = 512 and lmax 3000 the solves take 53 iterations (12 s)
 and 20 outer iterations (62 s). `prec="iso"` selects the earlier pixel-dual solver, which does not converge on
 high-S/N patches. Deep `"EB"` on a patch bounded along both axes keeps `"delens"`, whose
