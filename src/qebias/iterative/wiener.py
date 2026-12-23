@@ -792,21 +792,22 @@ def _detect_mask_corners(noise, axes):
     return corners
 
 
-def _detect_disjoint_caps(noise):
+def _detect_disjoint_caps(noise, coaxial=False):
     """Detect if a HEALPix mask consists of 2..6 disconnected observed patches that are each approximately
     axisymmetric about their own binary-mask centroid (e.g. separate survey caps).  Returns a list of
-    (component_bool_mask, centroid_axis) or None.  Cached on `noise`."""
-    if "_disjoint_caps_cache" in noise.__dict__:
-        return noise._disjoint_caps_cache
-    shape = _mask_shape(noise)
-    res = _detect_disjoint_caps_uncached(shape)
-    if res is not None and shape is not noise:
-        res = _detect_disjoint_caps_uncached(noise)
-    noise._disjoint_caps_cache = res
-    return res
+    (component_bool_mask, centroid_axis) or None; None also if they share an axis to about 10 degrees, unless coaxial.
+    Cached on `noise`."""
+    cache = noise.__dict__.setdefault("_disjoint_caps_cache", {})
+    if coaxial not in cache:
+        shape = _mask_shape(noise)
+        res = _detect_disjoint_caps_uncached(shape, coaxial)
+        if res is not None and shape is not noise:
+            res = _detect_disjoint_caps_uncached(noise, coaxial)
+        cache[coaxial] = res
+    return cache[coaxial]
 
 
-def _detect_disjoint_caps_uncached(noise):
+def _detect_disjoint_caps_uncached(noise, coaxial=False):
     if noise.nside is None:
         return None
     wsum = np.zeros(noise.npix)
@@ -874,7 +875,10 @@ def _detect_disjoint_caps_uncached(noise):
         out.append((cm, cent))
     # Reject coaxial patches (e.g. North + South caps of a Galactic cut, possibly with holes shifting the centroids):
     # a single ring-block axis already handles those.
+    # (_make_curved_ring_precond comes back for them where that axis is not close enough for the band)
     cents = [c for _, c in out]
+    if coaxial:
+        return out
     if all(abs(float(a @ b)) > np.cos(np.radians(10.0)) for k, a in enumerate(cents) for b in cents[k + 1:]):
         return None
     # Reject if the union is already close to axisymmetric about any candidate axis
@@ -4271,6 +4275,15 @@ def _make_curved_ring_precond(op, noise, C, fields, M_iso=None, l_mb_max=None, k
     def no_tiles():
         warnings.warn("the mask has an irregular shape, for which the ring-block preconditioner converges slowly, "
                       "and the tile preconditioner cannot be used: " + TilePrecond.REQUIRES, RuntimeWarning, stacklevel=3)
+    if comps is None and kind != "ring":
+        # round patches about nearly the same axis, but not to pi / l: ring blocks for each, unless they cover most of the
+        # sky (the two sides of a slightly tilted cut: these are coupled more, and the tiles are faster)
+        axis = _find_mask_axis(noise)
+        if _ring_blocks_fail(noise, caps, [(0.0, 0.0, 1.0) if axis is None else axis[1]]):
+            near = _detect_disjoint_caps(noise, coaxial=True)
+            if (near is not None and sum(np.sum(noise.wpix[cm]) for cm, _ in near) < 2 * np.pi
+                    and not _ring_blocks_fail(noise, caps, comps=near)):
+                comps = near
     if comps is not None:
         if kind != "ring" and _ring_blocks_fail(noise, caps, comps=comps):
             if tiles:
@@ -4288,7 +4301,7 @@ def _make_curved_ring_precond(op, noise, C, fields, M_iso=None, l_mb_max=None, k
         if tiles and two and not deep and (max(caps.values()) >= 1000 or ("T" in fields and _is_mask_sharp(noise))):
             return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
         if _ring_blocks_fail(noise, caps, axes[:2] if two else [(0.0, 0.0, 1.0) if axis is None else axis[1]],
-                             limit=2.0 if two and deep or (two or axis is not None) and "T" not in fields else 1.0):
+                             limit=2.0 if (two or axis is not None) and (deep or "T" not in fields) else 1.0):
             if tiles:
                 return TilePrecond(op, noise, C, fields, M_iso, l_mb_max=l_mb_max)
             no_tiles()
@@ -5097,8 +5110,9 @@ class WienerFilter:
         if prec not in ("auto", "iso", "twolevel", "multigrid", "ring", "tiles"):
             raise ValueError("prec must be 'auto', 'iso', 'twolevel', 'multigrid', 'ring' or 'tiles'")
         curved = np.issubdtype(op.ells("dat").dtype, np.integer)
-        if prec == "tiles" and not curved:
-            raise ValueError("prec='tiles' is for the curved sky; the flat-sky solver chooses its tiles automatically")
+        if prec in ("ring", "tiles") and not curved:
+            raise ValueError(f"prec='{prec}' is for the curved sky; the flat-sky solver chooses its strip blocks and tiles "
+                             "automatically")
         self._ring_kind = prec if prec in ("ring", "tiles") else "auto"
         if prec in ("multigrid", "ring", "tiles") and not noise.is_isotropic and not getattr(noise, "is_uniform", False):
             self.prec_mode = prec if (prec in ("ring", "tiles") and curved) else "multigrid"

@@ -438,10 +438,10 @@ def _peak_weights(noise):
 
 
 def _depth_range(noise):
-    """(smallest weight / typical peak, typical peak / largest weight) of a pixel noise model, the smaller over T and P
-    of each: the first is zero for a map with unobserved pixels, the second small if a few pixels are far deeper than
-    the rest."""
-    low, top = [], []
+    """(smallest weight / typical peak, the smaller over T and P; [typical peak / largest weight for T, for P]) of a pixel
+    noise model: the first is zero for a map with unobserved pixels, the second small if a few pixels are far deeper than
+    the rest (1 for a field without data)."""
+    low, top = [], [1.0, 1.0]
     for i, w in enumerate(_peak_weights(noise)):
         if w is not None and np.any(w > 0):
             area = noise.wpix if noise.sky == "full" else 1.0
@@ -456,8 +456,8 @@ def _depth_range(noise):
                     weakest = np.divide(np.maximum(qq * uu - qu * qu, 0), w,
                                         out=np.zeros_like(w), where=w > 0)
             low.append(float(np.min(weakest)) / peak)
-            top.append(peak / float(np.max(w)))
-    return (min(low), min(top)) if low else (0.0, 1.0)
+            top[i] = peak / float(np.max(w))
+    return min(low, default=0.0), top
 
 
 def _strip_choice(noise, flat_ratio=0.3, faint=1e-3):

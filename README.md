@@ -311,7 +311,8 @@ B map used to reconstruct `phi`, so subtracting it from that map carries the usu
 For masked skies and anisotropic pixel noise, pass a pixel noise model `noise=` (`CurvedPixelNoise.healpix`,
 `CurvedPixelNoise.gl`, custom `ducc0` ring geometries, or `FlatPixelNoise`, with diagonal or 2x2 Stokes pixel
 inverse-variance maps zeroed in masked pixels and per-multipole beams `gaussian_beam`) to `MAPLensing` and pass real
-pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver chooses the Wiener-filter method:
+pixel maps `t=T, q=Q, u=U` to `run()`. With `cg_method="auto"` the solver chooses the Wiener-filter method
+(`mp.describe()` says which method and preconditioner are in use, and the memory of its factors):
 
 - flat-sky `"EB"` with every pixel observed to at least 1% of the peak weight (smooth depth variation, no cut):
   `"whitened"`, 2 to 10 times faster there than the two dual methods;
@@ -331,8 +332,8 @@ hierarchical low-rank (HODLR) factorization above (packed into a lower-triangula
 single-vector solves). Each field gets its own multipole cap, covering all multipoles with C_l/N_l > 2 up to
 `lmax_dat`; `ring_lmax` (an `int`, a `(l_T, l_P)` tuple or a dict) caps them to save memory. Masks that are
 axisymmetric about some axis, including tilted cuts, use one ring-block axis. If it is the axis of the map, compact holes are added
-through low-rank Woodbury corrections; a hole includes its apodized edge, up to 0.3 of the typical weight of the ring, but has
-to contain unobserved pixels, so that variations of the depth do not count (spin 0 for `T`, and pure-E spin 2 for `Q`/`U` when the holes are deep and
+through low-rank Woodbury corrections; a hole includes its apodized edge, up to 0.3 of the typical weight of the ring, but at
+least 10% of its pixels must have less than 0.03 of it, so that moderate variations of the depth do not count (spin 0 for `T`, and pure-E spin 2 for `Q`/`U` when the holes are deep and
 resolved; large HEALPix hole masks automatically switch to an orthonormal per-hole Karhunen-Loève low-rank basis with
 colatitude-clustered capacitance preserving cross-hole ring coupling). Two intersecting circular cuts, such as a tilted
 declination band intersected with a Galactic cut, use a two-axis multiplicative Schwarz sweep (with a corner correction
@@ -350,11 +351,12 @@ correlation functions of the signal; a smooth projection does the same deep insi
 the same problem at half the resolution, down to a dense matrix at `l <= 48`. `prec="multigrid"`, which `MAPLensing` selects
 by default at high S/N (`WienerFilter` does not: pass it there), takes it when the mask has regions that the ring blocks do
 not describe and that contain a circle of radius `pi / l`, with `l` the highest multipole with `C_l/N_l > 2`: edges that
-wave by more than that, holes in a tilted cut or between two cuts, separate patches with holes. Holes in a cut about the
+wave by more than that, holes in a tilted cut or between two cuts, separate patches with holes. Round patches covering less than half the sky get
+ring blocks each, unless blocks about a common axis describe them to that accuracy. Holes in a cut about the
 axis of the map stay with the ring blocks up to a radius of `14 pi / l` and about 3000 modes in all. The two-axis sweep is
 also replaced for `T` with sharp edges, and for all fields from `l = 1000`, where it needs much more memory, but not if the
 S/N per mode at the cap of the blocks is above 3000, where the tiles are slow or fail; in that case, and for polarization alone,
-masked regions that the blocks do not describe are allowed up to a radius of `2 pi / l`.
+masked regions that the blocks do not describe are allowed up to a radius of `2 pi / l` (`pi / l` for a cut about the axis of the map).
 Variations of the depth without masked pixels are left to the ring blocks. `prec="tiles"` always uses it (if there are
 masked pixels or varying depth) and `prec="ring"` never; `ring_lmax` caps it as it caps the ring blocks. It needs beams and
 spectra without zeros between `l = 2` and the cap, no signal in `T` below `l = 2`, and no T-B or E-B correlation; without these a warning says that an

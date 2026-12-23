@@ -117,6 +117,8 @@ class MAPResult:
             if arr is not self.phi[-1]:
                 raise ValueError("the default W is that of the final estimate: give W for other steps (for the quadratic "
                                  "estimator phi[1], MAPLensing.forecast().Ws[1])")
+            if len(self.phi) < 3:
+                raise ValueError("the default W is that of a converged estimate, but this run has no MAP iterations (n_iter)")
             if self.solver._W is None:
                 self.solver._W = self.solver.expected_response()
             W = self.solver._W
@@ -441,18 +443,16 @@ class MAPLensing:
         if not noise.is_isotropic:
             wf_prec = prec
             Ninv_peak = noise.max_Ninv_spec(ld)
+            depth_low, top = _depth_range(noise)
             snrs_cut, snrs_max = [], []
             for used, i in ((used_T, 0), (used_P, 1)):
                 nz = np.flatnonzero(Ninv_peak[:, i, i] > 0)
                 if used and len(nz):
-                    s = Clen[nz, i, i] * Ninv_peak[nz, i, i]
+                    s = Clen[nz, i, i] * Ninv_peak[nz, i, i] * top[i]       # not that of a few much deeper pixels
                     snrs_cut.append(float(s[-1]))
                     snrs_max.append(float(np.max(s)))
             snr_cut = max(snrs_cut) if snrs_cut else 0.0
             snr_max = max(snrs_max) if snrs_max else 0.0
-            depth_low = 0.0
-            depth_low, top = _depth_range(noise)
-            snr_cut, snr_max = snr_cut * top, snr_max * top          # not that of a few much deeper pixels
             shallow = snr_cut <= 15.0 and snr_max <= 1e4
             if cg_method == "auto":
                 healpix_over = getattr(noise, "nside", None) is not None and ld > 2 * int(noise.nside)
@@ -471,7 +471,7 @@ class MAPLensing:
                         # with the isotropic preconditioner is at most that ratio (at phi = 0), at any S/N; 2 to 10
                         # times faster than "data" or "delens" in whole MAP runs
                         cg_method = "whitened"
-                    elif (sky == "flat" and snr_cut > 15.0 and len(strip_axes(noise)) == 1
+                    elif (sky == "flat" and (snr_cut > 15.0 or snr_max > 1e5) and len(strip_axes(noise)) == 1
                           and strip_footprint_ok(noise, max_gap=2 * np.pi / ld / (box / n))):
                         cg_method = "dual_fcg"               # a cut along one direction: the strip blocks alone
                     else:
@@ -833,7 +833,8 @@ class MAPLensing:
         (MAPResult.normalized, by expected_response).  kw: IterativeLensing keywords (camb= or CAMB parameters when the solver's spectra
         are not those of the fiducial model).  For isotropic noise from an Experiment."""
         if self.exp is None or not self.noise.is_isotropic:
-            raise ValueError("forecast needs the isotropic noise of an Experiment (exp=)")
+            raise ValueError("forecast, and the default W of normalized, need the isotropic noise of an Experiment (exp=); for "
+                             "pixel noise measure W on simulations (empirical_response, calibrate_debias), or see map_wiener")
         if not self._noise_from_exp:
             raise ValueError("forecast uses the noise of exp, but the solver was given a separate noise= model: "
                              "call qebias.IterativeLensing with the Experiment that describes that noise")
@@ -845,10 +846,46 @@ class MAPLensing:
                           "pass camb= or CAMB parameters for the model of the solver's spectra", stacklevel=2)
         return it
 
+    def describe(self):
+        """One line on how the Wiener filter is solved: sky, fields, band, and the method and (for pixel noise) the
+        preconditioner in use, with the memory of its factors.  The preconditioner is set up if it has not been yet, and is
+        then kept for run."""
+        nside = getattr(self.noise, "nside", None)
+        grid = (f" on {self.op.n} x {self.op.n} pixels" if self.sky == "flat" else
+                f" on HEALPix nside {nside}" if nside is not None else "")
+        out = (f"{self.sky}-sky {self.fields}{grid}, data to l = {self.lmax}, unlensed CMB to {self.lmax_unl}, lenses to "
+               f"{self.Lmax}: cg_method '{self.cg_method}'")
+        if self.noise.is_isotropic:
+            return out + ", isotropic noise"
+        wf = self.wf
+        if self.cg_method == "dual_fcg":
+            if wf.prec_mode == "iso" or getattr(self.noise, "is_uniform", False):
+                return out + ", isotropic preconditioner"                   # (strip and ring blocks are not used)
+            # (the flat sky has one each for the unlensed and the lensed covariance; they can be the same object)
+            Ms = [wf._get_flat_strip(k)[1] for k in ("len", "unl")] if self.sky == "flat" else [wf._get_ring_unl()]
+        elif self.cg_method == "whitened":
+            Ms = [wf.M]
+        else:
+            return out                                           # ("data" and "delens" have only one preconditioner each)
+        M = Ms[0]
+        kind = type(M).__name__
+        name = {"_StripBlockPrecond": "strip blocks", "_StripSweepPrecond": "sweep over two sets of strip blocks",
+                "_TileSchwarz": "tiles", "_RingBlockPrecond": "ring blocks", "_CongruenceRingPrecond": "ring blocks",
+                "_MultiAxisRingPrecond": "sweep over ring blocks about two axes", "TilePrecond": "multilevel tiles",
+                "_DisjointCapPrecond": "ring blocks of separate patches", "_MultigridPrecond": "multigrid",
+                "_TwoLevelPrecond": "two levels"}.get(kind, "isotropic")
+        if kind == "_StripSweepPrecond" and M.tiles is not None:
+            name = ("strip blocks" if len(M.Bs) == 1 else name) + " with tiles"
+        out += f", preconditioner: {name}"
+        if hasattr(M, "factor_nbytes"):
+            size = sum(x.factor_nbytes() for x in {id(x): x for x in Ms}.values() if hasattr(x, "factor_nbytes"))
+            out += f" ({size / 1e6:.3g} MB)"
+        return out
+
     def expected_response(self, n_iter=6, **kw):
         """W_L, L = 0..Lmax, by which the MAP estimate is low: that of an iterated forecast (IterativeLensing) of the sky the
-        solver assumes, without E modes above lmax_unl and lenses above Lmax.  It is what MAPResult.normalized uses by
-        default.  The response hardly depends on whether the real sky has them, but its noise does: use forecast() for
+        solver assumes, without E modes above lmax_unl and lenses above Lmax, and with the E modes above the data band that the
+        solver recovers from the lensed B modes.  It is what MAPResult.normalized uses by default.  The response hardly depends on whether the real sky has them, but its noise does: use forecast() for
         that.  kw as forecast."""
         return self.forecast(n_iter=n_iter, solver_lmax_unl=self.lmax_unl, **kw).W[:self.Lmax + 1]
 
@@ -916,6 +953,8 @@ class MAPLensing:
             top = len(pp) - 1 if full else min(len(pp) - 1, int(np.pi * self.op.n / self.op.box) - 1)
             if lphi != self.Lmax and not self.Lmax <= lphi <= top:
                 raise ValueError(f"need Lmax = {self.Lmax} <= Lmax_sim <= {top}, the end of C^phiphi or of the grid")
+            if not full and lphi > self.Lmax:
+                self._check_grid(self.op.n, self.op.box, lphi, "the lenses of Lmax_sim")
             Cp = np.zeros((lphi + 1, 3, 3))
             Cp[1:, 0, 0] = pp[1:lphi + 1]
             if full:

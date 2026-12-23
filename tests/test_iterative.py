@@ -52,9 +52,18 @@ def test_iterative_N0():
     EE[:2] = pp[:2] = 0
     N = np.full(1501, np.inf)
     N[30:1001] = exp.noise(1000)[1][30:1001]
-    un = EE / (1 + EE / N)
-    BB = K.forward(EE, K.lenses(pp * (1 - it.W))) + K.forward(un, K.lenses(pp * it.W))
-    assert np.allclose(it.spec["len_BB"][2:1001], BB[2:1001], rtol=1e-8, atol=0)
+    a, BB = K.lenses(pp * it.W), 0.0                             # (and E measured by the B modes, inverse noise s)
+    for _ in range(40):
+        s = K.adjoint(np.where(np.isfinite(N[:1001]), 1 / (N[:1001] + BB), 0.0), a)
+        BB = K.forward(EE, K.lenses(pp * (1 - it.W))) + K.forward(EE / (1 + EE * (1 / N + s)), a)
+    assert (EE * s)[1050] > 0.1 > (EE * s)[1400]
+    # their response adds to that of the data
+    plain = qb.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=600)
+    spec, R = it._unres.solver_band(it.spec, pp * it.W, pp * (1 - it.W))
+    assert np.allclose(spec["len_BB"][2:1001], BB[2:1001], rtol=1e-6, atol=0)
+    r = R[2:601] * plain.N0(norm="phi")[2:601].real
+    assert np.all(r > 0) and r[400] > 0.05 and r[20] < 0.02, (r[20], r[400])
+    assert np.allclose(it.spec["len_BB"][2:1001], BB[2:1001], rtol=1e-6, atol=0)
     short = spectra.CambLensing(1400)
     with pytest.raises(ValueError, match="solver_lmax_unl"):
         qb.IterativeLensing(exp, "EB", n_iter=1, camb=short, Lmax=600, Lmax_delens=600, solver_lmax_unl=1500)

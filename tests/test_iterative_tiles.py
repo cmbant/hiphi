@@ -245,6 +245,22 @@ def test_hole_pixels(cmb, gl):
     assert np.array_equal(_hole_pixels(noise, depth * (1 - 0.8 * np.cos(lon)) * ~small)[0], small & (depth > 0))
 
 
+def test_nearly_coaxial_patches(cmb):
+    """Two round patches: ring blocks about their common axis, or for each one if they are a few degrees off it."""
+    op, noise, C = _setup(cmb, "T")
+    v = _healpix(64)
+    for off, kind in ((0, "_RingBlockPrecond"), (5, "_DisjointCapPrecond"), (8, "_DisjointCapPrecond"),
+                      (20, "_DisjointCapPrecond")):
+        m = 0.0
+        for t, p in ((20, 0), (160 - off, 180)):
+            d = np.degrees(np.arccos(np.clip(v @ _vectors(np.radians(t), np.radians(p)), -1, 1)))
+            m = np.maximum(m, _edge(25 - d, 3))
+        nz = CurvedPixelNoise.healpix(64, 120, ninv_T=m * noise.ninv_T.max(), beam_T=noise.beam_T, fields="T", nthreads=2)
+        wf = WienerFilter(op, C, noise=nz, prec="multigrid")
+        info = wf.solve(None, _random(op, nz, C, np.random.default_rng(4)), tol=1e-5, maxiter=30, method="dual_fcg")[3]
+        assert type(wf._get_ring_unl()).__name__ == kind and info["converged"] and info["iters"] < 40, (off, info["iters"])
+
+
 def test_crowded_and_tilted(cmb):
     """Apodized holes that fill most of a ring keep their correction, and a slightly tilted cut is not one about z."""
     op, noise, C = _setup(cmb, "T")

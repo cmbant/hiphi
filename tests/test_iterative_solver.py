@@ -107,6 +107,8 @@ def test_flat_run_improves_on_qe(cmb):
     assert len(calls) == 1
     with pytest.raises(ValueError, match="final estimate"):
         res.normalized(step=1)
+    with pytest.raises(ValueError, match="no MAP iterations"):
+        type(res).normalized(type("R", (), dict(phi=res.phi[:2], solver=mp))())
     with pytest.raises(ValueError, match="curl"):
         type(res).normalized(type("R", (), dict(omega=res.phi, solver=mp))(), field="curl")
     with pytest.raises(ValueError):

@@ -313,6 +313,40 @@ def test_whitened_extended_preconditioner():
         assert np.max(np.abs(x - x0)) < 1e-4 * np.max(np.abs(x0))
 
 
+def test_describe():
+    """MAPLensing.describe names the method and the preconditioner in use, and keeps the one it sets up."""
+    from qebias.iterative import MAPLensing
+    n, box, lm = 32, np.radians(10.0), 250
+    x = np.abs(np.arange(n) / n - 0.5)
+    C = _spec(800, cbb=0.0)
+    spec = {f"{k}_{f}": C[:, i, j] for k in ("unl", "len") for f, i, j in (("TT", 0, 0), ("EE", 1, 1), ("BB", 2, 2),
+                                                                          ("TE", 0, 1))}
+    spec["pp"] = 1e-7 / (np.arange(801.0) + 10) ** 4
+    beam = gaussian_beam(2.0, lm)
+    for w, text in ((np.outer(x < 0.3, x < 2), "strip blocks ("), (np.outer(x < 0.3, x < 0.3), "two sets of strip blocks (")):
+        noise = FlatPixelNoise(n, box, lm, ninv_T=w * (box / n) ** 2 * 1e4 / C[lm, 0, 0], beam_T=beam, fields="T", nthreads=1)
+        mp = MAPLensing(spec=spec, noise=noise, Lmax=lm, lmax_unl=lm + 100, mf="none", nthreads=1)
+        s = mp.describe()
+        assert "flat-sky T on 32 x 32" in s and "'dual_fcg'" in s and text in s and s.endswith("MB)"), s
+        assert mp.describe() == s
+        mp = MAPLensing(spec=spec, noise=noise, Lmax=lm, lmax_unl=lm + 100, mf="none", nthreads=1, prec="iso",
+                        cg_method="dual_fcg")
+        assert mp.describe().endswith("isotropic preconditioner") and not mp.wf.__dict__.get("_flat_strip_cache")
+    # a much deeper pixel in Q and U does not make the temperature look shallow
+    w = np.outer(x < 0.3, x < 0.3) * (box / n) ** 2 / C[lm, 0, 0]
+    hot = 1e-2 * w * C[lm, 0, 0] / C[lm, 1, 1]
+    hot[n // 2, n // 2] *= 1e5
+    noise = FlatPixelNoise(n, box, lm, ninv_T=1e4 * w, ninv_P=hot, beam_T=beam, beam_P=beam, fields="TEB", nthreads=1)
+    assert MAPLensing(spec=spec, noise=noise, Lmax=lm, lmax_unl=lm + 100, mf="none", nthreads=1).cg_method == "dual_fcg"
+    # beam-limited but deep polarization with a cut along one direction: strip blocks, as on the sphere
+    b = gaussian_beam(120.0, lm)
+    noise = FlatPixelNoise(n, box, lm, ninv_P=np.outer(x < 0.3, x < 2) * (box / n) ** 2 * 1e5 / C[lm, 1, 1], beam_P=b, fields="EB",
+                           nthreads=1)
+    snr = C[2:lm + 1, 1, 1] * b[2:lm + 1] ** 2 * 1e5 / C[lm, 1, 1]
+    assert snr[-1] < 1 and snr.max() > 1e4
+    assert MAPLensing(spec=spec, noise=noise, Lmax=lm, lmax_unl=lm + 100, mf="none", nthreads=1).cg_method == "dual_fcg"
+
+
 def test_unequal_qu_weights_and_shared_preconditioner():
     """Unequal Q and U weights on a disc (the peak weight times dx^2 / dx^2 can be a rounding error below the weight
     itself, which gave NaN and a zero solution reported as converged); the preconditioner kept with the noise model is
