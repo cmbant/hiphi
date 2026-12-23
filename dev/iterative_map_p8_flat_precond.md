@@ -167,6 +167,10 @@ muK-arcmin row, where neither method always converged):
 
 So "auto" takes `"whitened"` for R < 100. With a patch edge, holes or apodization (R infinite) it does not converge in 200
 iterations at 1 muK-arcmin, where `"delens"` takes 3 to 6 s a solve; `"dual_fcg"` needs a sixth of the iterations but 5 to 50 s.
+A cut along one direction is the exception, as one set of strip blocks describes it: `"dual_fcg"` takes 5, 9 and 31 s for `EB` MAP
+runs of 8 iterations with 5, 2 and 0.7 muK-arcmin in T, against 10, 27 and 117 s with `"delens"` (9, 13 and 67 s against 10, 23 and 131 s
+with 15 holes; n = 256, 15 deg, 2' beam, lmax 1500, lmax_unl 2000, 2 threads), so "auto" takes it there. On the sphere every iteration costs
+transforms that dominate, so fewer iterations win and deep `EB` always uses `"dual_fcg"`.
 The S/N in the rule uses the typical peak weight, so that a few very deep pixels do not change the choice.
 
 **L-BFGS on deep polarization** (1.4 muK-arcmin polarization noise, 1' beam, lmax 1000) takes 24 (`EB`) and 32 (`TEB`)
@@ -178,48 +182,122 @@ remove. After 11 iterations the correlation with the input at L = 200-600 is wit
 one, although phi still differs from the maximum by 6-14% and 7-21% (rising with L); fewer iterations are therefore enough if the
 simulations that calibrate the estimate use the same number.
 
-## 0e. Tiles on the sphere: prototype
+## 0e. Tiles on the sphere (`iterative/curvedtiles.py`)
 
-`dev/proto_curved_tiles.py`: `T`, `phi = 0`, HEALPix, observed fraction 0.66; C/N at the cut 17 to 27, as in practice.
+**Why.** With ring blocks alone irregular masks fail. `T`, nside 128, lmax 250, 10 muK-arcmin, 90' beam: a straight cut
+|b| > 20 deg takes 5 iterations, the same cut with a wavy edge does not converge in 600, and at a lensed `phi` it fails too,
+since the perturbation solver needs an accurate `phi = 0` solution. The residual is misleading there (7e-5 with an error of 0.2).
 
-**The package fails on irregular masks.** `T`, nside 128, lmax 250, 10 muK-arcmin, 90' beam: a straight cut |b| > 20 deg takes 5
-iterations, but the same cut with a wavy edge, or a Planck-like outline with patches at high latitude, does not converge in 600. At a lensed
-`phi` the wavy cut also fails (100 iterations): without an accurate `phi = 0` solution the perturbation solver is not used.
-`EB` converges, slowly: 282 and 189 iterations against 3 (5 muK-arcmin, 5' beam). There the lensed solve
-of the Planck-like mask takes as many outer iterations as the straight cut (6) but 9 s instead of 1 s, all in the inner solves.
+**What did not work.**
+- Ring blocks swept around tiles (the flat-sky scheme): the count grows with resolution (8e-5 after 60 iterations at
+  nside 64, 4e-2 at nside 128). A diagonal smoother with coarse levels does not.
+- The flat-sky tile inverse 1 - U^T F U: it assumes an exact quadrature and fails at nside 128. Z^T A Z, with the observed
+  pixels around the tile summed explicitly, has no cancellation.
+- Restricting the kernels to l >= 2 (long-range tails; eigenvalues of 1e6). l = 0, 1 are given the variance of l = 2 and
+  projected out exactly with four extra vectors.
+- Coarse levels on a grid just fine enough for their band: the quadrature of the mask edge gives eigenvalues of 60; twice
+  the resolution gives 4.
+- Interior term localized in the whitened field: leaks signal into the data (1e4). Localized in the signal and
+  high-passed it does not.
+- Resampling the map to the grid of the tiles: 219 iterations instead of 55 for `TEB` on a Gauss-Legendre map. The operator
+  uses the map itself, and the tile matrices its own points when it is that sparse (123).
+- Large tiles: with cells of 5 pi / lmax instead of 3.5 (rounded up to powers of two) the memory at nside 2048 is about ten
+  times larger for about the same iterations.
 
-**Ring blocks (peak weight per ring), tiles, ring blocks**, as on the flat sky. A tile is the four (or three) HEALPix
-base cells around a vertex of a coarse grid, so every pixel is in exactly four. Error of the Wiener-filtered map:
+**S/N at the cut.** The sharp end of the band gives the tiles side lobes that couple distant ones in proportion to the
+S/N at lmax. Above an S/N of 300 the tile functions are therefore tapered from 0.8 lmax. The S/N at a cut of 3000 is about 5 for
+6 muK-arcmin and 1.4'.
 
-| case | rings alone, 600 iterations | rings + tiles |
-|---|---|---|
-| nside 64, lmax 125, wavy | 0.3 | 4e-3 after 60, 3e-6 after 120 |
-| nside 64, lmax 125, Planck-like | 0.3 | 8e-5 after 60 |
-| nside 128, lmax 250, Planck-like | 0.2 | 7e-3 after 80, 3e-4 after 120 |
+**The tail of K1.** An independent review found why the first version was slow at high S/N: K1 has a weak tail, and Z^T A Z missed
+its energy at the observed pixels beyond the neighbourhood of the tile that is summed. Included as an isotropic positive kernel,
+f_sky times the square of the tail in l space, it needs no more pixels (the neighbourhood could be reduced from 8 to
+5 pi / lmax). `T`, nside 256, lmax 500, 12' beam, 3000 holes, iterations to 1e-5 before and after: 60 and 40 at an S/N of 262 at the
+cut, 182 and 99 at 2140. At 1.7e4 neither converges.
 
-- The residual is misleading without tiles (7e-5 with an error of 0.2).
-- The flat-sky tile inverse 1 - U^T F U assumes an exact quadrature. On HEALPix it takes a fifth more iterations at nside 64
-  and fails at nside 128. The Galerkin form Z^T A Z, with Z = F U and the observed pixels around the tile summed explicitly,
-  has no cancellation and works in both.
-- With a sharp cut at C/N of 5e5 neither converges in 120 iterations.
+**Modes kept in a tile.** Eigenvalues of D^(1/2) K0 D^(1/2) above 0.4 suffice for polarization (0.1 costs 65% more memory for the
+same 12 iterations). For `T` they do so only when the S/N varies little over the band: with an S/N of 5 at the cut
+but 1e6 and more at low l, 0.4 needs 118 iterations at nside 256 and 82 at nside 2048, and 0.1 needs 64 and 54, for 15% to 30% more
+memory. Small maps show this only with a beam that leaves the same S/N at the cut as the large map (6 muK-arcmin, 46.6' at
+lmax 500).
 
-Open: the count grows with resolution (8e-5 after 60 iterations at nside 64, 4e-2 at nside 128); memory (634 MB at nside 128
-with no sharing or merging of tiles) and set-up (110 s in Python). Fully masked tiles can share factors: in the equatorial belt of HEALPix
-(|b| < 42 deg in the map's coordinates) a shift by whole pixels in longitude is a rotation. Then `E`, `B`, and the lensed covariance.
+**Softening of the interior term** (`SOFT`). For polarization 0.02 was too small, which showed only on deep maps: `EB`, nside
+1024, lmax 2000, 2 muK-arcmin: 89 iterations, and 27 with 1, the value of `T`. At nside 256 (lmax 500, 12' beam) 134 and 65 at 1
+muK-arcmin, 71 and 36 at 2, but 12 and 14 at 8. A value of 3 is worse for both. The other settings change little there
+(modes kept 0.1: 56 to 53).
+
+**Storage.** The factors are 8-bit integers with a scale per mode: the same counts as with 16 bits wherever it converges.
+
+**Choice between tiles and ring blocks** (`_ring_blocks_fail`). The misfit in area used first chose wrongly in nine cases that the
+review found: ring blocks that do not converge or are very slow for a rectangle, three cuts, two cuts with a hole of 12 deg, a cut
+with waves of 1.5 or 2.5 deg, separate caps with holes of 8 deg and `TEB` with another mask for P; and tiles without need for two
+maps of varying depth without a mask. What matters is whether a masked region that the ring blocks do not describe can hide
+a mode, i.e. contains a circle of radius pi / l. For two cuts the sweep over the axes keeps an advantage for polarization (31
+iterations and 0.9 s against 64 and 10 s, nside 64), for apodized edges, and above an S/N of about 3000 at the cut, where
+the tiles fail (`T`, apodized, nside 32, S/N 1e4: 81 iterations against no convergence in 150); for `T` with sharp edges
+at lower S/N the tiles take half its iterations (39 against 69 at an S/N of 10, nside 64).
+
+A second review found six more kinds of mask with a poor choice, each reproduced (iterations of the choice before and now):
+holes in a tilted, apodized cut (the hole correction only works about the z axis of the map; no convergence, 36); apodized
+clouds of 6 and 10 deg in a cut (no convergence, 37 and 42); two caps 159 deg apart, which were taken for a
+single cut because the test for coaxial patches allowed 25 deg (now 10; no convergence, 5); `T` with sharp cuts (148, 44); small holes
+between two cuts for polarization (tiles 7 times slower in all than the sweep) and at a high S/N at the cut (no convergence,
+201 with the sweep). Apodized holes also failed with the ring blocks, since only pixels of zero weight
+counted as part of a hole. A hole now is a connected region below 0.3 of the median weight of the ring that contains pixels
+below 0.03 of it (`_hole_pixels`); a threshold alone also took scan-strategy depth variation for holes, with up to 8 times
+the set-up time and twice the iterations. The ring profile is that of the pixels outside the holes. With up to 400 modes a hole
+(before 64), an apodized hole of 8 deg at lmax 256 takes 14 iterations (before 150). Ring blocks need 4 to 11 iterations for sharp holes of
+radius 14 pi / l, about 400 modes, and more than 100 at 18 to 20 pi / l, where the tiles take 23, hence the limit of 14 pi / l.
+
+**Depth.** Variations by a factor of up to 4 inside the footprint change the count by one or two (`EB` 12 to 13, `T` 40 to 42).
+
+**Against ring blocks** (first version). `T`, nside 64, lmax 120, irregular mask, iterations (error) for tiles and for ring blocks: 360 (2e-4) and 360
+(0.2) at 10 muK-arcmin, 66 and 360 (2e-3) at 100, 17 and 119 at 1000, 10 and 26 at 5000. A lensed `T` solve takes 2 outer
+iterations and 4 s; with ring blocks it is not converged after 30 and 60 s.
+
+**Realistic sizes.** SO-like mask (irregular edge, `fsky` 0.44, 3000 holes), 4 cores, 15 GB, tolerance 1e-5:
+
+| nside, lmax, muK-arcmin, beam | fields | S/N of `T` at lmax | set-up | iterations | s/iteration | peak memory |
+|---|---|---|---|---|---|---|
+| 2048, 3000, 6, 1.4' | T | 5 | 84 s | 54 | 7.8 | 6.0 GB |
+| 2048, 3000, 6, 1.4' | EB | | 64 s | 14 | 9.6 | 7.7 GB |
+| 1024, 2000, 2, 1.4' | EB | | 60 s | 27 | 4.8 | 3.5 GB |
+| 2048, 3000, 6, 1.4' | TEB | 5 | 141 s | 53 | 18 | 11.7 GB |
+| 1024, 2000, 6, 1.4' | TEB | 105 | 76 s | 53 | 7.8 | 4.7 GB |
+| 2048, 1000, 10, 3' | TEB | 680 | 55 s | 68 | 4.5 | 7.9 GB |
+| 256, 500, 40, 12' | TEB | 262 | 10 s | 40 | 0.47 | 1.1 GB |
+| 1024, 500, 40, 12' | TEB | 262 | 15 s | 39 | 1.1 | 2.5 GB |
+
+The last two lines show that pixels much smaller than the band needs do not change the count. MAP reconstruction from `EB`, nside
+512, lmax 1000, 3 muK-arcmin, 3' beam: 16 minutes for 3 iterations with 4 mean-field simulations, 4-7 outer iterations per lensed solve;
+the correlation with the input rises from 0.832 (QE) to 0.869 at L = 30-150 and from 0.740 to 0.787 at L = 150-400.
+
+**Precision.** The maps of the tiles and of the interior term, and all maps of polarization, are in single precision without a
+change in the count. The operator of the `T` levels (its transforms) is not: single precision costs 10% more iterations at 40
+muK-arcmin and stalls at an S/N of 1e4 at the cut.
+
+**Tried and not used.** An independent scan of all constants (irregular masks, nside 256, lmax 500; `T` with an S/N of 4 and 5000 at
+the cut, `EB` at 1 and 2 muK-arcmin) found no combination with clearly fewer iterations. Two steps with F before and after the tiles on the
+finest level give 27 iterations instead of 36 for `EB` at 2 muK-arcmin, but the same time (26 and 27 s), and 62 instead of 65 for `T` at
+6 muK-arcmin (31 and 28 s). Steps of 1.3 F save 10% of the `EB` iterations and none for `T`, and leave little margin below the
+limit of 2 for the largest eigenvalue of F A on coarse grids. At a high S/N at the cut the slowest modes are those near
+lmax deep inside the mask, which the taper of the interior term leaves out; without it that term leaks into the observed area.
 
 ## 1. Where the two skies stand
 
 | | sphere | flat box |
 |---|---|---|
-| `phi = 0`, high-S/N `T`/`TEB` | harmonic PCG with per-m ring blocks (`_RingBlockPrecond`), HODLR, C kernel | pixel dual PCG with the peak-depth Woodbury, up to 1500 iterations |
-| compact holes | low-rank Woodbury (per pixel or per-hole KL basis) | left to CG |
-| two cuts / separate patches | two-axis Schwarz sweep with corner term; block-Jacobi | none |
-| lensed `phi` | perturbation FGMRES about the cached `phi = 0` solution, delensing correction for P | flexible CG, inner capped dual PCG on `A_0(C_len)` |
-| mean-field simulations | batched through the shared ring factorization (`solve_zero_batch`) | one at a time |
-| depth variation | ring profile exact; the rest left to CG | left to CG |
+| `phi = 0`, cuts along one axis | per-m ring blocks (HODLR), about any axis | strip blocks (dense), along a pixel axis or a diagonal |
+| two cuts, separate patches | two-axis sweep with corner term; block-Jacobi | two-strip sweep; tiles for patches |
+| any other footprint | multilevel tiles (`curvedtiles.py`) | tiles between the strips (`flatstrip.py`) |
+| compact holes | low-rank correction about the z axis, otherwise tiles | left to CG if small, otherwise tiles |
+| lensed `phi`, `T`/`TEB` | perturbation FGMRES about the cached `phi = 0` solution | the same |
+| lensed `phi`, deep masked `EB` | the same | `"delens"` (cheap iterations), `"dual_fcg"` for one cut |
+| depth variation without a mask, deep `EB` | `"dual_fcg"` | `"whitened"` |
+| mean-field simulations | batched (`solve_zero_batch`) | batched |
+| cap of the block memory | `ring_lmax` | none (up to 0.7 GB for `TEB` at n = 512, lmax 3000) |
 
-The flat sky therefore fails on the patch edge (over 2000 iterations at 3 muK-arcmin), and separately on depth
-variation (about 1900).
+Before this work the flat sky had none of the blocks: it failed on the patch edge (over 2000 iterations at 3 muK-arcmin), and
+separately on depth variation (about 1900). Sections 2 to 4 are the plan made at that time.
 
 ## 2. Three results from the prototypes
 

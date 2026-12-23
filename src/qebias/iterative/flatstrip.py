@@ -432,16 +432,18 @@ def _peak_weights(noise):
 
 
 def _depth_range(noise):
-    """(smallest weight / typical peak, typical peak / largest weight) of a FlatPixelNoise, the smaller over T and P
+    """(smallest weight / typical peak, typical peak / largest weight) of a pixel noise model, the smaller over T and P
     of each: the first is zero for a map with unobserved pixels, the second small if a few pixels are far deeper than
     the rest."""
     low, top = [], []
     for i, w in enumerate(_peak_weights(noise)):
         if w is not None and np.any(w > 0):
+            area = noise.wpix if noise.sky == "full" else 1.0
+            w = w / area
             peak = _typical_peak(w)
             weakest = w
             if i == 1:
-                qq, qu, uu = noise.ninv_P
+                qq, qu, uu = (None if x is None else x / area for x in noise.ninv_P)
                 if qu is None:
                     weakest = np.minimum(qq, uu)
                 else:

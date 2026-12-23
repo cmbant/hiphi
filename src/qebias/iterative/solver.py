@@ -42,7 +42,7 @@ from .operators import CurvedLensingOp, FlatLensingOp
 from .wiener import PerMode, WienerFilter, FIELDS
 from .meanfield import MCMeanField, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise
-from .flatstrip import _depth_range
+from .flatstrip import _depth_range, strip_axes, strip_footprint_ok
 
 
 class _Tagged(np.ndarray):
@@ -203,8 +203,9 @@ class MAPLensing:
     band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax, which keeps the remapped field
       free of aliasing to first order in the deflection: see CurvedLensingOp);
     cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
-    prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid" or "ring"; pixel noise only) and
-    coarse low-l block cap (WienerFilter); ring_lmax: highest multipole of the curved-sky ring-block factorizations
+    prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid", "ring" or "tiles"; pixel noise only) and
+    coarse low-l block cap (WienerFilter; on the flat sky prec does not change "dual_fcg", apart from "iso");
+    ring_lmax: highest multipole of the curved-sky ring blocks or tiles
     (WienerFilter; default all multipoles with peak C_l/N_l > 2);
     curl: if True, jointly reconstruct the gradient and curl potentials (phi, Omega);
     cloo: curl prior spectrum C^OmegaOmega_L when curl=True (1D array to Lmax, or scalar multiple of C^phiphi;
@@ -244,6 +245,10 @@ class MAPLensing:
             box = noise.box if box is None else float(box)
             if n != noise.n or not np.isclose(box, noise.box, rtol=1e-12, atol=0.0):
                 raise ValueError(f"(n, box)=({n}, {box}) does not match FlatPixelNoise ({noise.n}, {noise.box})")
+        if sky == "full" and (n is not None or box is not None):
+            raise ValueError("n and box are for a flat sky: give sky='flat'")
+        if sky == "flat" and ring_lmax is not None:
+            warnings.warn("ring_lmax has no effect on the flat sky", UserWarning, stacklevel=2)
         if sky == "flat" and getattr(getattr(noise, "op", noise), "shift", 0.5) != 0.5:
             raise ValueError("MAPLensing currently requires shift=0.5 throughout")
         used_T, used_P = "T" in fields, "E" in fields
@@ -283,6 +288,7 @@ class MAPLensing:
         elif sky == "flat":
             if n is None or box is None:
                 raise ValueError("sky='flat' needs n and box")
+            self._check_grid(n, box, max(ld, lu, Lmax), "lmax, lmax_unl and Lmax")
             self.op = FlatLensingOp(n, box, ld, lu, band=band, epsilon=epsilon, nthreads=self.nthreads)
         else:
             raise ValueError("sky must be 'full' or 'flat'")
@@ -356,12 +362,6 @@ class MAPLensing:
             fun = MeanFieldFunctional(self.C, Ninv_mf, Lmax, fields)
             if fun.active:
                 self._mf_fun = fun
-                lat = ((n - 1) // 2) * 2 * np.pi / box if sky == "flat" else np.inf
-                if lat < lu:
-                    warnings.warn(f"the {n} x {n} grid of the {np.degrees(box):.3g} degree box reaches |l| = {lat:.0f}, below "
-                                  f"lmax_unl = {lu}: the mean field at finite phi is then wrong at high L (use n >= "
-                                  f"{2 * int(np.ceil(lu * box / (2 * np.pi))) + 1}, or a smaller lmax and lmax_unl)", UserWarning,
-                                  stacklevel=2)
                 if sky == "flat":                                      # linear interpolation in t = |L| - shift
                     self._mf_band = self.op.band_phi(Lmax) & (self.op.t >= 0.5)
                     tc = np.clip(self.op.t[self._mf_band], 0, Lmax)
@@ -439,13 +439,14 @@ class MAPLensing:
             snr_cut = max(snrs_cut) if snrs_cut else 0.0
             snr_max = max(snrs_max) if snrs_max else 0.0
             depth_low = 0.0
-            if sky == "flat":
-                depth_low, top = _depth_range(noise)
-                snr_cut, snr_max = snr_cut * top, snr_max * top      # not that of a few much deeper pixels
+            depth_low, top = _depth_range(noise)
+            snr_cut, snr_max = snr_cut * top, snr_max * top          # not that of a few much deeper pixels
             shallow = snr_cut <= 15.0 and snr_max <= 1e4
             if cg_method == "auto":
                 healpix_over = getattr(noise, "nside", None) is not None and ld > 2 * int(noise.nside)
-                if fields == "EB":
+                if sky == "full" and prec in ("ring", "tiles") and not getattr(noise, "is_uniform", False):
+                    cg_method = "dual_fcg"                                   # (the others do not use these blocks)
+                elif fields == "EB":
                     if healpix_over and lu == ld:
                         cg_method = "whitened"
                     elif (sky == "full" and not healpix_over and not getattr(noise, "is_uniform", False)
@@ -453,11 +454,14 @@ class MAPLensing:
                         cg_method = "dual_fcg"
                         if wf_prec == "auto":
                             wf_prec = "multigrid"
-                    elif depth_low >= 0.01:
+                    elif sky == "flat" and depth_low >= 0.01:
                         # every pixel observed, with depth varying by less than 100 in weight: the condition number
                         # with the isotropic preconditioner is at most that ratio (at phi = 0), at any S/N; 2 to 10
                         # times faster than "data" or "delens" in whole MAP runs
                         cg_method = "whitened"
+                    elif (sky == "flat" and snr_cut > 15.0 and len(strip_axes(noise)) == 1
+                          and strip_footprint_ok(noise, max_gap=2 * np.pi / ld / (box / n))):
+                        cg_method = "dual_fcg"               # a cut along one direction: the strip blocks alone
                     else:
                         cg_method = "data" if snr_cut <= 15.0 else "delens"
                 elif shallow:
@@ -667,7 +671,7 @@ class MAPLensing:
             shared_M = None
             if (self.sky == "full" and not self.noise.is_isotropic
                     and not getattr(self.noise, "is_uniform", False)
-                    and self.prec in ("multigrid", "ring")
+                    and self.prec in ("multigrid", "ring", "tiles")
                     and not getattr(self.wf.M, "is_disjoint", False)):
                 # share only the congruence wrapper, which maps vectors at lmax_unl to its lmax_dat factorization
                 M_len = self.wf._get_ring_len()[1]
@@ -851,6 +855,15 @@ class MAPLensing:
         return FlatLensingOp(op.n, op.box, self.lmax, lu, band=band, epsilon=op.epsilon, shift=op.shift,
                              nthreads=self.nthreads)
 
+    @staticmethod
+    def _check_grid(n, box, top, names):
+        lat = ((n - 1) // 2) * 2 * np.pi / box
+        if lat < top:
+            warnings.warn(f"the {n} x {n} grid of the {np.degrees(box):.3g} degree box reaches |l| = {lat:.0f} along the axes, "
+                          f"but {names} go up to {top}: the modes in between are missing, which forecasts and the "
+                          f"mean-field response do not allow for (use n >= {2 * int(np.ceil(top * box / (2 * np.pi))) + 1}, or "
+                          "lower multipoles)", UserWarning, stacklevel=3)
+
     def simulate(self, rng=None, phi=None, lmax_sim=None, omega=None, Lmax_sim=None):
         """Simulated data for this solver: a Gaussian unlensed CMB of the solver's spectra to lmax_sim (default
         lmax_unl; larger values include the power lensed in from beyond the solver's unlensed band, within the
@@ -874,6 +887,8 @@ class MAPLensing:
             sp = self.spec
             if lu < ld or lu > len(sp["unl_TT"]) - 1:
                 raise ValueError(f"need lmax = {ld} <= lmax_sim <= {len(sp['unl_TT']) - 1}, the end of the spectra")
+            if not full:
+                self._check_grid(self.op.n, self.op.box, lu, "the unlensed modes of lmax_sim")
             C = _spectra.teb_matrix(lu, *(np.asarray(sp[k], float)[:lu + 1] if k in sp else np.zeros(lu + 1)
                                           for k in ("unl_TT", "unl_EE", "unl_BB", "unl_TE")))
         if phi is None:

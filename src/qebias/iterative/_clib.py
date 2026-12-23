@@ -1,4 +1,4 @@
-"""Loader of the iterative HODLR C kernel (_hodlr.c): compiled at run time with $CC (default cc) into
+"""Loader of the iterative C kernels (_hodlr.c, _tiles.c): compiled at run time with $CC (default cc) into
 config.cache_dir(), returning None if compilation is unavailable so callers fall back cleanly to Python."""
 import ctypes
 import hashlib
@@ -11,8 +11,7 @@ import threading
 
 from .. import config
 
-_LIB = None
-_TRIED = False
+_LIBS = {}
 _LOCK = threading.Lock()
 
 
@@ -30,13 +29,13 @@ def _cpu_id():
     return out
 
 
-def _compile():
+def _compile(name):
     here = os.path.dirname(os.path.abspath(__file__))
-    src = os.path.join(here, "_hodlr.c")
+    src = os.path.join(here, f"_{name}.c")
     cc = os.environ.get("CC", "cc")
     with open(src, "rb") as f:
         tag = hashlib.sha1(f.read() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
-    so = os.path.join(config.cache_dir(), f"qebias_hodlr_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
+    so = os.path.join(config.cache_dir(), f"qebias_{name}_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
     if not os.path.exists(so):
         tmp = f"{so}.{os.getpid()}.{threading.get_ident()}.tmp"
         cmd = shlex.split(cc)
@@ -58,19 +57,53 @@ def _compile():
     return so
 
 
-def lib():
-    global _LIB, _TRIED
-    if not _TRIED:
+def _get(name, setup):
+    if name not in _LIBS:
         with _LOCK:
-            if not _TRIED:
+            if name not in _LIBS:
                 try:
-                    path = _compile()
-                    dll = ctypes.CDLL(path)
-                    dll.hodlr_solve_forest.restype = ctypes.c_int
-                    dll.apply_2x2_complex.restype = None
-                    dll.apply_permode_curved.restype = None
-                    _LIB = dll
+                    dll = ctypes.CDLL(_compile(name))
+                    setup(dll)
                 except Exception:
-                    _LIB = None
-                _TRIED = True
-    return _LIB
+                    dll = None
+                _LIBS[name] = dll
+    return _LIBS[name]
+
+
+def _setup_hodlr(dll):
+    dll.hodlr_solve_forest.restype = ctypes.c_int
+    dll.apply_2x2_complex.restype = None
+    dll.apply_permode_curved.restype = None
+
+
+def _linalg_pointers():
+    """Function pointers of the BLAS and LAPACK routines used by _tiles.c, from the interfaces of scipy.linalg."""
+    from scipy.linalg import cython_blas, cython_lapack
+    api = ctypes.pythonapi
+    api.PyCapsule_GetName.restype, api.PyCapsule_GetName.argtypes = ctypes.c_char_p, [ctypes.py_object]
+    api.PyCapsule_GetPointer.restype, api.PyCapsule_GetPointer.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
+    caps = [m.__pyx_capi__[f] for m, f in ((cython_blas, "dgemm"), (cython_blas, "dsyrk"), (cython_blas, "dtrsm"),
+                                           (cython_lapack, "dpotrf"), (cython_lapack, "dsyevd"))]
+    if any(b"int *" not in api.PyCapsule_GetName(c) for c in caps):
+        raise OSError("BLAS with 64-bit integers")
+    return (ctypes.c_void_p * len(caps))(*[api.PyCapsule_GetPointer(c, api.PyCapsule_GetName(c)) for c in caps])
+
+
+def _setup_tiles(dll):
+    i, n, d, p = ctypes.c_int, ctypes.c_long, ctypes.c_double, ctypes.c_void_p
+    dll.tile_kernel.restype, dll.tile_kernel.argtypes = None, [i, n, p, n, p, d, n, p, p, p]
+    dll.tile_pstrf.restype, dll.tile_pstrf.argtypes = n, [n, p, d, n, p]
+    dll.tiles_build.restype = None
+    dll.tiles_build.argtypes = [i, n, p, p, p, p, p, p, d, n, p, p, p, p, p, p, d, p, p, p, p, i]
+    dll.linalg = _linalg_pointers()
+    dll.tiles_apply.restype, dll.tiles_apply.argtypes = i, [n, p, p, p, p, p, i, n, p, i]
+
+
+def lib():
+    """The kernels of _hodlr.c, or None."""
+    return _get("hodlr", _setup_hodlr)
+
+
+def tiles():
+    """The kernels of _tiles.c, or None."""
+    return _get("tiles", _setup_tiles)

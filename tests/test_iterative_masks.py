@@ -2158,7 +2158,7 @@ def test_review_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_pa
     monkeypatch.setenv("CC", str(fake_cc))
     monkeypatch.setattr(_hc.config, "cache_dir", lambda: str(cache_sub))
     with pytest.raises((OSError, subprocess.CalledProcessError)):
-        _hc._compile()
+        _hc._compile("hodlr")
     monkeypatch.undo()
     assert list(cache_sub.glob("*.tmp")) == []
     assert list(cache_sub.glob("*.so")) == []

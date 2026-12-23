@@ -5,6 +5,7 @@ import pytest
 import qebias as qb
 from qebias import maps
 from qebias.flatsky import maps as fm
+from qebias.iterative import CurvedPixelNoise, FlatPixelNoise
 from qebias.iterative.solver import MAPLensing
 
 
@@ -372,7 +373,7 @@ def test_run_convergence_and_input_checks(cmb):
     assert np.array_equal(mp.data(t=np.ones_like(cosine), e=cosine, b=cosine)[0], cosine)
     with pytest.raises(ValueError, match="Fourier coefficients must be even"):
         mp.data(e=np.roll(cosine, 1, axis=0), b=cosine)
-    with pytest.warns(UserWarning, match="below lmax_unl = 400"):
+    with pytest.warns(UserWarning, match="go up to 400"):
         MAPLensing(exp, "EB", n=24, box=box, **kw)
 
 
@@ -392,3 +393,48 @@ def test_linear_mode_masked_mean_field(cmb):
     zero = np.zeros_like(res.phi[0])
     G, G0 = mp.evaluate(zero, d, mf0=res.mf0)[1], mp.evaluate(zero, d)[1]
     assert np.allclose(G - G0, np.where(mp.keep, res.mf0, 0), atol=1e-6 * np.abs(G).max())
+
+
+def test_grid_and_options_checked(cmb):
+    """Options and grids that would silently give something else than asked for."""
+    exp, box = _exp(200, 20.0), np.radians(40.0)
+    kw = dict(spec=cmb, Lmax=200, lmax_unl=300, nthreads=1, mf="none")
+    with pytest.raises(ValueError, match="flat sky"):
+        MAPLensing(exp, "T", n=64, box=box, **kw)
+    with pytest.warns(UserWarning, match="go up to 300"):                  # reaches l = 279
+        MAPLensing(exp, "T", sky="flat", n=64, box=box, **kw)
+    with pytest.warns(UserWarning, match="ring_lmax"):
+        mp = MAPLensing(exp, "T", sky="flat", n=80, box=box, ring_lmax=50, **kw)
+    with pytest.warns(UserWarning, match="lmax_sim go up to 900"):
+        mp.simulate(rng=1, lmax_sim=900)
+
+
+def test_auto_method_consistent(cmb):
+    """cg_method="auto" for deep and shallow EB: cuts along one and two directions, and a few very deep pixels."""
+    n, box, ld = 64, np.radians(20.0), 300
+    kw = dict(spec=cmb, Lmax=ld, lmax_unl=400, nthreads=1, mf="none")
+    x = np.abs(np.arange(n) - n / 2)
+    strip = np.repeat((x < 20)[None], n, 0) * 1.0
+    l = np.arange(ld + 1)
+    beam = np.where(l > 1, 1.0, 0.0)
+
+    def flat(m, depth):
+        w = m * (box / n) ** 2 / (depth * np.pi / 10800) ** 2
+        return MAPLensing(noise=FlatPixelNoise(n, box, ld, ninv_P=w, beam_P=beam, fields="EB", nthreads=1), **kw)
+
+    def sphere(m, depth):
+        w = m * 4 * np.pi / len(m) / (depth * np.pi / 10800) ** 2
+        return MAPLensing(noise=CurvedPixelNoise.healpix(16, 32, ninv_P=w, beam_P=beam[:33], fields="EB", nthreads=1),
+                          spec=cmb, Lmax=32, lmax_unl=40, nthreads=1, mf="none")
+    assert flat(strip, 1.0).cg_method == "dual_fcg" and flat(strip * strip.T, 1.0).cg_method == "delens"
+    cut = np.ones(3072)
+    cut[1000:2000] = 0
+    for f, m, d in ((flat, strip * strip.T, 60.0), (sphere, cut, 60.0)):
+        deep = m.copy()
+        deep[np.unravel_index(np.argmax(m), m.shape)] = 1e6
+        assert f(m, d).cg_method == f(deep, d).cg_method == "data"
+    mp = flat(strip, 1.0)
+    d, _ = mp.simulate(rng=2)
+    a, b = (mp.wf.solve(None, mp.data(*d), tol=1e-8, maxiter=200, method=m) for m in ("dual_fcg", "delens"))
+    assert a[3]["converged"] and b[3]["converged"]
+    np.testing.assert_allclose(a[0], b[0], atol=1e-5 * np.abs(b[0]).max())

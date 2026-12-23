@@ -20,7 +20,7 @@ from .. import config
 from ..flatsky import maps as _fm
 from ..maps import GLGrid, gaussian_alm, truncate_alm
 from ..spectra import ARCMIN
-from .operators import _alm_l, rdot
+from .operators import _alm_l, _pixel_angles, rdot
 from .wiener import FIELDS, PerMode
 
 
@@ -309,11 +309,17 @@ class CurvedPixelNoise:
             ringstart=np.ascontiguousarray(geom["ringstart"], dtype=np.uint64),
         )
         self.npix = int(np.sum(self.geom["nphi"]))
+        th = np.sort(self.geom["theta"])
+        if nside is None and (np.max(self.geom["nphi"]) < 2 * self.lmax_dat + 1
+                              or (len(th) > 1 and np.median(np.diff(th)) > 1.05 * np.pi / (self.lmax_dat + 0.5))):
+            warnings.warn(f"the pixels are too coarse for lmax_dat = {self.lmax_dat} (2 lmax + 1 pixels per ring and rings "
+                          "pi / lmax apart are needed): the Wiener filter converges slowly or not at all",
+                          RuntimeWarning, stacklevel=2)
         if wpix is None:
             raise ValueError("wpix (the solid angle of each pixel, or one value for equal-area pixels) is needed for a "
                              "custom geometry")
         elif np.ndim(wpix) == 0:
-            self.wpix = np.full(self.npix, float(wpix), dtype=np.float64)
+            self.wpix = np.broadcast_to(np.float64(wpix), (self.npix,))      # (no memory; read-only)
         else:
             self.wpix = np.ascontiguousarray(wpix, dtype=np.float64)
             if self.wpix.shape != (self.npix,):
@@ -466,9 +472,8 @@ class CurvedPixelNoise:
             self._w_sqrt_T = np.sqrt(self.ninv_T)
             wT_max = float(np.max(self.ninv_T / wp))
             self._wmax_T = wT_max
-            self._alpha_T = (self._w_sqrt_T / np.sqrt(wT_max)) if wT_max > 0 else np.zeros_like(self._w_sqrt_T)
         else:
-            self._w_sqrt_T = self._alpha_T = None
+            self._w_sqrt_T = None
             self._wmax_T = 0.0
         if self.ninv_P is not None:
             self._w_sqrt_P = _sqrt_ninv_P(self.ninv_P)
@@ -480,18 +485,14 @@ class CurvedPixelNoise:
                 rad = np.hypot((qq - uu) / wp, 2.0 * qu / wp)
                 wP_max = float(np.max(0.5 * (tr + rad)))
             self._wmax_P = wP_max
-            inv_s = (1.0 / np.sqrt(wP_max)) if wP_max > 0 else 0.0
-            sqq, squ, suu = self._w_sqrt_P
-            if squ is None and sqq is suu:
-                a = sqq * inv_s
-                self._alpha_P = (a, None, a)
-            elif squ is None:
-                self._alpha_P = (sqq * inv_s, None, suu * inv_s)
-            else:
-                self._alpha_P = (sqq * inv_s, squ * inv_s, suu * inv_s)
         else:
-            self._w_sqrt_P = self._alpha_P = None
+            self._w_sqrt_P = None
             self._wmax_P = 0.0
+
+    def release_sqrt_cache(self):
+        """Free the maps of the square root of the weight (recomputed when next needed)."""
+        for k in ("_w_sqrt_T", "_w_sqrt_P"):
+            self.__dict__.pop(k, None)
 
     def apply_ninv_sqrt_pix(self, pix):
         """Symmetric PSD pixel-wise square root W = N_pix^-1/2 applied to a tuple of pixel maps."""
@@ -507,15 +508,11 @@ class CurvedPixelNoise:
 
     def apply_dual_alpha_pix(self, pix):
         """Normalized pixel weight W / sqrt(w_max) = alpha * sqrt(wpix) (||alpha|| <= 1) for dual Woodbury."""
-        self._ensure_sqrt_cache()
-        out = []
-        k = 0
-        if "T" in self.fields:
-            out.append(self._alpha_T * pix[k])
-            k += 1
-        if "E" in self.fields:
-            out.extend(_apply_ninv_P(self._alpha_P, pix[k], pix[k + 1]))
-        return tuple(out)
+        out = self.apply_ninv_sqrt_pix(pix)
+        wmax = ([self._wmax_T] if "T" in self.fields else []) + ([self._wmax_P] * 2 if "E" in self.fields else [])
+        for x, w in zip(out, wmax):
+            x *= 1 / np.sqrt(w) if w > 0 else 0.0
+        return out
 
     def dual_quad_norm(self, ramp=None):
         """Upper estimate of ||sqrt(wpix) P R^1/2||^2 (P the unbeamed synthesis to lmax_dat, R an optional per-l
@@ -626,8 +623,10 @@ class CurvedPixelNoise:
                 nphi=obs_nphi,
                 ringstart=obs_rs,
             )
-            pix_idx = np.concatenate([np.arange(rs[r], rs[r] + nphi[r], dtype=np.intp) for r in np.flatnonzero(keep)])
-            return sub_geom, pix_idx
+            k = np.flatnonzero(keep)
+            if np.all(rs[k[1:]] == rs[k[:-1]] + nphi[k[:-1]]):              # adjacent rings: views instead of copies
+                return sub_geom, slice(rs[k[0]], rs[k[-1]] + nphi[k[-1]])
+            return sub_geom, np.concatenate([np.arange(rs[r], rs[r] + nphi[r], dtype=np.intp) for r in k])
 
         if "T" in self.fields:
             gT, idxT = build_sub(self.ninv_T > 0)
@@ -866,10 +865,7 @@ class CurvedPixelNoise:
         else:
             hb_new = ducc0.healpix.Healpix_Base(nside_c, "RING")
             npix_c = hb_new.npix()
-            th = np.repeat(self.geom["theta"], self.geom["nphi"].astype(int))
-            ph = np.concatenate([p0 + np.arange(int(np_), dtype=float) * (2.0 * np.pi / int(np_))
-                                 for p0, np_ in zip(self.geom["phi0"], self.geom["nphi"])])
-            pix_c = hb_new.ang2pix(np.column_stack([th, ph]))
+            pix_c = hb_new.ang2pix(np.column_stack(_pixel_angles(self.geom)))
 
             def deg(a):
                 return np.bincount(pix_c, weights=a, minlength=npix_c)
@@ -1054,9 +1050,8 @@ class FlatPixelNoise:
             self._w_sqrt_T = np.sqrt(self.ninv_T)
             wT_max = float(np.max(self.ninv_T)) / dx2
             self._wmax_T = wT_max
-            self._alpha_T = (self._w_sqrt_T / np.sqrt(wT_max)) if wT_max > 0 else np.zeros_like(self._w_sqrt_T)
         else:
-            self._w_sqrt_T = self._alpha_T = None
+            self._w_sqrt_T = None
             self._wmax_T = 0.0
         if self.ninv_P is not None:
             self._w_sqrt_P = _sqrt_ninv_P(self.ninv_P)
@@ -1068,17 +1063,8 @@ class FlatPixelNoise:
                 rad = np.hypot((qq - uu) / dx2, 2.0 * qu / dx2)
                 wP_max = float(np.max(0.5 * (tr + rad)))
             self._wmax_P = wP_max
-            inv_s = (1.0 / np.sqrt(wP_max)) if wP_max > 0 else 0.0
-            sqq, squ, suu = self._w_sqrt_P
-            if squ is None and sqq is suu:
-                a = sqq * inv_s
-                self._alpha_P = (a, None, a)
-            elif squ is None:
-                self._alpha_P = (sqq * inv_s, None, suu * inv_s)
-            else:
-                self._alpha_P = (sqq * inv_s, squ * inv_s, suu * inv_s)
         else:
-            self._w_sqrt_P = self._alpha_P = None
+            self._w_sqrt_P = None
             self._wmax_P = 0.0
 
     def apply_ninv_sqrt_pix(self, pix):
@@ -1095,15 +1081,11 @@ class FlatPixelNoise:
 
     def apply_dual_alpha_pix(self, pix):
         """Normalized pixel weight W / sqrt(w_max) = alpha * dx (||alpha|| <= 1) for dual Woodbury."""
-        self._ensure_sqrt_cache()
-        out = []
-        k = 0
-        if "T" in self.fields:
-            out.append(self._alpha_T * pix[k])
-            k += 1
-        if "E" in self.fields:
-            out.extend(_apply_ninv_P(self._alpha_P, pix[k], pix[k + 1]))
-        return tuple(out)
+        out = self.apply_ninv_sqrt_pix(pix)
+        wmax = ([self._wmax_T] if "T" in self.fields else []) + ([self._wmax_P] * 2 if "E" in self.fields else [])
+        for x, w in zip(out, wmax):
+            x *= 1 / np.sqrt(w) if w > 0 else 0.0
+        return out
 
     def dual_quad_norm(self, ramp=None):
         """||dx P||^2 for the dual Woodbury preconditioners: 1 on the periodic box (exact FFT quadrature)."""
