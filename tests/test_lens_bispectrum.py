@@ -36,8 +36,8 @@ def test_symmetry_and_sum(parts, pars):
     x = np.array([100.0, 40.0]), np.array([250.0, 900.0]), np.array([300.0, 910.0])
     lss, pb = (B(*x) for B in parts)
     for B, v in zip(parts, (lss, pb)):
-        assert np.allclose(B(x[2], x[0], x[1]), v, rtol=1e-12) and np.allclose(B(x[1], x[0], x[2]), v, rtol=1e-12)
-        assert np.isclose(B(100.0, 250.0, 300.0), v[0], rtol=1e-12)
+        assert np.allclose(B(x[2], x[0], x[1]), v, rtol=1e-12, atol=0) and np.allclose(B(x[1], x[0], x[2]), v, rtol=1e-12, atol=0)
+        assert np.isclose(B(100.0, 250.0, 300.0), v[0], rtol=1e-12, atol=0)
     assert np.all(lss > 0)
     with pytest.raises(ValueError):
         qb.LensBispectrum(pars, parts="tree")
@@ -50,12 +50,12 @@ def test_terms_and_fits(model):
     for fit in ("GM", "SC", "tree", "linear"):
         t, B = model.terms(*x, fit=fit), model.select(fit=fit)
         assert t["lss"].shape == t["postborn"].shape == (3, 2, 2)
-        assert np.allclose(t["lss"].sum(0), model.lss(*x, fit=fit), rtol=1e-12)
-        assert np.allclose(t["postborn"].sum(0), model.postborn(*x, fit=fit), rtol=1e-12)
-        assert (fit != "linear") == np.allclose(t["postborn"].sum(0), model.postborn(*x), rtol=1e-12)
-        assert np.allclose(B(*x), t["lss"].sum(0) + t["postborn"].sum(0), rtol=1e-12)
+        assert np.allclose(t["lss"].sum(0), model.lss(*x, fit=fit), rtol=1e-12, atol=0)
+        assert np.allclose(t["postborn"].sum(0), model.postborn(*x, fit=fit), rtol=1e-12, atol=0)
+        assert (fit != "linear") == np.allclose(t["postborn"].sum(0), model.postborn(*x), rtol=1e-12, atol=0)
+        assert np.allclose(B(*x), t["lss"].sum(0) + t["postborn"].sum(0), rtol=1e-12, atol=0)
         # the side that carries the second-order field follows the order of the arguments
-        assert np.allclose(model.terms(x[2], x[0], x[1], fit=fit)["lss"], t["lss"][[2, 0, 1]], rtol=1e-12)
+        assert np.allclose(model.terms(x[2], x[0], x[1], fit=fit)["lss"], t["lss"][[2, 0, 1]], rtol=1e-12, atol=0)
     assert model.fit == "GM" and model.parts == ("lss", "postborn")
     # equilateral triangles at L = 1000: the fits are about 2 (SC) and 2.5 (GM) times tree level (Pratten & Lewis 2016)
     sc, gm, tree = (model.lss(1000.0, 1000.0, 1000.0, fit=f) for f in ("SC", "GM", "tree"))
@@ -73,7 +73,7 @@ def test_perturbation_theory_limit(model, fit):
     P = model._power(k[None], fit)[0]
     F2 = 5 / 7 - 0.5 + 0.25 * 2 / 7                        # equilateral: mu = -1/2
     want = np.sum(6 * F2 * P ** 2 * model.W ** 3 / model.chi ** 4) * model.dchi
-    assert np.isclose(model.lss(*L, fit=fit), want, rtol=1e-12 if fit in ("tree", "linear") else 0.1)
+    assert np.isclose(model.lss(*L, fit=fit), want, rtol=1e-12 if fit in ("tree", "linear") else 0.1, atol=0)
 
 
 @pytest.mark.parametrize("pair", ["TT", "EB"])
@@ -83,4 +83,4 @@ def test_published_n32(parts, pars, pair):
     kk = rec.spec["kk"][LS]
     for B, want in zip(parts, FLB[pair]):
         got = 100 * np.real(rec.N32_cross(LS, B, nq=(24, 20))) / kk
-        assert np.allclose(got, want, rtol=0.06), (got, want)
+        assert np.allclose(got, want, rtol=0.06, atol=0), (got, want)
