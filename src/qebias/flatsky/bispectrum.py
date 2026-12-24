@@ -1576,7 +1576,8 @@ class FlatKernels:
           raw     sum of all of these
           rd      the sum after realization-dependent subtraction (maps.rd_bispectrum): signal + M + P2 + P32
 
-        Rings of three lens-induced covariances are not included.  qmax is the largest lens mode of the loops, default 2 lmax.
+        Rings of three lens-induced covariances are not included (three reconstructions only; for equilateral triangles
+        about 0.2 of P2 + P32 at L = 1000 for low-noise polarization, less at lower L).  qmax is the largest lens mode of the loops, default 2 lmax.
         For the second-order mean in P2 the response spectra and gradgrad must reach lmax + min(qmax, 2000), and lens modes
         beyond their range are left out."""
         if len(tracers) > 2:
