@@ -343,6 +343,13 @@ qv, wq, Ku, S3u = k.pair_loops(v1, v2, rec.clpp)
 T2u = k.T2loop(v1, v2, rec.clpp)
 ```
 
+`k.terms(L1, L2, L3, rec.clpp, bispectrum=B)` combines the kernels into all the terms of the bispectrum of three
+reconstructions, or with `tracers=[C^{kappa a}]` or `[C^{kappa a}, C^{kappa b}]` of two reconstructions and a tracer or one and two
+tracers: a dictionary of the signal, the second-order means `M`, the response of the noise to a lens `P1`, the noise skewness
+`T0`, `T1`, and the pairs with lens-induced covariances only (`P2`, `P32`), with the sums before (`raw`) and after (`rd`)
+realization-dependent subtraction. `qb.maps.rd_bispectrum(qe, bispectrum, data, sims, tracer=None)` is that subtraction for
+any function `qe(X, Y)` of two skies and any trilinear (binned) bispectrum estimate, on the flat or the full sky.
+
 **Iterative (MAP) reconstruction from maps.** `qebias.iterative.MAPLensing` finds the maximum a posteriori lensing
 potential of T, E, B data on the full sky (packed alm) or a periodic flat box (`sky="flat"`, n x n Fourier grids in
 the `flatsky.maps` conventions), as in Hirata & Seljak (2003) and Carron & Lewis (2017). The remapping uses ducc0 (spin synthesis with deflected angles on the
