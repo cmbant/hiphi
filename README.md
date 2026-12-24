@@ -348,8 +348,9 @@ qv, wq, Ku, S3u = k.pair_loops(v1, v2, rec.clpp)
 T2u = k.T2loop(v1, v2, rec.clpp)
 ```
 
-`k.terms(L1, L2, L3, rec.clpp, bispectrum=B)` combines the kernels into all the terms of the bispectrum of three
-reconstructions, or with `tracers=[C^{kappa a}]` or `[C^{kappa a}, C^{kappa b}]` of two reconstructions and a tracer or one and two
+`k.terms(L1, L2, L3, rec.clpp, bispectrum=B)` combines the kernels into the terms of the bispectrum of three
+reconstructions (except the rings of three lens-induced covariances, a six-dimensional integral that is small on large scales:
+`lensing_biases/code/triple_ring.py`), or with `tracers=[C^{kappa a}]` or `[C^{kappa a}, C^{kappa b}]` of two reconstructions and a tracer or one and two
 tracers: a dictionary of the signal, the second-order means `M`, the response of the noise to a lens `P1`, the noise skewness
 `T0`, `T1`, and the pairs with lens-induced covariances only (`P2`, `P32`), with the sums before (`raw`) and after (`rd`)
 realization-dependent subtraction. `qb.maps.rd_bispectrum(qe, bispectrum, data, sims, tracer=None)` is that subtraction for
