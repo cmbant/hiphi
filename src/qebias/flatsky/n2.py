@@ -15,7 +15,7 @@ component, with the response spectra C, e.g. lensed gradient spectra):
   f2^{bc}(l, l'; q1, q2) = sum_{S subset of {1, 2}} (-1)^|S| (q1.p_S)(q2.p_S) u_b(l) conj(u_b(p_S)) C^{bc}(p_S) u_c(p_S)
                            conj(u_c(l')),          p_S = l - sum_{k in S} q_k,
 which is the spin-basis form of the second-order TEB response (Lewis, Challinor & Hanson 2011 for the gradient
-spectra).  With the gradient-gradient spectra (gradgrad: CAMB's get_lensed_gradient_gradient_cls, flat sky) the
+spectra).  With the gradient-gradient spectra (gradgrad: CAMB's get_lensed_gradient_gradient_cls) the
 exact second-order response replaces (q1.p_S)(q2.p_S) C(p_S) by q1_a q2_b H_ab(p_S), with H_ab the lens-averaged
 second-derivative tensor of the correlations (gradgrad_frame; p_a p_b C(p) without lensing).
 
@@ -80,14 +80,15 @@ def _rot(a):
 
 def gradgrad_frame(gg):
     """Lens-averaged second-derivative tensor of the CMB correlations, H_ab(p) / p^2, in the frame with p along x
-    (where the TQU basis is the TEB basis), from CAMB's flat-sky lensed gradient-gradient spectra gg ((lr + 1, 12),
+    (where the TQU basis is the TEB basis), from CAMB's lensed gradient-gradient spectra gg ((lr + 1, 12),
     columns GRADGRAD_COLUMNS, raw C_l): (lr + 1, 2, 2, 3, 3), real, symmetric in the vector indices a, b.  Without
     lensing H_ab(p) = p_a p_b C^TQU(p), i.e. the table is C_l in its xx entry and zero in the others.
 
     On the flat sky the channel (u, v) is the lensed generalized spectrum of the angular harmonic m = |v - u| of
     the unlensed input k_a k_b rot(a_k)^T C_k rot(a_k) (with no unlensed B modes the EE+BB and EE-BB channels carry
     the EE harmonics, and the B part of m = 2 is their half difference); summing the harmonics in the frame of p
-    gives the tensor."""
+    gives the tensor.  Full-sky spectra are used in the same way, with the mean of the columns that are equal on the flat
+    sky (2 and 3, 9 and 10)."""
     gg = np.asarray(gg, dtype=float)
     if gg.ndim != 2 or gg.shape[1] != 12:
         raise ValueError(f"gradgrad spectra must have shape (lr + 1, 12), not {gg.shape}")
@@ -111,6 +112,10 @@ def gradgrad_frame(gg):
         for k, m in enumerate(ms):
             if np.max(np.abs(coef[k])) > 1e-12:
                 out += np.real(spec.get((abs(m), name), z)[:, None, None, None, None] * coef[k][None])
+    # zero by reflection symmetry (y -> -y, B -> -B), so remove the round-off
+    odd = np.array([0, 0, 1])
+    parity = np.add.outer(np.add.outer(np.arange(2), np.arange(2)), np.add.outer(odd, odd)) % 2
+    out[:, parity == 1] = 0
     return out
 
 
@@ -126,7 +131,7 @@ class FlatN2:
     128 radial nodes): 2e-4 of N2 at lmax 2000, 2e-3 at lmax 3000.  The radial nodes are uniform in sqrt(q) up to
     qmax, so a larger qmax needs more of them: qmax = lmax + 3000 with nq = (64, 16) gives 2e-4 at lmax 3000 for
     twice the cost (with 32 nodes it is worse than the default).
-    gradgrad: CAMB's flat-sky lensed gradient-gradient spectra ((lr' + 1, 12), raw C_l, lr' >= lmax) for the exact
+    gradgrad: CAMB's lensed gradient-gradient spectra ((lr' + 1, 12), raw C_l, lr' >= lmax) for the exact
     second-order response; None uses the response spectra Cresp in its place (gradient-spectrum approximation)."""
 
     def __init__(self, x, y, Cresp, clpp, dl=None, shift=0.5, qmax=None, nthreads=None, partition=4, qmin=2.0,

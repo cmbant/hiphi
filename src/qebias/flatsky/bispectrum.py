@@ -161,7 +161,7 @@ class FlatKernels:
     y = x, z = y.  Ctot: (lmax + 1, 3, 3) TEB matrix of the observed spectra; Cresp: response (lensed gradient) spectra,
     to lr >= lmax (the intermediate momenta of f2 go beyond lmax; zero past the end); Cperp: perpendicular gradient
     spectra (optional, first-order lens response); Clen: lensed spectra (for the responses to the modulation fields);
-    gradgrad: CAMB's flat-sky gradient-gradient spectra for the exact f2 (default: the response spectra, the
+    gradgrad: CAMB's gradient-gradient spectra for the exact f2 (default: the response spectra, the
     gradient-spectrum approximation).  shift: |l| = l + shift; grid: "polar" (nr radial Gauss-Legendre points in
     panels, nphi angles) or "cart" (cells of side dl, default lmax / 250); edge: smoothing width of the band edges
     (default 1 for polar, dl for cart).  By default nr = 384, nphi = 256 for R, S, T0 and the unnormalized kernels, and

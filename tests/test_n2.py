@@ -197,3 +197,40 @@ def test_n2_batches_threads_dl(ests, cmb):
     assert FlatN2(E["EB"], E["EB"], Cg_ext, clpp, qmax=900.0).dl == E["EB"].lmax / 100
     with pytest.raises(ValueError, match="batch"):
         m.N2u(Ls, batch=0)
+
+
+def test_gradgrad_derivative_of_lensed_spectra():
+    """The second-order response to a pair of opposite lens modes, from the full-sky gradient-gradient spectra, gives the derivative of
+    CAMB's lensed spectra with respect to the lensing spectrum."""
+    import qebias as qb
+    from qebias.spectra import camb_full_sky_available
+    from qebias.flatsky.n2 import _rot, gradgrad_frame
+    if not camb_full_sky_available():
+        pytest.skip("needs CAMB >= 2.0.6")
+    cam = qb.CambLensing(4000)
+    s = cam.spectra()
+    pp = cam.results.get_lens_potential_cls(raw_cl=True)[:, 0]
+    L = np.arange(len(pp), dtype=float)
+    q0, eps = 60.0, 0.02
+    d = pp * np.exp(-8 * np.log(np.maximum(L, 0.1) / q0) ** 2)
+    up, dn = (cam.spectra(pp + e * d, gradgrad=False) for e in (eps, -eps))
+    T = gradgrad_frame(s["gradgrad"])
+    phi = (np.arange(128) + 0.5) * 2 * np.pi / 128
+    x = np.linspace(-1.1, 1.1, 60)
+    q = (q0 * np.exp(x))[:, None]
+    w = np.interp(q, L, d) * (q * (q + 1)) ** 2 * (q + 0.5) / q ** 3 * (x[1] - x[0]) / (2 * np.pi) / len(phi)      # full-sky measure
+    for l in (1000, 2000):
+        px, py = l - q * np.cos(phi), -q * np.sin(phi)
+        p, a = np.hypot(px, py), np.arctan2(py, px)
+        i = p.astype(int)
+        f = (p - i)[..., None, None, None, None]
+        qp = np.stack([q * np.cos(phi - a), q * np.sin(phi - a)], -1)                                 # q in the frame of p
+        M = np.einsum("...a,...b,...abij->...ij", qp, qp, (T[i] * (1 - f) + T[i + 1] * f)) * (p ** 2)[..., None, None]
+        R = _rot(a)
+        A = np.einsum("...ik,...kl,...jl->...ij", R, M, R)
+        q_l = np.stack([q * np.cos(phi), q * np.sin(phi)], -1)
+        A = A - np.einsum("...a,...b,abij->...ij", q_l, q_l, T[l]) * l ** 2
+        dC = np.einsum("qp,qpij->ij", np.broadcast_to(w, p.shape), A)
+        for j, k in enumerate(("TT", "EE", "BB")):
+            exact = (up["len_" + k][l] - dn["len_" + k][l]) / (2 * eps)
+            assert abs(dC[j, j] / exact - 1) < 0.01, (l, k, dC[j, j] / exact - 1)

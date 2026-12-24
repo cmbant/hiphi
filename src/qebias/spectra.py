@@ -253,7 +253,7 @@ def _spectra_from_results(res, lmax, full_sky, clpp_res=None, gradgrad=True):
     if clpp_res is not None:
         out["pp_res"] = cr[:lmax + 1]
     if gradgrad and hasattr(res, "get_lensed_gradient_gradient_cls"):
-        out["gradgrad"] = res.get_lensed_gradient_gradient_cls(**o, **({"clpp": gk["clpp"]} if "clpp" in gk else {}))
+        out["gradgrad"] = res.get_lensed_gradient_gradient_cls(**o, **gk)
     bad = [k for k, v in out.items() if isinstance(v, np.ndarray) and not np.all(np.isfinite(v))]
     if bad:
         raise ValueError(f"CAMB returned non-finite spectra ({', '.join(bad)}); check the parameters and accuracy")
@@ -295,7 +295,7 @@ def _camb_build_id():
 def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sky=None, **kw):
     """Spectra from CAMB (requires the camb package) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
     len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L)
-    and kk (C^kappakappa_L), and, when CAMB provides them (get_lensed_gradient_gradient_cls), gradgrad: the flat-sky
+    and kk (C^kappakappa_L), and, when CAMB provides them (get_lensed_gradient_gradient_cls), gradgrad: the
     lensed gradient-gradient spectra ((lmax + 1, 12), the exact second-order response used by FlatN2).
 
     pars: a camb.CAMBparams (default: camb.set_params(**kw) with a Planck-like fiducial model, non-linear lensing).
@@ -303,8 +303,8 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
     CAMB version and build.
     The lensed spectra come from a CAMB calculation accurate to at least max(lmax, CAMB_LMIN = 2500), with a lensing
     margin of CAMB_MARGIN (and pars must allow that).
-    full_sky: full-sky gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation of LCH; default: when
-    available.  The result has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
+    full_sky: full-sky gradient and gradient-gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation;
+    default: when available.  The result has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
     full-sky perpendicular spectra at l < 30 change by up to 50% without it (they are small there)."""
     camb = _import_camb()
     has_full = camb_full_sky_available()
@@ -318,7 +318,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 8,
+                                                      "camb": camb.__version__, "fmt": 9,
                                                       "gg": hasattr(camb.CAMBdata, "get_lensed_gradient_gradient_cls"),
                                                       "full": bool(full_sky), "lib": _camb_build_id()}.items()))
         fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
