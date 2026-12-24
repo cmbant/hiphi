@@ -706,6 +706,50 @@ def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True,
     return est.mean(0), err
 
 
+def rd_bispectrum(qe, bispectrum, data, sims, tracer=None, mean_field=None):
+    """Bispectrum of three reconstructions of the same data with realization-dependent subtraction, or of two and a tracer.
+
+    qe(X, Y): the normalized quadratic estimate of two skies, symmetrized in X and Y (e.g. qe_alm with fields2), as an array
+    or anything that bispectrum accepts; bispectrum(a, b, c): a trilinear estimate of the bispectrum of three estimates (binned
+    triangles, for example), which need not be symmetric; sims: at least three (two with a tracer) independent simulations
+    with the fiducial total spectra, e.g. gaussian_alm(rec.Ctot).  All pairs and triples of them are used.
+    mean_field: optional mean of qe(s, s), for a mask or anisotropic noise: one estimate, or a list of three from independent
+    simulations (not sims) for the three legs, so that their noise does not add a bias.
+
+    Returns (rd, raw).  The subtraction replaces the data by their Wick-ordered products for the covariance of the
+    simulations: it removes all contractions with an isotropic covariance (T0, T1 and P1 of FlatKernels.terms), and leaves the signal, the second-order means and the terms with lens-induced covariances only."""
+    sims = list(sims)
+    n = len(sims)
+    if n < (3 if tracer is None else 2):
+        raise ValueError("need at least three simulations, or two with a tracer")
+    B = bispectrum
+    pairs = list(itertools.combinations(range(n), 2))
+    dd = qe(data, data)
+    ds = [qe(data, s) for s in sims]
+    ss = {p: qe(sims[p[0]], sims[p[1]]) for p in pairs}
+    ss.update({(j, i): v for (i, j), v in list(ss.items())})
+
+    def pair(f):                                         # 4 <f(ds, ds)> - 2 <f(ss', ss')>
+        return 4 * sum(f(x, x) for x in ds) / n - 2 * sum(f(ss[p], ss[p]) for p in pairs) / len(pairs)
+
+    if mean_field is None:
+        D = [dd] * 3
+    else:
+        D = [dd - m for m in (mean_field if isinstance(mean_field, (list, tuple)) else [mean_field] * 3)]
+    if tracer is not None:
+        return B(D[0], D[1], tracer) - pair(lambda a, b: B(a, b, tracer)), B(dd, dd, tracer)
+    chain = 0.0
+    for i, j in pairs:
+        for x, y in ((ds[i], ds[j]), (ds[j], ds[i])):
+            z = ss[i, j]
+            chain = chain + (B(x, y, z) + B(x, z, y) + B(z, x, y)) / (2 * len(pairs))
+    rings = list(itertools.permutations(range(n), 3))
+    ring = sum(B(ss[a, b], ss[b, c], ss[c, a]) for a, b, c in rings) / len(rings)
+    rd = (B(*D) - pair(lambda a, b: B(a, b, D[2])) - pair(lambda a, b: B(a, D[1], b)) - pair(lambda a, b: B(D[0], a, b))
+          + 8 * chain - 8 * ring)
+    return rd, B(dd, dd, dd)
+
+
 def _mean_halves(estimates):
     """Means of the even and of the odd elements of an iterable of arrays."""
     tot, n = [0.0, 0.0], [0, 0]
