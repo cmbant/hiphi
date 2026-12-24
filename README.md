@@ -45,6 +45,7 @@ rec = qb.Reconstruction(exp, "TEB", Lmax=3000)   # GMV lensing; CAMB spectra are
 R = rec.response()                        # true response, including the perpendicular spectra
 N0, N1 = rec.N0(), rec.N1()               # kappa normalization (norm="phi" for phi), L = 0..Lmax; N1: minutes
 N2 = rec.N2([100, 300, 1000])             # flat-sky N2 at chosen L
+# N32 = rec.N32([100, 300, 1000], B)      # N^(3/2) for a convergence bispectrum B(L1, L2, L3) of your own
 
 pol = qb.Reconstruction(exp, "EB", Lmax=3000, spec=rec.spec)
 x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), x.N2(Ls)
@@ -182,6 +183,12 @@ CMB spectra in a lensing likelihood (`n1=False`: the response only, a fraction o
 N1 takes two evaluations of `rec.N1(flat=True)` for each). `Reconstruction(exp, est=rec.est, spec=other)` gives the
 biases of the same estimator for a sky with other spectra.
 
+**Dependence on the lensing spectrum.** `qb.lensing_derivatives(rec, edges, camb)` (`camb` a `qb.CambLensing` with the model of
+the spectra) returns the total derivatives of ln R^2 and N1 with respect to ln C^phiphi in bands of the lens multipole, for a fixed
+estimator and normalization. Unlike `rec.N1(matrix=True)` they include the change of the lensed gradient spectra. For an SO-like T
+reconstruction at lmax 1000, 10% more lensing power lowers R^2 by 0.9% at L <= 100, and dN1 / dlnC^phiphi is 0.91-0.97 of N1 (0.4% and
+0.99-1.00 for EB).
+
 **Iterative (partially delensed) reconstruction.** `spectra.CambLensing(lmax)` keeps a CAMB model and returns the
 spectra lensed by any residual lensing spectrum, `spectra(clpp_res)` (lensed, lensed-gradient and gradient-gradient
 spectra from CAMB with that C^phiphi; `pp` stays the full spectrum, `pp_res` is the residual).
@@ -277,6 +284,26 @@ with the lenses scaled by 1/4 the simulations agree with the first-order N1 at t
 degree box at lmax 2000 agree within 1.2-2.7%. `tests/mc_n1_check.py` runs these ensembles (about 25 s a group on the
 full sky), and `tests/mc_response_check.py` measures the lensing and curl responses from lensed simulations (the
 polarization response agrees to 0.05-0.13% at L >= 100, and the exact L = 1 responses within errors of 0.5-1%).
+
+**Lens bispectrum: N^(3/2).** `rec.N32(Ls, B)` (and `rec.cross(other).N32(Ls, B)`) is the bias of the power spectrum of first
+order in the bispectrum of the lenses, from large-scale structure and post-Born lensing (Boehm, Schmittfull & Sherwin 2016), on the flat sky
+with the non-perturbative responses. `B(L1, L2, L3)` is a function of arrays of multipoles, the bispectrum of the convergence (or of
+phi or the deflection: `bnorm=`); there is no model for it in the package. For a slow function `tabulate=True`, or one
+`qb.TabulatedBispectrum(B, Lmax)` for several calls (B must then be defined to 2 Lmax; median error 1e-4, 0.5% for 95% of the triangles). `parts=True`
+returns separately the mean term (one estimator at first and one at second order in the lenses, `FlatKernels.N32_M`) and the pair term
+(a ring of a first- and a second-order link, `flatsky.n32.FlatN32`). RDN0 removes neither (it does remove the
+terms with a third-order link, which only change the lensed spectra).
+`rec.N32_cross(Ls, B)` is the bias of the cross-spectrum with an external field a, such as galaxies, `(1/2) int_q R(L; q, L - q) B`, with B the bispectrum
+of two lens modes and a (L3). For lmax 3000 and 12 multipoles it takes 1.5 minutes for T and 6 for GMV on two threads.
+In simulations with lenses of local type, `kappa = g +- alpha (g^2 - <g^2>)` (`tests/mc_n32_check.py`, 390 sets of 20 degree boxes,
+lmax 1000, 1 muK-arcmin), the cross-spectrum bias is 0.998 +- 0.007 of the prediction and the pair term 1.000 +- 0.013 for GMV (chi^2 = 6.6
+and 14.2 for 7 bands; for T alone 1.05 +- 0.07 and 1.2 +- 0.5). For an SO-like T reconstruction with an LSS bispectrum from a fit to simulations
+it is about -2.5% of C^kappakappa, reduced to about -0.4% at 200 <= L <= 1000 with the post-Born bispectrum.
+
+**N1 from other fields.** `rec.bispectrum().N1(Ls, cl, field)` is the flat-sky N1 from the power of any field of `FIELDS`, e.g. the bias of
+a lensing or curl power spectrum by field rotation (`"curl"`, with cl the spectrum of the curl potential) or birefringence (`"rot"`).
+With `"lens"` it agrees with `rec.N1()` to 0.5% at 100 <= L <= 1000 (1-2% at L = 10). Gaussian curl
+deflections in simulations give 0.995 +- 0.006 of it for EB and 1.14 +- 0.11 for T.
 
 **Reconstruction bispectra.** `k = rec.bispectrum()` (or `rec.bispectrum(y, z)` for three reconstructions, at
 multipoles L1, L2, L3 respectively; `rec.cross(other).bispectrum(z)` is `rec.bispectrum(other, z)`) gives the
@@ -648,8 +675,9 @@ N0u, R_lens = pb.N0u().real, pb.response(field="lens").real
 | `fullsky.FullSkyBiases` | full-sky response (to lensing, curl and, with `Clen`, the other fields), N0, N1: `N1u` (two-centre method with truncations), `N1u_lowL` (exact rows), `N1u_exact` (validation) |
 | `flatsky.FlatSkyBiases` | flat-sky responses and cross-responses (lensing, curl, modulations, sources; `Clen` for the modulations), N0 and semi-analytic RDN0 (`RDN0u`) at chosen L; N1 (with the matrix) at all L (`N1u`: two-centre method, `flatsky.twocentre`, or for estimators of many terms a spline through `N1u_points`) or at chosen L (`N1u_points`) |
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
-| `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response (`R`, scalar or batched in `(L2, L3)`), first-order response of the pair cumulant (`S`), Gaussian triple cumulant (`T0`), normalized and unnormalized loop terms (`pair_kernels` / `pair_loops`, `T2` / `T2loop`), and the second-order mean-squared power bias (`N2_M` / `N2_Mu`) |
-| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1; `cmb_derivatives` |
+| `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response (`R`, scalar or batched in `(L2, L3)`), first-order response of the pair cumulant (`S`), Gaussian triple cumulant (`T0`), normalized and unnormalized loop terms (`pair_kernels` / `pair_loops`, `T2` / `T2loop`), and the second-order mean-squared power bias (`N2_M` / `N2_Mu`); the mean term of N^(3/2) and the bias of cross-spectra (`N32_M`, `N32_cross`), and N1 from the power of any field (`N1`) |
+| `flatsky.n32` | `FlatN32`: pair term of N^(3/2) for a given lens bispectrum; `TabulatedBispectrum`: interpolation of a slow bispectrum |
+| `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared), N^(3/2) (`N32`, `N32_cross`); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1; `cmb_derivatives`, `lensing_derivatives` |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0, `mc_n1`: Monte Carlo N1, `mean_field`), and the power without noise bias from data splits (`split_power`); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
 | `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies; `normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`, `mean_field_flat`, `split_power_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
@@ -673,6 +701,9 @@ Please cite the papers behind the parts you use, as well as this package.
 - M. Kesden, A. Cooray & M. Kamionkowski, PRD 67, 123507 (2003),
   [astro-ph/0302536](https://arxiv.org/abs/astro-ph/0302536): N1; D. Hanson et al., PRD 83, 043005 (2011),
   [1008.4403](https://arxiv.org/abs/1008.4403): N2.
+- V. Boehm, M. Schmittfull & B. D. Sherwin, PRD 94, 043519 (2016), [1605.01392](https://arxiv.org/abs/1605.01392), D. Beck, G. Fabbian &
+  J. Errard, PRD 98, 043512 (2018), [1806.01216](https://arxiv.org/abs/1806.01216), and G. Fabbian, A. Lewis & D. Beck, JCAP 10 (2019) 057,
+  [1906.08760](https://arxiv.org/abs/1906.08760): N^(3/2), with post-Born lensing and for cross-correlations.
 - T. Namikawa, D. Hanson & R. Takahashi, MNRAS 431, 609 (2013), [1209.0091](https://arxiv.org/abs/1209.0091): bias hardening;
   N. Sailer, E. Schaan & S. Ferraro, PRD 102, 063517 (2020), [2007.04325](https://arxiv.org/abs/2007.04325): sources with a profile.
 - E. Schaan & S. Ferraro, PRL 122, 181301 (2019), [1804.06403](https://arxiv.org/abs/1804.06403), and F. J. Qu, A. Challinor &
@@ -711,6 +742,7 @@ curl and random general estimators, and `tests/test_fields.py` the responses and
 fields (applied at map level), N0 and lensing N1 of their estimators and of Hu-Okamoto pairs; `tests/test_tempura.py`
 compares the full-sky normalizations and cross-responses of Hu-Okamoto lensing, curl, amplitude, rotation and source
 estimators, estimators with different filters for the legs and source profiles with tempura (pytempura) when it is installed (about 1e-5; not a requirement); `tests/test_falafel.py` compares the map-level estimators (`maps.qe_alm`: lensing, curl, amplitude, source, EB rotation and shear) with falafel when it and pixell are installed (agreement to round-off); `tests/test_qescov.py` compares temperature N1, and the flat-sky Gaussian bispectrum `FlatKernels.T0` with the exact full-sky one, with qescov when it is installed (T0: within 0.4% for triangles with a side of at least 100, 0.6% at L = 40, 40, 40);
+`tests/test_n32.py` compares the N^(3/2) pair term with brute-force lattice sums (and `tests/mc_n32_check.py` the biases with simulations);
 `tests/test_flat_twocentre.py` compares the flat-sky N1 at all L with the per-multipole calculation;
 `tests/test_lensitbiases.py` compares the flat-sky response and N1 with lensitbiases, only when `LENSITBIASES`
 points to a checkout (it is not a requirement); `tests/test_perp.py` checks the perpendicular spectra in the response and N1 (full sky against flat sky, and the full-sky

@@ -46,6 +46,8 @@ normalization "kappa" (sqrt(L(L+1)) for "deflection", 1 for "phi" and for other 
   T2(L1, L2, L3) = n_x n_y n_z T2loop(v1, v2) / (R_x R_y R_z)                N^(1)_{T, xhat yhat zhat}
   pair_kernels(L1, L2, L3, clpp)  normalized (qv, wq, K, Q) from pair_loops  N^(2)_P = Q C^{kappa a}_{L3}
   N2_M(Ls, clpp)                  second-order mean-squared power bias       (1/2) int_q R2_x conj(R2_y) C^pp C^pp
+  N32_M(Ls, B)                    mean term of the N^(3/2) power bias of a lens bispectrum B (pair term: flatsky.n32)
+  N32_cross(Ls, B)                N^(3/2) bias of the cross-spectrum with an external field
 
 For parity-odd combinations (e.g. one or three curl/rotation legs), an odd permutation of (L1, L2, L3) reverses the
 orientation of `vectors` and negates the kernel.  Validated against an independent flat-sky code at lmax = 1000 for T,
@@ -1658,6 +1660,94 @@ class FlatKernels:
         with np.errstate(divide="ignore", invalid="ignore"):
             out[pos] = np.where(np.abs(den) > 0, nf * nu / np.where(np.abs(den) > 0, den, 1.0), 0.0)
         return _real_arr(out)
+
+    def N1(self, Ls, cl, field="lens", norm="kappa", nq=(48, 32), qmin=2.0, qmax=None):
+        """N1 of the estimators x and y at the multipoles Ls from the power of any field that changes the CMB at first order:
+        the lenses ("lens", cl = C^phiphi: close to Reconstruction.N1, which is faster and has the full sky), or another
+        ("curl": field rotation from post-Born lensing or gravitational waves, cl = C^omegaomega of the curl potential;
+        "rot": anisotropic birefringence; "tau", "amp", or "src": modulations and sources), e.g. the bias of a lensing power
+        spectrum by rotation, or of a birefringence estimate by itself.  cl: the power spectrum indexed by multipole, to qmax
+        (default max(2 lmax, lmax + 2000), as N2_M; the N1 of a field with power at higher q needs a larger one).  norm: of the
+        output, for lensing and curl estimators.  Correlations of the field with the unlensed CMB are not included."""
+        Ls = np.atleast_1d(np.asarray(Ls, float))
+        lmin_L = 1 if (self.x.field in ("lens", "curl") or self.y.field in ("lens", "curl")) else 0
+        self._check_L((float(np.max(Ls)),) * 2, (self.x, self.y), minimum=lmin_L)
+        self = self._loops()
+        cl = np.asarray(cl, float)
+        out = np.zeros(len(Ls), complex)
+        for i, L in enumerate(Ls):
+            v = np.array([L + self.shift, 0.0])
+            with warnings.catch_warnings():                      # (S3u is not used)
+                warnings.filterwarnings("ignore", message="the response spectra end")
+                qv, wq, Ku, _ = self.pair_loops(v, -v, cl, nq=nq, qmin=qmin, qmax=qmax, kinds=(field, field))
+            c = np.interp(np.hypot(*qv.T) - self.shift, np.arange(len(cl)), cl)
+            out[i] = np.sum(wq * Ku * c) * self._mean_norm(0, self.x, L, norm) * np.conj(self._mean_norm(1, self.y, L, norm))
+        return _real_arr(out)
+
+    # ---- bispectrum of the lenses: N^(3/2) ------------------------------------------------------------------------
+    def mean2u(self, Ls, b, est=None, nq=(40, 32), qmin=2.0, qmax=None):
+        """Mean of the unnormalized estimator est (default x) at second order in the lenses, correlated with a third field
+        a: (1/2) int_q R2u(L; q, L - q) b(|q|, |L - q|, |L|) at the multipoles Ls, for the bispectrum b(q1, q2, q3) of phi, phi
+        and a at three wavenumbers (arrays), real and symmetric in the first two (flatsky.n32.phi_bispectrum).  Lens modes as
+        N2_Mu, on the grid qgrid(nq, qmin, qmax) with q the smaller of the two."""
+        Ls = np.atleast_1d(np.asarray(Ls, float))
+        if Ls.ndim != 1 or np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
+            raise ValueError("Ls must be a 1D sequence of finite non-negative multipoles")
+        qm = max(2 * self.lmax, self.lmax + N2M_QMAX_MARGIN) if qmax is None else float(qmax)
+        need = self.lmax + min(int(np.ceil(qm)), N2M_QMAX_MARGIN)
+        have = min(len(self.Cg), len(self.Ht) if self.Ht is not None else len(self.Cg)) - 1
+        if have < need:
+            raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, needed for "
+                             "the second-order response (Cresp / gradgrad, or spec_lmax)")
+        qv, wq = self.qgrid(nq, qmin=float(qmin), qmax=float(qm))
+        qn = np.hypot(*qv.T)
+        out = np.zeros(len(Ls), complex)
+        for i, L in enumerate(Ls):
+            Lv = np.array([L + self.shift, 0.0])
+            d = np.hypot(*(Lv - qv).T)
+            w = 2 * d ** 4 / (qn ** 4 + d ** 4)                             # (symmetric in q and L - q)
+            w = w * np.where((d >= qmin) & (d <= qm), 1.0, 0.0)
+            out[i] = 0.5 * np.sum(wq * w * self.R2u(Lv, qv, est=est) * b(qn, d, np.full(len(qn), Lv[0])))
+        return out
+
+    def _mean_norm(self, i, est, L, norm):
+        den = self._norm(i, est, L)
+        return 0.0 if den == 0 else _fnorm(L, norm, est.field) / den
+
+    def N32_M(self, Ls, bispectrum, norm="kappa", bnorm="kappa", nq=(40, 32), qmin=2.0, qmax=None):
+        """Mean term of the N^(3/2) bias of the power spectrum of x and y at the multipoles Ls, with one estimator at first and
+        one at second order in the lenses: R_x conj(m_y) + m_x conj(R_y), m = mean2u, normalized.  bispectrum: B(L1, L2, L3) of
+        the lenses, a symmetric function of arrays of multipoles, in the normalization bnorm (convergence by default).  The
+        pair term is flatsky.n32.FlatN32; see Reconstruction.N32 for the sum.  R_x is the response of x to the lenses: zero for
+        a curl estimator."""
+        from .n32 import phi_bispectrum
+        b = phi_bispectrum(bispectrum, bnorm, self.shift)
+        Ls = np.atleast_1d(np.asarray(Ls, float))
+        self = self._loops()
+        kw = dict(nq=nq, qmin=qmin, qmax=qmax)
+        mx = self.mean2u(Ls, b, self.x, **kw)
+        my = mx if self.y is self.x else self.mean2u(Ls, b, self.y, **kw)
+        out = np.zeros(len(Ls), complex)
+        for i, L in enumerate(Ls):
+            Lv = np.array([L + self.shift, 0.0])
+            nx, ny = self._mean_norm(0, self.x, L, norm), self._mean_norm(1, self.y, L, norm)
+            rx, ry = (self.response(Lv, e, "lens") for e in (self.x, self.y))
+            out[i] = nx * np.conj(ny) * (rx * np.conj(my[i]) + mx[i] * np.conj(ry))
+        return _real_arr(out)
+
+    def N32_cross(self, Ls, bispectrum, norm="kappa", bnorm="kappa", nq=(40, 32), qmin=2.0, qmax=None):
+        """N^(3/2) bias of the cross-spectrum of x with an external field a (galaxies, or the lenses themselves) at the
+        multipoles Ls: (1/2) int_q R(L; q, L - q) B(q, |L - q|, L), with bispectrum B(L1, L2, L3) that of two lens modes (L1 and L2, each in
+        the normalization bnorm, symmetric) and a (L3, as it is), a function of arrays of multipoles.  Not removed by RDN0
+        or the cross-correlation; the only bias of this order (Fabbian, Lewis & Beck 2019)."""
+        from .n32 import phi_bispectrum
+        Ls = np.atleast_1d(np.asarray(Ls, float))
+        _fnorm(1.0, bnorm, "lens")
+        b3 = lambda a, b, c: bispectrum(a, b, c) * _fnorm(c, bnorm, "lens")              # noqa: E731 (the third leg as given)
+        b = phi_bispectrum(b3, bnorm, self.shift)
+        self = self._loops()
+        m = self.mean2u(Ls, b, self.x, nq, qmin, qmax)
+        return _real_arr(np.array([m[i] * self._mean_norm(0, self.x, L, norm) for i, L in enumerate(Ls)], complex))
 
 
 def _fnorm(L, norm, field):

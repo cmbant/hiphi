@@ -12,6 +12,7 @@ estimators).
   FlatSkyBiases   the same on the flat sky
   LensingBiases   driver: full-sky N1 at all L with truncations where harmless and exact rows at low L
   FlatN2          second-order pair bias N2 on the flat sky, for general estimators
+  FlatN32         pair term of the N^(3/2) bias of a lens bispectrum on the flat sky (Reconstruction.N32 for the total)
   FlatKernels     flat-sky kernels of reconstruction-bispectrum biases (R, S, T0, pair_kernels, T2, pair_loops,
                        T2loop) and the second-order mean-squared power bias (N2_M)
   Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0 (and
@@ -26,17 +27,17 @@ N_L / (R^x_L conj(R^y_L)).  Reconstruction, CrossReconstruction and IterativeLen
 from . import config, estimators, iterative, maps, spectra, wigner
 from .config import set_nthreads
 from .estimators import FIELDS, Estimator, Leg, Profile, Term, inverse_filter, lensing, quadratic, squeezed, teb_matrix
-from .flatsky import FlatKernels, FlatN2, FlatSkyBiases
+from .flatsky import FlatKernels, FlatN2, FlatN32, FlatSkyBiases, TabulatedBispectrum
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases, l_nodes
 from .moments import moment
-from .reconstruction import (CrossReconstruction, IterativeLensing, Reconstruction, cmb_derivatives, field_norm,
-                             iterative_N0, norm_factor)
+from .reconstruction import (CrossReconstruction, IterativeLensing, Reconstruction, cmb_derivatives, field_norm, iterative_N0,
+                             lensing_derivatives, norm_factor)
 from .spectra import CambLensing, Experiment
 
 __version__ = "0.1.0"
 
 __all__ = ["FIELDS", "Estimator", "Leg", "Term", "Profile", "lensing", "quadratic", "moment", "squeezed", "inverse_filter", "teb_matrix",
-           "FullSkyBiases", "FlatSkyBiases", "LensingBiases", "FlatN2", "FlatKernels", "Reconstruction",
-           "CrossReconstruction", "IterativeLensing", "iterative_N0", "cmb_derivatives", "Experiment", "CambLensing", "norm_factor",
-           "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "iterative", "maps", "spectra", "wigner"]
+           "FullSkyBiases", "FlatSkyBiases", "LensingBiases", "FlatN2", "FlatN32", "TabulatedBispectrum", "FlatKernels", "Reconstruction",
+           "CrossReconstruction", "IterativeLensing", "iterative_N0", "cmb_derivatives", "lensing_derivatives", "Experiment",
+           "CambLensing", "norm_factor", "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "iterative", "maps", "spectra", "wigner"]
