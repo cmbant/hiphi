@@ -157,7 +157,7 @@ class CapRingPrecond:
         cand = np.flatnonzero(n <= 2 * self._mring)
         cov = RingCovariance(th, self._mring, self._C, fields)
         for i in cand:
-            m = np.arange(n[i] // 2, self._mring[i] + 1)
+            m = np.arange((n[i] + 1) // 2, self._mring[i] + 1)
             v = cov.row(i, np.array([i]))[:, :, 0]
             alias[i] = max(2 * np.sum(v[c, c][m]) * D[c, i] ** 2 for c in range(nc))
         bad = np.flatnonzero(alias > eps)
@@ -411,14 +411,14 @@ class CapRingPrecond:
             while rz > self.tol_inner * rz0 and self.inner < maxiter_in:
                 Ap = p + self._weigh(self.signal(self._weigh(p)))
                 pAp = dot(p, Ap)
-                if pAp <= 0:
+                if not pAp > 0:
                     break
                 a = rz / pAp
                 x += a * p
                 r = r - a * Ap
                 z = self.solve(r)
                 new = dot(r, z)
-                if new <= 0:
+                if not new > 0:
                     self.inner += 1
                     break
                 p = z + (new / rz) * p

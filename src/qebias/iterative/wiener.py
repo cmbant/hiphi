@@ -4791,6 +4791,9 @@ def _solve_dual_pcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200):
 
     Monitors the M-energy residual norm sqrt(<r, M r> / <b, M b>) ~ sqrt((||du||^2 + ||dy||^2) / (||u||^2 + ||y||^2)),
     which weights high-SNR signal modes and noise modes equally even when C/N >> 1."""
+    if noise.pix_dot(b, b) == 0.0:
+        zero = tuple(np.zeros_like(x) for x in b)
+        return zero, zero, 0, [0.0]
     Mb = M(b)
     bMb = noise.pix_dot(b, Mb)
     bnorm = np.sqrt(max(bMb, 0.0))
@@ -4805,10 +4808,8 @@ def _solve_dual_pcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200):
         r = tuple(bi - Ayi for bi, Ayi in zip(b, Ay))
         z = M(r)
         rz = noise.pix_dot(r, z)
-    if noise.pix_dot(b, b) == 0.0:
-        return tuple(np.zeros_like(x) for x in b), tuple(np.zeros_like(x) for x in b), 0, [0.0]
-    if not (np.isfinite(bMb) and bMb > 0.0 and rz >= 0.0):
-        return y, r, 0, [np.inf]                      # indefinite preconditioner: report breakdown, not convergence
+    if not (np.isfinite(bMb) and bMb > 0.0 and np.isfinite(rz) and rz >= 0.0) or (rz == 0.0 and noise.pix_dot(r, r) > 0.0):
+        return y, r, 0, [np.inf]                      # indefinite or singular preconditioner: report breakdown, not convergence
     res = [np.sqrt(rz) / bnorm]
     it = 0
     if res[-1] > tol:
@@ -4816,19 +4817,19 @@ def _solve_dual_pcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200):
         for it in range(1, maxiter + 1):
             Ap = A(p)
             pAp = noise.pix_dot(p, Ap)
-            if pAp <= 0:
+            if not pAp > 0:
                 break
             alpha = rz / pAp
             y = tuple(yi + alpha * pi for yi, pi in zip(y, p))
             r = tuple(ri - alpha * Api for ri, Api in zip(r, Ap))
             z = M(r)
             rz_new = noise.pix_dot(r, z)
-            if rz_new < 0:
+            if not rz_new > 0:
+                if noise.pix_dot(r, r) == 0:                 # (solved exactly)
+                    res.append(0.0)
                 break
-            res.append(np.sqrt(rz_new) / bnorm if bnorm > 0 else 0.0)
+            res.append(np.sqrt(rz_new) / bnorm)
             if res[-1] < tol:
-                break
-            if rz <= 0:
                 break
             beta = rz_new / rz
             p = tuple(zi + beta * pi for zi, pi in zip(z, p))
@@ -4872,7 +4873,7 @@ def _solve_dual_fcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200, m_trunc=6, b
                 d_v = tuple(a + beta * b_ for a, b_ in zip(d_v, dk))
             Ad = A(d_v)
             dAd = noise.pix_dot(d_v, Ad)
-            if dAd <= 0:
+            if not dAd > 0:
                 break
             alpha = noise.pix_dot(d_v, r) / dAd
             y = tuple(yi + alpha * di for yi, di in zip(y, d_v))

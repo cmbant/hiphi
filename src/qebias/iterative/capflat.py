@@ -5,6 +5,7 @@ import ducc0
 import numpy as np
 
 from ..maps import CapTransform, cap_mmax, packed_index
+from .operators import rdot
 
 
 def _odd_size(n):
@@ -56,7 +57,7 @@ class CapFlatPrecond:
         self._pad = pad = max(self.pad, min(35 / lm, np.radians(20.0)))
         self._lo = lo = x.min(0) - pad / 2
         self._rel = x - lo
-        self.box = box = np.ptp(x, axis=0).max() + pad
+        self.box = np.ptp(x, axis=0).max() + pad
         self.WT = np.sqrt(noise.ninv_T[use]).astype(np.float32) if "T" in fields else None
         self.WP = None if "E" not in fields else tuple(None if a is None else a[use].astype(np.float32) for a in noise._w_sqrt_P)
         self._init_grid(C, Clen, lu)
@@ -69,6 +70,7 @@ class CapFlatPrecond:
         w = {"T": noise._wmax_T, "E": noise._wmax_P, "B": noise._wmax_P}
         beam = {"T": noise.beam_T, "E": noise.beam_P, "B": noise.beam_P}
         self.n = n = _odd_size(2 * np.ceil((lu + 1) * box / (2 * np.pi)) + 3)
+        self._set_threads(self._nthreads)
         self.pix = self._plans(self._rel)
         k = (np.arange(n) - n // 2) * 2 * np.pi / box
         kx, ky = np.meshgrid(k, k, indexing="ij")
@@ -123,22 +125,26 @@ class CapFlatPrecond:
             t = np.clip(np.minimum(X, box - box / n - X).min(1) / (self._pad / 2), 0, 1)
             self._def_X = X
             self._def_taper = (t * t * (3 - 2 * t))[:, None]
+            u, v = (X + self._lo).T
+            th, ph = 2 * np.arctan(np.hypot(u, v) / (2 * self.scale)), np.arctan2(v, u)
+            self._def_geom = np.stack([th, ph % (2 * np.pi)], 1), np.cos(ph), np.sin(ph), (self.scale / np.cos(th / 2) ** 2)[:, None]
+            self._def_cap = {}                                # transform for the deflections, shared by the copies of with_lensing
 
     def _init_deflection(self, st):
-        self.deflected = self._plans(self._def_X + self._deflection(st, self._def_X + self._lo) * self._def_taper)
+        self.deflected = self._plans(self._def_X + self._deflection(st) * self._def_taper)
 
     def with_lensing(self, C, Clen, st):
         """Return a lensed CapFlatPrecond sharing this phi = 0 preconditioner's static pixel plans and tables."""
         lu = min(int(1.1 * self.lmax) + 1, len(C) - 1)
-        kept = self.__dict__.get("_lens_static")              # (spectra, copy for them): filters of other C may share this object
-        if kept is not None and np.array_equal(kept[0], C):
-            tpl = kept[1]
+        kept = self.__dict__.get("_lens_static")              # (C, Clen, copy for them): filters of other spectra may share this object
+        if kept is not None and np.array_equal(kept[0], C) and np.array_equal(kept[1], Clen):
+            tpl = kept[2]
         else:
             tpl = copy.copy(self)
             tpl.__dict__.pop("_lens_static", None)
             tpl.lens = True
             tpl._init_grid(C, Clen, lu)
-            self._lens_static = np.array(C), tpl
+            self._lens_static = np.array(C), np.array(Clen), tpl
         out = copy.copy(tpl)
         out._init_deflection(st)
         out.inner = 0
@@ -148,37 +154,42 @@ class CapFlatPrecond:
         """Thread-safe shallow clone for parallel phi = 0 solves, with its own NUFFT plans."""
         out = copy.copy(self)
         out.__dict__.pop("_lens_static", None)
-        out._nthreads = int(nthreads)
+        out._set_threads(int(nthreads))
         out.pix = out._plans(out._rel)
         out.inner = 0
         return out
 
+    def _set_threads(self, nthreads):
+        self._nthreads = nthreads
+        self._grid_nt = nthreads if max(len(self.use), self.n ** 2) > 1e5 else 1       # (small transforms are slower with more threads)
+
     def _plans(self, x):
         """Non-uniform FFTs from the modes to the points x and back"""
         coord = np.ascontiguousarray(np.mod(x, self.box), np.float32)
-        return [ducc0.nufft.plan(nu2u=a, coord=coord, grid_shape=(self.n, self.n), epsilon=self.epsilon, nthreads=self._nthreads,
+        return [ducc0.nufft.plan(nu2u=a, coord=coord, grid_shape=(self.n, self.n), epsilon=self.epsilon, nthreads=self._grid_nt,
                                  periodicity=self.box, fft_order=False) for a in (False, True)]
 
-    def _deflection(self, st, x):
-        """Deflections on the plane at its points x"""
+    def _deflection(self, st):
+        """Deflections on the plane at the points of the deflection grid"""
         lphi = st["lphi"]
         if st.get("is_zero", False) or lphi == 0:
-            return np.zeros_like(x)
-        r, ph = np.hypot(x[:, 0], x[:, 1]), np.arctan2(x[:, 1], x[:, 0])
-        th = 2 * np.arctan(r / (2 * self.scale))
+            return np.zeros_like(self._def_X)
+        loc, c, s, fac = self._def_geom
         l = np.arange(lphi + 1.0)
         a = [np.sqrt(l * (l + 1))[packed_index(lphi)[0]] * p for p in (st["_plm"], st["_olm"]) if p is not None]
         alm = np.stack(a)
         mode = "STANDARD" if len(a) == 2 else "GRAD_ONLY"
-        loc = np.stack([th, ph % (2 * np.pi)], 1)
-        top = min(max(float(th.max()), 1e-3), np.pi)
+        top = min(max(float(loc[:, 0].max()), 1e-3), np.pi)
         if top + np.sqrt(2 * (-np.log(1e-3)) * top / max(lphi, 1)) < np.pi:
-            d = CapTransform(lphi, loc, 1e-3, nthreads=self._nthreads).synthesis(alm, 1, mode)
+            kept = self._def_cap.get(lphi)
+            if kept is None:
+                self._def_cap.clear()                         # (only the last lphi)
+                kept = self._def_cap[lphi] = CapTransform(lphi, loc, 1e-3, nthreads=self._nthreads)
+            d = kept.synthesis(alm, 1, mode, nthreads=self._nthreads)
         else:
             d = ducc0.sht.synthesis_general(alm=alm, spin=1, lmax=lphi, loc=np.ascontiguousarray(loc, float),
                                             epsilon=1e-3, nthreads=self._nthreads, mode=mode)
-        c, s = np.cos(ph), np.sin(ph)
-        return np.stack([c * d[0] - s * d[1], s * d[0] + c * d[1]], 1) * (self.scale / np.cos(th / 2) ** 2)[:, None]
+        return np.stack([c * d[0] - s * d[1], s * d[0] + c * d[1]], 1) * fac
 
     def _table(self, c):
         o = {k: c[k] for k in ("TT", "TE") if k in c}
@@ -188,10 +199,10 @@ class CapFlatPrecond:
 
     def _fft(self, a):
         """Values at the n x n points -> modes"""
-        return np.fft.fftshift(ducc0.fft.c2c(a.reshape(self.n, self.n), forward=True, nthreads=self._nthreads))
+        return np.fft.fftshift(ducc0.fft.c2c(a.reshape(self.n, self.n), forward=True, nthreads=self._grid_nt))
 
     def _ifft(self, a):
-        return ducc0.fft.c2c(np.fft.ifftshift(a), forward=False, nthreads=self._nthreads).ravel()
+        return ducc0.fft.c2c(np.fft.ifftshift(a), forward=False, nthreads=self._grid_nt).ravel()
 
     def _covariance(self, t, p, C, lens):
         """The covariance of the spectra C, between the lensed fields with lens=True, times t and p (Q + i U) at the pixels"""
@@ -242,30 +253,38 @@ class CapFlatPrecond:
 
     @staticmethod
     def _dot(x, y):
-        return sum(float(np.vdot(a, b).real) for a, b in zip(x, y) if a is not None)
+        return sum(rdot(a, b) for a, b in zip(x, y) if a is not None)
 
     def apply_dual_bj(self, r_pix):
         """(1 + W K W)^-1 r: tuple of maps"""
         use = self.use
-        r = [r_pix[0][use].astype(np.float32) if "T" in self.fields else None,
-             (r_pix[-2][use] + 1j * r_pix[-1][use]).astype(np.complex64) if "E" in self.fields else None]
+        r_t = r_pix[0][use] if "T" in self.fields else None
+        r_q = r_pix[-2][use] if "E" in self.fields else None
+        r_u = r_pix[-1][use] if "E" in self.fields else None
+        # normalize to unit amplitude before casting to float32 so tiny or huge residuals do not underflow/overflow
+        scale = max((float(np.max(np.abs(a))) for a in (r_t, r_q, r_u) if a is not None and a.size), default=0.0)
+        self.inner = 0
+        if not scale > 0.0:
+            return tuple(np.array(a, float) for a in r_pix)
+        inv = 1.0 / scale
+        r = [None if r_t is None else (r_t * inv).astype(np.float32),
+             None if r_q is None else ((r_q * inv) + 1j * (r_u * inv)).astype(np.complex64)]
         x = [None if a is None else np.zeros_like(a) for a in r]
         p = z = self._M(r)
         rz0 = rz = self._dot(r, z)
-        self.inner = 0
         tol = self.tol_T if "T" in self.fields else self.tol
         if rz0 > 0:
             while rz > (tol if self.inner < self.many else max(tol, self.tol_many)) ** 2 * rz0 and self.inner < self.maxiter:
                 Ap = self._A(p)
                 pAp = self._dot(p, Ap)
-                if pAp <= 0:
+                if not pAp > 0:
                     break
                 a = np.float32(rz / pAp)
                 x = [None if u is None else u + a * v for u, v in zip(x, p)]
                 r = [None if u is None else u - a * v for u, v in zip(r, Ap)]
                 z = self._M(r)
                 new = self._dot(r, z)
-                if new <= 0:
+                if not new > 0:
                     self.inner += 1
                     break
                 p = [None if u is None else u + np.float32(new / rz) * v for u, v in zip(z, p)]
@@ -275,9 +294,9 @@ class CapFlatPrecond:
             x = r
         out = [np.array(a, float) for a in r_pix]             # (unobserved pixels: unchanged)
         if "T" in self.fields:
-            out[0][use] = x[0]
+            out[0][use] = x[0].astype(float) * scale
         if "E" in self.fields:
-            out[-2][use], out[-1][use] = x[1].real, x[1].imag
+            out[-2][use], out[-1][use] = x[1].real.astype(float) * scale, x[1].imag.astype(float) * scale
         return tuple(out)
 
 

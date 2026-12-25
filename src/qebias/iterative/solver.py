@@ -1113,7 +1113,8 @@ class MAPLensing:
         harmonics of M to lmax_dat, smoothed so that an edge does not ring, on a grid that integrates the products exactly"""
         if self._mf_grid is None:
             noise, ld = self.noise, self.noise.lmax_dat
-            m = noise._adjoint(self._mf_mask[None] * noise.wpix, 0, self.nthreads)[0]
+            obs, sel = noise.observed_rings() if isinstance(self.op, CapLensingOp) else (noise, None)
+            m = obs._adjoint((self._mf_mask if sel is None else self._mf_mask[sel])[None] * obs.wpix, 0, self.nthreads)[0]
             m = m * np.exp(-4.0 * (packed_index(ld)[0] / ld) ** 2)
             band = 2 * self.Lmax + ld
             if isinstance(noise, PatchPixelNoise):

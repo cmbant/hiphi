@@ -320,7 +320,8 @@ class CurvedPixelNoise:
         self.npix = int(np.sum(self.geom["nphi"]))
         th = np.sort(self.geom["theta"])
         sin_th, nphi = np.sin(self.geom["theta"]), self.geom["nphi"].astype(float)      # (a ring at theta needs 2 lmax sin(theta) + 1)
-        if nside is None and (np.max(nphi[sin_th > 0.99 * sin_th.max()]) < 2 * self.lmax_dat * sin_th.max() + 1
+        smax = float(sin_th.max()) if len(sin_th) else 0.0
+        if nside is None and ((smax > 1e-12 and np.max(nphi[sin_th > 0.99 * smax]) < 2 * self.lmax_dat * smax + 1)
                               or (len(th) > 1 and np.median(np.diff(th)) > 1.05 * np.pi / (self.lmax_dat + 0.5))):
             warnings.warn(f"the pixels are too coarse for lmax_dat = {self.lmax_dat} (2 lmax + 1 pixels per ring and rings "
                           "pi / lmax apart are needed): the Wiener filter converges slowly or not at all",

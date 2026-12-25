@@ -1,5 +1,7 @@
 """Preconditioners for a small patch (prec="cap"), between the rings around the pole and on a plane, against dense and transform-based
 calculations, and patches away from the pole."""
+import warnings
+
 import ducc0
 import numpy as np
 import pytest
@@ -277,7 +279,7 @@ def test_noisy_patch_capflat_and_zero_deflection(spec):
         assert all(i["cg_converged"] for i in res.info)
     # _deflection at lphi = 0 / is_zero returns zeros without crashing
     st0 = mp.op.deflection(np.zeros(1, complex))
-    assert np.all(M._deflection(st0, np.zeros((5, 2))) == 0.0)
+    assert np.all(M.with_lensing(mp.wf._C_arr, mp.wf._Clen_arr, st0)._deflection(st0) == 0.0)
 
 
 def test_patch_poles_pickle_and_api(spec):
@@ -351,24 +353,48 @@ def test_coarse_rings_and_shared_plane(spec):
     geom = dict(g.geom, nphi=np.full(g.nring, 60, np.uint64), ringstart=np.arange(g.nring, dtype=np.uint64) * 60)
     with pytest.warns(RuntimeWarning, match="too coarse"):
         CurvedPixelNoise(geom, 100, ninv_T=np.ones(60 * g.nring), beam_T=np.ones(101), fields="T", wpix=4 * np.pi / (60 * g.nring))
-    # filters with other unlensed spectra can share the preconditioner for phi = 0, not that with the lensing
+    # single ring at the exact pole (sin(theta) == 0) does not crash or emit a spurious coarse-ring warning
+    pole = dict(theta=np.array([0.0]), phi0=np.array([0.0]), nphi=np.array([1], np.uint64), ringstart=np.array([0], np.uint64))
+    with warnings.catch_warnings(record=True) as wrec:
+        warnings.simplefilter("always")
+        CurvedPixelNoise(pole, 10, ninv_T=np.array([1.0]), beam_T=np.ones(11), fields="T", wpix=1.0)
+    assert not any("too coarse" in str(w.message) for w in wrec)
+    # filters with other unlensed or lensed spectra can share the preconditioner for phi = 0, not stale lensing tables
     mp = MAPLensing(noise=patch("EB", depth=10.0).at_pole(), spec=spec, **dict(KW, prec="cap"))
     M, C, Clen, st = mp.wf._get_cap_prec(), mp.wf._C_arr, mp.wf._Clen_arr, mp.op.deflection(mp.simulate(1)[1])
     r = [np.random.default_rng(i).standard_normal(M.noise.npix) for i in (1, 2)]
-    new = lambda c: CapFlatPrecond(M.noise, c, Clen, "EB", st).apply_dual_bj(r)      # noqa: E731
+    new = lambda c, cl=Clen: CapFlatPrecond(M.noise, c, cl, "EB", st).apply_dual_bj(r)      # noqa: E731
     for c in (C, 2 * C, C):
         a, b = M.with_lensing(c, Clen, st).apply_dual_bj(r), new(c)
         assert all(np.allclose(p, q, rtol=0, atol=1e-4 * np.abs(q).max()) for p, q in zip(a, b))
     assert max(np.abs(p - q).max() for p, q in zip(new(C), new(2 * C))) > 1e-2
+    M5 = M.with_lensing(C, 5 * Clen, st)
+    F5 = CapFlatPrecond(M.noise, C, 5 * Clen, "EB", st)
+    assert all(np.allclose(M5.Z[k], F5.Z[k], rtol=1e-6, atol=0) for k in F5.Z)
+    # apply_dual_bj stays scale-invariant far outside float32 squared range
+    ref = M.apply_dual_bj(r)
+    for sc in (1e-25, 1e25):
+        got = M.apply_dual_bj([a * sc for a in r])
+        assert all(np.allclose(p / sc, q, rtol=0, atol=1e-5 * np.abs(q).max()) for p, q in zip(got, ref))
+    assert all(np.all(p == 0.0) for p in M.apply_dual_bj([np.zeros_like(a) for a in r]))
 
 
 def test_failed_preconditioner_is_not_convergence(spec):
     # a preconditioner that returns zero or NaN for a residual that is not zero
-    from qebias.iterative.wiener import _solve_dual_fcg
+    from qebias.iterative.wiener import _solve_dual_fcg, _solve_dual_pcg
     N = patch("T", depth=10.0)
     b = (np.random.default_rng(1).standard_normal(N.npix),)
-    A = lambda y: tuple(2 * a for a in y)                      # noqa: E731
+    diag = np.linspace(1.0, 10.0, N.npix)
+    A = lambda y: tuple(diag * a for a in y)                   # noqa: E731
     for bad in (0.0, np.nan, -1.0):
-        assert not _solve_dual_fcg(A, lambda r: tuple(bad * a for a in r), b, N)[3][-1] <= 1e-6                        # noqa: B023
-        assert not _solve_dual_fcg(A, lambda r: tuple(bad * a for a in r), b, N, y0=b, bnorm_cached=1.0)[3][-1] <= 1e-6      # noqa: B023
+        M_bad = lambda r, bad=bad: tuple(bad * a for a in r)   # noqa: E731
+        assert not _solve_dual_fcg(A, M_bad, b, N)[3][-1] <= 1e-6
+        assert not _solve_dual_fcg(A, M_bad, b, N, y0=b, bnorm_cached=1.0)[3][-1] <= 1e-6
+        assert not _solve_dual_pcg(A, M_bad, b, N)[3][-1] <= 1e-6
+        assert not _solve_dual_pcg(A, M_bad, b, N, y0=b)[3][-1] <= 1e-6
+        # preconditioner works on the first call (b), then fails on the next residual
+        for solver in (_solve_dual_fcg, _solve_dual_pcg):
+            scale = iter([1.0] + [bad] * 300)
+            assert not solver(A, lambda r: tuple(a * next(scale) for a in r), b, N)[3][-1] <= 1e-6             # noqa: B023
     assert _solve_dual_fcg(A, lambda r: r, b, N)[3][-1] <= 1e-6
+    assert _solve_dual_pcg(A, lambda r: r, b, N)[3][-1] <= 1e-6
