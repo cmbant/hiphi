@@ -23,7 +23,6 @@ with a general fallback for estimators without spin-conjugation symmetry.
 import ctypes
 import functools
 import time
-import warnings
 
 import numpy as np
 from scipy.interpolate import BSpline, CubicSpline, make_interp_spline
@@ -630,7 +629,7 @@ class FlatSkyBiases:
         @ clpp): the flat-sky counterpart of LensingBiases.N1u, with the same interface and output.
 
         L >= Lswitch: the two-centre method (flatsky.twocentre.n1u, which takes the other keywords: separations to
-        beta_max = 8 deg, lens cap rk = 6 deg, ...; the default angles are for lmax >~ 2000 and scale as 1/lmax).
+        beta_max, lens cap rk, ...; default estimators.n1_angles).
         method="points" has instead N1u_points on a grid (spacing dl, default 10) at multipoles from Lswitch in steps of 8%, at most
         40 or lmax / 40 (about 70 of them to L = 2000), joined by a cubic spline in units of the N0 of the
         two estimators for a simple model of the maps, (N0_x N0_y)^(1/2) (zero where that is): its time grows only in proportion to the number of terms of the
@@ -700,10 +699,6 @@ class FlatSkyBiases:
                     res[L] = join(kn, v, scale, L)
             info.update(t_points=time.time() - t0)
         elif Lswitch == 0 or Lswitch <= Lmax:
-            if self.lmax < 1000 and "beta_max" not in kw:
-                warnings.warn(f"the default truncation angles of FlatSkyBiases.N1u are for lmax >~ 2000, not lmax = "
-                              f"{self.lmax}: scale beta_max and rk up by about 2000 / lmax, or check against "
-                              "N1u_points", stacklevel=2)
             res, mat, tci = twocentre.n1u(self, clpp, max([Lmax] + anchors), Lp, matrix=matrix, verbose=verbose,
                                           kernels=self._kernels, **kw)
             self._kernels = tci.pop("kernels")

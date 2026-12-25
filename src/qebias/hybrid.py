@@ -19,16 +19,12 @@ low L are the least accurate (a few per cent of the largest element of the row, 
 """
 import inspect
 import time
-import warnings
 
 import numpy as np
 
-from .estimators import lens_lmax
+from .estimators import lens_lmax, n1_angles
 from .fullsky import FullSkyBiases
 from .flatsky import FlatSkyBiases, twocentre
-
-
-DEFAULT_BETA_HI, DEFAULT_RK_HI = np.radians(8.0), np.radians(6.0)
 
 
 def _check_keywords(kw, *funcs):
@@ -61,8 +57,8 @@ class LensingBiases:
     def N0u(self):
         return self.full.N0u()
 
-    def N1u(self, clpp, matrix=False, Lswitch=30, beta_hi=DEFAULT_BETA_HI, beta_wide=np.radians(30.0), Lsplit=100,
-            rk_hi=DEFAULT_RK_HI, rk_wide=np.radians(12.0), Lpmax=None, Lmax=None, verbose=False, low="exact", **kw):
+    def N1u(self, clpp, matrix=False, Lswitch=30, beta_hi=None, beta_wide=np.radians(30.0), Lsplit=100,
+            rk_hi=None, rk_wide=np.radians(12.0), Lpmax=None, Lmax=None, verbose=False, low="exact", **kw):
         """Unnormalized full-sky N1 for L = 0..Lmax (complex in general), and with matrix=True also the
         (Lmax + 1, Lpmax + 1) array of its derivative with respect to C^phiphi_L'.
 
@@ -75,8 +71,8 @@ class LensingBiases:
         the two tiers at L = Lswitch (a measure of the truncation error of the upper tier there; nan if N1 vanishes
         there).
 
-        The default angles are for CMB multipoles to lmax ~ 2000 or more: the kernels are narrower for larger
-        lmax, and the angles needed scale roughly as 1/lmax (at lmax = 150, beta_hi = 8 deg is 5% wrong at L = 30).
+        The default angles beta_hi and rk_hi are estimators.n1_angles(lmax): 5 and 4 degrees for lmax >= 2000, and scaled up as
+        1/lmax below that.
         A sharp cut of the filtered weights where the signal to noise is still high (at lmin, or at lmax) makes the
         kernels ring, which needs the wide run at low L (Lswitch = 2 is only safe for weights that go smoothly to
         zero at both ends)."""
@@ -114,10 +110,8 @@ class LensingBiases:
             info["t_total"] = info["t_low"]
             return (res @ clpp[:Lp + 1], res) if matrix else res
 
-        if self.full.lmax < 1000 and beta_hi == DEFAULT_BETA_HI:
-            warnings.warn(f"the default truncation angles of LensingBiases.N1u are for lmax >~ 2000, not lmax = "
-                          f"{self.full.lmax}: scale beta_hi and rk_hi (and beta_wide, rk_wide with low='wide') up by "
-                          "about 2000 / lmax, or check against a wider run", stacklevel=2)
+        angles = n1_angles(self.full.lmax)
+        beta_hi, rk_hi = (a if v is None else v for v, a in zip((beta_hi, rk_hi), angles))
         res = run(beta_max=beta_hi, rk=rk_hi, Lmax=Lmax)
         info["t_high"] = time.time() - t0
         if use_low:

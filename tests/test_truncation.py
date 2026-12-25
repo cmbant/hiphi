@@ -1,8 +1,7 @@
 """
 The truncated N1 of LensingBiases.N1u against the calculation without truncation (every separation, lens position over
 the whole sphere), and its matrix against the direct sum; temperature, polarization and the GMV curl estimator,
-lmax 160 (about two minutes).  The truncation parameters are scaled to the low lmin = 20 used here (the kernels are
-wider than for a realistic filter).
+lmax 160 (about two minutes), with the default truncation angles for this lmax.
 """
 import time
 
@@ -21,7 +20,7 @@ def test_truncation(cmb):
 def main(cmb, lmin=20, lmax=160):
     Ctot, Cg, clpp, _ = setup(cmb, lmax)
     rad = np.radians
-    kw = dict(Lswitch=30, beta_hi=rad(40.0), beta_wide=rad(120.0), Lsplit=60, rk_hi=rad(30.0), rk_wide=rad(60.0))
+    kw = dict(Lswitch=30, beta_wide=rad(120.0), Lsplit=60, rk_wide=rad(60.0))
     Ls = np.array([2, 3, 5, 10, 20, 29, 30, 50, 100, 160])
     worst = 0.0
     for fields, curl in (("T", False), ("EB", False), ("TEB", True)):

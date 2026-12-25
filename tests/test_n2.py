@@ -70,8 +70,9 @@ def test_quadrant(ests, pair):
     """quadrant=True (one quadrant of q) equals the half-circle integral, and the automatic check selects it."""
     E, Cg_ext, clpp = ests
     m = FlatN2(E[pair[0]], E[pair[1]], Cg_ext, clpp, dl=40.0, qmax=900.0)
-    a, b = m.N2u([60, 150], nq=(6, 8), quadrant=False), m.N2u([60, 150], nq=(6, 8), quadrant=True)
+    a, b = m.N2u([60, 150], nq=(6, 8), quadrant=False, single=False), m.N2u([60, 150], nq=(6, 8), quadrant=True, single=False)
     assert np.abs(a - b).max() < 1e-12 * np.abs(a).max()
+    assert np.abs(m.N2u([60, 150], nq=(6, 8)) - a).max() < 1e-6 * np.abs(a).max()             # transforms in single precision
 
 
 def test_n2_edge_cases(ests, cmb):
