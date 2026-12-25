@@ -22,7 +22,7 @@ import numpy as np
 import ducc0
 
 from .. import config
-from ..maps import CapGrid, CapTransform, GLGrid, packed_index, ring_adjoint, ring_synthesis
+from ..maps import CapGrid, CapTransform, GLGrid, nalm, packed_index, ring_adjoint, ring_synthesis
 from .flatband import Band
 
 
@@ -278,7 +278,7 @@ class CurvedLensingOp:
         w = self.grid.wpix * weight
         return np.ascontiguousarray(w, np.float32) if single_prec else w
 
-    def _adj(self, m, spin, lmax, weight=None, single_prec=False, inplace=False, st=None, mtop=None):
+    def _adj(self, m, spin, lmax, weight=None, single_prec=False, inplace=False, st=None, mtop=None, mode="STANDARD"):
         rdtype = np.float32 if single_prec else np.float64
         w = self._pix_weight(st, weight, single_prec) if st is not None else (
             np.asarray(self.grid.wpix if weight is None else self.grid.wpix * weight, rdtype))
@@ -288,13 +288,13 @@ class CurvedLensingOp:
                 mm = m[None]
             else:
                 mm = np.ascontiguousarray(m.real * w, rdtype)[None]
-            return ring_adjoint(mm, 0, lmax, self._geom, nthreads=self.nthreads, mtop=mtop)[0]
+            return ring_adjoint(mm, 0, lmax, self._geom, nthreads=self.nthreads, mode=mode, mtop=mtop)[0]
         cdtype = np.complex64 if single_prec else np.complex128
         if inplace and m.dtype == cdtype and m.flags.c_contiguous:
             m *= w
         else:
             m = np.multiply(m, w, dtype=cdtype)
-        return ring_adjoint(self._cview(m), spin, lmax, self._geom, nthreads=self.nthreads, mtop=mtop)
+        return ring_adjoint(self._cview(m), spin, lmax, self._geom, nthreads=self.nthreads, mode=mode, mtop=mtop)
 
     def forward(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False,
                 grad_only_P=False):
@@ -372,7 +372,7 @@ class CurvedLensingOp:
             V, v = self._cbuf(npix)
             tw_a = np.atleast_2d(np.ascontiguousarray(_cut(tw, lu), complex))
             if is_zero:                                                 # undeflected: exact grid derivative
-                v[...] = ducc0.sht.synthesis_deriv1(alm=tw_a, lmax=lu, nthreads=self.nthreads, **self._geom)
+                ring_synthesis(tw_a, 1, lu, self._geom, nthreads=self.nthreads, mode="DERIV1", map=v)
             else:
                 self._general(tw_a, 1, lu, st, self.epsilon, "DERIV1", v)
                 ducc0.misc.lensing_rotate(V, st["gamma"], 1, self.nthreads)
@@ -471,6 +471,10 @@ class CapLensingOp(CurvedLensingOp):
     def _diff(self, x, spin, st, weight, epsilon, single_prec, mode="STANDARD", mtop=None):
         """P [w (lensed - unlensed)] of coefficients (1 or 2, n) to lmax_unl, to order m = mtop (default lmax_dat)"""
         lu, ld = self.lmax_unl, self.lmax_dat
+        if st.get("is_zero", False) and weight is None:
+            n = nalm(ld, ld if mtop is None else mtop)
+            cdtype = np.complex64 if single_prec else np.complex128
+            return np.zeros(n, cdtype) if spin == 0 else np.zeros((2, n), cdtype)
         m = self._synth_gen(x, spin, lu, st, epsilon, single_prec=single_prec, mode=mode)
         if weight is not None:
             m *= weight
@@ -495,8 +499,12 @@ class CapLensingOp(CurvedLensingOp):
     def _diff_adj(self, z, spin, st, weight, epsilon, single_prec, mode="STANDARD", mtop=None):
         """Transpose of _diff"""
         lu, ld = self.lmax_unl, self.lmax_dat
+        if st.get("is_zero", False) and weight is None:
+            n = nalm(lu, lu if mtop is None else mtop)
+            cdtype = np.complex64 if single_prec else np.complex128
+            return np.zeros(n, cdtype) if spin == 0 else np.zeros((1 if mode != "STANDARD" else 2, n), cdtype)
         m = self._synth(z, spin, ld, single_prec=single_prec)
-        u = self._adj(m, spin, lu, single_prec=single_prec, st=st, mtop=mtop)
+        u = self._adj(m, spin, lu, single_prec=single_prec, st=st, mtop=mtop, mode=mode)
         m *= self._pix_weight(st, weight, single_prec)
         g = self._adj_gen(m, spin, lu, st, epsilon, single_prec=single_prec, mode=mode, mtop=mtop)
         return g - u if mode == "STANDARD" else g[:1] - u[:1]

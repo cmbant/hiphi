@@ -4859,8 +4859,8 @@ def _solve_dual_fcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200, m_trunc=6, b
         else:
             Mb = M(b)
             bnorm = np.sqrt(max(noise.pix_dot(b, Mb), 0.0))
-    if bnorm <= 0.0 or rz < 0.0:
-        return y, r, 0, [np.inf], bnorm               # indefinite preconditioner: report breakdown, not convergence
+    if not (np.isfinite(rz) and bnorm > 0.0 and rz >= 0.0) or (rz == 0.0 and noise.pix_dot(r, r) > 0.0):
+        return y, r, 0, [np.inf], bnorm               # indefinite or singular preconditioner: report breakdown, not convergence
     res = [np.sqrt(rz) / bnorm]
     it = 0
     if res[-1] > tol:
@@ -4886,9 +4886,11 @@ def _solve_dual_fcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200, m_trunc=6, b
                 dAdh.pop(0)
             z = M(r)
             rz_raw = noise.pix_dot(r, z)
-            if rz_raw <= 0:
+            if not rz_raw > 0:
+                if noise.pix_dot(r, r) == 0:                 # (solved exactly)
+                    res.append(0.0)
                 break
-            res.append(np.sqrt(rz_raw) / bnorm if bnorm > 0 else 0.0)
+            res.append(np.sqrt(rz_raw) / bnorm)
             if res[-1] < tol:
                 break
     return y, r, it, res, bnorm
@@ -5257,6 +5259,16 @@ class WienerFilter:
             self._ring_unl_cache = cap_preconditioner(self.noise, C, self.fields, force=True)
         return self._ring_unl_cache
 
+    def _get_cap_plane_unl(self, base):
+        """Cached unlensed CapFlatPrecond for phi = 0 solves when C_unl^BB = 0 (reused over MC mean-field sims)."""
+        cache = self.__dict__.get("_cap_plane_unl_cache")
+        if cache is None or cache[0] is not base:
+            from .capflat import CapFlatPrecond
+            ld = int(self.op.lmax_dat)
+            cache = (base, CapFlatPrecond(base.noise, None, self._C_arr[:ld + 1], self.fields))
+            self._cap_plane_unl_cache = cache
+        return cache[1]
+
     def _get_ring_unl(self):
         if self.prec_mode == "cap":
             return self._get_cap_prec()
@@ -5384,7 +5396,7 @@ class WienerFilter:
         return tuple(out)
 
     def can_batch_zero(self, method=None):
-        """Return True if phi = 0 solves can use the batched ring-block harmonic PCG path."""
+        """Return True if phi = 0 solves can use the batched/parallel path."""
         if self.noise.is_isotropic or getattr(self.noise, "is_uniform", False):
             return False
         if not np.issubdtype(self.op.ells("dat").dtype, np.integer):
@@ -5396,8 +5408,64 @@ class WienerFilter:
             return False
         if method == "dual_fcg" and self.prec_mode == "iso":
             return False
+        if self.prec_mode == "cap" and method == "dual_fcg":
+            return int(self.noise.nthreads) > 1
         M_ring = self._get_ring_unl() if method == "dual_fcg" else self.M
         return hasattr(M_ring, "apply_batch") and not getattr(M_ring, "is_disjoint", False)
+
+    def _solve_zero_batch_cap(self, rhs_list, is_harm_signal, tol, maxiter, t0):
+        """Solve K independent phi = 0 cap dual systems in parallel across self.noise.nthreads (1 thread per worker,
+        each with its own NUFFT plans for thread safety)."""
+        from .capflat import CapFlatPrecond
+        from .caprings import CapDual
+        op, fields = self.op, self.fields
+        noise_obs, sel = self.noise.observed_rings()
+        noise_obs._ensure_sqrt_cache()
+        base = self._get_cap_prec()
+        base_zero = self._get_cap_plane_unl(base) if (isinstance(base, CapFlatPrecond) and self._zero_B) else base
+        K = len(rhs_list)
+        nt = min(max(1, int(self.noise.nthreads)), K)
+        ld, lu = int(op.lmax_dat), int(op.lmax_unl)
+        same_l = lu == ld
+        go = self._zero_B
+
+        workers = [base_zero.clone_for_worker(1) for _ in range(nt)]
+        caps = [CapDual(self, w, None, nthreads=1) for w in workers]
+
+        def solve_chunk(args):
+            cap_w, items = args
+            out = []
+            for item in items:
+                if is_harm_signal:
+                    d_w = noise_obs.signal_to_data(item, nthreads=1)
+                else:
+                    d_w = item if sel is None else tuple(x[sel] for x in item)
+                b = noise_obs.apply_ninv_sqrt_pix(d_w)
+                b_sig = (noise_obs.pix_dot(b, b), len(b))
+                y, r, it, res, fcg_bnorm = _solve_dual_fcg(
+                    cap_w.A, cap_w.M, b, noise_obs, tol=tol, maxiter=maxiter, m_trunc=8
+                )
+                xbar = noise_obs.adj_beam(noise_obs.apply_ninv_sqrt_pix(y), nthreads=1)
+                xbar_u = xbar if same_l else np.stack([_cut(a, lu) for a in xbar])
+                if go and "E" in fields:
+                    xbar_u = xbar_u.copy()
+                    xbar_u[-1] = 0.0
+                u_wh = self.S(xbar_u)
+                xwf = self.S(u_wh)
+                r_ninv_r = noise_obs.pix_dot(y, tuple(yi + 2.0 * ri for yi, ri in zip(y, r)))
+                u = _DualTagged(u_wh, dual_y=y, dual_fcg_bnorm=fcg_bnorm, dual_b_sig=b_sig)
+                info = dict(iters=it, residuals=res, converged=res[-1] <= tol,
+                            seconds=(time.time() - t0) / K, r_ninv_r=r_ninv_r)
+                out.append((xwf, xbar, u, info))
+            return out
+
+        chunks = [(caps[i], rhs_list[i::nt]) for i in range(nt)]
+        with _blas_single_thread():
+            chunk_res = list(_get_ring_pool(nt).map(solve_chunk, chunks))
+        results = [None] * K
+        for i, cres in enumerate(chunk_res):
+            results[i::nt] = cres
+        return results
 
     def solve_zero_batch(self, rhs_list, is_harm_signal=False, tol=1e-6, maxiter=200, method=None, batch_size=8):
         """Solve a list of K phi = 0 Wiener-filter problems simultaneously on l <= lmax_dat using batched
@@ -5414,6 +5482,8 @@ class WienerFilter:
             return []
         if method is None:
             method = "whitened"
+        if self.prec_mode == "cap" and method == "dual_fcg":
+            return self._solve_zero_batch_cap(rhs_list, is_harm_signal, tol, maxiter, t0)
         nt = max(1, int(noise.nthreads))
         ld = int(op.lmax_dat)
         lu = int(op.lmax_unl)

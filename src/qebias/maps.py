@@ -19,6 +19,7 @@ Quadrature: Gauss-Legendre rings with nring = band // 2 + 1 and nphi > band, ban
 products exactly, so qe_alm is exact up to round-off for band-limited inputs.
 """
 import itertools
+import threading
 
 import numpy as np
 import ducc0
@@ -300,23 +301,36 @@ class CapGrid(GLGrid):
     filter).  Give radius the radius of the patch plus this margin."""
 
     def __init__(self, band, radius, mmax=0, nthreads=None, taper=0.0, thin=True):
-        super().__init__(band, mmax, nthreads=nthreads, thin=thin)
+        self.band, self.mmax = int(band), int(mmax)
         self.radius, self.taper = float(radius), float(taper)
         if not 0 < self.radius <= np.pi:
             raise ValueError(f"radius must be in (0, pi] radians, not {radius}")
         if not 0 <= self.taper <= self.radius:
             raise ValueError("taper must be between 0 and radius")
-        g = self.geom
-        n = int(np.searchsorted(g["theta"], self.radius, side="right"))
+        nring_full = self.band // 2 + 1
+        th_full = ducc0.misc.GL_thetas(nring_full)
+        n = int(np.searchsorted(th_full, self.radius, side="right"))
         if n == 0:
             raise ValueError("no rings within the radius")
-        self.geom = {k: v[:n] for k, v in g.items()}
-        nphi = self.geom["nphi"].astype(int)
+        th = np.ascontiguousarray(th_full[:n], dtype=float)
+        top = max(self.band, 2 * self.mmax)
+        nphi_full = ducc0.fft.good_size(top + 1)
+        if thin:
+            need = np.minimum(top, np.ceil(top * np.sin(th) + 100.0 + top / 50.0)).astype(int) + 1
+            sizes = {k: min(ducc0.fft.good_size(int(k)), nphi_full) for k in np.unique(need)}
+            nphi = np.array([sizes[k] for k in need])
+        else:
+            nphi = np.full(n, nphi_full)
+        self.thin = bool(thin)
         self.nring, self.nphi = n, int(nphi.max())
-        self.wpix = self.wpix[:int(nphi.sum())].copy()
+        self.geom = dict(theta=th, nphi=_u64(nphi), phi0=np.zeros(n),
+                         ringstart=_u64(np.concatenate([[0], np.cumsum(nphi)[:-1]])))
+        w_ring = ducc0.misc.GL_weights(nring_full, 1)[:n]
+        self.wpix = np.repeat(w_ring / nphi, nphi)
         if self.taper:
-            x = np.clip((self.radius - self.geom["theta"]) / self.taper, 0, 1)
+            x = np.clip((self.radius - th) / self.taper, 0, 1)
             self.wpix *= np.repeat(x - np.sin(2 * np.pi * x) / (2 * np.pi), nphi)
+        self.nthreads = nthreads or config.NTHREADS
 
     def mtop(self, lmax):
         return cap_mmax(lmax, np.sin(self.geom["theta"]).max())
@@ -346,6 +360,16 @@ class CapTransform:
                 raise ImportError("backend='capsht' needs capsht, from https://github.com/carronj/capsht")
         self.backend = "ducc0" if self._capsht is None else "capsht"
         self.lmax, self.epsilon, self.nthreads = int(lmax), float(epsilon), nthreads or config.NTHREADS
+        if self.lmax < 0:
+            raise ValueError(f"lmax must be non-negative, not {lmax}")
+        if not 0 < self.epsilon < 1:
+            raise ValueError(f"epsilon must be in (0, 1), not {epsilon}")
+        loc = np.ascontiguousarray(loc, dtype=float)
+        if loc.ndim != 2 or loc.shape[1] != 2:
+            raise ValueError(f"loc must have shape (n, 2), got {loc.shape}")
+        if len(loc) and not np.all(np.isfinite(loc)):
+            raise ValueError("loc must be finite")
+        self._npts = len(loc)
         top = min(max(float(loc[:, 0].max()), 1e-3), np.pi) if len(loc) else 1e-3
         # window: the integral of a bell exp(b sqrt(1 - x^2)), b = |ln epsilon|, over the optimal width
         b = -np.log(self.epsilon)
@@ -355,7 +379,7 @@ class CapTransform:
             raise ValueError("the points reach too far from the pole: use ducc0.sht.synthesis_general")
         self.mmax = M = cap_mmax(self.lmax, np.sin(min(T, np.pi / 2)))
         if self._capsht is not None:
-            self._ckw = dict(lmax=self.lmax, mmax=M, loc=np.ascontiguousarray(loc, dtype=float), epsilon=self.epsilon,
+            self._ckw = dict(lmax=self.lmax, mmax=M, loc=loc, epsilon=self.epsilon,
                              thtcap=top, eps_apo=width / top, nthreads=self.nthreads)
             return
         n = ducc0.fft.good_size(int(np.ceil((self.lmax + 2 * b / width) * T / np.pi)) + 1)
@@ -365,61 +389,133 @@ class CapTransform:
         self.window = np.interp(2 * np.clip((T - th) / width, 0, 1) - 1, u, (c - c[0]) / (c[-1] - c[0]))
         m = np.arange(M + 1)
         self._kw = dict(lmax=self.lmax, mval=m.astype(np.uint64), mstart=(m * (2 * self.lmax + 1 - m) // 2).astype(np.uint64),
-                        theta=th, nthreads=self.nthreads)
+                        theta=th)
         k = np.arange(-n, n)                                  # the samples j < 2 n are at (j + 1/2 - n) theta_max / n
         self._phase = (np.exp(-1j * np.pi * k * (0.5 - n) / n) * (k > -n))[:, None] / (2 * n)
+        self._phase_c = np.conj(self._phase)
+        self._w = self.window[:, None]
         self._sign = (-1.0) ** m
-        self._nu = dict(coord=np.column_stack([loc[:, 0] * (np.pi / T), loc[:, 1]]), epsilon=self.epsilon, nthreads=self.nthreads,
-                        periodicity=2 * np.pi, fft_order=False)
+        self._nu = dict(coord=np.ascontiguousarray(np.column_stack([loc[:, 0] * (np.pi / T), loc[:, 1]]), dtype=float),
+                        epsilon=self.epsilon, periodicity=2 * np.pi, fft_order=False)
+        self._plan_tls = threading.local()
 
-    def synthesis(self, alm, spin, mode="STANDARD", map=None):
+    def __getstate__(self):
+        return {k: v for k, v in self.__dict__.items() if k != "_plan_tls"}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self._capsht is None:
+            self._plan_tls = threading.local()
+
+    def _get_plan(self, nu2u, single, nt):
+        """Thread-local cached ducc0.nufft.plan (plans hold scratch buffers and are not concurrent-safe)."""
+        if not hasattr(ducc0.nufft, "plan"):
+            return None
+        cache = getattr(self._plan_tls, "plans", None)
+        if cache is None:
+            cache = self._plan_tls.plans = {}
+        key = (nu2u, single, nt)
+        plan = cache.get(key)
+        if plan is None:
+            coord = self._nu["coord"].astype(np.float32) if single else self._nu["coord"]
+            plan = ducc0.nufft.plan(nu2u=nu2u, coord=coord, grid_shape=(2 * self.n, 2 * self.mmax + 1),
+                                    epsilon=self.epsilon, nthreads=nt, periodicity=2 * np.pi, fft_order=False)
+            cache[key] = plan
+        return plan
+
+    def synthesis(self, alm, spin, mode="STANDARD", map=None, nthreads=None):
         """Real maps (1 or 2, n) of coefficients (1 or 2, nalm) to m = lmax, as ducc0.sht.synthesis_general"""
+        nt = self.nthreads if nthreads is None else int(nthreads)
+        alm = np.asarray(alm)
+        ncomp = 1 if spin == 0 else 2
+        if self._npts == 0:
+            rt = np.float32 if alm.dtype == np.complex64 else np.float64
+            return np.empty((ncomp, 0), rt) if map is None else map
+        if alm.shape[-1] < nalm(self.lmax, self.mmax):
+            alm = pad_m(alm, self.lmax, self.mmax)
+        else:
+            alm = cut_m(alm, self.lmax, self.mmax)
         if self._capsht is not None:
-            alm = np.ascontiguousarray(cut_m(alm, self.lmax, self.mmax))
-            return self._capsht.synthesis_general_cap(alm=alm, spin=spin, mode=mode, map=map, **self._ckw)
+            kw = self._ckw if nt == self.nthreads else dict(self._ckw, nthreads=nt)
+            return self._capsht.synthesis_general_cap(alm=np.ascontiguousarray(alm), spin=spin, mode=mode, map=map, **kw)
+        # ducc0 single-precision NUFFT kernels require epsilon >= 1e-6; promote below that
+        promote = alm.dtype == np.complex64 and self.epsilon < 1e-6
+        if promote:
+            alm = alm.astype(np.complex128)
         n, M = self.n, self.mmax
-        leg = ducc0.sht.alm2leg(alm=cut_m(alm, self.lmax, M), spin=spin, mode=mode, **self._kw)
-        ct = leg.dtype
+        leg = ducc0.sht.alm2leg(alm=alm, spin=spin, mode=mode, nthreads=nt, **self._kw)
+        ct, rt = leg.dtype, leg.real.dtype
+        single = ct == np.complex64
         G = np.zeros((2 * n, 2 * M + 1), ct)
-        w = self.window.astype(leg.real.dtype)[:, None]
-        sg = (self._sign * (-1) ** spin).astype(leg.real.dtype)
+        w = self._w.astype(rt) if single else self._w
+        ph = self._phase.astype(ct) if single else self._phase
+        sg = (self._sign * (-1) ** spin).astype(rt)
 
         def half(a):                                          # Fourier coefficients in theta, k = -n ... n - 1
             a = a * w
-            F = ducc0.fft.c2c(np.concatenate([a[::-1] * sg, a]), axes=(0,), forward=True, nthreads=self.nthreads)
+            F = ducc0.fft.c2c(np.concatenate([a[::-1] * sg, a]), axes=(0,), forward=True, nthreads=nt)
             F = np.concatenate([F[n:], F[:n]])
-            F *= self._phase.astype(ct)
+            F *= ph
             return F
 
-        out = np.empty((leg.shape[0], len(self._nu["coord"])), leg.real.dtype) if map is None else map
+        out_dtype = np.float32 if promote else rt
+        out = np.empty((leg.shape[0], self._npts), out_dtype) if map is None else map
+        plan = self._get_plan(False, single, nt)
         if leg.shape[0] == 1:
             F = half(leg[0])
             F[:, 1:] *= 2
             G[:, M:] = F
-            out[0] = ducc0.nufft.u2nu(grid=G, forward=False, **self._nu).real
+            if plan is not None:
+                out[0] = plan.u2nu(grid=G, forward=False).real
+            else:
+                coord = self._nu["coord"].astype(np.float32) if single else self._nu["coord"]
+                out[0] = ducc0.nufft.u2nu(grid=G, coord=coord, forward=False, epsilon=self.epsilon,
+                                          nthreads=nt, periodicity=2 * np.pi, fft_order=False).real
         else:
             G[:, M:] = half(leg[0] + 1j * leg[1])
             G[1:, M - 1::-1] = np.conj(half(leg[0] - 1j * leg[1]))[:0:-1, 1:]
-            p = ducc0.nufft.u2nu(grid=G, forward=False, **self._nu)
+            if plan is not None:
+                p = plan.u2nu(grid=G, forward=False)
+            else:
+                coord = self._nu["coord"].astype(np.float32) if single else self._nu["coord"]
+                p = ducc0.nufft.u2nu(grid=G, coord=coord, forward=False, epsilon=self.epsilon,
+                                     nthreads=nt, periodicity=2 * np.pi, fft_order=False)
             out[0], out[1] = p.real, p.imag
         return out
 
-    def adjoint(self, map, spin, mode="STANDARD", mtop=None):
+    def adjoint(self, map, spin, mode="STANDARD", mtop=None, nthreads=None):
         """Coefficients (to m = mtop, by default lmax) of the transposed operation, as ducc0.sht.adjoint_synthesis_general"""
+        nt = self.nthreads if nthreads is None else int(nthreads)
+        map = np.asarray(map)
+        if self._npts == 0:
+            ncomp = 1 if spin == 0 or mode != "STANDARD" else 2
+            cdtype = np.complex64 if map.dtype == np.float32 else np.complex128
+            return np.zeros((ncomp, nalm(self.lmax, self.lmax if mtop is None else mtop)), cdtype)
         if self._capsht is not None:
-            return pad_m(self._capsht.adjoint_synthesis_general_cap(map=np.ascontiguousarray(map), spin=spin, mode=mode, **self._ckw), self.lmax,
-                         mtop)
+            kw = self._ckw if nt == self.nthreads else dict(self._ckw, nthreads=nt)
+            return pad_m(self._capsht.adjoint_synthesis_general_cap(map=np.ascontiguousarray(map), spin=spin, mode=mode, **kw),
+                         self.lmax, mtop)
+        promote = map.dtype == np.float32 and self.epsilon < 1e-6
+        if promote:
+            map = map.astype(np.float64)
         n, M = self.n, self.mmax
         p = map[0] + 1j * map[1] if len(map) == 2 else map[0].astype(np.result_type(map.dtype, np.complex64))
-        G = ducc0.nufft.nu2u(points=p, forward=True, out=np.empty((2 * n, 2 * M + 1), p.dtype), **self._nu)
         rt = map.dtype
-        w = self.window.astype(rt)[:, None]
+        single = p.dtype == np.complex64
+        plan = self._get_plan(True, single, nt)
+        if plan is not None:
+            G = plan.nu2u(points=p, forward=True)
+        else:
+            coord = self._nu["coord"].astype(np.float32) if single else self._nu["coord"]
+            G = ducc0.nufft.nu2u(points=p, coord=coord, forward=True, out=np.empty((2 * n, 2 * M + 1), p.dtype),
+                                 epsilon=self.epsilon, nthreads=nt, periodicity=2 * np.pi, fft_order=False)
+        w = self._w.astype(rt) if single else self._w
         sg = (self._sign * (-1) ** spin).astype(rt)
-        ph = np.conj(self._phase).astype(p.dtype)
+        ph = self._phase_c.astype(p.dtype) if single else self._phase_c
 
         def rings(F):
             F = F * ph
-            a = ducc0.fft.c2c(np.concatenate([F[n:], F[:n]]), axes=(0,), forward=False, nthreads=self.nthreads)
+            a = ducc0.fft.c2c(np.concatenate([F[n:], F[:n]]), axes=(0,), forward=False, nthreads=nt)
             return (a[n:] + a[n - 1::-1] * sg) * w
 
         a = rings(G[:, M:])
@@ -430,7 +526,9 @@ class CapTransform:
             leg = np.stack([0.5 * (a + c), -0.5j * (a - c)]).astype(p.dtype)
         else:
             leg = a[None]
-        alm = ducc0.sht.leg2alm(leg=leg, spin=spin, mode=mode, **self._kw)
+        alm = ducc0.sht.leg2alm(leg=leg, spin=spin, mode=mode, nthreads=nt, **self._kw)
+        if promote:
+            alm = alm.astype(np.complex64)
         return pad_m(alm, self.lmax, mtop)
 
 

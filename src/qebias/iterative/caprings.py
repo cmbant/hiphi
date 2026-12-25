@@ -1,5 +1,6 @@
 """Data-space Wiener filter for a small patch around the pole (CapLensingOp): the system, its preconditioner from the covariance
 between the rings, and the choice between that and the one on a plane (capflat.py)."""
+import copy
 import weakref
 
 import numpy as np
@@ -16,7 +17,12 @@ from .wiener import PerMode, _blas_single_thread, _CurvedDatOp, _extrapolate_noi
 
 def _jacobi_sum(x, a, b, coef):
     """sum_n coef[n] P_n^(a, b)(x)"""
-    p0, p1 = np.ones_like(x), 0.5 * (a - b + (a + b + 2) * x)
+    if len(coef) == 0:
+        return np.zeros_like(x, dtype=float)
+    p0 = np.ones_like(x, dtype=float)
+    if len(coef) == 1:
+        return coef[0] * p0
+    p1 = 0.5 * (a - b + (a + b + 2) * x)
     out = coef[0] * p0 + coef[1] * p1
     for n in range(2, len(coef)):
         c = 2 * n + a + b
@@ -38,7 +44,8 @@ class RingCovariance:
         self.th, self.mring, self.T, self.P = th, mring, "T" in fields, "E" in fields
         l = np.arange(ld + 1)
         w = (2 * l + 1) / (4 * np.pi)
-        beta = np.linspace(0, min(2 * th[-1], np.pi), int(np.ceil(min(2 * th[-1], np.pi) * ld / 0.04)) + 4)
+        bmax = max(min(2 * float(th[-1]), np.pi), 1e-6)
+        beta = np.linspace(0, bmax, int(np.ceil(bmax * max(ld, 1) / 0.04)) + 4)
         x, f = np.cos(beta), []
         if self.T:
             f.append(_jacobi_sum(x, 0, 0, w * CT))
@@ -111,6 +118,7 @@ class CapRingPrecond:
 
     def __init__(self, noise, C, fields, eps=1e-2):
         self.noise, self.fields = noise, fields
+        self._nthreads = noise.nthreads
         g, ld = noise.geom, noise.lmax_dat
         self._Cl = C = np.asarray(C, float)[:ld + 1]
         order = np.argsort(g["theta"])                        # rings from the pole
@@ -232,15 +240,45 @@ class CapRingPrecond:
 
         S = sum(self._map(build, self._chunks(self.mmax)))
         self._schur = cho_factor(S + np.eye(np_pix), lower=True) if npol else None
+        # Pre-index per-m ring arrays and diagonal shifts to avoid repeated allocations inside inner CG loops
+        self._pre = []
+        self._max_dim = 0
+        for m in range(self.mmax + 1):
+            item = self.mats[m]
+            if item is None:
+                self._pre.append(None)
+                continue
+            rest, L, pol, B, Kp = item
+            ir, ip = order[rest], order[pol]
+            ex = None if L is None else np.tile(1 + extra[rest], nc)[:, None].astype(L.dtype)
+            if L is not None and L.shape[0] > self._max_dim:
+                self._max_dim = L.shape[0]
+            self._pre.append((ir, L, pol, ip, B, Kp, ex))
+
+    def clone_for_worker(self, nthreads=1):
+        """Thread-safe shallow clone for parallel phi = 0 solves (shares read-only factor matrices)."""
+        out = copy.copy(self)
+        out._nthreads = int(nthreads)
+        out.inner = 0
+        return out
 
     @staticmethod
     def _chunks(mmax):
         return [np.arange(m, min(m + 16, mmax + 1)) for m in range(0, mmax + 1, 16)]
 
     def _map(self, f, args):
-        nt = self.noise.nthreads
+        nt = self._nthreads
         with _blas_single_thread():
             return list(_get_ring_pool(nt).map(f, args)) if nt > 1 else [f(a) for a in args]
+
+    def _run_m(self, f_chunk):
+        """Run a per-m chunk function across orders 0..mmax without Python GIL contention on small matrices."""
+        nt = self._nthreads
+        if nt <= 1 or self._max_dim < 400:
+            f_chunk(range(self.mmax + 1))
+        else:
+            chunks = [range(k, self.mmax + 1, nt) for k in range(nt)]
+            self._map(f_chunk, chunks)
 
     def suits(self, maxiter=40):
         """Whether the inner iteration converges within maxiter iterations, tested on simulated data (and there is little aliasing
@@ -260,7 +298,7 @@ class CapRingPrecond:
         return sum(x.nbytes for x in a) + (self._schur[0].nbytes if self._schur else 0)
 
     def _leg(self, maps, geom):
-        leg = ducc0.sht.map2leg(map=np.ascontiguousarray(maps, float), mmax=self.mmax, nthreads=self.noise.nthreads, **geom)
+        leg = ducc0.sht.map2leg(map=np.ascontiguousarray(maps, float), mmax=self.mmax, nthreads=self._nthreads, **geom)
         leg /= np.sqrt(geom["nphi"].astype(float))[:, None]
         if self.nc > 1:
             leg[-1] *= -1j                                    # the covariances of T, Q and -i U are real
@@ -270,11 +308,14 @@ class CapRingPrecond:
         leg /= np.sqrt(geom["nphi"].astype(float))[:, None]
         if self.nc > 1:
             leg[-1] *= 1j
-        return ducc0.sht.leg2map(leg=leg, nthreads=self.noise.nthreads, **geom)
+        return ducc0.sht.leg2map(leg=leg, nthreads=self._nthreads, **geom)
 
     @staticmethod
     def _re(v, kind):
-        return np.stack([v.real.ravel(), v.imag.ravel()], 1).astype(kind, order="F")
+        x = np.empty((v.size, 2), kind, order="F")
+        x[:, 0] = v.real.ravel()
+        x[:, 1] = v.imag.ravel()
+        return x
 
     @staticmethod
     def _cx(y, shape):
@@ -284,25 +325,28 @@ class CapRingPrecond:
         """K maps, for the noise averaged over the rings (without the orders that the rings outside the polar block alias)"""
         leg = self._leg(maps, self._geom)
         out = np.zeros_like(leg)
+        pre = self._pre
 
-        def work(m):
-            if self.mats[m] is None:
-                return
-            rest, L, pol, _, Kp = self.mats[m]
-            ir, ip = self._order[rest], self._order[pol]
-            if L is not None:                                 # K = L L^T - 1
-                v = leg[:, ir, m]
-                x = self._re(v, L.dtype)
-                trmm = blas.strmm if L.dtype == np.float32 else blas.dtrmm
-                y = trmm(1.0, L, trmm(1.0, L, x, lower=1, trans_a=1), lower=1, overwrite_b=1)
-                y -= np.tile(1 + self._extra[rest], self.nc)[:, None].astype(L.dtype) * x
-                out[:, ir, m] = self._cx(y, v.shape)
-            if Kp is not None:
-                v, vp = leg[:, ir, m], leg[:, ip, m]
-                x, xp = self._re(v, Kp[0].dtype), self._re(vp, Kp[0].dtype)
-                out[:, ir, m] += self._cx(Kp[0] @ xp, v.shape)
-                out[:, ip, m] = self._cx(Kp[0].T @ x + Kp[1] @ xp, vp.shape)
-        self._map(work, range(self.mmax + 1))
+        def work_chunk(ms):
+            for m in ms:
+                item = pre[m]
+                if item is None:
+                    continue
+                ir, L, _, ip, _, Kp, ex = item
+                if L is not None:                             # K = L L^T - (1 + extra)
+                    v = leg[:, ir, m]
+                    x = self._re(v, L.dtype)
+                    trmm = blas.strmm if L.dtype == np.float32 else blas.dtrmm
+                    y = trmm(1.0, L, trmm(1.0, L, x, lower=1, trans_a=1), lower=1, overwrite_b=1)
+                    y -= ex * x
+                    out[:, ir, m] = self._cx(y, v.shape)
+                if Kp is not None:
+                    v, vp = leg[:, ir, m], leg[:, ip, m]
+                    x, xp = self._re(v, Kp[0].dtype), self._re(vp, Kp[0].dtype)
+                    out[:, ir, m] += self._cx(Kp[0] @ xp, v.shape)
+                    out[:, ip, m] = self._cx(Kp[0].T @ x + Kp[1] @ xp, vp.shape)
+
+        self._run_m(work_chunk)
         return self._pix(out, self._geom)
 
     def solve(self, maps):
@@ -310,32 +354,38 @@ class CapRingPrecond:
         leg = self._leg(maps, self._geom)
         out = np.zeros_like(leg)
         npol = self._npol
-        lp = np.zeros((self.nc, npol, self.mmax + 1), complex)
+        lp = np.zeros((self.nc, npol, self.mmax + 1), complex) if npol else None
+        pre = self._pre
 
-        def work(m):
-            if self.mats[m] is None or self.mats[m][1] is None:
-                return
-            rest, L, pol, B, _ = self.mats[m]
-            idx = self._order[rest]
-            v = leg[:, idx, m]
-            x = self._re(v, L.dtype)
-            trsm = blas.strsm if L.dtype == np.float32 else blas.dtrsm
-            y = trsm(1.0, L, trsm(1.0, L, x, lower=1), lower=1, trans_a=1, overwrite_b=1)
-            out[:, idx, m] = self._cx(y - x, v.shape)
-            if B is not None:
-                lp[:, pol, m] = self._cx(B.T @ x, (self.nc, len(pol)))
-        self._map(work, range(self.mmax + 1))
+        def work_chunk(ms):
+            for m in ms:
+                item = pre[m]
+                if item is None or item[1] is None:
+                    continue
+                ir, L, pol, _, B, _, _ = item
+                v = leg[:, ir, m]
+                x = self._re(v, L.dtype)
+                trsm = blas.strsm if L.dtype == np.float32 else blas.dtrsm
+                y = trsm(1.0, L, trsm(1.0, L, x, lower=1), lower=1, trans_a=1, overwrite_b=1)
+                out[:, ir, m] = self._cx(y - x, v.shape)
+                if B is not None:
+                    lp[:, pol, m] = self._cx(B.T @ x, (self.nc, len(pol)))
+
+        self._run_m(work_chunk)
         if not npol:
             return maps + self._pix(out, self._geom)
         t = maps[:, self._ppix] - self._pix(lp, self._pgeom)
         zp = cho_solve(self._schur, t.ravel()).reshape(t.shape)
         lp = self._leg(zp, self._pgeom)
 
-        def work2(m):
-            if self.mats[m] is not None and self.mats[m][3] is not None:
-                rest, _, pol, B, _ = self.mats[m]
-                out[:, self._order[rest], m] -= self._cx(B @ self._re(lp[:, pol, m], B.dtype), (self.nc, len(rest)))
-        self._map(work2, range(self.mmax + 1))
+        def work2_chunk(ms):
+            for m in ms:
+                item = pre[m]
+                if item is not None and item[4] is not None:
+                    ir, _, pol, _, B, _, _ = item
+                    out[:, ir, m] -= self._cx(B @ self._re(lp[:, pol, m], B.dtype), (self.nc, len(ir)))
+
+        self._run_m(work2_chunk)
         z = maps + self._pix(out, self._geom)
         z[:, self._ppix] = zp
         return z
@@ -357,16 +407,25 @@ class CapRingPrecond:
         dot = lambda a, b: sum(rdot(p, q) for p, q in zip(a, b))                    # noqa: E731
         x, p, rz = np.zeros_like(r), z.copy(), dot(r, z)
         rz0 = rz
-        while rz > self.tol_inner * rz0 and self.inner < maxiter_in:
-            Ap = p + self._weigh(self.signal(self._weigh(p)))
-            a = rz / dot(p, Ap)
-            x += a * p
-            r = r - a * Ap
-            z = self.solve(r)
-            new = dot(r, z)
-            p = z + (new / rz) * p
-            rz = new
-            self.inner += 1
+        if rz0 > 0:
+            while rz > self.tol_inner * rz0 and self.inner < maxiter_in:
+                Ap = p + self._weigh(self.signal(self._weigh(p)))
+                pAp = dot(p, Ap)
+                if pAp <= 0:
+                    break
+                a = rz / pAp
+                x += a * p
+                r = r - a * Ap
+                z = self.solve(r)
+                new = dot(r, z)
+                if new <= 0:
+                    self.inner += 1
+                    break
+                p = z + (new / rz) * p
+                rz = new
+                self.inner += 1
+        elif rz0 < 0:
+            x = r
         return tuple(x)
 
 
@@ -378,8 +437,8 @@ def cap_preconditioner(noise, Clen, fields, force=False):
     noise = noise.observed_rings()[0]
     kept = noise.__dict__.setdefault("_cap_shared", [])
     kept[:] = [x for x in kept if x[1] is None or x[1]() is not None]
-    M = next((m for c, m in kept if c.shape == Clen.shape and np.allclose(c, Clen, rtol=1e-10, atol=0)), 0)
-    if M == 0:
+    hit = next((i for i, (c, _) in enumerate(kept) if c.shape == Clen.shape and np.allclose(c, Clen, rtol=1e-10, atol=0)), None)
+    if hit is None:
         plane = suits_plane(noise, Clen, fields)
         on_rings = noise.spin_phase is None and CapRingPrecond.nbytes(noise) <= CapRingPrecond.max_bytes
         M = None
@@ -389,10 +448,13 @@ def cap_preconditioner(noise, Clen, fields, force=False):
         if M is None and plane:
             M = CapFlatPrecond(noise, None, Clen, fields)
         kept.append((Clen, None if M is None else weakref.ref(M)))
+        hit = len(kept) - 1
     else:
-        M = M and M()
+        ref = kept[hit][1]
+        M = None if ref is None else ref()
     if M is None and force:
         M = CapRingPrecond(noise, Clen, fields) if noise.spin_phase is None else CapFlatPrecond(noise, None, Clen, fields)
+        kept[hit] = (Clen, weakref.ref(M))
     return M
 
 
@@ -401,23 +463,29 @@ class CapDual:
     (its state st, None for phi = 0), and its preconditioner M.  Harmonic coefficients have only the orders m that reach the cap: the
     first ones of the packed layout, a fraction of the total for a small patch.
 
-    base: the preconditioner for phi = 0.  That on the plane (CapFlatPrecond) has the lensing for the present phi.
+    base: the preconditioner for phi = 0.  That on the plane (CapFlatPrecond) has the lensing for the present phi (skipped for
+    temperature alone, where lensing hardly changes the covariance).
     With M0 the matrices between the rings for the lensed covariance C (a CapRingPrecond) and X = W P B,
-    M = M0 + M0 X [(C + N) Q (C + N) - (C + N)] X^T M0, where Q = J D (C_unl + N)^-1 D^T J is the inverse covariance of the data by
+    M = M0 + M0 X [(C + N) Q (C + N) - (C + N)] X^T M0 for polarization, where Q = J D (C_unl + N)^-1 D^T J is the inverse covariance of the data by
     delensing them (J: the Jacobian) and N the isotropic noise of the observed area plus the fraction residual of the lensed
     B-mode power, for what this delensing leaves (at 1 muK-arcmin this saves a third of the iterations).  M0 alone has the average
-    effect of the lensing, which is not enough where lensed B modes are measured."""
+    effect of the lensing, which is enough for temperature alone and not enough where lensed B modes are measured."""
 
     residual = 0.25
 
-    def __init__(self, wf, base, st):
+    def __init__(self, wf, base, st, nthreads=None):
         op, fields = wf.op, wf.fields
         self.op, self.base, self.noise, self.st, self.grad = op, base, base.noise, st, wf._zero_B
+        self._nthreads = nthreads
         ld, lu = int(op.lmax_dat), int(op.lmax_unl)
+        need_delens = st is not None and "E" in fields
+        is_plane = isinstance(base, CapFlatPrecond)
         eps = max(min(float(wf.prec_epsilon), 1e-2), op.epsilon)
         if st is None:
             lu = ld                                           # (nothing couples to the unlensed modes above lmax_dat)
             M = base.mmax
+        elif is_plane or not need_delens:
+            M = op._cap(st, lu, op.epsilon).mmax
         else:
             M = max(op._cap(st, lu, e).mmax for e in (op.epsilon, eps))
         self.mu, self.md = min(M, lu), min(M, ld)
@@ -433,14 +501,21 @@ class CapDual:
         self.C = short(PerMode(op_d if st is None else op, wf._C_arr[:lu + 1], "dat" if st is None else "unl", fields), lidx)
         self.parts = ([(slice(0, 1), 0)] if "T" in fields else []) + ([(slice(-2, None), 2)] if "E" in fields else [])
         self.plane = None
+        self._delens = False
         if st is None:
-            if isinstance(base, CapFlatPrecond) and wf._zero_B:              # (the covariance of the system has no lensed B modes)
-                self.plane = CapFlatPrecond(self.noise, None, wf._C_arr[:ld + 1], fields)
+            if is_plane and wf._zero_B:                       # (the covariance of the system has no lensed B modes)
+                if nthreads is not None:
+                    self.plane = base                         # worker already received cloned unlensed plane
+                else:
+                    self.plane = wf._get_cap_plane_unl(base)
             return
         Clen = wf._Clen_arr if wf._Clen_arr is not None else wf._C_arr[:ld + 1]
-        if isinstance(base, CapFlatPrecond):
-            self.plane = CapFlatPrecond(self.noise, wf._C_arr, Clen, fields, st)
+        if is_plane:
+            self.plane = base.with_lensing(wf._C_arr, Clen, st) if need_delens else base
             return
+        if not need_delens:
+            return
+        self._delens = True
         Ninv = wf.noise.mean_Ninv_spec("obs").copy()
         for i in (1, 2):
             Ninv[:, i, i] /= 1 + self.residual * Clen[:len(Ninv), 2, 2] * Ninv[:, i, i]
@@ -477,16 +552,16 @@ class CapDual:
         return out
 
     def A(self, y):
-        noise = self.noise
-        x = self.Dt(noise.adj_beam(noise.apply_ninv_sqrt_pix(y), mtop=self.md), grad=self.grad)
-        s = noise.apply_ninv_sqrt_pix(noise.signal_to_data(self.D(self.C(x), grad=self.grad)))
+        noise, nt = self.noise, self._nthreads
+        x = self.Dt(noise.adj_beam(noise.apply_ninv_sqrt_pix(y), nthreads=nt, mtop=self.md), grad=self.grad)
+        s = noise.apply_ninv_sqrt_pix(noise.signal_to_data(self.D(self.C(x), grad=self.grad), nthreads=nt))
         return tuple(a + b for a, b in zip(y, s))
 
     def M(self, r):
         if self.plane is not None:
             return self.plane.apply_dual_bj(r)
         z = self.base.apply_dual_bj(r)
-        if self.st is None:
+        if not self._delens:
             return z
         noise, on = self.noise, self.active
         f = self.CN(noise.adj_beam(noise.apply_ninv_sqrt_pix(z), mtop=self.md)) * on

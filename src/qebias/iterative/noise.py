@@ -298,6 +298,11 @@ class CurvedPixelNoise:
     sky = "full"
     spin_phase = None                                         # (factor of Q + i U to the axes of angles(), for PatchPixelNoise)
 
+    def __getstate__(self):
+        """Drop ephemeral caches and weak references so noise models can be pickled."""
+        drop = ("_cap_shared", "_observed", "_disjoint_caps_cache", "_quad_norm_cache")
+        return {k: v for k, v in self.__dict__.items() if k not in drop}
+
     def __init__(self, geom, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB",
                  wpix=None, nthreads=None, nside=None):
         if fields not in FIELDS:
@@ -314,7 +319,8 @@ class CurvedPixelNoise:
         )
         self.npix = int(np.sum(self.geom["nphi"]))
         th = np.sort(self.geom["theta"])
-        if nside is None and (np.max(self.geom["nphi"]) < 2 * self.lmax_dat + 1
+        sin_th, nphi = np.sin(self.geom["theta"]), self.geom["nphi"].astype(float)      # (a ring at theta needs 2 lmax sin(theta) + 1)
+        if nside is None and (np.max(nphi[sin_th > 0.99 * sin_th.max()]) < 2 * self.lmax_dat * sin_th.max() + 1
                               or (len(th) > 1 and np.median(np.diff(th)) > 1.05 * np.pi / (self.lmax_dat + 0.5))):
             warnings.warn(f"the pixels are too coarse for lmax_dat = {self.lmax_dat} (2 lmax + 1 pixels per ring and rings "
                           "pi / lmax apart are needed): the Wiener filter converges slowly or not at all",
@@ -949,19 +955,77 @@ class CurvedPixelNoise:
                                         fields=self.fields, nthreads=self.nthreads)
 
 
-def enclosing_circle(theta, phi, n=300):
-    """(longitude, latitude, radius) of the smallest circle around points (Badoiu-Clarkson iterations: to a few per cent of the radius)"""
+def enclosing_circle(theta, phi, n=30):
+    """(longitude, latitude, radius) of the smallest circle on the sphere around points (exact active-set search for points in a hemisphere)."""
+    theta = np.asarray(theta, float).ravel()
+    phi = np.asarray(phi, float).ravel()
+    if len(theta) == 0 or len(theta) != len(phi):
+        raise ValueError("enclosing_circle needs non-empty theta and phi of the same length")
     v = np.stack([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)])
-    c = v.mean(1)
-    if np.linalg.norm(c) < 1e-3:
-        return 0.0, np.pi / 2, float(np.max(theta))           # (the whole sky)
-    c /= np.linalg.norm(c)
-    d = c @ v
-    v = v[:, d <= d.min() + (d.max() - d.min()) * 0.75]       # (the points near the centre do not matter)
-    for i in range(n):
-        c = c + (v[:, np.argmin(c @ v)] - c) / (i + 2)
-        c /= np.linalg.norm(c)
-    return float(np.arctan2(c[1], c[0])), float(np.arcsin(c[2])), float(np.arccos(np.clip((c @ v).min(), -1, 1)))
+    if v.shape[1] == 1:
+        c = v[:, 0]
+        return float(np.arctan2(c[1], c[0])), float(np.arcsin(np.clip(c[2], -1.0, 1.0))), 0.0
+    # Approximate diameter from two farthest-point sweeps
+    a = int(np.argmin(v[:, 0] @ v))
+    b = int(np.argmin(v[:, a] @ v))
+    s = v[:, a] + v[:, b]
+    if np.linalg.norm(s) < 1e-12:
+        return 0.0, np.pi / 2, float(np.max(theta))
+    c = s / np.linalg.norm(s)
+    active = [a, b] if a != b else [a]
+
+    def solve_small(S):
+        k = S.shape[1]
+        best_c, best_d = None, -2.0
+        for i in range(k):
+            for j in range(i + 1, k):
+                m = S[:, i] + S[:, j]
+                nm = np.linalg.norm(m)
+                if nm < 1e-12:
+                    continue
+                cand = m / nm
+                d = float((cand @ S).min())
+                if d > best_d:
+                    best_d, best_c = d, cand
+        for i in range(k):
+            for j in range(i + 1, k):
+                for h in range(j + 1, k):
+                    nrm = np.cross(S[:, j] - S[:, i], S[:, h] - S[:, i])
+                    nn = np.linalg.norm(nrm)
+                    if nn < 1e-14:
+                        continue
+                    cand = nrm / nn
+                    if cand @ S[:, i] < 0:
+                        cand = -cand
+                    d = float((cand @ S).min())
+                    if d > best_d:
+                        best_d, best_c = d, cand
+        if best_c is None:
+            best_c = S[:, 0]
+            best_d = float((best_c @ S).min())
+        return best_c, best_d
+
+    for _ in range(int(n)):
+        dots = c @ v
+        far = int(np.argmin(dots))
+        d_all = float(dots[far])
+        d_act = float((c @ v[:, active]).min())
+        if d_all >= d_act - 1e-10:
+            break
+        if far not in active:
+            active.append(far)
+        c_new, d_new = solve_small(v[:, active])
+        if d_new <= 0.0:
+            cm = v.mean(1)
+            if np.linalg.norm(cm) < 1e-3:
+                return 0.0, np.pi / 2, float(np.max(theta))
+            c = cm / np.linalg.norm(cm)
+            break
+        dS = c_new @ v[:, active]
+        active = [idx for idx, val in zip(active, dS) if val <= d_new + 1e-7]
+        c = c_new
+    r = float(np.arccos(np.clip((c @ v).min(), -1.0, 1.0)))
+    return float(np.arctan2(c[1], c[0])), float(np.arcsin(np.clip(c[2], -1.0, 1.0))), r
 
 
 class PatchPixelNoise(CurvedPixelNoise):
@@ -982,6 +1046,10 @@ class PatchPixelNoise(CurvedPixelNoise):
             raise ValueError(f"fields must be one of {list(FIELDS)}")
         self.fields, self.lmax_dat, self.nthreads = fields, int(lmax_dat), nthreads or config.NTHREADS
         theta, phi = np.asarray(theta, float), np.asarray(phi, float)
+        if theta.ndim != 1 or phi.ndim != 1 or len(theta) != len(phi):
+            raise ValueError(f"theta and phi must be 1D arrays of the same length, got {theta.shape} and {phi.shape}")
+        if not (np.all(np.isfinite(theta)) and np.all(np.isfinite(phi))) or np.any((theta < 0) | (theta > np.pi)):
+            raise ValueError("theta must be finite in [0, pi] and phi must be finite")
         n = self.npix_map = len(theta)
         if ninv_P is not None and "E" in fields:
             ninv_P = _parse_ninv_P(ninv_P, (n,))
@@ -998,7 +1066,12 @@ class PatchPixelNoise(CurvedPixelNoise):
         self._set_noise(None if ninv_T is None else ninv_T[sel], ninv_P, beam_T, beam_P,
                         wpix if wpix is None or np.ndim(wpix) == 0 else np.asarray(wpix)[sel])
         theta, phi = theta[sel], phi[sel]
-        lon, lat = enclosing_circle(theta, phi)[:2] if centre is None else centre
+        if centre is None:
+            lon, lat = enclosing_circle(theta, phi)[:2]
+        else:
+            if len(centre) != 2 or not np.all(np.isfinite(centre)):
+                raise ValueError("centre must be a finite (lon, lat) pair in radians")
+            lon, lat = centre
         self.centre = float(lon), float(lat)
         # the position in the rotated frame, and the angle between its meridian and the image of the original one
         st, ct, dp = np.sin(theta), np.cos(theta), phi - lon
@@ -1023,18 +1096,25 @@ class PatchPixelNoise(CurvedPixelNoise):
         return rotate_alm(alm, *self.centre, nthreads=self.nthreads)
 
     def _synth(self, alm, spin, nthreads, geom=None):
-        m = self._transform.synthesis(pad_m(np.asarray(alm, complex), self.lmax_dat, self._transform.mmax), spin)
+        alm = np.asarray(alm)
+        if not np.iscomplexobj(alm):
+            alm = alm.astype(np.complex128)
+        m = self._transform.synthesis(pad_m(alm, self.lmax_dat, self._transform.mmax), spin, nthreads=nthreads)
         if spin:
-            p = (m[0] + 1j * m[1]) * np.conj(self.spin_phase)
+            ph = self.spin_phase.astype(np.complex64) if m.dtype == np.float32 else self.spin_phase
+            p = (m[0] + 1j * m[1]) * np.conj(ph)
             m[0], m[1] = p.real, p.imag
         return m
 
     def _adjoint(self, maps, spin, nthreads, geom=None, mtop=None):
-        maps = np.asarray(maps, float)
+        maps = np.asarray(maps)
+        if maps.dtype not in (np.float32, np.float64):
+            maps = maps.astype(np.float64)
         if spin:
-            p = (maps[0] + 1j * maps[1]) * self.spin_phase
+            ph = self.spin_phase.astype(np.complex64) if maps.dtype == np.float32 else self.spin_phase
+            p = (maps[0] + 1j * maps[1]) * ph
             maps = np.stack([p.real, p.imag])
-        return self._transform.adjoint(maps, spin, mtop=mtop)
+        return self._transform.adjoint(maps, spin, mtop=mtop, nthreads=nthreads)
 
     def _ensure_obs_rings(self):
         self._obs_geom_T = self._obs_geom_P = "all"

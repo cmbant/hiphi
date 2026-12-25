@@ -127,3 +127,66 @@ def test_map_on_cap_and_errors():
         MAPLensing(noise=N, cap=10 * DEG, **kw)
     with pytest.raises(ValueError, match="pixel noise"):
         MAPLensing(qb.Experiment(delta_T=5, fwhm=10, lmax_T=100, lmax_P=100), "EB", cap=True, **kw)
+    # simulate() with lmax_sim / Lmax_sim keeps CapLensingOp (not full-sky CurvedLensingOp)
+    sim_op = C._sim_op(200, 140)
+    assert isinstance(sim_op, CapLensingOp) and sim_op.radius == C.op.radius and sim_op.taper == C.op.taper
+
+
+def test_cap_transform_edge_cases():
+    import pickle
+    rng, lmax = np.random.default_rng(11), 60
+    loc = [[5 * DEG, 0.2], [10 * DEG, 1.5], [15 * DEG, 4.0]]               # Python list input
+    T = maps.CapTransform(lmax, loc, epsilon=1e-8, nthreads=2, backend="ducc0")
+    alm = np.array([ralm(rng, lmax), ralm(rng, lmax)])
+    # single precision with epsilon < 1e-6 promotes safely instead of crashing ducc0.nufft
+    m32 = T.synthesis(alm.astype(np.complex64), 2, nthreads=1)
+    assert m32.dtype == np.float32 and m32.shape == (2, 3)
+    a32 = T.adjoint(m32, 2, nthreads=1)
+    assert a32.dtype == np.complex64 and a32.shape == alm.shape
+    m64 = T.synthesis(alm, 2, nthreads=2)
+    assert np.max(np.abs(m32 - m64)) < 1e-5 * np.max(np.abs(m64))
+    # truncated alm (mmax < T.mmax) is padded safely
+    short = maps.cut_m(alm, lmax, 5)
+    assert np.allclose(T.synthesis(short, 2), T.synthesis(maps.pad_m(short, lmax), 2), atol=1e-12)
+    # empty point set
+    T0 = maps.CapTransform(lmax, np.zeros((0, 2)), epsilon=1e-7, nthreads=1, backend="ducc0")
+    assert T0.synthesis(alm, 2).shape == (2, 0)
+    assert np.all(T0.adjoint(np.zeros((2, 0)), 2) == 0)
+    # pickle round-trip after plan creation
+    T2 = pickle.loads(pickle.dumps(T))
+    assert np.allclose(T2.synthesis(alm, 2), m64, atol=1e-12)
+    with pytest.raises(ValueError, match="epsilon"):
+        maps.CapTransform(lmax, loc, epsilon=1.5)
+    with pytest.raises(ValueError, match="shape"):
+        maps.CapTransform(lmax, np.zeros(4))
+
+
+def test_cap_lensing_op_zero_and_single_prec():
+    rng, ld, lu = np.random.default_rng(12), 50, 70
+    kw = dict(band=180, epsilon=1e-7, nthreads=1)
+    cap = CapLensingOp(ld, 20 * DEG, lu, taper=5 * DEG, **kw)
+    full = CurvedLensingOp(ld, lu, **kw)
+    X = [ralm(rng, lu) for _ in range(3)]
+    Z = [ralm(rng, ld) for _ in range(3)]
+    st0 = cap.deflection(np.zeros(len(X[0]), complex))
+    # phi = 0 short-circuit is exact identity
+    fwd0 = cap.forward(st0, *X)
+    for a, x in zip(fwd0, X):
+        assert np.array_equal(a, maps.truncate_alm(x, ld))
+    adj0 = cap.adjoint(st0, *Z)
+    for a, z in zip(adj0, Z):
+        assert np.array_equal(a, cap._match(z, lu))
+    # grad_qd at phi = 0 for T + EB matches full-sky operator with cap weights
+    w = np.zeros(len(full.grid.wpix))
+    w[:len(cap.grid.wpix)] = cap.grid.wpix / full.grid.wpix[:len(cap.grid.wpix)]
+    full.grid.wpix = full.grid.wpix * w
+    g_cap = cap.grad_qd(st0, Z, X, 40)
+    g_full = full.grad_qd(full.deflection(np.zeros(len(X[0]), complex)), Z, X, 40)
+    assert np.max(np.abs(g_cap[0] - g_full[0])) < 1e-10 * np.max(np.abs(g_full[0]))
+    assert np.max(np.abs(g_cap[1] - g_full[1])) < 1e-10 * np.max(np.abs(g_full[1]))
+    # single_prec=True with default epsilon=1e-7 works without crashing
+    st = cap.deflection(ralm(rng, lu, 1e-4))
+    f32 = cap.forward(st, *X, single_prec=True)
+    f64 = cap.forward(st, *X, single_prec=False)
+    for a, b in zip(f32, f64):
+        assert np.max(np.abs(a - b)) < 1e-5 * np.max(np.abs(b))

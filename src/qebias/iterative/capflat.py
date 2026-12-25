@@ -1,4 +1,6 @@
 """Preconditioner of the data-space Wiener filter for a small patch around the pole: the same system on a plane."""
+import copy
+
 import ducc0
 import numpy as np
 
@@ -33,6 +35,7 @@ class CapFlatPrecond:
 
     def __init__(self, noise, C, Clen, fields, st=None):
         self.noise, self.fields = noise, fields
+        self._nthreads = noise.nthreads
         noise._ensure_sqrt_cache()
         th, ph = noise.angles()
         self.mmax = cap_mmax(noise.lmax_dat, np.sin(min(th.max(), np.pi / 2)))      # largest order that reaches the pixels
@@ -44,21 +47,34 @@ class CapFlatPrecond:
         self.rot = np.exp(2j * ph).astype(np.complex64)       # Q + i U to the axes of the plane
         if noise.spin_phase is not None:
             self.rot *= noise.spin_phase[use].astype(np.complex64)
-        w = {"T": noise._wmax_T, "E": noise._wmax_P, "B": noise._wmax_P}
-        beam = {"T": noise.beam_T, "E": noise.beam_P, "B": noise.beam_P}
+        self._rot_conj = np.conj(self.rot)
         snr = signal_to_noise(noise, Clen, fields)
         self.lmax = lm = max(int(np.flatnonzero(snr > self.snr_min).max(initial=2)), 2)
         self.lens = st is not None
         lu = min(int(1.1 * lm) + 1, len(C) - 1) if self.lens else lm      # (unlensed modes)
-        pad = max(self.pad, 35 / lm)
-        lo = x.min(0) - pad / 2
+        # cap padding so noisy patches with very small lm do not blow up the periodic box past the hemisphere
+        self._pad = pad = max(self.pad, min(35 / lm, np.radians(20.0)))
+        self._lo = lo = x.min(0) - pad / 2
+        self._rel = x - lo
         self.box = box = np.ptp(x, axis=0).max() + pad
+        self.WT = np.sqrt(noise.ninv_T[use]).astype(np.float32) if "T" in fields else None
+        self.WP = None if "E" not in fields else tuple(None if a is None else a[use].astype(np.float32) for a in noise._w_sqrt_P)
+        self._init_grid(C, Clen, lu)
+        if self.lens:
+            self._init_deflection(st)
+        self.inner = 0                                        # number of iterations of the last solution
+
+    def _init_grid(self, C, Clen, lu):
+        noise, fields, lm, box = self.noise, self.fields, self.lmax, self.box
+        w = {"T": noise._wmax_T, "E": noise._wmax_P, "B": noise._wmax_P}
+        beam = {"T": noise.beam_T, "E": noise.beam_P, "B": noise.beam_P}
         self.n = n = _odd_size(2 * np.ceil((lu + 1) * box / (2 * np.pi)) + 3)
-        self.pix = self._plans(x - lo)
+        self.pix = self._plans(self._rel)
         k = (np.arange(n) - n // 2) * 2 * np.pi / box
         kx, ky = np.meshgrid(k, k, indexing="ij")
         kk = np.hypot(kx, ky)
         self.e2 = np.where(kk > 0, ((kx + 1j * ky) / np.where(kk > 0, kk, 1)) ** 2, 1).astype(np.complex64)
+        self._e2_conj = np.conj(self.e2)
         # tables of functions of l at l + 1/2 = k, with averages over the cells of the modes near k = 0
         q, nc = 12, min(n // 2, 8)
         cell = slice(n // 2 - nc, n // 2 + nc + 1)
@@ -104,27 +120,63 @@ class CapFlatPrecond:
             self.beam = [(beam[f] / n ** 2).astype(np.float32) if f in fields else None for f in "TE"]
             g = np.arange(n) * box / n
             X = np.stack(np.meshgrid(g, g, indexing="ij"), -1).reshape(-1, 2)
-            t = np.clip(np.minimum(X, box - box / n - X).min(1) / (pad / 2), 0, 1)
-            self.deflected = self._plans(X + self._deflection(st, X + lo) * (t * t * (3 - 2 * t))[:, None])
-        self.WT = np.sqrt(noise.ninv_T[use]).astype(np.float32) if "T" in fields else None
-        self.WP = None if "E" not in fields else tuple(None if a is None else a[use].astype(np.float32) for a in noise._w_sqrt_P)
-        self.inner = 0                                        # number of iterations of the last solution
+            t = np.clip(np.minimum(X, box - box / n - X).min(1) / (self._pad / 2), 0, 1)
+            self._def_X = X
+            self._def_taper = (t * t * (3 - 2 * t))[:, None]
+
+    def _init_deflection(self, st):
+        self.deflected = self._plans(self._def_X + self._deflection(st, self._def_X + self._lo) * self._def_taper)
+
+    def with_lensing(self, C, Clen, st):
+        """Return a lensed CapFlatPrecond sharing this phi = 0 preconditioner's static pixel plans and tables."""
+        lu = min(int(1.1 * self.lmax) + 1, len(C) - 1)
+        kept = self.__dict__.get("_lens_static")              # (spectra, copy for them): filters of other C may share this object
+        if kept is not None and np.array_equal(kept[0], C):
+            tpl = kept[1]
+        else:
+            tpl = copy.copy(self)
+            tpl.__dict__.pop("_lens_static", None)
+            tpl.lens = True
+            tpl._init_grid(C, Clen, lu)
+            self._lens_static = np.array(C), tpl
+        out = copy.copy(tpl)
+        out._init_deflection(st)
+        out.inner = 0
+        return out
+
+    def clone_for_worker(self, nthreads=1):
+        """Thread-safe shallow clone for parallel phi = 0 solves, with its own NUFFT plans."""
+        out = copy.copy(self)
+        out.__dict__.pop("_lens_static", None)
+        out._nthreads = int(nthreads)
+        out.pix = out._plans(out._rel)
+        out.inner = 0
+        return out
 
     def _plans(self, x):
         """Non-uniform FFTs from the modes to the points x and back"""
         coord = np.ascontiguousarray(np.mod(x, self.box), np.float32)
-        return [ducc0.nufft.plan(nu2u=a, coord=coord, grid_shape=(self.n, self.n), epsilon=self.epsilon, nthreads=self.noise.nthreads,
+        return [ducc0.nufft.plan(nu2u=a, coord=coord, grid_shape=(self.n, self.n), epsilon=self.epsilon, nthreads=self._nthreads,
                                  periodicity=self.box, fft_order=False) for a in (False, True)]
 
     def _deflection(self, st, x):
         """Deflections on the plane at its points x"""
+        lphi = st["lphi"]
+        if st.get("is_zero", False) or lphi == 0:
+            return np.zeros_like(x)
         r, ph = np.hypot(x[:, 0], x[:, 1]), np.arctan2(x[:, 1], x[:, 0])
         th = 2 * np.arctan(r / (2 * self.scale))
-        lphi = st["lphi"]
         l = np.arange(lphi + 1.0)
         a = [np.sqrt(l * (l + 1))[packed_index(lphi)[0]] * p for p in (st["_plm"], st["_olm"]) if p is not None]
-        d = CapTransform(lphi, np.stack([th, ph % (2 * np.pi)], 1), 1e-3, nthreads=self.noise.nthreads).synthesis(
-            np.stack(a), 1, "STANDARD" if len(a) == 2 else "GRAD_ONLY")
+        alm = np.stack(a)
+        mode = "STANDARD" if len(a) == 2 else "GRAD_ONLY"
+        loc = np.stack([th, ph % (2 * np.pi)], 1)
+        top = min(max(float(th.max()), 1e-3), np.pi)
+        if top + np.sqrt(2 * (-np.log(1e-3)) * top / max(lphi, 1)) < np.pi:
+            d = CapTransform(lphi, loc, 1e-3, nthreads=self._nthreads).synthesis(alm, 1, mode)
+        else:
+            d = ducc0.sht.synthesis_general(alm=alm, spin=1, lmax=lphi, loc=np.ascontiguousarray(loc, float),
+                                            epsilon=1e-3, nthreads=self._nthreads, mode=mode)
         c, s = np.cos(ph), np.sin(ph)
         return np.stack([c * d[0] - s * d[1], s * d[0] + c * d[1]], 1) * (self.scale / np.cos(th / 2) ** 2)[:, None]
 
@@ -136,10 +188,10 @@ class CapFlatPrecond:
 
     def _fft(self, a):
         """Values at the n x n points -> modes"""
-        return np.fft.fftshift(ducc0.fft.c2c(a.reshape(self.n, self.n), forward=True, nthreads=self.noise.nthreads))
+        return np.fft.fftshift(ducc0.fft.c2c(a.reshape(self.n, self.n), forward=True, nthreads=self._nthreads))
 
     def _ifft(self, a):
-        return ducc0.fft.c2c(np.fft.ifftshift(a), forward=False, nthreads=self.noise.nthreads).ravel()
+        return ducc0.fft.c2c(np.fft.ifftshift(a), forward=False, nthreads=self._nthreads).ravel()
 
     def _covariance(self, t, p, C, lens):
         """The covariance of the spectra C, between the lensed fields with lens=True, times t and p (Q + i U) at the pixels"""
@@ -156,7 +208,7 @@ class CapFlatPrecond:
             t = modes(t, 0)
             a = C["TT"] * t
         if p is not None:
-            p = modes(p, 1) * np.conj(self.e2)                # E + i B
+            p = modes(p, 1) * self._e2_conj                   # E + i B
             r = np.conj(p[::-1, ::-1])                        # E - i B
             b = C["p"] * p + C["m"] * r
             if t is not None:
@@ -180,7 +232,7 @@ class CapFlatPrecond:
     def _wkw(self, x, C, lens):
         t, p = self._weigh(*x)
         t, p = self._covariance(t, None if p is None else p * self.rot, C, lens)
-        return self._weigh(t, None if p is None else p * np.conj(self.rot))
+        return self._weigh(t, None if p is None else p * self._rot_conj)
 
     def _A(self, x):
         return [None if a is None else a + b for a, b in zip(x, self._wkw(x, self.K, self.lens))]
@@ -202,16 +254,25 @@ class CapFlatPrecond:
         rz0 = rz = self._dot(r, z)
         self.inner = 0
         tol = self.tol_T if "T" in self.fields else self.tol
-        while rz > (tol if self.inner < self.many else max(tol, self.tol_many)) ** 2 * rz0 and self.inner < self.maxiter:
-            Ap = self._A(p)
-            a = np.float32(rz / self._dot(p, Ap))
-            x = [None if u is None else u + a * v for u, v in zip(x, p)]
-            r = [None if u is None else u - a * v for u, v in zip(r, Ap)]
-            z = self._M(r)
-            new = self._dot(r, z)
-            p = [None if u is None else u + np.float32(new / rz) * v for u, v in zip(z, p)]
-            rz = new
-            self.inner += 1
+        if rz0 > 0:
+            while rz > (tol if self.inner < self.many else max(tol, self.tol_many)) ** 2 * rz0 and self.inner < self.maxiter:
+                Ap = self._A(p)
+                pAp = self._dot(p, Ap)
+                if pAp <= 0:
+                    break
+                a = np.float32(rz / pAp)
+                x = [None if u is None else u + a * v for u, v in zip(x, p)]
+                r = [None if u is None else u - a * v for u, v in zip(r, Ap)]
+                z = self._M(r)
+                new = self._dot(r, z)
+                if new <= 0:
+                    self.inner += 1
+                    break
+                p = [None if u is None else u + np.float32(new / rz) * v for u, v in zip(z, p)]
+                rz = new
+                self.inner += 1
+        elif rz0 < 0:
+            x = r
         out = [np.array(a, float) for a in r_pix]             # (unobserved pixels: unchanged)
         if "T" in self.fields:
             out[0][use] = x[0]

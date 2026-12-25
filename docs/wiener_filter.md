@@ -145,7 +145,7 @@ depends on the holes and the edge):
 A round patch of 4 deg^2 takes 2.5 s (`EB`, 5 muK-arcmin, `lmax=3000`). A whole reconstruction with `run()` (20
 iterations) takes 40 s for the first and 3 minutes for the third of these cases. The temperature is slow for such a
 mask, since its S/N is up to 1e6 at low `l` and the unobserved area then needs many iterations; round masks take a few
-seconds.
+seconds. The simulations of the mean field at `phi = 0` are filtered in parallel, one on each thread.
 
 The solution agrees with that for lensing of the full sky to 0.2% for a patch of 3 deg^2 at `lmax=1000`, with the
 default margin of 3 degrees there (1.5 degrees from `lmax=2000` for a small beam). For 5 muK-arcmin, a 1.4 arcmin beam

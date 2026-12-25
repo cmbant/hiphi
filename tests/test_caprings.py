@@ -242,3 +242,133 @@ def test_very_small_patch(spec):
     r = [p + q - s for p, q, s in zip(y, N.apply_ninv_sqrt_pix(N.signal_to_data(np.stack([e, b]))), N.apply_ninv_sqrt_pix(d))]
     # a solution with this residual differs by much less than the noise
     assert N.pix_dot(r, r) < 1e-3 * 2 * N.npix < N.pix_dot(y, y)
+
+
+def test_enclosing_circle_lopsided_and_poles():
+    # Dense cluster + distant outlier: must not discard the cluster
+    rng = np.random.default_rng(7)
+    th = np.concatenate([rng.uniform(0, 1 * DEG, 1000), [20 * DEG]])
+    ph = np.concatenate([rng.uniform(0, 2 * np.pi, 1000), [0.0]])
+    lon, lat, r = enclosing_circle(th, ph)
+    v = np.stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
+    c = np.array([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)])
+    actual_r = float(np.arccos(np.clip((c @ v).min(), -1.0, 1.0)))
+    assert abs(r - actual_r) < 1e-6 and actual_r < 11 * DEG
+    # North pole, south pole, single point: finite (no NaN from arcsin) and zero radius
+    for th_p, ph_p in (([0.0, 0.0], [0.0, 1.0]), ([np.pi, np.pi], [0.0, 2.0]), ([0.4], [1.2])):
+        lon, lat, r = enclosing_circle(th_p, ph_p)
+        assert np.isfinite(lon) and np.isfinite(lat) and r < 1e-12
+
+
+def test_noisy_patch_capflat_and_zero_deflection(spec):
+    # Very noisy patch where signal_to_noise drops below snr_min at low l must not blow up the box or crash CapTransform
+    hb = ducc0.healpix.Healpix_Base(64, "RING")
+    th = hb.pix2ang(np.arange(hb.npix()))[:, 0]
+    wp = 4 * np.pi / hb.npix()
+    beam = gaussian_beam(10.0, 100, lmin=2)
+    for depth in (200.0, 1000.0):
+        w = np.where(th < 10 * DEG, wp / (depth * DEG / 60) ** 2, 0.0)
+        P = CurvedPixelNoise.healpix(64, 100, ninv_P=w, beam_P=beam, fields="EB", nthreads=1).at_pole()
+        mp = MAPLensing(noise=P, spec=spec, **KW)
+        M = mp.wf._get_cap_prec()
+        assert isinstance(M, CapFlatPrecond) and M.box < np.radians(50.0)
+        d, _ = mp.simulate(np.random.default_rng(1))
+        res = mp.run(*d, n_iter=2, cg_tol=1e-5)
+        assert all(i["cg_converged"] for i in res.info)
+    # _deflection at lphi = 0 / is_zero returns zeros without crashing
+    st0 = mp.op.deflection(np.zeros(1, complex))
+    assert np.all(M._deflection(st0, np.zeros((5, 2))) == 0.0)
+
+
+def test_patch_poles_pickle_and_api(spec):
+    import pickle
+    import warnings
+    lmax = 60
+    beam = gaussian_beam(30.0, lmax, lmin=2)
+    C = spectra.matrices(spec, lmax, response="len")[0]
+    x = maps.gaussian_alm(C, rng=1)
+    hb = ducc0.healpix.Healpix_Base(32, "RING")
+    v = hb.pix2vec(np.arange(hb.npix()))
+    for lon_deg, lat_deg in ((0.0, -90.0), (0.0, 90.0), (180.0, 0.0)):
+        c = np.array([np.cos(lat_deg * DEG) * np.cos(lon_deg * DEG),
+                      np.cos(lat_deg * DEG) * np.sin(lon_deg * DEG), np.sin(lat_deg * DEG)])
+        w = 1e3 * (v @ c > np.cos(10 * DEG))
+        N = CurvedPixelNoise.healpix(32, lmax, ninv_T=w, ninv_P=w, beam_T=beam, beam_P=beam, fields="TEB", nthreads=1)
+        P = N.at_pole()
+        a, b = N.signal_to_data(np.stack(x)), P.signal_to_data(np.stack([P.to_patch(y) for y in x]))
+        assert all(np.abs(p[P.sel] - q).max() < 1e-6 * np.abs(q).max() for p, q in zip(a, b))
+    # Cap ring geometry should not emit spurious coarse-pixel warning when angular resolution is adequate
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        Ncap = patch("EB", lmax=100, nside=64, radius=12)
+    assert not any("too coarse" in str(w.message) for w in rec)
+    # Pickling works after cap preconditioner caches are populated
+    P = Ncap.at_pole()
+    mp_n = MAPLensing(noise=Ncap, spec=spec, **KW)
+    mp_p = MAPLensing(noise=P, spec=spec, **KW)
+    mp_n.wf._get_cap_prec()
+    mp_p.wf._get_cap_prec()
+    for obj in (Ncap, P):
+        rt = pickle.loads(pickle.dumps(obj))
+        assert rt.npix == obj.npix and rt.lmax_dat == obj.lmax_dat
+    # cap=False explicitly raises on PatchPixelNoise; omitting cap defaults to cap=True
+    with pytest.raises(ValueError, match="PatchPixelNoise requires cap"):
+        MAPLensing(noise=P, spec=spec, cap=False, Lmax=80, lmax_unl=130, mf="none", nthreads=1)
+    assert isinstance(MAPLensing(noise=P, spec=spec, Lmax=80, lmax_unl=130, mf="none", nthreads=1).op, type(mp_p.op))
+    # Off-center PatchPixelNoise warns without telling the user to call at_pole()
+    P_off = Ncap.at_pole((0.0, np.pi / 2 - 6 * DEG))
+    with pytest.warns(UserWarning, match="omit centre") as wrec:
+        MAPLensing(noise=P_off, spec=spec, **KW)
+    assert not any("noise=noise.at_pole()" in str(w.message) for w in wrec)
+
+
+def test_cap_parallel_batch_and_curl(spec):
+    # Parallel solve_zero_batch (nthreads=2) matches sequential solve for both CapFlatPrecond and CapRingPrecond
+    for mode in ("plane", "rings"):
+        N = patch("EB" if mode == "plane" else "T", lmax=80, nside=64, radius=10, depth=10.0)
+        N.nthreads = 2
+        noise = N.at_pole() if mode == "plane" else N
+        mp = MAPLensing(noise=noise, spec=spec, Lmax=80, lmax_unl=110, mf="hybrid",
+                        curl=(mode == "plane"), nthreads=2, cap=True)
+        assert mp.wf.can_batch_zero("dual_fcg")
+        ds = [noise.prepare_data(*mp.simulate(np.random.default_rng(i))[0]) for i in range(4)]
+        batched = mp.wf.solve_zero_batch(ds, is_harm_signal=False, tol=1e-6, maxiter=80, method="dual_fcg")
+        for d, (xw_b, xb_b, _, info_b) in zip(ds, batched):
+            xw_s, xb_s, _, info_s = mp.wf.solve(None, d, tol=1e-6, maxiter=80, method="dual_fcg")
+            assert info_b["converged"] and info_s["converged"]
+            assert np.max(np.abs(xw_b - xw_s)) < 1e-4 * np.max(np.abs(xw_s))
+            assert np.max(np.abs(xb_b - xb_s)) < 1e-4 * np.max(np.abs(xb_s))
+        if mode == "plane":
+            res = mp.run(*mp.simulate(np.random.default_rng(9))[0], n_iter=2, mf_sims=4, cg_tol=1e-5)
+            assert res.omega is not None and len(res.omega) == len(res.phi)
+            assert res.b_template().shape == mp.wf.unstack(res.xbar)[1].shape
+            assert res.delensed_curl().shape == res.phi[-1].shape
+
+
+def test_coarse_rings_and_shared_plane(spec):
+    # rings with too few points near the equator are too coarse, however fine they are near the poles
+    g = maps.GLGrid(200, 0)
+    geom = dict(g.geom, nphi=np.full(g.nring, 60, np.uint64), ringstart=np.arange(g.nring, dtype=np.uint64) * 60)
+    with pytest.warns(RuntimeWarning, match="too coarse"):
+        CurvedPixelNoise(geom, 100, ninv_T=np.ones(60 * g.nring), beam_T=np.ones(101), fields="T", wpix=4 * np.pi / (60 * g.nring))
+    # filters with other unlensed spectra can share the preconditioner for phi = 0, not that with the lensing
+    mp = MAPLensing(noise=patch("EB", depth=10.0).at_pole(), spec=spec, **dict(KW, prec="cap"))
+    M, C, Clen, st = mp.wf._get_cap_prec(), mp.wf._C_arr, mp.wf._Clen_arr, mp.op.deflection(mp.simulate(1)[1])
+    r = [np.random.default_rng(i).standard_normal(M.noise.npix) for i in (1, 2)]
+    new = lambda c: CapFlatPrecond(M.noise, c, Clen, "EB", st).apply_dual_bj(r)      # noqa: E731
+    for c in (C, 2 * C, C):
+        a, b = M.with_lensing(c, Clen, st).apply_dual_bj(r), new(c)
+        assert all(np.allclose(p, q, rtol=0, atol=1e-4 * np.abs(q).max()) for p, q in zip(a, b))
+    assert max(np.abs(p - q).max() for p, q in zip(new(C), new(2 * C))) > 1e-2
+
+
+def test_failed_preconditioner_is_not_convergence(spec):
+    # a preconditioner that returns zero or NaN for a residual that is not zero
+    from qebias.iterative.wiener import _solve_dual_fcg
+    N = patch("T", depth=10.0)
+    b = (np.random.default_rng(1).standard_normal(N.npix),)
+    A = lambda y: tuple(2 * a for a in y)                      # noqa: E731
+    for bad in (0.0, np.nan, -1.0):
+        assert not _solve_dual_fcg(A, lambda r: tuple(bad * a for a in r), b, N)[3][-1] <= 1e-6                        # noqa: B023
+        assert not _solve_dual_fcg(A, lambda r: tuple(bad * a for a in r), b, N, y0=b, bnorm_cached=1.0)[3][-1] <= 1e-6      # noqa: B023
+    assert _solve_dual_fcg(A, lambda r: r, b, N)[3][-1] <= 1e-6

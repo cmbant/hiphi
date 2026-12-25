@@ -959,14 +959,20 @@ class MAPLensing:
         if lu == self.lmax_unl and op.band >= band:
             return op
         if self.sky == "full":
+            if isinstance(op, CapLensingOp):
+                return CapLensingOp(self.lmax, op.radius, lu, band=int(np.ceil(band)), epsilon=op.epsilon,
+                                    nthreads=self.nthreads, taper=op.taper)
             return CurvedLensingOp(self.lmax, lu, band=int(np.ceil(band)), epsilon=op.epsilon, nthreads=self.nthreads)
         return FlatLensingOp(op.n, op.box, self.lmax, lu, band=band, epsilon=op.epsilon, shift=op.shift,
                              nthreads=self.nthreads)
 
     def _cap_radius(self, cap, noise):
         """(radius, taper) of the cap of the lensing operator, or (None, 0) for the full sky"""
-        if isinstance(noise, PatchPixelNoise) and not cap:
-            cap = True
+        if isinstance(noise, PatchPixelNoise):
+            if cap is False:
+                raise ValueError("PatchPixelNoise requires cap=True (or a cap radius in radians)")
+            if cap is None:
+                cap = True
         if cap is None or cap is False:
             return None, 0.0
         if noise is None or noise.is_isotropic:
@@ -976,10 +982,16 @@ class MAPLensing:
         edge = float(th.max())
         lon, lat, around = enclosing_circle(th, ph)
         if edge > 1.2 * around + np.radians(1.0):
-            warnings.warn(f"cap: the observed area is not centred on the north pole, so that this cap extends to {np.degrees(edge):.1f} degrees. "
-                          f"It fits in a circle of {np.degrees(around):.1f} degrees around longitude {np.degrees(lon) % 360:.1f}, "
-                          f"latitude {np.degrees(lat):.1f} degrees: with noise=noise.at_pole(), which turns this point to the pole "
-                          "(and results turned back by its to_sky), the filter is much faster", stacklevel=3)
+            if isinstance(noise, PatchPixelNoise):
+                warnings.warn(f"cap: the observed area is not centred on the pole of the patch frame, so that this cap extends to "
+                              f"{np.degrees(edge):.1f} degrees (it fits in a circle of {np.degrees(around):.1f} degrees): "
+                              "omit centre when creating PatchPixelNoise / calling at_pole() to centre it automatically",
+                              stacklevel=3)
+            else:
+                warnings.warn(f"cap: the observed area is not centred on the north pole, so that this cap extends to {np.degrees(edge):.1f} degrees. "
+                              f"It fits in a circle of {np.degrees(around):.1f} degrees around longitude {np.degrees(lon) % 360:.1f}, "
+                              f"latitude {np.degrees(lat):.1f} degrees: with noise=noise.at_pole(), which turns this point to the pole "
+                              "(and results turned back by its to_sky), the filter is much faster", stacklevel=3)
         # margin: the filtered maps spread outside the pixels by the beam and, if it does not remove the power at lmax, by the
         # oscillations that the cut there makes (scale 1 / lmax)
         beam = np.max([b for f, b in (("T", noise.beam_T), ("E", noise.beam_P)) if f in noise.fields], 0)
@@ -987,8 +999,10 @@ class MAPLensing:
         margin = max(np.radians(1.5), 6 * width, 50 * beam[-1] / beam.max() / self.lmax)
         radius = edge + margin if cap is True else float(cap)
         if radius <= edge:
+            hint = ("use a larger cap radius or omit centre when creating PatchPixelNoise"
+                    if isinstance(noise, PatchPixelNoise) else "turn the patch to the pole: noise.at_pole()")
             raise ValueError(f"pixels are observed to {np.degrees(edge):.2f} degrees from the north pole, outside the cap of radius "
-                             f"{np.degrees(radius):.2f} degrees (turn the patch to the pole: noise.at_pole())")
+                             f"{np.degrees(radius):.2f} degrees ({hint})")
         if radius > 0.6 * np.pi:
             return None, 0.0
         return radius, 0.5 * (radius - edge)
@@ -1123,8 +1137,10 @@ class MAPLensing:
         x = a / k if transpose else k * a
         if self.sky == "full":
             if self.Lmax <= noise.lmax_dat:
-                y = noise._synth(_cut(x, noise.lmax_dat)[None], 0, self.nthreads)
-                x = _cut(noise._adjoint(M * noise.wpix * y, 0, self.nthreads)[0], self.Lmax)
+                noise_use, sel = noise.observed_rings() if isinstance(self.op, CapLensingOp) else (noise, None)
+                M_use = M if sel is None else M[sel]
+                y = noise_use._synth(_cut(x, noise.lmax_dat)[None], 0, self.nthreads)
+                x = _cut(noise_use._adjoint(M_use * noise_use.wpix * y, 0, self.nthreads)[0], self.Lmax)
             else:
                 geom, w = self._mf_weight_grid()
                 y = ring_synthesis(np.asarray(x, complex)[None], 0, self.Lmax, geom, nthreads=self.nthreads)
