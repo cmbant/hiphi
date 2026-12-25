@@ -13,6 +13,7 @@ estimators).
   LensingBiases   driver: full-sky N1 at all L with truncations where harmless and exact rows at low L
   FlatN2          second-order pair bias N2 on the flat sky, for general estimators
   FlatN32         pair term of the N^(3/2) bias of a lens bispectrum on the flat sky (Reconstruction.N32 for the total)
+  LensBispectrum  the lens bispectrum of non-linear structure (fitted kernel) and post-Born lensing, for N^(3/2)
   FlatKernels     flat-sky kernels of reconstruction-bispectrum biases (R, S, T0, pair_kernels, T2, pair_loops,
                        T2loop) and the second-order mean-squared power bias (N2_M)
   Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0 (and
@@ -30,6 +31,7 @@ from .estimators import FIELDS, Estimator, Leg, Profile, Term, inverse_filter, l
 from .flatsky import FlatKernels, FlatN2, FlatN32, FlatSkyBiases, TabulatedBispectrum
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases, l_nodes
+from .lens_bispectrum import LensBispectrum
 from .moments import moment
 from .reconstruction import (CrossReconstruction, IterativeLensing, Reconstruction, cmb_derivatives, field_norm, iterative_N0,
                              lensing_derivatives, norm_factor)
@@ -38,6 +40,6 @@ from .spectra import CambLensing, Experiment
 __version__ = "0.1.0"
 
 __all__ = ["FIELDS", "Estimator", "Leg", "Term", "Profile", "lensing", "quadratic", "moment", "squeezed", "inverse_filter", "teb_matrix",
-           "FullSkyBiases", "FlatSkyBiases", "LensingBiases", "FlatN2", "FlatN32", "TabulatedBispectrum", "FlatKernels", "Reconstruction",
+           "FullSkyBiases", "FlatSkyBiases", "LensingBiases", "FlatN2", "FlatN32", "TabulatedBispectrum", "LensBispectrum", "FlatKernels", "Reconstruction",
            "CrossReconstruction", "IterativeLensing", "iterative_N0", "cmb_derivatives", "lensing_derivatives", "Experiment",
            "CambLensing", "norm_factor", "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "iterative", "maps", "spectra", "wigner"]

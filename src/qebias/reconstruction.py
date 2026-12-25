@@ -555,7 +555,7 @@ class Reconstruction:
         FlatKernels.N32_M, plus the pair term, FlatN32.
 
         bispectrum: B(L1, L2, L3), a symmetric function of three one-dimensional arrays of (non-integer) multipoles, of the
-        convergence (bnorm="kappa"; "phi" or "deflection" for these fields); the package has no model for it.  tabulate=True
+        convergence (bnorm="kappa"; "phi" or "deflection" for these fields), e.g. a LensBispectrum.  tabulate=True
         interpolates it from a table (flatsky.n32.TabulatedBispectrum) from qmin - 1/2 to qmax, worthwhile for a function
         slower than about a microsecond a triangle, as it is evaluated at 10^7-10^8 triangles; the function must then be
         defined to 2 qmax.  parts=True returns (mean, pair) in place of the sum.  f2: the second-order response, as for N2.

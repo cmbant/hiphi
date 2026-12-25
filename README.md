@@ -45,7 +45,7 @@ rec = qb.Reconstruction(exp, "TEB", Lmax=3000)   # GMV lensing; CAMB spectra are
 R = rec.response()                        # true response, including the perpendicular spectra
 N0, N1 = rec.N0(), rec.N1()               # kappa normalization (norm="phi" for phi), L = 0..Lmax; N1: minutes
 N2 = rec.N2([100, 300, 1000])             # flat-sky N2 at chosen L
-# N32 = rec.N32([100, 300, 1000], B)      # N^(3/2) for a convergence bispectrum B(L1, L2, L3) of your own
+# N32 = rec.N32([100, 300, 1000], qb.LensBispectrum(), tabulate=True)      # N^(3/2) (minutes), or with your own bispectrum B(L1, L2, L3)
 
 pol = qb.Reconstruction(exp, "EB", Lmax=3000, spec=rec.spec)
 x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), x.N2(Ls)
@@ -288,7 +288,12 @@ polarization response agrees to 0.05-0.13% at L >= 100, and the exact L = 1 resp
 **Lens bispectrum: N^(3/2).** `rec.N32(Ls, B)` (and `rec.cross(other).N32(Ls, B)`) is the bias of the power spectrum of first
 order in the bispectrum of the lenses, from large-scale structure and post-Born lensing (Boehm, Schmittfull & Sherwin 2016), on the flat sky
 with the non-perturbative responses. `B(L1, L2, L3)` is a function of arrays of multipoles, the bispectrum of the convergence (or of
-phi or the deflection: `bnorm=`); there is no model for it in the package. For a slow function `tabulate=True`, or one
+phi or the deflection: `bnorm=`). `B = qb.LensBispectrum()` is the usual model: large-scale structure with the non-linear spectrum and the fitted
+kernel of Gil-Marin et al. (`fit="GM"`) or Scoccimarro & Couchman (`fit="SC"`), or the tree-level kernel
+(`fit="tree"`; `fit="linear"` also with linear spectra), and the post-Born bispectrum of
+Pratten & Lewis (2016), from CAMB spectra. The two parts partly cancel; `B.lss(L1, L2, L3, fit=)`, `B.postborn(L1, L2, L3)` and `B.terms(...)`
+(by the side with the second-order field) give them separately, and `rec.N32(Ls, B.select("lss", "tree"))` the bias from one of them. With it the bias of the cross-spectrum with the true lenses reproduces the result of Fabbian, Lewis & Beck (2019) for
+a CMB-S4-like survey, LSS and post-Born separately, to 3-5% for TT and EB at 40 <= L <= 1000 (`tests/test_lens_bispectrum.py`). For a slow function `tabulate=True`, or one
 `qb.TabulatedBispectrum(B, Lmax)` for several calls (B must then be defined to 2 Lmax; median error 1e-4, 0.5% for 95% of the triangles). `parts=True`
 returns separately the mean term (one estimator at first and one at second order in the lenses, `FlatKernels.N32_M`) and the pair term
 (a ring of a first- and a second-order link, `flatsky.n32.FlatN32`). RDN0 removes neither (it does remove the
@@ -342,6 +347,14 @@ v1, v2, v3 = k.vectors(300, 200, 400)
 qv, wq, Ku, S3u = k.pair_loops(v1, v2, rec.clpp)
 T2u = k.T2loop(v1, v2, rec.clpp)
 ```
+
+`k.terms(L1, L2, L3, rec.clpp, bispectrum=B)` combines the kernels into the terms of the bispectrum of three
+reconstructions (except the rings of three lens-induced covariances, a six-dimensional integral that is small on large scales:
+`lensing_biases/code/triple_ring.py`), or with `tracers=[C^{kappa a}]` or `[C^{kappa a}, C^{kappa b}]` of two reconstructions and a tracer or one and two
+tracers: a dictionary of the signal, the second-order means `M`, the response of the noise to a lens `P1`, the noise skewness
+`T0`, `T1`, and the pairs with lens-induced covariances only (`P2`, `P32`), with the sums before (`raw`) and after (`rd`)
+realization-dependent subtraction. `qb.maps.rd_bispectrum(qe, bispectrum, data, sims, tracer=None)` is that subtraction for
+any function `qe(X, Y)` of two skies and any trilinear (binned) bispectrum estimate, on the flat or the full sky.
 
 **Iterative (MAP) reconstruction from maps.** `qebias.iterative.MAPLensing` finds the maximum a posteriori lensing
 potential of T, E, B data on the full sky (packed alm) or a periodic flat box (`sky="flat"`, n x n Fourier grids in
@@ -677,6 +690,7 @@ N0u, R_lens = pb.N0u().real, pb.response(field="lens").real
 | `flatsky.n2.FlatN2` | flat-sky N2 pair bias for any pair of estimators (exact second-order response with `gradgrad`) |
 | `flatsky.bispectrum.FlatKernels` | flat-sky kernels of reconstruction-bispectrum biases for any estimators: second-order mean response (`R`, scalar or batched in `(L2, L3)`), first-order response of the pair cumulant (`S`), Gaussian triple cumulant (`T0`), normalized and unnormalized loop terms (`pair_kernels` / `pair_loops`, `T2` / `T2loop`), and the second-order mean-squared power bias (`N2_M` / `N2_Mu`); the mean term of N^(3/2) and the bias of cross-spectra (`N32_M`, `N32_cross`), and N1 from the power of any field (`N1`) |
 | `flatsky.n32` | `FlatN32`: pair term of N^(3/2) for a given lens bispectrum; `TabulatedBispectrum`: interpolation of a slow bispectrum |
+| `lens_bispectrum.LensBispectrum` | bispectrum of the convergence from non-linear structure and post-Born lensing (Limber, CAMB) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared), N^(3/2) (`N32`, `N32_cross`); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1; `cmb_derivatives`, `lensing_derivatives` |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
 | `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0, `mc_n1`: Monte Carlo N1, `mean_field`), and the power without noise bias from data splits (`split_power`); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |

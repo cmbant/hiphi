@@ -161,7 +161,7 @@ class FlatKernels:
     y = x, z = y.  Ctot: (lmax + 1, 3, 3) TEB matrix of the observed spectra; Cresp: response (lensed gradient) spectra,
     to lr >= lmax (the intermediate momenta of f2 go beyond lmax; zero past the end); Cperp: perpendicular gradient
     spectra (optional, first-order lens response); Clen: lensed spectra (for the responses to the modulation fields);
-    gradgrad: CAMB's flat-sky gradient-gradient spectra for the exact f2 (default: the response spectra, the
+    gradgrad: CAMB's gradient-gradient spectra for the exact f2 (default: the response spectra, the
     gradient-spectrum approximation).  shift: |l| = l + shift; grid: "polar" (nr radial Gauss-Legendre points in
     panels, nphi angles) or "cart" (cells of side dl, default lmax / 250); edge: smoothing width of the band edges
     (default 1 for polar, dl for cart).  By default nr = 384, nphi = 256 for R, S, T0 and the unnormalized kernels, and
@@ -1548,6 +1548,95 @@ class FlatKernels:
         t2 = self.T2loop(v1, v2, clpp, nq=nq, qmin=qmin, q=q, qmax=qmax)
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
         return _real(n * t2 / denom)
+
+    # ---- all the terms of a reconstruction bispectrum ---------------------------------------------------------------
+    def _rotated(self, i):
+        """These kernels with the estimators (x, y, z) replaced by the cyclic permutation that starts with the i-th."""
+        k = copy.copy(self)
+        o = [(i + j) % 3 for j in range(3)]
+        k.x, k.y, k.z = ((self.x, self.y, self.z)[j] for j in o)
+        k.resp = None if self.resp is None else tuple(self.resp[j] for j in o)
+        return k
+
+    def terms(self, L1, L2, L3, clpp, tracers=(), bispectrum=None, norm="kappa", nq=(48, 32), nq_T2=(80, 32), qmin=2.0,
+              qmax=None):
+        """Terms of the bispectrum of three reconstructions (x, y, z), of two and a tracer a (tracers = [C^{kappa a}]) or
+        of one and two tracers (tracers = [C^{kappa a}, C^{kappa b}]), at the multipoles L1, L2, L3 with the tracers last.
+        clpp: the lensing power spectrum; the tracer spectra are arrays from L = 0 in the normalization norm of the lenses.
+        bispectrum: optional B(L1, L2, L3) of the lenses (and tracers), a function of arrays of multipoles in the
+        normalization norm.  Returns a dictionary with
+
+          signal  the bispectrum (with bispectrum)
+          M       second-order means, R C C for each reconstruction
+          P1      response of the noise to a lens, S C for each pair of reconstructions
+          T0, T1  Gaussian bispectrum of the noise, and its part of first order in clpp (three reconstructions)
+          P2      pairs with both covariances induced by lenses: response of N1 to a lens, Q C, and the N1 kernel
+                  with the second-order mean of the third reconstruction
+          P32     the N1 kernel with the bispectrum of the lenses (with bispectrum)
+          raw     sum of all of these
+          rd      the sum after realization-dependent subtraction (maps.rd_bispectrum): signal + M + P2 + P32
+
+        Rings of three lens-induced covariances are not included (three reconstructions only; for equilateral triangles
+        about 0.2 of P2 + P32 at L = 1000 for low-noise polarization, less at lower L).  qmax is the largest lens mode of the loops, default 2 lmax.
+        For the second-order mean in P2 the response spectra and gradgrad must reach lmax + min(qmax, 2000), and lens modes
+        beyond their range are left out."""
+        if len(tracers) > 2:
+            raise ValueError("tracers must have at most two spectra")
+        L = (L1, L2, L3)
+        n = 3 - len(tracers)
+        legs = (self.x, self.y, self.z)[:n]
+        self._check_L(L, legs + (None,) * len(tracers))
+        clpp = np.asarray(clpp, float)
+        r = [self._mean_norm(i, e, L[i], norm) * self.response(np.array([L[i] + self.shift, 0.0]), e, "lens")
+             / _fnorm(L[i], norm, "lens") for i, e in enumerate(legs)]                    # 1 for lensing estimators
+        for name, c, top in [("clpp", clpp, max(L[:n]))] + [("tracers", np.asarray(c), x) for c, x in zip(tracers, L[n:])]:
+            if len(c) - 1 < top:
+                raise ValueError(f"{name} ends at L = {len(c) - 1} < {top}")
+        P = [r[i] * _fnorm(L[i], norm, "lens") ** 2 * _interp(clpp, L[i]) for i in range(n)]
+        P += [_interp(np.asarray(c, float), x) for c, x in zip(tracers, L[n:])]
+        o = dict.fromkeys(("M", "P1", "T0", "T1", "P2"), 0.0)
+        b = None
+        if bispectrum is not None:
+            from .n32 import phi_bispectrum
+            b = phi_bispectrum(bispectrum, norm, self.shift)
+            o["signal"] = np.prod(r) * float(np.asarray(bispectrum(*(np.array([float(x)]) for x in L)))[0])
+            o["P32"] = 0.0
+        qm = 2 * self.lmax if qmax is None else float(qmax)
+        if n == 3:
+            have = min(len(self.Cg), len(self.Cg if self.Ht is None else self.Ht)) - 1
+            need = self.lmax + min(int(np.ceil(qm)), N2M_QMAX_MARGIN)
+            if have < need:
+                raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, needed for "
+                                 "the second-order response (Cresp / gradgrad, or spec_lmax)")
+            o["T0"] = self.T0(*L, norm=norm)
+            o["T1"] = self.T2(*L, clpp, norm=norm, nq=nq_T2, qmin=qmin, qmax=qm)
+        for i in range(n):
+            j, m = (i + 1) % 3, (i + 2) % 3
+            k = self._rotated(i)
+            t = L[i], L[j], L[m]
+            o["M"] += k.R(*t, norm=norm) * P[j] * P[m]
+            if j >= n:                                                                   # (not a pair of reconstructions)
+                continue
+            o["P1"] += k.S(*t, norm=norm) * P[m]
+            qv, wq, K, Q = k.pair_kernels(*t, clpp, norm=norm, nq=nq, qmin=qmin, qmax=qm)
+            o["P2"] += Q * P[m]
+            v3 = k.vectors(*t)[2]
+            q, p = np.hypot(*qv.T), np.hypot(*(v3 + qv).T)
+            ok = (p >= qmin) & (p <= qm)
+            w = np.where(ok, 2 * p ** 4 / (q ** 4 + p ** 4) * wq * K, 0.0)               # (K is symmetric in the two modes)
+            if b is not None:
+                o["P32"] += (r[m] if m < n else 1.0) * _fnorm(L[m], norm, "lens") * np.sum(
+                    w * b(q, p, np.full(len(q), L[m] + self.shift)))
+            if m < n:
+                lo = k._loops()
+                r2 = np.zeros(len(q), complex)
+                ok &= np.maximum(q, p) <= have - self.lmax
+                r2[ok] = lo.R2u(v3, -qv[ok], est=k.z) * lo._mean_norm(2, k.z, L[m], norm)
+                o["P2"] += np.sum(w * r2 * _interp(clpp, q - self.shift) * _interp(clpp, p - self.shift))
+        o = {a: _real(v) for a, v in o.items()}
+        o["raw"] = sum(o.values())
+        o["rd"] = sum(o.get(a, 0.0) for a in ("signal", "M", "P2", "P32"))
+        return o
 
     # ---- second-order mean-squared power-spectrum bias N^(2)_M ----------------------------------------------------
     def N2_Mu(self, Ls, clpp, nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
