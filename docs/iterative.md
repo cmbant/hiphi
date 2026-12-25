@@ -75,10 +75,11 @@ evaluates a Monte Carlo mean field at every `phi`, with common random numbers. T
 lenses weighted by the depth (the square root of the inverse variance relative to its mean over the observed area):
 without this, a negative response (low L of deep polarization) would let the lenses in an unobserved or shallow area
 grow without limit. With polarization the depth is that of the polarization, so in an area with temperature data alone
-the response is left out. At the MAP lenses it agrees with simulated mean fields to about 0.3% of the curvature (Fisher
-information plus prior) at every L, within their Monte Carlo error, for 2 muK-arcmin polarization in a patch of 5
-degrees radius. Five iterations are not converged there: the amplitude of the lenses changes by several per cent more
-with the default number.
+the response is left out. The opposite case is less safe: do not combine deep temperature data with shallow polarization
+over a much larger area, where the response of the temperature would be applied too. At the MAP lenses it agrees with
+simulated mean fields to about 0.3% of the curvature (Fisher information plus prior) at every L, within their Monte
+Carlo error, for 2 muK-arcmin polarization in a patch of 5 degrees radius. Five iterations are not converged there: the
+amplitude of the lenses changes by several per cent more with the default number.
 
 The solver chooses the method and the preconditioner of the Wiener filter; `mp.describe()` says which, and how much
 memory they take. See [Wiener filter](wiener_filter.md) for the choices, their limits and timings. Apodizing cuts that

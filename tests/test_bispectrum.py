@@ -568,3 +568,12 @@ def test_resp_normalization_terms_and_n32m(cmb):
     R_loop = np.array([k_grid._loops().R_of(rec.est, L).real for L in (10, 30, 100)])
     # Only the second-order leg m_x(L) changes by R_loop / R_full (linear leg rx / R_full == 1 identically)
     assert np.allclose(m_resp / m_grid, R_loop / R_full, rtol=1e-10)
+    # Same consistency for a field=None estimator normalized by its lensing response
+    import copy
+    est_none = copy.copy(rec.est)
+    est_none.field = None
+    k_ng = qb.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen)
+    k_nr = qb.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen, resp=rec.response())
+    assert np.isclose(k_nr.terms(10, 10, 10, rec.clpp, bispectrum=B, norm="phi", n_rings=0)["signal"], 1e-12, rtol=1e-12)
+    assert np.allclose(k_nr.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8))
+                       / k_ng.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8)), R_loop / R_full, rtol=1e-10)

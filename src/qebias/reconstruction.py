@@ -626,7 +626,7 @@ class Reconstruction:
     def bispectrum(self, y=None, z=None, f2=None, resp=None, _noise=True, **kw):
         """Flat-sky kernels of the bispectrum biases of this estimator (at L1) with the reconstructions y (at L2)
         and z (at L3) (default y = self, z = y; the same spectra and noise): flatsky.bispectrum.FlatKernels with
-        this reconstruction's spectra, whose methods R, S, T0, pair_kernels and T2 give the normalized kernels on a
+        this reconstruction's spectra, whose methods R, S, T0, pair_kernels and T1 give the normalized kernels on a
         triangle of multipoles (R2u, Su, T0u, pair_loops and T2loop at wavevectors for the unnormalized ones, and
         N2_M / N2_Mu for the second-order mean-squared power bias).  f2: the
         second-order response for R, pair_loops S3u and N2_M, "exact" (spec["gradgrad"], default when present) or "grad".

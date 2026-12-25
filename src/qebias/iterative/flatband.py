@@ -135,17 +135,17 @@ class Band:
         x = np.ascontiguousarray(x, np.complex128)
         if x.shape != (nf, self.n, self.n):
             raise ValueError(f"need coefficients of shape {(nf, self.n, self.n)}, not {x.shape}")
+        cs = [np.ascontiguousarray(e[2], np.float64) for e in entries]
+        if any(a.shape != self.mask.shape for a in cs):
+            raise ValueError(f"the matrices must have the shape {self.mask.shape} for each element")
         out = np.empty_like(x)
         dll = _clib.flat()
         if dll is not None:
             ij = np.array([e[:2] for e in entries], np.int32).reshape(-1, 2).T.copy()
-            cs = [np.ascontiguousarray(e[2], np.float64) for e in entries]
-            if any(a.shape != self.mask.shape for a in cs):
-                raise ValueError(f"the matrices must have the shape {self.mask.shape} for each element")
             c = np.array([a.ctypes.data for a in cs], np.uintp)
             self._rows(lambda *i: dll.permode_flat(self.n, nf, len(entries), _p(ij[0]), _p(ij[1]), _p(c), _p(self.h), _p(x), _p(out), *i), nf)
             return out
         out[:] = 0
-        for i, j, c in entries:
+        for (i, j, _), c in zip(entries, cs):
             out[i] += c * x[j]
         return np.where(self.mask, out, 0)

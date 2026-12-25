@@ -390,18 +390,62 @@ def test_deep_in_shallow_bounded():
 
 
 def test_line_search_after_mean_field_error(cmb, monkeypatch):
-    """A step to lenses where the finite-phi mean field does not converge is shortened, and does not end the run"""
+    """A step to lenses where the finite-phi mean field does not converge is shortened without running the Wiener
+    filter on the rejected step, and does not end the run."""
     from qebias.iterative.meanfield import MeanFieldError
     exp = qb.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=60, lmax_P=60)
     mp = MAPLensing(exp, "EB", spec=cmb, Lmax=60, lmax_unl=80, nthreads=2, sky="flat", n=48, box=2 * np.pi / 6)
     data, _ = mp.simulate(3)
     f, calls = mp._mf_finite, []
+    solve, solves = mp.wf.solve, []
 
     def finite(*a):
         calls.append(1)
         if len(calls) == 3:                                  # the first step after phi = 0 and the starting point
             raise MeanFieldError("test")
         return f(*a)
+
+    def count_solve(*a, **kw):
+        solves.append(len(calls))
+        return solve(*a, **kw)
+
     monkeypatch.setattr(mp, "_mf_finite", finite)
+    monkeypatch.setattr(mp.wf, "solve", count_solve)
     res = mp.run(e=data[1], b=data[2], n_iter=2)
     assert len(calls) > 3 and [i["step"] for i in res.info][2] == 0.5
+    assert 3 not in solves
+
+
+def test_teb_unmasked_pol_and_curved_cap_mf_grid(cmb):
+    """With uniform full-sky P (part=False, _mf_mask=None) and masked T, mf='hybrid' uses Ninv_full consistently with
+    mf='linear'; and CurvedPixelNoise with cap=True uses CapGrid in _mf_weight_grid for Lmax > lmax_dat."""
+    n, box, ld, lu = 48, np.radians(10.0), 180, 220
+    maskT = (np.arange(n)[:, None] < int(0.3 * n)) * np.ones(n)
+    noise_t = qb.iterative.FlatPixelNoise(
+        n, box, ld,
+        ninv_T=maskT * (box / n) ** 2 / (20.0 * spectra.ARCMIN) ** 2,
+        ninv_P=np.ones((n, n)) * (box / n) ** 2 / (40.0 * spectra.ARCMIN) ** 2,
+        beam_T=qb.iterative.gaussian_beam(10.0, ld), beam_P=qb.iterative.gaussian_beam(10.0, ld),
+        fields="TEB", nthreads=2,
+    )
+    mp_h = MAPLensing(noise=noise_t, spec=cmb, Lmax=ld, lmax_unl=lu, mf="hybrid", nthreads=2)
+    mp_l = MAPLensing(noise=noise_t, spec=cmb, Lmax=ld, lmax_unl=lu, mf="linear", nthreads=2)
+    assert mp_h._mf_mask is None and np.allclose(mp_h.Rmf, mp_l.Rmf, rtol=1e-12)
+
+    # CurvedPixelNoise with cap=True and Lmax > lmax_dat uses CapGrid (not full-sky GLGrid)
+    ld_c, Lmax_c = 100, 200
+    beam_c = qb.iterative.gaussian_beam(30.0, ld_c)
+    one = qb.iterative.CurvedPixelNoise.healpix(64, ld_c, ninv_P=np.ones(12 * 64 ** 2), beam_P=beam_c, fields="EB")
+    th, _ = qb.iterative.operators._pixel_angles(one.geom)
+    w = (th < 0.25).astype(float)
+    noise_c = qb.iterative.CurvedPixelNoise.healpix(64, ld_c, ninv_P=w * one.wpix / spectra.ARCMIN ** 2,
+                                                    beam_P=beam_c, fields="EB", nthreads=2)
+    mp_cap = MAPLensing(noise=noise_c, spec=cmb, Lmax=Lmax_c, lmax_unl=150, cap=True, nthreads=2)
+    mp_full = MAPLensing(noise=noise_c, spec=cmb, Lmax=Lmax_c, lmax_unl=150, cap=False, nthreads=2)
+    _, w_cap = mp_cap._mf_weight_grid()
+    _, w_full = mp_full._mf_weight_grid()
+    assert len(w_cap) < 0.15 * len(w_full)
+    phi_c = mp_cap.simulate(1)[1]
+    k = mp_cap._lidx * (mp_cap._lidx + 1.0)
+    a, b = k * mp_cap._observed_part(phi_c, mp_cap.keep), k * mp_full._observed_part(phi_c, mp_full.keep)
+    assert np.linalg.norm(a - b) < 1e-3 * np.linalg.norm(b)

@@ -370,7 +370,7 @@ class MAPLensing:
             if np.any(pol):                                            # the finite-phi term is of the B data alone
                 fsky_eff = float(np.max(Ninv_full[pol, 2, 2] / Ninv_mf[pol, 2, 2]))
             part = fsky_eff < 0.999
-            if mf == "hybrid" or part:
+            if part:
                 self._mf_fsky = fsky_eff
             else:
                 Ninv_mf, self._mf_fsky = Ninv_full, 1.0
@@ -1104,6 +1104,9 @@ class MAPLensing:
             band = 2 * self.Lmax + ld
             if isinstance(noise, PatchPixelNoise):
                 grid = CapGrid(band, min(noise._loc[:, 0].max() + 15.0 / ld, np.pi), max(self.Lmax, ld), nthreads=self.nthreads)
+            elif isinstance(self.op, CapLensingOp):
+                edge = float(noise.angles()[0][noise.observed()].max())
+                grid = CapGrid(band, min(edge + 15.0 / ld, np.pi), max(self.Lmax, ld), nthreads=self.nthreads)
             else:
                 grid = GLGrid(band, max(self.Lmax, ld), nthreads=self.nthreads, thin=True)
             self._mf_grid = grid.geom, grid.wpix * ring_synthesis(m[None], 0, ld, grid.geom, nthreads=self.nthreads)[0]
@@ -1162,17 +1165,21 @@ class MAPLensing:
         the log determinant while the gradient includes its MC estimate. For hybrid and mc0 (and linear with pixel noise)
         supply mf0, the mean field at phi = 0 (MAPResult.mf0), which is otherwise left out."""
         maxiter = cg_maxiter if maxiter is None else maxiter
+        if self.mf == "mc" and mc_mf is None:
+            raise ValueError("mf='mc' requires an MCMeanField instance `mc_mf`")
         if self.curl and isinstance(phi, tuple):
             phi, omega = phi
         phi = np.where(self.keep, phi, 0)
         if self.curl:
             om = self._zero_phi() if omega is None else np.where(self.keep_curl, omega, 0)
-            st = self.op.deflection(phi, om)
             is_zero = (not np.any(phi)) and (not np.any(om))
         else:
             om = None
-            st = self.op.deflection(phi)
             is_zero = not np.any(phi)
+        # Evaluate the analytic mean field before the Wiener filter so an oversized step fails fast on MeanFieldError
+        if self.mf != "mc":
+            Pf, gf, gf_c = self._mf_analytic(phi, om)
+        st = self.op.deflection(phi, om) if self.curl else self.op.deflection(phi)
         if is_zero and self.noise.is_isotropic:
             xwf, xbar = self.wf.solve_zero(d)
             u = _Tagged(xbar, "data")
@@ -1195,8 +1202,6 @@ class MAPLensing:
         else:
             J_data = self.noise.data_quad(d, xbar, r_ninv_r=info.get("r_ninv_r"), u=u, op=self.op)
         if self.mf == "mc":
-            if mc_mf is None:
-                raise ValueError("mf='mc' requires an MCMeanField instance `mc_mf`")
             g_mf, mf_info = mc_mf.evaluate(None if is_zero else st, cg_tol=cg_tol, cg_maxiter=maxiter,
                                            cg_method=self.cg_method)
             if self.curl:
@@ -1210,8 +1215,6 @@ class MAPLensing:
             A = self.prior * phi
             J = J_data + 0.5 * self.dot(phi, A)
             return J, A + g_mf - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info, mf=mf_info)
-        # mean field: linear and finite-phi terms, and the value at phi = 0 where there is one
-        Pf, gf, gf_c = self._mf_analytic(phi, om)
         aux = dict(xwf=xwf, xbar=xbar, u=u, cg=info)
         with_mf0 = mf0 is not None and self._mf_const
         A = self.prior * phi

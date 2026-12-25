@@ -43,7 +43,7 @@ normalization "kappa" (sqrt(L(L+1)) for "deflection", 1 for "phi" and for other 
   R(L1, L2, L3)  = n_x(L1) R2u(v1; -v2, -v3) / [R_x(L1) n_a(L2) n_b(L3)]     N^(2)_{xhat a' b'} = R C^{a a'}_{L2} C^{b b'}_{L3}
   S(L1, L2, L3)  = n_x(L1) n_y(L2) Su(v1, v2) / [R_x(L1) R_y(L2) n_f(L3)]    N^(1)_{xhat yhat a} = S C^{field, a}_{L3}
   T0(L1, L2, L3) = n_x n_y n_z T0u(v1, v2) / (R_x R_y R_z)                   N^(0)_{xhat yhat zhat}
-  T2(L1, L2, L3) = n_x n_y n_z T2loop(v1, v2) / (R_x R_y R_z)                N^(1)_{T, xhat yhat zhat}
+  T1(L1, L2, L3) = n_x n_y n_z T2loop(v1, v2) / (R_x R_y R_z)                N^(1)_{T, xhat yhat zhat}
   pair_kernels(L1, L2, L3, clpp)  normalized (qv, wq, K, Q) from pair_loops  N^(2)_P = Q C^{kappa a}_{L3}
   rings(L1, L2, L3, clpp)         8 Tr[G_x D G_y D G_z D] at the order of the signal (6-D quasi-Monte Carlo)
   terms(L1, L2, L3, clpp)         all the terms of the bispectrum of reconstructions, or of reconstructions and tracers
@@ -167,8 +167,8 @@ class FlatKernels:
     gradient-spectrum approximation).  shift: |l| = l + shift; grid: "polar" (nr radial Gauss-Legendre points in
     panels, nphi angles) or "cart" (cells of side dl, default lmax / 250); edge: smoothing width of the band edges
     (default 1 for polar, dl for cart).  By default nr = 384, nphi = 256 for R, S, T0 and the unnormalized kernels, and
-    the coarser LOOP_GRID = (128, 96) for the normalized loop kernels pair_kernels, T2 and N2_M, 5-10 times faster and
-    within about 0.5% (1% for T2 on squeezed triangles); nr or nphi given are used for everything.  nthreads: OpenMP threads (default config.NTHREADS).
+    the coarser LOOP_GRID = (128, 96) for the normalized loop kernels pair_kernels, T1 and N2_M, 5-10 times faster and
+    within about 0.5% (1% for T1 on squeezed triangles); nr or nphi given are used for everything.  nthreads: OpenMP threads (default config.NTHREADS).
     The second-order response f2 has no perpendicular-gradient term in the gradient form (gradgrad=None), while the
     first-order f and the responses include Cperp when given.  An estimator without a field (field=None) is
     normalized by its lensing response and not rescaled by norm.
@@ -1667,7 +1667,8 @@ class FlatKernels:
         legs = (self.x, self.y, self.z)[:n]
         self._check_L(L, legs + (None,) * len(tracers))
         clpp = np.asarray(clpp, float)
-        r = [(1.0 if self._norm(i, e, L[i]) != 0 else 0.0) if e.field == "lens" else
+        r = [(_fnorm(L[i], norm, e.field) / _fnorm(L[i], norm, "lens") if self._norm(i, e, L[i]) != 0 else 0.0)
+             if e.field in ("lens", None) else
              self._mean_norm(i, e, L[i], norm) * self.response(np.array([L[i] + self.shift, 0.0]), e, "lens")
              / _fnorm(L[i], norm, "lens") for i, e in enumerate(legs)]                    # 1 for lensing estimators
         for name, c, top in [("clpp", clpp, max(L[:n]))] + [("tracers", np.asarray(c), x) for c, x in zip(tracers, L[n:])]:
@@ -1905,7 +1906,7 @@ class FlatKernels:
         for i, L in enumerate(Ls):
             Lv = np.array([L + self.shift, 0.0])
             nx, ny = self._mean_norm(0, self.x, L, norm), self._mean_norm(1, self.y, L, norm)
-            rx, ry = (self._norm(j, e, L) if e.field == "lens" else self.response(Lv, e, "lens")
+            rx, ry = (self._norm(j, e, L) if e.field in ("lens", None) else self.response(Lv, e, "lens")
                       for j, e in enumerate((self.x, self.y)))
             out[i] = nx * np.conj(ny) * (rx * np.conj(my[i]) + mx[i] * np.conj(ry))
         return _real_arr(out)
