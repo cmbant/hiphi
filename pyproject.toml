@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Fast full-sky and flat-sky N0, N1 and N2 biases of CMB quadratic estimators with general separable weights"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.24", "scipy>=1.10", "ducc0>=0.34"]
+dependencies = ["numpy>=1.24", "scipy>=1.10", "ducc0>=0.42"]
 
 [project.optional-dependencies]
 camb = ["camb>=1.5"]

@@ -1,4 +1,5 @@
 """Iterative MAP lensing: Wiener filter, quadratic gradient and analytic mean field (small, exact checks)."""
+import ducc0
 import numpy as np
 import pytest
 
@@ -288,3 +289,20 @@ def test_mean_field_flat_asymmetric_boundary_dense():
             v[(-i) % n, (-j) % n] = np.conj(ph) * box / np.sqrt(2)
             tot += 0.5 * (np.linalg.slogdet(A(h * v))[1] - 2 * ld0 + np.linalg.slogdet(A(-h * v))[1]) / h ** 2
         assert abs(Rmf[i, j] / (tot / 2) - 1) < 1e-3
+
+
+def test_legendre_functions_near_pole():
+    # sin(theta)^m underflows, but the functions at l sin(theta) > m do not
+    from qebias.iterative.wiener import _spin0_leg_chunk, _spin2_leg_chunk
+    lmax, m, theta = 1500, 520, np.array([0.1, 0.3, 0.37, 0.4])
+    ls = np.arange(m, lmax + 1, 49)
+    kw = dict(lmax=lmax, mval=np.array([m], np.uint64), mstart=np.array([-m], np.int64).astype(np.uint64), theta=theta)
+    for spin, new in ((0, _spin0_leg_chunk(lmax, theta, np.array([m]))), (2, _spin2_leg_chunk(lmax, theta, np.array([m]))[1])):
+        ref = []
+        for l in ls:
+            alm = np.zeros((1 if spin == 0 else 2, lmax + 1 - m), complex)
+            alm[0, l - m] = 1
+            ref.append(ducc0.sht.alm2leg(alm=alm, spin=spin, **kw)[0, :, 0].real)
+        ref = np.array(ref)
+        new = new[ls - m, :, 0] * (1 if spin == 0 else -1)
+        assert np.abs(ref).max() > 1 and np.abs(new - ref).max() < 1e-10

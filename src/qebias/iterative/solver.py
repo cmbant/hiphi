@@ -38,10 +38,10 @@ from ..flatsky import maps as _fm
 from ..flatsky.maps import _interp, annular_power
 from ..maps import alm_power, gaussian_alm, packed_index, truncate_alm
 from ..reconstruction import norm_factor
-from .operators import CurvedLensingOp, FlatLensingOp
+from .operators import CapLensingOp, CurvedLensingOp, FlatLensingOp
 from .wiener import PerMode, WienerFilter, FIELDS
 from .meanfield import MCMeanField, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat
-from .noise import IsotropicNoise
+from .noise import IsotropicNoise, PatchPixelNoise, enclosing_circle
 from .flatstrip import _depth_range, strip_axes, strip_footprint_ok
 
 
@@ -217,17 +217,21 @@ class MAPLensing:
     band: band of the grid of the lensing operator (default lmax + lmax_unl + Lmax, which keeps the remapped field
       free of aliasing to first order in the deflection: see CurvedLensingOp);
     cg_method: Wiener-filter solver: "auto" (default), "whitened", "data", "delens", or (pixel noise) "dual_fcg";
-    prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid", "ring" or "tiles"; pixel noise only) and
+    prec, chol_max: preconditioner mode ("auto", "iso", "twolevel", "multigrid", "ring", "tiles" or, for cap, "cap"; pixel noise only) and
     coarse low-l block cap (WienerFilter; on the flat sky prec does not change "dual_fcg", apart from "iso");
     ring_lmax: highest multipole of the curved-sky ring blocks or tiles
     (WienerFilter; default all multipoles with peak C_l/N_l > 2);
     curl: if True, jointly reconstruct the gradient and curl potentials (phi, Omega);
     cloo: curl prior spectrum C^OmegaOmega_L when curl=True (1D array to Lmax, or scalar multiple of C^phiphi;
-      default spec["oo"] if present and nonzero, else C^phiphi)."""
+      default spec["oo"] if present and nonzero, else C^phiphi);
+    cap: for a small patch around the north pole (full sky and a pixel noise model): True, or the radius (radians) of a cap that
+      contains the observed pixels with a margin.  The lensing operator then works on that cap alone (CapLensingOp), which
+      is much faster and gives the same reconstruction (no flat-sky approximation).  True takes the observed pixels and a margin for
+      the width of the beam and the cut at lmax (3 degrees at lmax = 1000 and 1.5 at 2000 for a small beam)."""
 
     def __init__(self, exp=None, fields=None, spec=None, Lmax=None, lmax_unl=None, sky=None, n=None, box=None,
                  mf="auto", epsilon=1e-7, band=None, nthreads=None, cg_method="auto", noise=None, prec="auto",
-                 chol_max=400, ring_lmax=None, curl=False, cloo=None):
+                 chol_max=400, ring_lmax=None, curl=False, cloo=None, cap=None):
         if noise is not None:
             if fields is None:
                 fields = noise.fields
@@ -297,8 +301,14 @@ class MAPLensing:
         clpp[0] = 0.0                                              # monopole has no deflection
         if band is None:
             band = ld + lu + Lmax
+        if cap is not None and cap is not False and sky != "full":
+            raise ValueError("cap is for sky='full'")
         if sky == "full":
-            self.op = CurvedLensingOp(ld, lu, band=band, epsilon=epsilon, nthreads=self.nthreads)
+            radius, taper = self._cap_radius(cap, noise)
+            if radius is None:
+                self.op = CurvedLensingOp(ld, lu, band=band, epsilon=epsilon, nthreads=self.nthreads)
+            else:
+                self.op = CapLensingOp(ld, radius, lu, band=band, epsilon=epsilon, nthreads=self.nthreads, taper=taper)
         elif sky == "flat":
             if n is None or box is None:
                 raise ValueError("sky='flat' needs n and box")
@@ -454,6 +464,16 @@ class MAPLensing:
             snr_cut = max(snrs_cut) if snrs_cut else 0.0
             snr_max = max(snrs_max) if snrs_max else 0.0
             shallow = snr_cut <= 15.0 and snr_max <= 1e4
+            if isinstance(self.op, CapLensingOp) and prec == "auto" and cg_method in ("auto", "dual_fcg"):
+                from .caprings import cap_preconditioner
+                patch_prec = cap_preconditioner(noise, Clen, fields)       # (kept until the filter below takes the same object)
+                if patch_prec is not None:
+                    wf_prec = "cap"
+            if wf_prec == "cap" and cg_method == "auto":
+                cg_method = "dual_fcg"
+            if isinstance(noise, PatchPixelNoise) and (wf_prec != "cap" or cg_method != "dual_fcg"):
+                raise ValueError("PatchPixelNoise needs prec 'auto' or 'cap' and cg_method 'auto' or 'dual_fcg', and a patch within about "
+                                 "25 degrees of its centre")
             if cg_method == "auto":
                 healpix_over = getattr(noise, "nside", None) is not None and ld > 2 * int(noise.nside)
                 if sky == "full" and prec in ("ring", "tiles") and not getattr(noise, "is_uniform", False):
@@ -877,7 +897,8 @@ class MAPLensing:
                 "_TileSchwarz": "tiles", "_RingBlockPrecond": "ring blocks", "_CongruenceRingPrecond": "ring blocks",
                 "_MultiAxisRingPrecond": "sweep over ring blocks about two axes", "TilePrecond": "multilevel tiles",
                 "_DisjointCapPrecond": "ring blocks of separate patches", "_MultigridPrecond": "multigrid",
-                "_TwoLevelPrecond": "two levels"}.get(kind, "isotropic")
+                "_TwoLevelPrecond": "two levels", "CapRingPrecond": "matrices between the rings of the patch",
+                "CapFlatPrecond": "the patch on a plane"}.get(kind, "isotropic")
         if kind == "_StripSweepPrecond" and M.tiles is not None:
             name = ("strip blocks" if len(M.Bs) == 1 else name) + " with tiles"
         out += f", preconditioner: {name}"
@@ -914,6 +935,36 @@ class MAPLensing:
             return CurvedLensingOp(self.lmax, lu, band=int(np.ceil(band)), epsilon=op.epsilon, nthreads=self.nthreads)
         return FlatLensingOp(op.n, op.box, self.lmax, lu, band=band, epsilon=op.epsilon, shift=op.shift,
                              nthreads=self.nthreads)
+
+    def _cap_radius(self, cap, noise):
+        """(radius, taper) of the cap of the lensing operator, or (None, 0) for the full sky"""
+        if isinstance(noise, PatchPixelNoise) and not cap:
+            cap = True
+        if cap is None or cap is False:
+            return None, 0.0
+        if noise is None or noise.is_isotropic:
+            raise ValueError("cap needs a pixel noise model, zero outside the patch")
+        obs = noise.observed()
+        th, ph = (a[obs] for a in noise.angles())
+        edge = float(th.max())
+        lon, lat, around = enclosing_circle(th, ph)
+        if edge > 1.2 * around + np.radians(1.0):
+            warnings.warn(f"cap: the observed area is not centred on the north pole, so that this cap extends to {np.degrees(edge):.1f} degrees. "
+                          f"It fits in a circle of {np.degrees(around):.1f} degrees around longitude {np.degrees(lon) % 360:.1f}, "
+                          f"latitude {np.degrees(lat):.1f} degrees: with noise=noise.at_pole(), which turns this point to the pole "
+                          "(and results turned back by its to_sky), the filter is much faster", stacklevel=3)
+        # margin: the filtered maps spread outside the pixels by the beam and, if it does not remove the power at lmax, by the
+        # oscillations that the cut there makes (scale 1 / lmax)
+        beam = np.max([b for f, b in (("T", noise.beam_T), ("E", noise.beam_P)) if f in noise.fields], 0)
+        width = 1 / max(np.flatnonzero(beam > 0.6 * beam.max()).max(), 1)
+        margin = max(np.radians(1.5), 6 * width, 50 * beam[-1] / beam.max() / self.lmax)
+        radius = edge + margin if cap is True else float(cap)
+        if radius <= edge:
+            raise ValueError(f"pixels are observed to {np.degrees(edge):.2f} degrees from the north pole, outside the cap of radius "
+                             f"{np.degrees(radius):.2f} degrees (turn the patch to the pole: noise.at_pole())")
+        if radius > 0.6 * np.pi:
+            return None, 0.0
+        return radius, 0.5 * (radius - edge)
 
     @staticmethod
     def _check_grid(n, box, top, names):

@@ -558,6 +558,74 @@ lmax 1000; `mp.run(t, e, b, n_iter=4, init=res)` continues an earlier run (with
 fresh L-BFGS memory), and `callback=f` calls `f(phi, info)` after each iteration (e.g. to checkpoint a long run; return
 `True` to stop).
 
+**Small patches: cap around the pole.** For data on a patch that fits in a circle, turn the centre of the patch to the north pole
+and use only the rings and the orders `m <~ l sin(theta)` that reach it. This makes no
+flat-sky approximation. `maps.CapGrid(band, radius)` replaces `GLGrid` in the functions of `maps` (with `maps.rotate_alm` for the harmonic
+coefficients), and `MAPLensing(..., noise=noise, cap=True)`,
+for pixels observed in a cap around the pole, uses `CapLensingOp`, which lenses the sky in the cap and leaves it unlensed
+outside. For a patch elsewhere on the sky, `noise.at_pole()` gives the noise model in the rotated frame:
+
+```python
+patch = CurvedPixelNoise.healpix(nside, lmax, ninv_P=ninv, beam_P=beam, fields="EB").at_pole()
+mp = MAPLensing(noise=patch, spec=spec, cap=True)
+phi = patch.to_sky(mp.run(q=q, u=u).phi[-1])                              # q, u: the original full maps
+```
+
+The maps are not rotated or interpolated: the pixels, `Q` and `U` stay as they are, at arbitrary points of the cap (`PatchPixelNoise`, which
+can also be given the positions of the pixels of any other map projection). Coefficients (lenses, filtered fields) are in the rotated frame, and `patch.to_sky`
+and `patch.to_patch` convert them. The lensed values are from `maps.CapTransform`, a synthesis at arbitrary points of a cap by the
+method of [Carron & Reinecke (2026)](https://arxiv.org/abs/2603.17166), which should be cited if you use it. It uses the authors' C++ code [capsht](https://github.com/carronj/capsht)
+where that is installed (`git clone --recursive`, then `pip install`; about 1.5 times faster), and otherwise a version of the method with
+the transforms of ducc0. Coefficients keep their full layout.
+
+```python
+alm = [maps.rotate_alm(a, lon, lat) for a in (tlm, elm, blm)]            # of the masked maps; lon, lat (radians): centre of the patch
+grid = maps.CapGrid(2 * rec.lmax + rec.Lmax, np.radians(10 + 4), rec.Lmax)       # patch of radius 10 degrees and a margin
+xbar = maps.qe_alm(rec, *alm, grid=grid)
+```
+
+The margin is for the parts of the filtered maps that spread outside the mask: the estimate changes by about 5e-3 at L = 2 and 6e-4 at L = 10-30
+for a margin of 6 degrees at `lmax=1000`, and less at higher L or `lmax`. For a patch of 10 degrees radius on two threads:
+
+| step | `lmax` | full sky | cap | gain |
+|---|---|---|---|---|
+| GMV quadratic estimator | 1000 | 1.18 s | 0.22 s | 5 |
+| | 3000 | 17.8 s | 2.0 s | 9 |
+| lensing T, E, B (`forward`) | 1000 | | | 14 |
+| | 3000 | 12.4 s | 0.55 s | 23 |
+| its transpose (`adjoint`) | 3000 | 12.1 s | 0.61 s | 20 |
+
+Three iterations of `run()` for this patch (`nside=512`, `lmax=1000`, polarization at 4 muK-arcmin, one thread) take 24 s, and 153 s without `cap`.
+The lenses agree to 0.4% rms (3% at L = 2-10), from the lensing of the sky beyond the cap.
+
+The Wiener filter then solves for the data vector on the curved sky, with a preconditioner that is approximate (`prec="cap"`, chosen by `MAPLensing`):
+
+- `iterative/capflat.py`: the same system, with the lensing by the present `phi`, on the plane of the stereographic projection, solved by conjugate gradients with 2D FFTs.
+  The mask, the depth and the positions of the pixels can be anything. It is used for polarization, and for the temperature where the next one does not suit.
+- `iterative/caprings.py`: exact inverses of the covariance between the observed rings, one matrix for each order `m`. It is used for the temperature in round
+  patches, also with holes and varying depth, and for polarization in larger patches with a high S/N at `lmax`, where the plane is not accurate enough.
+
+One solve at a lensed `phi` for a rectangle with 30 holes and uneven depth, to a tolerance of 1e-5 on one thread (it depends on the holes and the edge):
+
+| fields, noise | `lmax` | area | iterations | time |
+|---|---|---|---|---|
+| `EB`, 4 muK-arcmin | 1000 | 55 deg^2 | 11 | 3 s |
+| `EB`, 1 muK-arcmin | 1000 | 55 deg^2 | 22 | 13 s |
+| `EB`, 5 muK-arcmin | 3000 | 50 deg^2 | 4 | 10 s |
+| `EB`, 1 muK-arcmin | 3000 | 50 deg^2 | 5-10 | 35-60 s |
+| `EB`, 5 muK-arcmin | 4000 | 50 deg^2 | 5 | 16 s |
+| `T`, 4 muK-arcmin | 1000 | 55 deg^2 | 20-40 | 30 s |
+| `T`, 5 muK-arcmin | 3000 | 50 deg^2 | 10-30 | 3 min |
+| `TEB`, 4 muK-arcmin | 1000 | 55 deg^2 | 25 | 90 s |
+
+A round patch of 4 deg^2 takes 2.5 s (`EB`, 5 muK-arcmin, `lmax=3000`). A whole reconstruction with `run()` (20 iterations) takes 40 s for the first
+and 3 minutes for the third of these cases.
+The temperature is slow for such a mask, since its S/N is up to 1e6 at low `l` and the unobserved area then needs many iterations; round masks take a few seconds.
+The solution agrees with that for lensing of the full sky to 0.2% for a patch of 3 deg^2 at `lmax=1000`; `cap=radius` (radians) with a
+margin of 1.5 degrees instead of 3 gives 0.7%. By default the margin follows from `lmax` and the beam (3 degrees at `lmax=1000`
+and 1.5 from 2000 for a small beam): for 5 muK-arcmin, a 1.4 arcmin beam and `lmax=3000` its effect on the lensing gradient is then below 1% of the
+noise at L > 60, and 2-6% at L = 2-20.
+
 **MAP power-spectrum debiasing and curl null tests.** From a MAP run `res` (isotropic full/flat sky or masked pixel
 noise), `MAPLensing` and `MAPResult` provide a consistent two-tier debiasing workflow plus curl null tests:
 
@@ -693,9 +761,9 @@ N0u, R_lens = pb.N0u().real, pb.response(field="lens").real
 | `lens_bispectrum.LensBispectrum` | bispectrum of the convergence from non-linear structure and post-Born lensing (Limber, CAMB) |
 | `reconstruction.Reconstruction` | high level: estimator for an `Experiment`, true response, normalized N0 (and semi-analytic RDN0), N1, N2 (pair), N2_M (mean-squared), N^(3/2) (`N32`, `N32_cross`); CAMB when no spectra are given; `CrossReconstruction` (`rec.cross(other)`) for the biases of a cross-spectrum; `IterativeLensing` (and `iterative_N0`) for iterative reconstruction: partially delensed N0 and N1; `cmb_derivatives`, `lensing_derivatives` |
 | `hybrid.LensingBiases` | driver: full-sky N1 at all L with the default truncations and exact low-L rows; the faster flat-sky N1 with exact low-L rows (`N1u_flat`) |
-| `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0, `mc_n1`: Monte Carlo N1, `mean_field`), and the power without noise bias from data splits (`split_power`); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions |
+| `maps` | map-level evaluation of an estimator (`qe_alm`, also of two skies), for simulations (`mc_rdn0`: Monte Carlo RDN0, `mc_n1`: Monte Carlo N1, `mean_field`), and the power without noise bias from data splits (`split_power`); a list of estimators (e.g. gradient and curl) shares the transforms; `gaussian_alm`, `alm_power`, `truncate_alm` and layout conversions; `CapGrid`, `CapTransform` and `rotate_alm` for small patches |
 | `flatsky.maps` | the same estimators on a periodic flat-sky box with FFTs (`FlatGrid`, `qe_flat`, also of two skies; `normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`, `mean_field_flat`, `split_power_flat`), in the conventions of `FlatSkyBiases` (`<xbar xbar*> = box^2 N0u`); products on an anti-aliased grid, reusable `FlatGrid` and conjugate-leg halving for ensembles, lists of estimators share legs; `gaussian_teb`, `annular_power` and `annular_average` for simulations and their band powers |
-| `iterative` | map-level MAP lensing reconstruction (`MAPLensing`, `curl=True` joint gradient+curl): exact lensing operators on the sphere and flat sky (`CurvedLensingOp`, `FlatLensingOp`), isotropic and masked/anisotropic pixel noise (`CurvedPixelNoise`, `FlatPixelNoise`), Wiener filters with Eisenstat–Walker adaptive CG tolerance, analytic and MC mean fields (gradient and curl), and MAP power-spectrum debiasing (`calibrate_debias`, `MAPDebiasCalibration`, `map_response`, `map_n0`, `map_wiener`, `map_rdn0`, `map_mc_n1`, `empirical_response`, `split_half_mf`, `mf_noise_bias`, `debiased_spectrum`) |
+| `iterative` | map-level MAP lensing reconstruction (`MAPLensing`, `curl=True` joint gradient+curl): exact lensing operators on the sphere and flat sky (`CurvedLensingOp`, `CapLensingOp` for a small patch at the pole, `FlatLensingOp`), isotropic and masked/anisotropic pixel noise (`CurvedPixelNoise`, `FlatPixelNoise`), Wiener filters with Eisenstat–Walker adaptive CG tolerance, analytic and MC mean fields (gradient and curl), and MAP power-spectrum debiasing (`calibrate_debias`, `MAPDebiasCalibration`, `map_response`, `map_n0`, `map_wiener`, `map_rdn0`, `map_mc_n1`, `empirical_response`, `split_half_mf`, `mf_noise_bias`, `debiased_spectrum`) |
 | `wigner` | one-dimensional Wigner transforms with ducc0 (`wig`, `wigc` and packed batches) |
 
 ## References and related codes
@@ -740,6 +808,8 @@ Please cite the papers behind the parts you use, as well as this package.
   preconditioning of masked Wiener filters.
 - M. Reinecke, S. Belkner & J. Carron, A&A 678, A165 (2023), [2304.10431](https://arxiv.org/abs/2304.10431): fast lensing
   and its adjoint with general spherical harmonic transforms.
+- J. Carron & M. Reinecke, A&A 715, A168 (2026), [2603.17166](https://arxiv.org/abs/2603.17166): fast transforms for a cap
+  (`maps.CapTransform`), and their code [capsht](https://github.com/carronj/capsht).
 
 **Codes.** All spherical harmonic and non-uniform transforms are those of [ducc0](https://gitlab.mpcdf.mpg.de/mtr/ducc)
 (M. Reinecke), and the spectra come from [CAMB](https://camb.info)

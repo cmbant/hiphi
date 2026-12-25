@@ -22,7 +22,7 @@ import numpy as np
 import ducc0
 
 from .. import config
-from ..maps import GLGrid, packed_index
+from ..maps import CapGrid, CapTransform, GLGrid, packed_index, ring_adjoint, ring_synthesis
 
 
 def _lmax(n):
@@ -140,9 +140,12 @@ class CurvedLensingOp:
         self.band = self.lmax_unl + self.lmax_dat if band is None else int(band)
         self.epsilon = float(epsilon)
         self.nthreads = nthreads or config.NTHREADS
-        self.grid = GLGrid(self.band, max(self.lmax_unl, self.lmax_dat), nthreads=self.nthreads, thin=thin)
+        self.grid = self._make_grid(thin)
         g = self.grid.geom
         self._geom = dict(theta=g["theta"], nphi=g["nphi"], phi0=g["phi0"], ringstart=g["ringstart"])
+
+    def _make_grid(self, thin):
+        return GLGrid(self.band, max(self.lmax_unl, self.lmax_dat), nthreads=self.nthreads, thin=thin)
 
     # ---- deflection ---------------------------------------------------------------------------------------------
     def deflection(self, plm, olm=None):
@@ -161,8 +164,8 @@ class CurvedLensingOp:
         else:
             aL = np.sqrt(np.arange(lphi + 1.0) * np.arange(1.0, lphi + 2.0))[_alm_l(lphi)]
             alm = (aL * plm)[None] if olm is None else np.stack([aL * plm, aL * olm])
-            d1 = ducc0.sht.synthesis(alm=alm, spin=1, lmax=lphi, nthreads=self.nthreads,
-                                     mode="STANDARD" if olm is not None else "GRAD_ONLY", **self._geom)
+            d1 = ring_synthesis(alm, 1, lphi, self._geom, nthreads=self.nthreads,
+                                mode="STANDARD" if olm is not None else "GRAD_ONLY")
         pg = ducc0.misc.get_deflected_angles(deflect=np.ascontiguousarray(d1.T), calc_rotation=True,
                                              nthreads=self.nthreads, theta=self._geom["theta"],
                                              phi0=self._geom["phi0"], nphi=self._geom["nphi"],
@@ -185,9 +188,8 @@ class CurvedLensingOp:
             if lphi >= 2:
                 f2 = 0.5 * np.sqrt(np.maximum((l - 1.0) * l * (l + 1.0) * (l + 2.0), 0.0))
                 alm2 = (f2 * plm)[None] if olm is None else np.stack([f2 * plm, f2 * olm])
-                qu = ducc0.sht.synthesis(alm=np.ascontiguousarray(alm2, complex), spin=2, lmax=lphi,
-                                         mode="STANDARD" if olm is not None else "GRAD_ONLY",
-                                         nthreads=self.nthreads, **self._geom)
+                qu = ring_synthesis(np.ascontiguousarray(alm2, complex), 2, lphi, self._geom, nthreads=self.nthreads,
+                                    mode="STANDARD" if olm is not None else "GRAD_ONLY")
                 g2 = qu[0] ** 2 + qu[1] ** 2
             else:
                 g2 = 0.0
@@ -216,39 +218,44 @@ class CurvedLensingOp:
             gam = st["_gamma32"] = np.ascontiguousarray(st["gamma"], np.float32)
         return gam
 
+    def _general(self, alm, spin, lmax, st, epsilon, mode="STANDARD", map=None):
+        """ducc0.sht synthesis_general at the deflected points"""
+        return synthesis_general(alm=alm, spin=spin, lmax=lmax, loc=st["loc"], epsilon=epsilon, nthreads=self.nthreads,
+                                 mode=mode, map=map)
+
+    def _general_adj(self, map, spin, lmax, st, epsilon, mode="STANDARD"):
+        return adjoint_synthesis_general(map=map, spin=spin, lmax=lmax, loc=st["loc"], epsilon=epsilon,
+                                         nthreads=self.nthreads, mode=mode)
+
     def _synth_gen(self, alm, spin, lmax, st, epsilon=None, single_prec=False, mode="STANDARD"):
         eps = self.epsilon if epsilon is None else float(epsilon)
         cdtype = np.complex64 if single_prec else np.complex128
         alm = np.atleast_2d(np.ascontiguousarray(alm, cdtype))
         if spin == 0:
-            return synthesis_general(alm=alm, spin=0, lmax=lmax, loc=st["loc"], epsilon=eps,
-                                     nthreads=self.nthreads)[0]
+            return self._general(alm, 0, lmax, st, eps)[0]
         p, v = self._cbuf(len(st["loc"]), single_prec)
-        synthesis_general(alm=alm, spin=spin, lmax=lmax, loc=st["loc"], epsilon=eps, nthreads=self.nthreads,
-                          mode=mode, map=v)
+        self._general(alm, spin, lmax, st, eps, mode, v)
         ducc0.misc.lensing_rotate(p, self._gamma(st, single_prec), spin, self.nthreads)
         return p
 
-    def _adj_gen(self, m, spin, lmax, st, epsilon=None, single_prec=False, mode="STANDARD"):
+    def _adj_gen(self, m, spin, lmax, st, epsilon=None, single_prec=False, mode="STANDARD", **kw):
         """Adjoint of _synth_gen; a complex m of the working precision is rotated in place."""
         eps = self.epsilon if epsilon is None else float(epsilon)
         rdtype = np.float32 if single_prec else np.float64
         cdtype = np.complex64 if single_prec else np.complex128
         if spin == 0:
-            return adjoint_synthesis_general(map=np.ascontiguousarray(m.real, rdtype)[None], spin=0, lmax=lmax,
-                                             loc=st["loc"], epsilon=eps, nthreads=self.nthreads)[0]
+            return self._general_adj(np.ascontiguousarray(m.real, rdtype)[None], 0, lmax, st, eps, **kw)[0]
         p = np.ascontiguousarray(m, cdtype)
         ducc0.misc.lensing_rotate(p, self._gamma(st, single_prec), -spin, self.nthreads)
-        return adjoint_synthesis_general(map=self._cview(p), spin=spin, lmax=lmax, loc=st["loc"], epsilon=eps,
-                                         nthreads=self.nthreads, mode=mode)
+        return self._general_adj(self._cview(p), spin, lmax, st, eps, mode, **kw)
 
-    def _synth(self, alm, spin, lmax, single_prec=False):
+    def _synth(self, alm, spin, lmax, single_prec=False, mode="STANDARD"):
         cdtype = np.complex64 if single_prec else np.complex128
         alm = np.atleast_2d(np.ascontiguousarray(alm, cdtype))
         if spin == 0:
-            return ducc0.sht.synthesis(alm=alm, spin=0, lmax=lmax, nthreads=self.nthreads, **self._geom)[0]
+            return ring_synthesis(alm, 0, lmax, self._geom, nthreads=self.nthreads)[0]
         p, v = self._cbuf(len(self.grid.wpix), single_prec)
-        ducc0.sht.synthesis(alm=alm, spin=spin, lmax=lmax, nthreads=self.nthreads, map=v, **self._geom)
+        ring_synthesis(alm, spin, lmax, self._geom, nthreads=self.nthreads, mode=mode, map=v)
         return p
 
     def _pix_weight(self, st, weight, single_prec):
@@ -270,7 +277,7 @@ class CurvedLensingOp:
         w = self.grid.wpix * weight
         return np.ascontiguousarray(w, np.float32) if single_prec else w
 
-    def _adj(self, m, spin, lmax, weight=None, single_prec=False, inplace=False, st=None):
+    def _adj(self, m, spin, lmax, weight=None, single_prec=False, inplace=False, st=None, mtop=None):
         rdtype = np.float32 if single_prec else np.float64
         w = self._pix_weight(st, weight, single_prec) if st is not None else (
             np.asarray(self.grid.wpix if weight is None else self.grid.wpix * weight, rdtype))
@@ -280,14 +287,13 @@ class CurvedLensingOp:
                 mm = m[None]
             else:
                 mm = np.ascontiguousarray(m.real * w, rdtype)[None]
-            return ducc0.sht.adjoint_synthesis(map=mm, spin=0, lmax=lmax, nthreads=self.nthreads, **self._geom)[0]
+            return ring_adjoint(mm, 0, lmax, self._geom, nthreads=self.nthreads, mtop=mtop)[0]
         cdtype = np.complex64 if single_prec else np.complex128
         if inplace and m.dtype == cdtype and m.flags.c_contiguous:
             m *= w
         else:
             m = np.multiply(m, w, dtype=cdtype)
-        return ducc0.sht.adjoint_synthesis(map=self._cview(m), spin=spin, lmax=lmax, nthreads=self.nthreads,
-                                           **self._geom)
+        return ring_adjoint(self._cview(m), spin, lmax, self._geom, nthreads=self.nthreads, mtop=mtop)
 
     def forward(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False,
                 grad_only_P=False):
@@ -367,8 +373,7 @@ class CurvedLensingOp:
             if is_zero:                                                 # undeflected: exact grid derivative
                 v[...] = ducc0.sht.synthesis_deriv1(alm=tw_a, lmax=lu, nthreads=self.nthreads, **self._geom)
             else:
-                synthesis_general(alm=tw_a, spin=1, lmax=lu, loc=st["loc"], epsilon=self.epsilon,
-                                  nthreads=self.nthreads, mode="DERIV1", map=v)
+                self._general(tw_a, 1, lu, st, self.epsilon, "DERIV1", v)
                 ducc0.misc.lensing_rotate(V, st["gamma"], 1, self.nthreads)
             V *= self._synth(_cut(tb, ld), 0, ld)
             np.negative(V, out=V)                                       # DERIV1 gives -eth T
@@ -417,10 +422,98 @@ class CurvedLensingOp:
                 del P
             V *= u
         V *= self.grid.wpix
-        G, C = ducc0.sht.adjoint_synthesis(map=self._cview(V), spin=1, lmax=Lmax, nthreads=self.nthreads,
-                                           **self._geom)
+        G, C = ring_adjoint(self._cview(V), 1, Lmax, self._geom, nthreads=self.nthreads)
         aL = np.sqrt(np.arange(Lmax + 1.0) * np.arange(1.0, Lmax + 2.0))[_alm_l(Lmax)]
         return -aL * G, -aL * C
+
+
+class CapLensingOp(CurvedLensingOp):
+    """D(phi) and D^T for data in a cap of `radius` (radians) around the north pole (a small patch, rotated there with
+    maps.rotate_alm): the field is lensed in the cap and left unlensed outside it, D x = P [x + w (lensed x - x)] with P the projection
+    onto lmax_dat and w a window that falls from 1 to 0 over the outer `taper` of the cap.  Only the rings of the cap (maps.CapGrid) and
+    the orders m that reach it are used, and the lensed values are from maps.CapTransform.  It has the methods and the
+    coefficient layouts of CurvedLensingOp, and makes no flat-sky approximation: the lensed field inside the taper is the same,
+    apart from what the cut at lmax_dat mixes in from the area outside, which is small if there is little power at the cut.  Take
+    the radius of the observed area, plus a margin for this and for the width of the beam, plus the taper.  Data in the patch do not
+    constrain the lenses outside it, for which the reconstruction returns the prior, as on the full sky."""
+
+    def __init__(self, lmax_dat, radius, lmax_unl=None, band=None, epsilon=1e-7, nthreads=None, taper=0.0, thin=True):
+        self.radius, self.taper = float(radius), float(taper)
+        super().__init__(lmax_dat, lmax_unl, band, epsilon, nthreads, thin)
+
+    def _make_grid(self, thin):
+        return CapGrid(self.band, self.radius, max(self.lmax_unl, self.lmax_dat), nthreads=self.nthreads, taper=self.taper,
+                       thin=thin)
+
+    def _cap(self, st, lmax, epsilon):
+        c = st.setdefault("_caps", {})
+        if (lmax, epsilon) not in c:
+            c[lmax, epsilon] = CapTransform(lmax, st["loc"], epsilon, nthreads=self.nthreads)
+        return c[lmax, epsilon]
+
+    def _general(self, alm, spin, lmax, st, epsilon, mode="STANDARD", map=None):
+        return self._cap(st, lmax, epsilon).synthesis(alm, spin, mode, map)
+
+    def _general_adj(self, map, spin, lmax, st, epsilon, mode="STANDARD", mtop=None):
+        return self._cap(st, lmax, epsilon).adjoint(map, spin, mode, mtop)
+
+    def _match(self, a, lmax):
+        """Packed coefficients cut or zero-padded to lmax"""
+        lm = _lmax(len(a))
+        if lm >= lmax:
+            return _cut(a, lmax)
+        out = np.zeros((lmax + 1) * (lmax + 2) // 2, a.dtype)
+        l, m = packed_index(lm)
+        out[m * (2 * lmax + 1 - m) // 2 + l] = a
+        return out
+
+    def _diff(self, x, spin, st, weight, epsilon, single_prec, mode="STANDARD", mtop=None):
+        """P [w (lensed - unlensed)] of coefficients (1 or 2, n) to lmax_unl, to order m = mtop (default lmax_dat)"""
+        lu, ld = self.lmax_unl, self.lmax_dat
+        m = self._synth_gen(x, spin, lu, st, epsilon, single_prec=single_prec, mode=mode)
+        if weight is not None:
+            m *= weight
+        m -= self._synth(x, spin, lu, single_prec=single_prec, mode=mode)
+        return self._adj(m, spin, ld, single_prec=single_prec, inplace=True, st=st, mtop=mtop)
+
+    def forward(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False, grad_only_P=False):
+        """As CurvedLensingOp.forward"""
+        lu, ld = self.lmax_unl, self.lmax_dat
+        t = None
+        if tlm is not None:
+            x = np.asarray(_cut(tlm, lu), complex)
+            t = self._match(x, ld) + self._diff(x[None], 0, st, weight, epsilon, single_prec)
+        if elm is None and blm is None:
+            return t, None, None
+        e = np.zeros_like(_cut(blm, lu)) if elm is None else np.asarray(_cut(elm, lu), complex)
+        b = np.zeros_like(e) if blm is None or grad_only_P else np.asarray(_cut(blm, lu), complex)
+        eb = self._diff(e[None] if grad_only_P else np.stack([e, b]), 2, st, weight, epsilon, single_prec,
+                        "GRAD_ONLY" if grad_only_P else "STANDARD")
+        return t, self._match(e, ld) + eb[0], self._match(b, ld) + eb[1]
+
+    def _diff_adj(self, z, spin, st, weight, epsilon, single_prec, mode="STANDARD", mtop=None):
+        """Transpose of _diff"""
+        lu, ld = self.lmax_unl, self.lmax_dat
+        m = self._synth(z, spin, ld, single_prec=single_prec)
+        u = self._adj(m, spin, lu, single_prec=single_prec, st=st, mtop=mtop)
+        m *= self._pix_weight(st, weight, single_prec)
+        g = self._adj_gen(m, spin, lu, st, epsilon, single_prec=single_prec, mode=mode, mtop=mtop)
+        return g - u if mode == "STANDARD" else g[:1] - u[:1]
+
+    def adjoint(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False, grad_only_P=False):
+        """As CurvedLensingOp.adjoint"""
+        lu, ld = self.lmax_unl, self.lmax_dat
+        t = None
+        if tlm is not None:
+            z = np.asarray(_cut(tlm, ld), complex)
+            t = self._match(z, lu) + self._diff_adj(z, 0, st, weight, epsilon, single_prec)
+        if elm is None and blm is None:
+            return t, None, None
+        e = np.zeros_like(_cut(blm, ld)) if elm is None else np.asarray(_cut(elm, ld), complex)
+        b = np.zeros_like(e) if blm is None else np.asarray(_cut(blm, ld), complex)
+        eb = self._diff_adj(np.stack([e, b]), 2, st, weight, epsilon, single_prec, "GRAD_ONLY" if grad_only_P else "STANDARD")
+        eb_ = self._match(e, lu) + eb[0]
+        return t, eb_, np.zeros_like(eb_) if grad_only_P else self._match(b, lu) + eb[1]
 
 
 class FlatLensingOp:

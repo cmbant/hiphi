@@ -11,6 +11,7 @@ products `alm_dot` / `flat_dot`, P^T is ducc0 adjoint_synthesis (curved) or forw
 factor, so B^T P^T N_pix^-1 P B reduces identically to diag(B_l^2 / N_0) for uniform unmasked noise on a
 Gauss-Legendre grid (band >= 2 lmax_dat) or a flat periodic box.
 """
+import copy
 import warnings
 
 import numpy as np
@@ -18,7 +19,7 @@ import ducc0
 
 from .. import config
 from ..flatsky import maps as _fm
-from ..maps import GLGrid, gaussian_alm, truncate_alm
+from ..maps import CapTransform, GLGrid, gaussian_alm, pad_m, ring_adjoint, ring_synthesis, rotate_alm, truncate_alm
 from ..spectra import ARCMIN
 from .operators import _alm_l, _pixel_angles, rdot
 from .wiener import FIELDS, PerMode
@@ -294,6 +295,7 @@ class CurvedPixelNoise:
 
     is_isotropic = False
     sky = "full"
+    spin_phase = None                                         # (factor of Q + i U to the axes of angles(), for PatchPixelNoise)
 
     def __init__(self, geom, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB",
                  wpix=None, nthreads=None, nside=None):
@@ -316,6 +318,11 @@ class CurvedPixelNoise:
             warnings.warn(f"the pixels are too coarse for lmax_dat = {self.lmax_dat} (2 lmax + 1 pixels per ring and rings "
                           "pi / lmax apart are needed): the Wiener filter converges slowly or not at all",
                           RuntimeWarning, stacklevel=2)
+        self._set_noise(ninv_T, ninv_P, beam_T, beam_P, wpix)
+        self.is_uniform = self._even_depth and self._exact_quadrature()
+
+    def _set_noise(self, ninv_T, ninv_P, beam_T, beam_P, wpix):
+        fields = self.fields
         if wpix is None:
             raise ValueError("wpix (the solid angle of each pixel, or one value for equal-area pixels) is needed for a "
                              "custom geometry")
@@ -335,8 +342,40 @@ class CurvedPixelNoise:
         self.beam_P = _parse_beam(beam_P, self.lmax_dat, "beam_P") if "E" in fields else np.zeros(self.lmax_dat + 1)
         self._bT = self.beam_T[self._lidx]
         self._bP = self.beam_P[self._lidx]
-        self.fsky, uniform = self._sky_stats()
-        self.is_uniform = uniform and self._exact_quadrature()
+        self.fsky, self._even_depth = self._sky_stats()
+
+    def _synth(self, alm, spin, nthreads, geom=None):
+        """Maps of coefficients to lmax_dat, on the rings geom (default all)"""
+        return ring_synthesis(alm, spin, self.lmax_dat, geom or self.geom, nthreads=nthreads)
+
+    def _adjoint(self, maps, spin, nthreads, geom=None, mtop=None):
+        return ring_adjoint(maps, spin, self.lmax_dat, geom or self.geom, nthreads=nthreads, mtop=mtop)
+
+    def angles(self):
+        """Colatitude and longitude of the pixels"""
+        return _pixel_angles(self.geom)
+
+    def observed(self):
+        """Mask of the pixels with a non-zero weight"""
+        obs = np.zeros(self.npix, bool)
+        for a in ([self.ninv_T] if self.ninv_T is not None else []) + ([self.ninv_P[0], self.ninv_P[2]] if self.ninv_P else []):
+            obs |= a > 0
+        return obs
+
+    def at_pole(self, centre=None):
+        """This noise model for the patch turned to the north pole (PatchPixelNoise, for MAPLensing(cap=True)).  The data
+        remain the maps on the present pixels.  centre: (longitude, latitude) in radians, default that of the smallest circle around
+        the observed pixels."""
+        noise, sel = self.observed_rings()
+        P = noise.ninv_P
+        new = PatchPixelNoise(*noise.angles(), self.lmax_dat, noise.ninv_T,
+                              P if P is None or P[1] is not None else P[0] if P[0] is P[2] else (P[0], P[2]),
+                              self.beam_T if "T" in self.fields else None, self.beam_P if "E" in self.fields else None,
+                              self.fields, noise.wpix, self.nthreads, centre)
+        new.npix_map = self.npix
+        if sel is not None:
+            new.sel = new.sel + sel.start if isinstance(sel, slice) else sel[new.sel]
+        return new
 
     @classmethod
     def healpix(cls, nside, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB",
@@ -422,36 +461,36 @@ class CurvedPixelNoise:
         return tuple(out)
 
     def signal_to_data(self, x_dat, nthreads=None):
-        """P B x_dat: stacked harmonic coefficients (to lmax_dat) -> tuple of real pixel maps."""
-        ld = self.lmax_dat
+        """P B x_dat: stacked harmonic coefficients (to lmax_dat, and to that order m or a smaller one) -> tuple of real
+        pixel maps."""
+        n = x_dat[0].shape[-1]
         nt = self.nthreads if nthreads is None else int(nthreads)
         out = []
         k = 0
         if "T" in self.fields:
-            t_alm = np.ascontiguousarray(self._bT * x_dat[k], dtype=np.complex128)[None]
-            out.append(ducc0.sht.synthesis(alm=t_alm, spin=0, lmax=ld, nthreads=nt, **self.geom)[0])
+            t_alm = np.ascontiguousarray(self._bT[:n] * x_dat[k], dtype=np.complex128)[None]
+            out.append(self._synth(t_alm, 0, nt)[0])
             k += 1
         if "E" in self.fields:
-            eb = np.ascontiguousarray(np.stack([self._bP * x_dat[k], self._bP * x_dat[k + 1]]), dtype=np.complex128)
-            qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=nt, **self.geom)
+            eb = np.ascontiguousarray(np.stack([self._bP[:n] * x_dat[k], self._bP[:n] * x_dat[k + 1]]), dtype=np.complex128)
+            qu = self._synth(eb, 2, nt)
             out.extend([qu[0], qu[1]])
         return tuple(out)
 
-    def adj_beam(self, pix, nthreads=None):
-        """B^T P^T pix: tuple of real pixel maps -> stacked harmonic coefficients (exact adjoint of signal_to_data)."""
-        ld = self.lmax_dat
+    def adj_beam(self, pix, nthreads=None, mtop=None):
+        """B^T P^T pix: tuple of real pixel maps -> stacked harmonic coefficients (exact adjoint of signal_to_data), to order
+        m = mtop (default lmax_dat)."""
         nt = self.nthreads if nthreads is None else int(nthreads)
         parts = []
         k = 0
         if "T" in self.fields:
-            t = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(pix[k], dtype=np.float64)[None], spin=0,
-                                            lmax=ld, nthreads=nt, **self.geom)[0]
-            parts.append(self._bT * t)
+            t = self._adjoint(np.ascontiguousarray(pix[k], dtype=np.float64)[None], 0, nt, mtop=mtop)[0]
+            parts.append(self._bT[:len(t)] * t)
             k += 1
         if "E" in self.fields:
             qu = np.ascontiguousarray(np.stack([pix[k], pix[k + 1]]), dtype=np.float64)
-            eb = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=nt, **self.geom)
-            parts.extend([self._bP * eb[0], self._bP * eb[1]])
+            eb = self._adjoint(qu, 2, nt, mtop=mtop)
+            parts.extend([self._bP[:eb.shape[1]] * eb[0], self._bP[:eb.shape[1]] * eb[1]])
         return np.stack(parts)
 
     def apply_ninv_pix(self, pix):
@@ -535,10 +574,10 @@ class CurvedPixelNoise:
 
             def apply(v, spin=spin, ncomp=ncomp):
                 m = (v.reshape(ncomp, -1) * sw).astype(np.float64)
-                alm = ducc0.sht.adjoint_synthesis(map=m, spin=spin, lmax=ld, nthreads=nt, **self.geom)
+                alm = self._adjoint(m, spin, nt)
                 if r_alm is not None:
                     alm = alm * r_alm
-                out = ducc0.sht.synthesis(alm=alm, spin=spin, lmax=ld, nthreads=nt, **self.geom)
+                out = self._synth(alm, spin, nt)
                 return (out * sw).ravel()
 
             lam = max(lam, _lanczos_max(apply, ncomp * self.npix))
@@ -562,41 +601,67 @@ class CurvedPixelNoise:
 
     def unbeamed_synth(self, x_dat, single_prec=False):
         """Unbeamed synthesis P x_dat (harmonic dat space -> tuple of real pixel maps)."""
-        ld = self.lmax_dat
         cdtype = np.complex64 if single_prec else np.complex128
         out = []
         k = 0
         if "T" in self.fields:
             a = np.ascontiguousarray(x_dat[k], dtype=cdtype)[None]
-            m = ducc0.sht.synthesis(alm=a, spin=0, lmax=ld, nthreads=self.nthreads, **self.geom)[0]
+            m = self._synth(a, 0, self.nthreads)[0]
             out.append(np.asarray(m, dtype=np.float64))
             k += 1
         if "E" in self.fields:
             eb = np.ascontiguousarray(np.stack([x_dat[k], x_dat[k + 1]]), dtype=cdtype)
-            qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=self.nthreads, **self.geom)
+            qu = self._synth(eb, 2, self.nthreads)
             out.extend([np.asarray(qu[0], dtype=np.float64), np.asarray(qu[1], dtype=np.float64)])
         return tuple(out)
 
     def unbeamed_adj(self, pix, single_prec=False):
         """Unbeamed adjoint P^T pix (tuple of real pixel maps -> stacked harmonic coefficients)."""
-        ld = self.lmax_dat
         rdtype = np.float32 if single_prec else np.float64
         parts = []
         k = 0
         if "T" in self.fields:
-            t = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(pix[k], dtype=rdtype)[None], spin=0,
-                                            lmax=ld, nthreads=self.nthreads, **self.geom)[0]
+            t = self._adjoint(np.ascontiguousarray(pix[k], dtype=rdtype)[None], 0, self.nthreads)[0]
             parts.append(np.asarray(t, dtype=np.complex128))
             k += 1
         if "E" in self.fields:
             qu = np.ascontiguousarray(np.stack([pix[k], pix[k + 1]]), dtype=rdtype)
-            eb = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=self.nthreads, **self.geom)
+            eb = self._adjoint(qu, 2, self.nthreads)
             parts.extend([np.asarray(eb[0], dtype=np.complex128), np.asarray(eb[1], dtype=np.complex128)])
         return np.stack(parts)
 
     def pix_dot(self, a, b):
         """Euclidean pixel inner product sum_p a_p b_p over active pixel maps."""
         return float(sum(rdot(x, y) for x, y in zip(a, b)))
+
+    def observed_rings(self):
+        """(noise, sel): this noise model on the rings with observed pixels alone (cached), and the index of their pixels
+        in the maps (None if this is all rings)"""
+        if "_observed" not in self.__dict__:
+            g = self.geom
+            obs = self.observed()
+            rs, nphi = g["ringstart"].astype(int), g["nphi"].astype(int)
+            k = np.flatnonzero([obs[s:s + n].any() for s, n in zip(rs, nphi)])
+            if len(k) == len(rs):
+                self._observed = self, None
+                return self._observed
+            sel = np.concatenate([np.arange(rs[r], rs[r] + nphi[r]) for r in k])
+            if sel[-1] - sel[0] == len(sel) - 1 and np.all(np.diff(sel) == 1):
+                sel = slice(sel[0], sel[-1] + 1)
+            new = copy.copy(self)
+            for a in [a for a in new.__dict__ if a.startswith(("_obs", "_w_sqrt", "_quad", "_flat", "_cap"))]:
+                del new.__dict__[a]
+            new.geom = dict(theta=g["theta"][k], phi0=g["phi0"][k], nphi=g["nphi"][k],
+                            ringstart=np.r_[0, np.cumsum(nphi[k])[:-1]].astype(np.uint64))
+            new.nside, new.npix, new.wpix = None, int(nphi[k].sum()), np.ascontiguousarray(self.wpix[sel])
+            if self.ninv_T is not None:
+                new.ninv_T = np.ascontiguousarray(self.ninv_T[sel])
+            if self.ninv_P is not None:
+                q, x, u = self.ninv_P
+                a = np.ascontiguousarray(q[sel])
+                new.ninv_P = (a, None if x is None else np.ascontiguousarray(x[sel]), a if u is q else np.ascontiguousarray(u[sel]))
+            self._observed = new, sel
+        return self._observed
 
     def _ensure_obs_rings(self):
         """Lazily build compact sub-geometries omitting completely masked (all-zero) rings for exact
@@ -679,7 +744,6 @@ class CurvedPixelNoise:
     def apply_Ninv(self, x, single_prec_P=False, nthreads=None):
         """B^T P^T N_pix^-1 P B x on stacked harmonic coefficients (to lmax_dat), skipping completely masked rings."""
         self._ensure_obs_rings()
-        ld = self.lmax_dat
         nt = self.nthreads if nthreads is None else int(nthreads)
         parts = []
         k = 0
@@ -688,9 +752,9 @@ class CurvedPixelNoise:
                 parts.append(np.zeros_like(x[k], dtype=np.complex128))
             else:
                 t_alm = np.ascontiguousarray(self._bT * x[k], dtype=np.complex128)[None]
-                m = ducc0.sht.synthesis(alm=t_alm, spin=0, lmax=ld, nthreads=nt, **self._obs_geom_T)
+                m = self._synth(t_alm, 0, nt, self._obs_geom_T)
                 m[0] *= self._obs_ninv_T
-                t_out = ducc0.sht.adjoint_synthesis(map=m, spin=0, lmax=ld, nthreads=nt, **self._obs_geom_T)[0]
+                t_out = self._adjoint(m, 0, nt, self._obs_geom_T)[0]
                 parts.append(self._bT * t_out)
             k += 1
         if "E" in self.fields:
@@ -702,7 +766,7 @@ class CurvedPixelNoise:
                 eb = np.empty((2, len(self._bP32)), dtype=np.complex64)
                 eb[0] = self._bP32 * x[k]
                 eb[1] = self._bP32 * x[k + 1]
-                qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                qu = self._synth(eb, 2, nt, self._obs_geom_P)
                 qq, qu_m, uu = self._obs_ninv_P32
                 if qu_m is None:
                     qu[0] *= qq
@@ -711,12 +775,12 @@ class CurvedPixelNoise:
                     q0, u0 = qu[0].copy(), qu[1].copy()
                     qu[0] = qq * q0 + qu_m * u0
                     qu[1] = qu_m * q0 + uu * u0
-                eb_o = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                eb_o = self._adjoint(qu, 2, nt, self._obs_geom_P)
                 parts.extend([(self._bP32 * eb_o[0]).astype(np.complex128),
                               (self._bP32 * eb_o[1]).astype(np.complex128)])
             else:
                 eb = np.ascontiguousarray(np.stack([self._bP * x[k], self._bP * x[k + 1]]), dtype=np.complex128)
-                qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                qu = self._synth(eb, 2, nt, self._obs_geom_P)
                 qq, qu_m, uu = self._obs_ninv_P
                 if qu_m is None:
                     qu[0] *= qq
@@ -725,14 +789,13 @@ class CurvedPixelNoise:
                     q0, u0 = qu[0].copy(), qu[1].copy()
                     qu[0] = qq * q0 + qu_m * u0
                     qu[1] = qu_m * q0 + uu * u0
-                eb_o = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                eb_o = self._adjoint(qu, 2, nt, self._obs_geom_P)
                 parts.extend([self._bP * eb_o[0], self._bP * eb_o[1]])
         return np.stack(parts)
 
     def data_to_harm(self, d, nthreads=None):
         """B^T P^T N_pix^-1 d, skipping completely masked rings."""
         self._ensure_obs_rings()
-        ld = self.lmax_dat
         nt = self.nthreads if nthreads is None else int(nthreads)
         parts = []
         k = 0
@@ -742,7 +805,7 @@ class CurvedPixelNoise:
             else:
                 dk = d[k] if self._obs_pix_T is None else d[k][self._obs_pix_T]
                 m = np.ascontiguousarray(self._obs_ninv_T * dk, dtype=np.float64)[None]
-                t_out = ducc0.sht.adjoint_synthesis(map=m, spin=0, lmax=ld, nthreads=nt, **self._obs_geom_T)[0]
+                t_out = self._adjoint(m, 0, nt, self._obs_geom_T)[0]
                 parts.append(self._bT * t_out)
             k += 1
         if "E" in self.fields:
@@ -754,14 +817,13 @@ class CurvedPixelNoise:
                 u_k = d[k + 1] if self._obs_pix_P is None else d[k + 1][self._obs_pix_P]
                 nq, nu = _apply_ninv_P(self._obs_ninv_P, q_k, u_k)
                 qu = np.ascontiguousarray(np.stack([nq, nu]), dtype=np.float64)
-                eb_o = ducc0.sht.adjoint_synthesis(map=qu, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                eb_o = self._adjoint(qu, 2, nt, self._obs_geom_P)
                 parts.extend([self._bP * eb_o[0], self._bP * eb_o[1]])
         return np.stack(parts)
 
     def residual_xbar(self, d, Dx, nthreads=None):
         """(Xbar, r^T N_pix^-1 r) from pixel data d and lensed signal Dx = D(phi) X_WF (harmonic dat space)."""
         self._ensure_obs_rings()
-        ld = self.lmax_dat
         nt = self.nthreads if nthreads is None else int(nthreads)
         parts = []
         r_ninv_r = 0.0
@@ -771,13 +833,12 @@ class CurvedPixelNoise:
                 parts.append(np.zeros(len(self._bT), dtype=np.complex128))
             else:
                 t_alm = np.ascontiguousarray(self._bT * Dx[k], dtype=np.complex128)[None]
-                sig_t = ducc0.sht.synthesis(alm=t_alm, spin=0, lmax=ld, nthreads=nt, **self._obs_geom_T)[0]
+                sig_t = self._synth(t_alm, 0, nt, self._obs_geom_T)[0]
                 dk = d[k] if self._obs_pix_T is None else d[k][self._obs_pix_T]
                 res_t = dk - sig_t
                 nres_t = self._obs_ninv_T * res_t
                 r_ninv_r += rdot(res_t, nres_t)
-                t_out = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(nres_t, np.float64)[None], spin=0,
-                                                    lmax=ld, nthreads=nt, **self._obs_geom_T)[0]
+                t_out = self._adjoint(np.ascontiguousarray(nres_t, np.float64)[None], 0, nt, self._obs_geom_T)[0]
                 parts.append(self._bT * t_out)
             k += 1
         if "E" in self.fields:
@@ -786,15 +847,14 @@ class CurvedPixelNoise:
                 parts.extend([z, z.copy()])
             else:
                 eb = np.ascontiguousarray(np.stack([self._bP * Dx[k], self._bP * Dx[k + 1]]), dtype=np.complex128)
-                sig_qu = ducc0.sht.synthesis(alm=eb, spin=2, lmax=ld, nthreads=nt, **self._obs_geom_P)
+                sig_qu = self._synth(eb, 2, nt, self._obs_geom_P)
                 q_k = d[k] if self._obs_pix_P is None else d[k][self._obs_pix_P]
                 u_k = d[k + 1] if self._obs_pix_P is None else d[k + 1][self._obs_pix_P]
                 res_q = q_k - sig_qu[0]
                 res_u = u_k - sig_qu[1]
                 nq, nu = _apply_ninv_P(self._obs_ninv_P, res_q, res_u)
                 r_ninv_r += rdot(res_q, nq) + rdot(res_u, nu)
-                eb_o = ducc0.sht.adjoint_synthesis(map=np.ascontiguousarray(np.stack([nq, nu]), np.float64), spin=2,
-                                                   lmax=ld, nthreads=nt, **self._obs_geom_P)
+                eb_o = self._adjoint(np.ascontiguousarray(np.stack([nq, nu]), np.float64), 2, nt, self._obs_geom_P)
                 parts.extend([self._bP * eb_o[0], self._bP * eb_o[1]])
         return np.stack(parts), r_ninv_r
 
@@ -886,6 +946,112 @@ class CurvedPixelNoise:
         bP = self.beam_P[:lc + 1] if "E" in self.fields else None
         return CurvedPixelNoise.healpix(nside_c, lc, ninv_T=nT, ninv_P=nP, beam_T=bT, beam_P=bP,
                                         fields=self.fields, nthreads=self.nthreads)
+
+
+def enclosing_circle(theta, phi, n=300):
+    """(longitude, latitude, radius) of the smallest circle around points (Badoiu-Clarkson iterations: to a few per cent of the radius)"""
+    v = np.stack([np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)])
+    c = v.mean(1)
+    if np.linalg.norm(c) < 1e-3:
+        return 0.0, np.pi / 2, float(np.max(theta))           # (the whole sky)
+    c /= np.linalg.norm(c)
+    d = c @ v
+    v = v[:, d <= d.min() + (d.max() - d.min()) * 0.75]       # (the points near the centre do not matter)
+    for i in range(n):
+        c = c + (v[:, np.argmin(c @ v)] - c) / (i + 2)
+        c /= np.linalg.norm(c)
+    return float(np.arctan2(c[1], c[0])), float(np.arcsin(c[2])), float(np.arccos(np.clip((c @ v).min(), -1, 1)))
+
+
+class PatchPixelNoise(CurvedPixelNoise):
+    """Pixel noise model of a small patch anywhere on the sky, for MAPLensing(cap=True).  The harmonic coefficients are those of the sky
+    rotated to take the centre of the patch to the north pole; the maps stay on their own pixels, at any positions theta, phi
+    (n,), and with Q and U for the meridians there (HEALPix sign of U).  No map is interpolated or rotated: the transforms are
+    those at arbitrary points of a cap (maps.CapTransform).
+
+    The other arguments are those of CurvedPixelNoise, with maps of length n; only the observed pixels are kept.  Data are maps of
+    length n, or of the observed pixels alone (as simulate returns them).  centre: longitude and latitude (radians) to take to the
+    pole, by default the centre of the smallest circle around the observed pixels.  to_sky(alm) turns a reconstruction back.
+
+    CurvedPixelNoise.at_pole() makes this from a noise model on the sphere."""
+
+    def __init__(self, theta, phi, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB", wpix=None,
+                 nthreads=None, centre=None):
+        if fields not in FIELDS:
+            raise ValueError(f"fields must be one of {list(FIELDS)}")
+        self.fields, self.lmax_dat, self.nthreads = fields, int(lmax_dat), nthreads or config.NTHREADS
+        theta, phi = np.asarray(theta, float), np.asarray(phi, float)
+        n = self.npix_map = len(theta)
+        if ninv_P is not None and "E" in fields:
+            ninv_P = _parse_ninv_P(ninv_P, (n,))
+        ninv_T = _validate_ninv_T(ninv_T, (n,)) if "T" in fields else None
+        use = np.zeros(n, bool)
+        for a in (ninv_T, *((ninv_P[0], ninv_P[2]) if ninv_P is not None and "E" in fields else ())):
+            if a is not None:
+                use |= a > 0
+        self.sel = sel = np.flatnonzero(use)
+        self.npix, self.nside, self.geom, self.is_uniform = len(sel), None, None, False
+        if "E" in fields and ninv_P is not None:
+            q, x, u = ninv_P
+            ninv_P = q[sel] if x is None and q is u else (q[sel], u[sel]) if x is None else (q[sel], x[sel], u[sel])
+        self._set_noise(None if ninv_T is None else ninv_T[sel], ninv_P, beam_T, beam_P,
+                        wpix if wpix is None or np.ndim(wpix) == 0 else np.asarray(wpix)[sel])
+        theta, phi = theta[sel], phi[sel]
+        lon, lat = enclosing_circle(theta, phi)[:2] if centre is None else centre
+        self.centre = float(lon), float(lat)
+        # the position in the rotated frame, and the angle between its meridian and the image of the original one
+        st, ct, dp = np.sin(theta), np.cos(theta), phi - lon
+        s, c = np.sin(lat), np.cos(lat)
+        x, y, z = s * st * np.cos(dp) - c * ct, st * np.sin(dp), c * st * np.cos(dp) + s * ct
+        ex, ey, ez = s * ct * np.cos(dp) + c * st, ct * np.sin(dp), c * ct * np.cos(dp) - s * st        # d/dtheta
+        r = np.hypot(x, y)
+        self._loc = np.stack([np.arctan2(r, z), np.arctan2(y, x) % (2 * np.pi)], 1)
+        cp, sp = np.cos(self._loc[:, 1]), np.sin(self._loc[:, 1])
+        self.spin_phase = np.exp(2j * np.arctan2(ey * cp - ex * sp, z * (ex * cp + ey * sp) - r * ez))
+        self._transform = CapTransform(self.lmax_dat, self._loc, 1e-8, nthreads=self.nthreads)
+
+    def angles(self):
+        return self._loc[:, 0], self._loc[:, 1]
+
+    def to_sky(self, alm):
+        """Packed coefficients of a scalar field (phi, kappa), or of E or B, turned from the frame of the patch to that of the sky"""
+        return rotate_alm(alm, *self.centre, inverse=True, nthreads=self.nthreads)
+
+    def to_patch(self, alm):
+        """The inverse of to_sky"""
+        return rotate_alm(alm, *self.centre, nthreads=self.nthreads)
+
+    def _synth(self, alm, spin, nthreads, geom=None):
+        m = self._transform.synthesis(pad_m(np.asarray(alm, complex), self.lmax_dat, self._transform.mmax), spin)
+        if spin:
+            p = (m[0] + 1j * m[1]) * np.conj(self.spin_phase)
+            m[0], m[1] = p.real, p.imag
+        return m
+
+    def _adjoint(self, maps, spin, nthreads, geom=None, mtop=None):
+        maps = np.asarray(maps, float)
+        if spin:
+            p = (maps[0] + 1j * maps[1]) * self.spin_phase
+            maps = np.stack([p.real, p.imag])
+        return self._transform.adjoint(maps, spin, mtop=mtop)
+
+    def _ensure_obs_rings(self):
+        self._obs_geom_T = self._obs_geom_P = "all"
+        self._obs_pix_T = self._obs_pix_P = None
+        self._obs_ninv_T, self._obs_ninv_P = self.ninv_T, self.ninv_P
+
+    def observed_rings(self):
+        return self, None
+
+    def at_pole(self, centre=None):
+        raise NotImplementedError("this patch is at the pole already")
+
+    def degrade(self, lc, min_nside=4):
+        raise NotImplementedError("PatchPixelNoise is for MAPLensing(cap=True) with the preconditioner 'cap'")
+
+    def prepare_data(self, t=None, q=None, u=None):
+        """As CurvedPixelNoise.prepare_data, for maps on all original pixels or on the observed ones"""
+        return super().prepare_data(*(a if a is None or np.shape(a) != (self.npix_map,) else np.asarray(a)[self.sel] for a in (t, q, u)))
 
 
 class FlatPixelNoise:

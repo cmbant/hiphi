@@ -102,6 +102,9 @@ Convenience constructors on `CurvedPixelNoise`:
 - `CurvedPixelNoise.healpix(nside, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB", nthreads=None)`
 - `CurvedPixelNoise.gl(band, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB", nthreads=None)`
 - `CurvedPixelNoise(geom, lmax_dat, ..., wpix=None)` for any custom `ducc0` ring geometry.
+- `noise.at_pole()` / `PatchPixelNoise(theta, phi, lmax_dat, ...)` for a small patch anywhere on the sky, with
+  `MAPLensing(cap=True)`: `CapLensingOp` and the preconditioners of `caprings.py` and `capflat.py`, described in the README
+  (small patches) and not in these notes.
 
 And helper `gaussian_beam(fwhm_arcmin, lmax, lmin=2)` returning $\exp(-\tfrac{1}{2}\ell(\ell+1)\sigma_b^2)$ zeroed
 below `lmin`.
@@ -579,6 +582,8 @@ $m \leftrightarrow 4 N_{\rm side} - m$ coupling.
   experiments*, Phys. Rev. D 105, 123519 [arXiv:2112.05764].
 - **Reinecke, M., Belkner, S. & Carron, J. (2023),** *Improved cosmic microwave background (de-)lensing using general
   spherical harmonic transforms*, A&A 678, A165 [arXiv:2304.10431] (`ducc0` general SHTs).
+- **Carron, J. & Reinecke, M. (2026),** *Fast partial-sky spherical harmonic transforms*, A&A 715, A168
+  [arXiv:2603.17166] (transforms on a cap: `maps.CapTransform`).
 - **Belkner, S., Carron, J., Legrand, L., Umiltà, C., Pryke, C. & Bischoff, C. (2023),** *CMB-S4: Iterative internal
   delensing and $r$ constraints*, arXiv:2310.06729 (`delensalot` masked curved-sky MAP pipeline and constant $\phi=0$
   mean-field approximation).

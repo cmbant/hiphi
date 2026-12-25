@@ -946,7 +946,8 @@ def _slepian_modes_to_alms(modes, lmax, center_vec, nthreads=1):
 
 def _spin0_leg_chunk(lmax, theta, mvals):
     """Normalized associated Legendre functions Y_{lm}(theta, 0) for spin 0 on rings `theta`
-    via stable upward 3-term recurrence in float64.  Returns shape (lmax + 1 - m0, nring, len(mvals))."""
+    via stable upward 3-term recurrence, rescaled where sin(theta)^m underflows.  Returns shape
+    (lmax + 1 - m0, nring, len(mvals))."""
     x = np.cos(theta)[:, None]
     s = np.sin(theta)[:, None]
     nring = len(theta)
@@ -964,7 +965,11 @@ def _spin0_leg_chunk(lmax, theta, mvals):
     mv = mvals[None, :].astype(np.float64)
     pref = np.sqrt((2.0 * mv + 1.0) / (4.0 * np.pi))
     sgn = np.where((mvals % 2) == 1, -1.0, 1.0)[None, :]
-    p_mm = sgn * pref * np.exp(log_c[mvals][None, :] + mv * log_s)
+    log_scale = log_c[mvals][None, :] + mv * log_s            # the recurrence is for P / exp(log_scale)
+    log_scale = np.where(log_scale > -500, 0, log_scale)
+    p_mm = sgn * pref * np.exp(log_c[mvals][None, :] + mv * log_s - log_scale)
+    scaled = np.any(log_scale < 0)
+    big = 200 * np.log(10)
 
     p_prev2 = np.zeros((nring, nm), dtype=np.float64)
     p_prev1 = np.zeros((nring, nm), dtype=np.float64)
@@ -972,7 +977,7 @@ def _spin0_leg_chunk(lmax, theta, mvals):
         act = mvals <= l
         is_mm = (mvals == l)
         if np.any(is_mm):
-            out[l - m0, :, is_mm] = p_mm[:, is_mm].T
+            out[l - m0, :, is_mm] = (p_mm * np.exp(log_scale))[:, is_mm].T
             p_prev1[:, is_mm] = p_mm[:, is_mm]
         step = act & (~is_mm)
         if np.any(step):
@@ -983,9 +988,14 @@ def _spin0_leg_chunk(lmax, theta, mvals):
             denom_4 = np.where(lm1 > ms, 4.0 * lm1 * lm1 - 1.0, 1.0)
             inv_c_prev = np.where(lm1 > ms, np.sqrt(denom / denom_4), 0.0)
             cur = c1[None, :] * (x * p_prev1[:, step] - inv_c_prev * p_prev2[:, step])
-            out[l - m0, :, step] = cur.T
+            out[l - m0, :, step] = (cur * np.exp(log_scale[:, step]) if scaled else cur).T
             p_prev2[:, step] = p_prev1[:, step]
             p_prev1[:, step] = cur
+            if scaled:
+                grown = (log_scale < 0) & (np.abs(p_prev1) > 1e200)
+                p_prev1[grown] *= 1e-200
+                p_prev2[grown] *= 1e-200
+                log_scale[grown] += big
     return out
 
 
@@ -1337,7 +1347,7 @@ def _pack_hodlr_forest(chols, ns_sym, m_dims, m_starts):
 
     task_root, task_s0, task_stride, task_m0 = [], [], [], []
     for m, cf in enumerate(chols):
-        if cf is None:
+        if cf is None:                                        # nothing to do, e.g. for orders that do not reach the observed rings
             continue
         l_start, nl = m_dims[m]
         if nl <= 0:
@@ -2069,32 +2079,13 @@ class _RingBlockPrecond:
             s_cut = max(0.0, (m0 - margin) / max(lmb, 1)) if m0 > 80 else 0.0
             keep_r = sin_nz >= s_cut
             res_T, res_E, res_B = [], [], []
-            if not np.any(keep_r):
-                for m in range(m0, m1):
-                    if self.chols_T is not None and m <= l_T:
-                        _, nl = self.m_dims_T[m]
-                        if nl <= 0:
-                            res_T.append(None)
-                        else:
-                            ne, no = (nl + 1) // 2, nl // 2
-                            res_T.append((("leaf", np.eye(ne)), ("leaf", np.eye(no)) if no else None)
-                                         if self.ns_sym_T else ("leaf", np.eye(nl)))
-                    if self.chols_E is not None and m <= l_E:
-                        _, nl = self.m_dims_E[m]
-                        if nl <= 0:
-                            res_E.append(None)
-                        else:
-                            ne, no = (nl + 1) // 2, nl // 2
-                            res_E.append((("leaf", np.eye(ne)), ("leaf", np.eye(no)) if no else None)
-                                         if self.ns_sym_P else ("leaf", np.eye(nl)))
-                    if self.has_B and m <= l_B:
-                        _, nl = self.m_dims_B[m]
-                        if nl <= 0:
-                            res_B.append(None)
-                        else:
-                            ne, no = (nl + 1) // 2, nl // 2
-                            res_B.append((("leaf", np.eye(ne)), ("leaf", np.eye(no)) if no else None)
-                                         if self.ns_sym_P else ("leaf", np.eye(nl)))
+            if not np.any(keep_r):                            # these orders do not reach the observed rings
+                if self.chols_T is not None:
+                    res_T = [None] * len(range(m0, min(m1, l_T + 1)))
+                if self.chols_E is not None:
+                    res_E = [None] * len(range(m0, min(m1, l_E + 1)))
+                if self.has_B:
+                    res_B = [None] * len(range(m0, min(m1, l_B + 1)))
                 return m0, m1, res_T, res_E, res_B
 
             th_c = th_nz[keep_r]
@@ -5074,6 +5065,8 @@ class WienerFilter:
     HEALPix), "twolevel" for masked or anisotropic pixel noise; MAPLensing picks "multigrid" on the sphere
     at high S/N).  On flat pixel noise method="dual_fcg" uses the strip-block and tile preconditioners
     of flatstrip.py unless prec="iso".
+    "cap" (with a CapLensingOp and method="dual_fcg") is for small patches around the pole of the sphere: the same system on a
+    plane (capflat.py) or the matrices between the rings (caprings.py), whichever suits (caprings.cap_preconditioner).
     chol_max: maximum real degrees of freedom in the coarse low-l block of prec="twolevel" (default 400).
     ring_lmax: highest multipole of the curved-sky ring blocks or tiles (default None: all multipoles up to
     lmax_dat where the peak C_l/N_l exceeds 2; set it to bound set-up time and memory at high lmax)."""
@@ -5116,14 +5109,18 @@ class WienerFilter:
         Ninv_mean = noise.mean_Ninv_spec("full")
         self.M_iso = self.S.one_plus_inv(PerMode(op, Ninv_mean, "unl", fields))
         self._M_iso_len, self._N_unl_arg = None, N_unl
-        if prec not in ("auto", "iso", "twolevel", "multigrid", "ring", "tiles"):
-            raise ValueError("prec must be 'auto', 'iso', 'twolevel', 'multigrid', 'ring' or 'tiles'")
+        if prec not in ("auto", "iso", "twolevel", "multigrid", "ring", "tiles", "cap"):
+            raise ValueError("prec must be 'auto', 'iso', 'twolevel', 'multigrid', 'ring', 'tiles' or 'cap'")
+        if prec == "cap" and (noise.is_isotropic or not hasattr(op, "_cap")):
+            raise ValueError("prec='cap' is for pixel noise in a patch around the pole (CapLensingOp)")
         curved = np.issubdtype(op.ells("dat").dtype, np.integer)
         if prec in ("ring", "tiles") and not curved:
             raise ValueError(f"prec='{prec}' is for the curved sky; the flat-sky solver chooses its strip blocks and tiles "
                              "automatically")
         self._ring_kind = prec if prec in ("ring", "tiles") else "auto"
-        if prec in ("multigrid", "ring", "tiles") and not noise.is_isotropic and not getattr(noise, "is_uniform", False):
+        if prec == "cap":
+            self.prec_mode, self.M = "cap", self.M_iso           # (the preconditioner for "dual_fcg" is made when first used)
+        elif prec in ("multigrid", "ring", "tiles") and not noise.is_isotropic and not getattr(noise, "is_uniform", False):
             self.prec_mode = prec if (prec in ("ring", "tiles") and curved) else "multigrid"
             if _shared_M is not None:
                 self.M = _shared_M
@@ -5239,7 +5236,17 @@ class WienerFilter:
         )
         return self._dual_cache
 
+    def _get_cap_prec(self):
+        """The preconditioner of a patch around the pole for phi = 0 (see caprings.cap_preconditioner)"""
+        if self._ring_unl_cache is None:
+            from .caprings import cap_preconditioner
+            C = self._Clen_arr if self._Clen_arr is not None else self._C_arr[:int(self.op.lmax_dat) + 1]
+            self._ring_unl_cache = cap_preconditioner(self.noise, C, self.fields, force=True)
+        return self._ring_unl_cache
+
     def _get_ring_unl(self):
+        if self.prec_mode == "cap":
+            return self._get_cap_prec()
         if isinstance(self.M, _curved_preconds()):
             return self.M
         if self._ring_unl_cache is None:
@@ -5294,6 +5301,9 @@ class WienerFilter:
             self._ring_len_cache = (op, M_len, S_len, tol_in, snr_max)
             return self._ring_len_cache
         op_d = _CurvedDatOp(op)
+        if self.prec_mode == "cap":
+            self._ring_len_cache = (op_d, self._get_cap_prec(), None, 1e-3, 1.0)
+            return self._ring_len_cache
 
         Ninv_peak = noise.max_Ninv_spec(ld)
         snr_max = 1.0
@@ -5490,6 +5500,9 @@ class WienerFilter:
     def _solve_pixel_dual(self, st, d, u0, tol, maxiter, method, t0):
         """Solve the pixel-space dual system (I + W P B D C D^T B^T P^T W) y = W d."""
         op, fields, noise = self.op, self.fields, self.noise
+        if self.prec_mode == "cap" and method == "dual_fcg":
+            noise, sel = noise.observed_rings()
+            d = d if sel is None else tuple(x[sel] for x in d)
         go = self._zero_B
         is_zero = (st is None) or bool(st.get("is_zero", False))
         st_eff = None if is_zero else st
@@ -5588,7 +5601,14 @@ class WienerFilter:
 
         dc = None if use_curved_cgw else self._ensure_dual_cache()
 
+        cap = None
+        if self.prec_mode == "cap" and method == "dual_fcg":
+            from .caprings import CapDual
+            cap = CapDual(self, self._get_cap_prec(), st_eff)
+
         def A_dual(y):
+            if cap is not None:
+                return cap.A(y)
             Wy = noise.apply_ninv_sqrt_pix(y)
             h = noise.adj_beam(Wy)
             Dt_h = _apply_D(op, st_eff, h, fields, adjoint=True, grad_only_P=go)
@@ -5600,7 +5620,7 @@ class WienerFilter:
         bnorm_cached = None
         if u0 is not None:
             dy = getattr(u0, "_dual_y", None)
-            if dy is not None and len(dy) == len(b):
+            if dy is not None and [len(x) for x in dy] == [len(x) for x in b]:      # (prec="cap" leaves out unobserved rings)
                 y0 = tuple(np.asarray(a, dtype=np.float64) for a in dy)
                 if getattr(u0, "_dual_b_sig", None) == b_sig:
                     bnorm_cached = getattr(u0, "_dual_fcg_bnorm", None)
@@ -5636,7 +5656,10 @@ class WienerFilter:
             if use_curved_cgw:
                 # Unconditionally SPD CG-Woodbury inner preconditioner: M(r) = r - K * PCG(A0_wh(Clen), M_ring, K^T r)
                 op_d, M_ring_len, S_len, tol_in, snr_max = self._get_ring_len()
-                if getattr(M_ring_len, "is_disjoint", False):
+                if self.prec_mode == "cap":
+                    M_fcg = cap.M
+                    run_cgw_fcg = True
+                elif getattr(M_ring_len, "is_disjoint", False):
                     # Disjoint axisymmetric caps: Dual Block-Jacobi CG-Woodbury (exact at phi=0 and lensed phi!=0)
                     ld_i = int(op.lmax_dat)
                     S_use = PerMode(op_d, self._C_arr[:ld_i + 1], "dat", fields).sqrt() if is_zero else S_len
@@ -5933,10 +5956,13 @@ class WienerFilter:
                     if res[-1] > tol and it < maxiter:
                         # Breakdown or stagnation of the CG-Woodbury FCG: continue from the current iterate with the
                         # static dual Woodbury inner preconditioner (always SPD with dual_quad_norm)
-                        dc = self._ensure_dual_cache()
-                        A0_len, M_in_prec = dc["A0_dual_len"], dc["M_static_len"]
+                        if cap is None:
+                            dc = self._ensure_dual_cache()
+                            A0_len, M_in_prec = dc["A0_dual_len"], dc["M_static_len"]
 
                         def M_fcg2(r_pix):
+                            if cap is not None:
+                                return M_ring_len.apply_dual_bj(r_pix)    # (without the delensing part)
                             return _solve_dual_pcg(A0_len, M_in_prec, r_pix, noise, tol=0.1, maxiter=15)[0]
 
                         # (the cached |b|_M stays that of the primary preconditioner, which warm starts reuse)

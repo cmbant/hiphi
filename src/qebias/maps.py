@@ -41,8 +41,9 @@ def packed_index(lmax):
 
 
 def full_from_packed(alm, lmax):
-    """Real-field packed coefficients -> full array a[l, lmax + m] using a_{l,-m} = (-1)^m conj(a_lm)."""
-    l, m = packed_index(lmax)
+    """Real-field packed coefficients (to m = lmax, or the first ones to a smaller m) -> full array a[l, lmax + m] using
+    a_{l,-m} = (-1)^m conj(a_lm)."""
+    l, m = (i[:len(alm)] for i in packed_index(lmax))
     out = np.zeros((lmax + 1, 2 * lmax + 1), complex)
     out[l, lmax + m] = alm
     out[l, lmax - m] = (-1.0) ** m * np.conj(alm)
@@ -139,6 +140,50 @@ def realfield_split(a, lmax):
     return 0.5 * (ap + am), -0.5j * (ap - am)
 
 
+def cap_mmax(lmax, sin_theta):
+    """Largest order m of the spherical harmonics to lmax that is not negligible (below round-off) on rings of sin(theta) up
+    to sin_theta: they fall off exponentially for m > l sin(theta)."""
+    x = lmax * min(float(sin_theta), 1.0)
+    return int(min(lmax, np.ceil(x + 8.0 * (x + 1) ** (1 / 3) + 10)))
+
+
+def cut_m(alm, lmax, mmax):
+    """The coefficients with m <= mmax of the packed layout (ordered by m: the first ones)."""
+    return alm if mmax >= lmax else alm[..., :nalm(lmax, mmax)]
+
+
+def nalm(lmax, mmax):
+    """Number of packed coefficients with m <= mmax."""
+    return (mmax + 1) * (2 * lmax + 2 - mmax) // 2
+
+
+def pad_m(alm, lmax, mmax=None):
+    """Packed coefficients to some order m -> those to mmax (default lmax), with zeros at the missing ones."""
+    n = nalm(lmax, lmax if mmax is None else mmax)
+    if alm.shape[-1] >= n:
+        return alm[..., :n]
+    out = np.zeros(alm.shape[:-1] + (n,), alm.dtype)
+    out[..., :alm.shape[-1]] = alm
+    return out
+
+
+def ring_synthesis(alm, spin, lmax, geom, nthreads=None, mode="STANDARD", map=None):
+    """ducc0.sht.synthesis on the rings of `geom` (theta, nphi, phi0, ringstart) with only the orders m that reach them: the
+    same result, faster for rings that are all near the poles.  alm: packed coefficients (1 or 2, n) to m = lmax or to that
+    order."""
+    m = cap_mmax(lmax, np.sin(geom["theta"]).max()) if len(geom["theta"]) else 0
+    return ducc0.sht.synthesis(alm=cut_m(alm, lmax, m), spin=spin, lmax=lmax, mmax=m, mode=mode, map=map,
+                               nthreads=nthreads or config.NTHREADS, **geom)
+
+
+def ring_adjoint(map, spin, lmax, geom, nthreads=None, mode="STANDARD", pad=True, mtop=None):
+    """Adjoint of ring_synthesis (ducc0.sht.adjoint_synthesis), padded with zeros to order mtop (default lmax);
+    pad=False: without the zeros at larger m."""
+    m = cap_mmax(lmax, np.sin(geom["theta"]).max()) if len(geom["theta"]) else 0
+    alm = ducc0.sht.adjoint_synthesis(map=map, spin=spin, lmax=lmax, mmax=m, mode=mode, nthreads=nthreads or config.NTHREADS, **geom)
+    return pad_m(alm, lmax, mtop) if pad else alm
+
+
 class GLGrid:
     """Gauss-Legendre geometry exact for integrands of total band limit `band` (and syntheses up to `mmax`).
 
@@ -166,6 +211,17 @@ class GLGrid:
         self.wpix = np.repeat(ducc0.misc.GL_weights(self.nring, 1) / nphi, nphi)
         self.nthreads = nthreads or config.NTHREADS
 
+    def mtop(self, lmax):
+        """Largest order m of coefficients to lmax that the grid needs (CapGrid: those that reach the cap)"""
+        return lmax
+
+    def _alm2map(self, alm, spin, lmax, map):
+        ring_synthesis(alm, spin, lmax, self.geom, nthreads=self.nthreads, map=map)
+
+    def _map2alm(self, map, spin, lmax):
+        """Adjoint of the synthesis (no pixel weights), to m = mtop(lmax)"""
+        return ring_adjoint(map, spin, lmax, self.geom, nthreads=self.nthreads, pad=False)
+
     def _cmap(self):
         """Complex pixel buffer and its (2, npix) real view of the real and imaginary parts (ducc0 reads and writes
         the two components of a map through the view, without copies)."""
@@ -179,12 +235,11 @@ class GLGrid:
         has_c = c is not None and np.any(c)
         if not has_g and not has_c:
             return np.zeros(self.wpix.shape, complex)
-        kw = dict(lmax=lmax, nthreads=self.nthreads, **self.geom)
         f, v = self._cmap()
         if s == 0:
             for a, has, part in ((g, has_g, v[0:1]), (c, has_c, v[1:2])):
                 if has:
-                    ducc0.sht.synthesis(alm=np.ascontiguousarray(a, complex)[None, :], spin=0, map=part, **kw)
+                    self._alm2map(np.ascontiguousarray(a, complex)[None, :], 0, lmax, part)
                 else:
                     part[...] = 0.0
             return f
@@ -194,10 +249,10 @@ class GLGrid:
         g_ = np.zeros_like(c, complex) if not has_g else np.asarray(g, complex)
         c_ = np.zeros_like(g, complex) if not has_c else np.asarray(c, complex)
         if s > 0:   # Q + iU = -sum (G + iC) sY
-            ducc0.sht.synthesis(alm=np.stack([-g_, -c_]), spin=k, map=v, **kw)
+            self._alm2map(np.stack([-g_, -c_]), k, lmax, v)
             return f
         sg = (-1.0) ** k       # Q - iU = -(-1)^k sum (G - iC) (-k)Y
-        ducc0.sht.synthesis(alm=np.stack([-sg * g_, sg * c_]), spin=k, map=v, **kw)
+        self._alm2map(np.stack([-sg * g_, sg * c_]), k, lmax, v)
         return np.conj(f, out=f)
 
     def synth(self, a, s):
@@ -208,7 +263,6 @@ class GLGrid:
 
     def coeffs(self, f, s, lmax):
         """Full spin-s coefficients int d^2n conj(sY_lm(n)) f(n), l <= lmax, of a complex spin-s map f."""
-        kw = dict(lmax=lmax, nthreads=self.nthreads, **self.geom)
         k = abs(s)
         out = np.zeros((lmax + 1, 2 * lmax + 1), complex)
         if lmax < k:
@@ -218,12 +272,12 @@ class GLGrid:
         if s == 0:
             for part, fac in ((v[0:1], 1.0), (v[1:2], 1j)):
                 if np.any(part):
-                    a = ducc0.sht.adjoint_synthesis(map=part, spin=0, **kw)[0]
+                    a = self._map2alm(part, 0, lmax)[0]
                     out += fac * full_from_packed(a, lmax)
             return out
         if s < 0:
             np.conj(fw, out=fw)
-        G, C = ducc0.sht.adjoint_synthesis(map=v, spin=k, **kw)
+        G, C = self._map2alm(v, k, lmax)
         G, C = full_from_packed(G, lmax), full_from_packed(C, lmax)
         if s > 0:
             out = -(G + 1j * C)
@@ -231,6 +285,162 @@ class GLGrid:
             out = -(-1.0) ** k * (G - 1j * C)
         out[:k] = 0
         return out
+
+
+class CapGrid(GLGrid):
+    """The rings of the thinned GLGrid at colatitudes below `radius` (radians), for fields that vanish outside a cap around the
+    north pole: a small patch of the sky after a rotation of its centre to the pole (rotate_alm).  The syntheses and analyses use
+    the orders m <= mtop(lmax) alone, as the harmonics of larger m vanish there; they are exact otherwise (no flat-sky
+    approximation), and cost about the fraction of the sky covered, or somewhat more for small caps.  Use it as `grid` in qe_alm, mc_rdn0
+    and the other functions of this module.  Coefficients keep the usual layouts, with zeros for larger m: the coefficients of
+    a field with power outside the cap are those of the field cut at the edge.
+
+    taper: width (radians) of the outer part of the cap over which the pixel weights go smoothly to zero.  Without it the
+    edge is sharp, which is right for products that vanish before it (e.g. an apodized mask with a margin for the width of the
+    filter).  Give radius the radius of the patch plus this margin."""
+
+    def __init__(self, band, radius, mmax=0, nthreads=None, taper=0.0, thin=True):
+        super().__init__(band, mmax, nthreads=nthreads, thin=thin)
+        self.radius, self.taper = float(radius), float(taper)
+        if not 0 < self.radius <= np.pi:
+            raise ValueError(f"radius must be in (0, pi] radians, not {radius}")
+        if not 0 <= self.taper <= self.radius:
+            raise ValueError("taper must be between 0 and radius")
+        g = self.geom
+        n = int(np.searchsorted(g["theta"], self.radius, side="right"))
+        if n == 0:
+            raise ValueError("no rings within the radius")
+        self.geom = {k: v[:n] for k, v in g.items()}
+        nphi = self.geom["nphi"].astype(int)
+        self.nring, self.nphi = n, int(nphi.max())
+        self.wpix = self.wpix[:int(nphi.sum())].copy()
+        if self.taper:
+            x = np.clip((self.radius - self.geom["theta"]) / self.taper, 0, 1)
+            self.wpix *= np.repeat(x - np.sin(2 * np.pi * x) / (2 * np.pi), nphi)
+
+    def mtop(self, lmax):
+        return cap_mmax(lmax, np.sin(self.geom["theta"]).max())
+
+
+class CapTransform:
+    """ducc0.sht synthesis_general and its adjoint for points that all lie in a cap around the north pole, by the method of Carron &
+    Reinecke (arXiv:2603.17166), with the transforms of ducc0.  The field continued through the pole is periodic after a smooth window takes it to
+    zero beyond the last point, on a period 2 theta_max < 2 pi: its values on lmax_eff + 1 rings with theta < theta_max, a fraction of
+    about theta_max / pi of those of the sphere, give its Fourier coefficients, and a non-uniform FFT the values at the points.
+
+    loc: (n, 2) array of theta, phi; epsilon: accuracy (relative to the rms of the field), which sets the width of the window.
+    backend: "capsht" for the authors' faster C++ code (https://github.com/carronj/capsht), "ducc0" for the version here, None for capsht
+    where it is installed."""
+
+    def __init__(self, lmax, loc, epsilon=1e-7, nthreads=None, backend=None):
+        if backend not in (None, "capsht", "ducc0"):
+            raise ValueError("backend must be None, 'capsht' or 'ducc0'")
+        self._capsht = None
+        if backend != "ducc0":
+            try:
+                from capsht import experimental
+                self._capsht = experimental if hasattr(experimental, "adjoint_synthesis_general_cap") else None
+            except ImportError:
+                pass
+            if self._capsht is None and backend == "capsht":
+                raise ImportError("backend='capsht' needs capsht, from https://github.com/carronj/capsht")
+        self.backend = "ducc0" if self._capsht is None else "capsht"
+        self.lmax, self.epsilon, self.nthreads = int(lmax), float(epsilon), nthreads or config.NTHREADS
+        top = min(max(float(loc[:, 0].max()), 1e-3), np.pi) if len(loc) else 1e-3
+        # window: the integral of a bell exp(b sqrt(1 - x^2)), b = |ln epsilon|, over the optimal width
+        b = -np.log(self.epsilon)
+        width = np.sqrt(2 * b * top / max(self.lmax, 1))
+        self.theta_max = T = top + width
+        if T >= np.pi:
+            raise ValueError("the points reach too far from the pole: use ducc0.sht.synthesis_general")
+        self.mmax = M = cap_mmax(self.lmax, np.sin(min(T, np.pi / 2)))
+        if self._capsht is not None:
+            self._ckw = dict(lmax=self.lmax, mmax=M, loc=np.ascontiguousarray(loc, dtype=float), epsilon=self.epsilon,
+                             thtcap=top, eps_apo=width / top, nthreads=self.nthreads)
+            return
+        n = ducc0.fft.good_size(int(np.ceil((self.lmax + 2 * b / width) * T / np.pi)) + 1)
+        self.n, th = n, (np.arange(n) + 0.5) * T / n
+        u = np.linspace(-1, 1, 40001)
+        c = np.cumsum(np.exp(b * (np.sqrt(1 - u ** 2) - 1)))
+        self.window = np.interp(2 * np.clip((T - th) / width, 0, 1) - 1, u, (c - c[0]) / (c[-1] - c[0]))
+        m = np.arange(M + 1)
+        self._kw = dict(lmax=self.lmax, mval=m.astype(np.uint64), mstart=(m * (2 * self.lmax + 1 - m) // 2).astype(np.uint64),
+                        theta=th, nthreads=self.nthreads)
+        k = np.arange(-n, n)                                  # the samples j < 2 n are at (j + 1/2 - n) theta_max / n
+        self._phase = (np.exp(-1j * np.pi * k * (0.5 - n) / n) * (k > -n))[:, None] / (2 * n)
+        self._sign = (-1.0) ** m
+        self._nu = dict(coord=np.column_stack([loc[:, 0] * (np.pi / T), loc[:, 1]]), epsilon=self.epsilon, nthreads=self.nthreads,
+                        periodicity=2 * np.pi, fft_order=False)
+
+    def synthesis(self, alm, spin, mode="STANDARD", map=None):
+        """Real maps (1 or 2, n) of coefficients (1 or 2, nalm) to m = lmax, as ducc0.sht.synthesis_general"""
+        if self._capsht is not None:
+            alm = np.ascontiguousarray(cut_m(alm, self.lmax, self.mmax))
+            return self._capsht.synthesis_general_cap(alm=alm, spin=spin, mode=mode, map=map, **self._ckw)
+        n, M = self.n, self.mmax
+        leg = ducc0.sht.alm2leg(alm=cut_m(alm, self.lmax, M), spin=spin, mode=mode, **self._kw)
+        ct = leg.dtype
+        G = np.zeros((2 * n, 2 * M + 1), ct)
+        w = self.window.astype(leg.real.dtype)[:, None]
+        sg = (self._sign * (-1) ** spin).astype(leg.real.dtype)
+
+        def half(a):                                          # Fourier coefficients in theta, k = -n ... n - 1
+            a = a * w
+            F = ducc0.fft.c2c(np.concatenate([a[::-1] * sg, a]), axes=(0,), forward=True, nthreads=self.nthreads)
+            F = np.concatenate([F[n:], F[:n]])
+            F *= self._phase.astype(ct)
+            return F
+
+        out = np.empty((leg.shape[0], len(self._nu["coord"])), leg.real.dtype) if map is None else map
+        if leg.shape[0] == 1:
+            F = half(leg[0])
+            F[:, 1:] *= 2
+            G[:, M:] = F
+            out[0] = ducc0.nufft.u2nu(grid=G, forward=False, **self._nu).real
+        else:
+            G[:, M:] = half(leg[0] + 1j * leg[1])
+            G[1:, M - 1::-1] = np.conj(half(leg[0] - 1j * leg[1]))[:0:-1, 1:]
+            p = ducc0.nufft.u2nu(grid=G, forward=False, **self._nu)
+            out[0], out[1] = p.real, p.imag
+        return out
+
+    def adjoint(self, map, spin, mode="STANDARD", mtop=None):
+        """Coefficients (to m = mtop, by default lmax) of the transposed operation, as ducc0.sht.adjoint_synthesis_general"""
+        if self._capsht is not None:
+            return pad_m(self._capsht.adjoint_synthesis_general_cap(map=np.ascontiguousarray(map), spin=spin, mode=mode, **self._ckw), self.lmax,
+                         mtop)
+        n, M = self.n, self.mmax
+        p = map[0] + 1j * map[1] if len(map) == 2 else map[0].astype(np.result_type(map.dtype, np.complex64))
+        G = ducc0.nufft.nu2u(points=p, forward=True, out=np.empty((2 * n, 2 * M + 1), p.dtype), **self._nu)
+        rt = map.dtype
+        w = self.window.astype(rt)[:, None]
+        sg = (self._sign * (-1) ** spin).astype(rt)
+        ph = np.conj(self._phase).astype(p.dtype)
+
+        def rings(F):
+            F = F * ph
+            a = ducc0.fft.c2c(np.concatenate([F[n:], F[:n]]), axes=(0,), forward=False, nthreads=self.nthreads)
+            return (a[n:] + a[n - 1::-1] * sg) * w
+
+        a = rings(G[:, M:])
+        if len(map) == 2:                                     # the transforms of the real and imaginary parts
+            H = np.zeros((2 * n, M + 1), p.dtype)
+            H[1:] = np.conj(G[:0:-1, M::-1])
+            c = rings(H)
+            leg = np.stack([0.5 * (a + c), -0.5j * (a - c)]).astype(p.dtype)
+        else:
+            leg = a[None]
+        alm = ducc0.sht.leg2alm(leg=leg, spin=spin, mode=mode, **self._kw)
+        return pad_m(alm, self.lmax, mtop)
+
+
+def rotate_alm(alm, lon, lat, inverse=False, nthreads=None):
+    """Packed coefficients of a real scalar field, or of E or B, after the rotation that takes the point at longitude lon and latitude
+    lat (radians) to the north pole (inverse=True: back, from the pole to that point), for CapGrid."""
+    alm = np.asarray(alm, complex)
+    lmax, a = alm_lmax(alm), (-float(lon), float(lat) - np.pi / 2, 0.0)
+    return ducc0.sht.rotate_alm(np.ascontiguousarray(alm), lmax, *((-a[2], -a[1], -a[0]) if inverse else a),
+                                nthreads=nthreads or config.NTHREADS)
 
 
 def _packed_input(a, lmax, name):
@@ -262,7 +472,7 @@ def _spin_components_packed(est, tlm, elm, blm, l_idx, data=0):
     without expanding to full (l, m) layout; None entries denote identically zero arrays."""
     lmax = est.lmax
     F = est.filter(data)[:lmax + 1]
-    raw = [None if a is None else _packed_input(a, lmax, n) for a, n in ((tlm, "tlm"), (elm, "elm"), (blm, "blm"))]
+    raw = [None if a is None else _packed_input(a, lmax, n)[:len(l_idx)] for a, n in ((tlm, "tlm"), (elm, "elm"), (blm, "blm"))]
     has_im = np.iscomplexobj(F) and np.any(F.imag)
     Fr = F.real
     Fi = F.imag if has_im else None
@@ -364,7 +574,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
         for d in range(nmaps):
             _check_fields(ests, sky[d], names, (d,) * len(ests))
     grid = grid or GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads, thin=True)
-    l_idx, _ = packed_index(lmax)
+    l_idx = cut_m(packed_index(lmax)[0], lmax, grid.mtop(lmax))      # (with CapGrid the orders m that reach the cap alone)
     F_real = not (np.iscomplexobj(ests[0].F) and np.any(ests[0].F.imag))
     Xs = {}                           # filtered spin components of each sky and data map, made when a leg map needs them
 
@@ -536,6 +746,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     kept = {}             # coefficients of the groups that have a conjugate partner
     M_arr = np.arange(-Lmax, Lmax + 1)
     outs = [np.zeros((Lmax + 1, 2 * Lmax + 1), complex) for _ in ests]
+    used = slice(Lmax - grid.mtop(Lmax), Lmax + grid.mtop(Lmax) + 1)
     for key, ((terms, signs), uses) in work.items():
         S = key[0]
         if key in partner:
@@ -565,7 +776,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
             if key in keep:
                 kept[key] = c
         for ie, h in uses:
-            outs[ie] += h[:, None] * c
+            outs[ie][:, used] += h[:, None] * c[:, used]
     for e, a in zip(ests, outs):
         a[getattr(e, "sky_top", 2 * e.lmax) + 1:] = 0
     return outs if many else outs[0]

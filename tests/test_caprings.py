@@ -1,0 +1,244 @@
+"""Preconditioners for a small patch (prec="cap"), between the rings around the pole and on a plane, against dense and transform-based
+calculations, and patches away from the pole."""
+import ducc0
+import numpy as np
+import pytest
+
+from qebias import maps, spectra
+from qebias.iterative import CurvedPixelNoise, MAPLensing, PatchPixelNoise, gaussian_beam
+from qebias.iterative.capflat import CapFlatPrecond
+from qebias.iterative.caprings import CapDual, CapRingPrecond
+from qebias.iterative.noise import enclosing_circle
+
+DEG = np.pi / 180
+
+
+def patch(fields, lmax=100, nside=64, radius=20, depth=30.0, shape=None, full=False):
+    """Noise model on the HEALPix rings within radius; shape(theta, phi): relative inverse variance"""
+    hb = ducc0.healpix.Healpix_Base(nside, "RING")
+    g, wp = hb.sht_info(), 4 * np.pi / hb.npix()
+    k = np.ones(len(g["theta"]), bool) if full else g["theta"] < radius * DEG
+    n = int(g["nphi"][k].sum())
+    th, ph = hb.pix2ang(np.arange(n)).T
+    w = wp / (depth * DEG / 60) ** 2 * (th < radius * DEG)
+    if shape is not None:
+        w = w * shape(th, ph)
+    beam = gaussian_beam(20.0, lmax, lmin=2)
+    kw = dict(ninv_T=2 * w if "T" in fields else None, ninv_P=w if "E" in fields else None, beam_T=beam, beam_P=beam, fields=fields,
+              nthreads=1)
+    if full:
+        return CurvedPixelNoise.healpix(nside, lmax, **kw)
+    return CurvedPixelNoise({a: g[a][k] for a in ("theta", "nphi", "phi0", "ringstart")}, lmax, wpix=wp, **kw)
+
+
+def dense(noise, C):
+    """1 + W P B C B^T P^T W, column by column"""
+    idx = ["TEB".index(f) for f in noise.fields]
+    Cl = C[maps.packed_index(noise.lmax_dat)[0]][:, idx][:, :, idx]
+    n, nc = noise.npix, len(idx)
+    A = np.empty((nc * n, nc * n))
+    for j in range(nc * n):
+        x = np.zeros((nc, n))
+        x.flat[j] = 1
+        a = np.einsum("lij,jl->il", Cl, noise.adj_beam(noise.apply_ninv_sqrt_pix(tuple(x))))
+        A[:, j] = np.concatenate(noise.apply_ninv_sqrt_pix(noise.signal_to_data(a))) + x.ravel()
+    return A
+
+
+@pytest.fixture(scope="module")
+def spec():
+    return spectra.camb_spectra(900)
+
+
+@pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
+def test_inverse(fields, spec):
+    # S/N >> 1, and HEALPix rings that alias orders near the pole
+    C = spectra.matrices(spec, 100, response="len")[0]
+    N = patch(fields, radius=12, depth=10.0)
+    M, A = CapRingPrecond(N, C, fields), dense(N, C)
+    inv = np.array([np.concatenate(M.apply_dual_bj(np.split(e, M.nc))) for e in np.eye(len(A))]).T
+    w = np.linalg.eigvals(inv @ A)
+    assert M.even and M._npol > 0 and np.abs(w - 1).max() < 0.15 and np.abs(inv - inv.T).max() < 1e-6
+    # varying depth and a hole; data with the covariance A.  (Orders aliased below eps = 1e-2 are approximate: < 10% as above)
+    N = patch(fields, radius=12, depth=60.0, shape=lambda t, p: (1 + 0.5 * np.cos(p) * t / (12 * DEG))
+              * (np.hypot(t * np.cos(p) - 0.1, t * np.sin(p)) > 0.02))
+    M, A = CapRingPrecond(N, C, fields), dense(N, C)
+    M.tol_inner = 1e-4                                        # (the default is looser: test_choice_and_solution)
+    r = np.linalg.cholesky(A) @ np.random.default_rng(1).standard_normal(len(A))
+    e = np.concatenate(M.apply_dual_bj(np.split(r, M.nc), maxiter_in=300)) - np.linalg.solve(A, r)
+    assert not M.even and np.sqrt(e @ A @ e / len(A)) < 0.1
+
+
+def test_different_noise_of_stokes_parameters(spec):
+    # T observed in a smaller area than Q and U, which have correlated noise in its outer part alone
+    C = spectra.matrices(spec, 100, response="len")[0]
+    N = patch("TEB", radius=12, depth=40.0)
+    th = np.repeat(N.geom["theta"], N.geom["nphi"].astype(int))
+    N.ninv_T = N.ninv_T * (th < 8 * DEG)
+    w = N.ninv_P[0]
+    N.ninv_P = (w, 0.8 * w * (th > 8 * DEG), w)
+    M, A = CapRingPrecond(N, C, "TEB"), dense(N, C)
+    M.tol_inner = 1e-4
+    r = np.linalg.cholesky(A) @ np.random.default_rng(1).standard_normal(len(A))
+    e = np.concatenate(M.apply_dual_bj(np.split(r, 3), maxiter_in=300)) - np.linalg.solve(A, r)
+    assert not M.even and np.sqrt(e @ A @ e / len(A)) < 0.1
+
+
+def check_solution(noise, a, b, maxiter):
+    d, phi = a.simulate(np.random.default_rng(2))
+    d = noise.prepare_data(*d)
+    for st in (None, a.op.deflection(phi)):
+        x, y = (m.wf.solve(st, d, tol=1e-7, maxiter=60, method="dual_fcg") for m in (a, b))
+        assert x[3]["converged"] and x[3]["iters"] <= maxiter, x[3]["iters"]
+        assert np.abs(x[0] - y[0]).max() < 1e-4 * np.abs(y[0]).max() and abs(x[3]["r_ninv_r"] / y[3]["r_ninv_r"] - 1) < 1e-5
+    return d, st, x
+
+
+KW = dict(Lmax=80, lmax_unl=130, mf="none", nthreads=1, cap=True)
+
+
+def test_plane(spec):
+    # inverse of the covariance of the patch with correlated noise of Q and U and a hole
+    C = spectra.matrices(spec, 100, response="len")[0]
+    N = patch("EB", radius=8, depth=20.0, shape=lambda t, p: (1 + 0.5 * np.cos(p) * t / (8 * DEG))
+              * (np.hypot(t * np.cos(p) - 0.05, t * np.sin(p)) > 0.02))
+    w = N.ninv_P[0]
+    N.ninv_P = (w, 0.6 * w, 0.7 * w)
+    M, A = CapFlatPrecond(N, None, C, "EB"), dense(N, C)
+    M.tol = M.tol_many = 1e-3
+    r = np.linalg.cholesky(A) @ np.random.default_rng(1).standard_normal(len(A))
+    e = np.concatenate(M.apply_dual_bj(np.split(r, 2))) - np.linalg.solve(A, r)
+    assert M.inner < 60 and np.sqrt(e @ A @ e / len(A)) < 0.3
+
+
+def test_choice_and_solution(spec):
+    hole = lambda t, p: (np.hypot(t * np.cos(p) - 0.1, t * np.sin(p)) > 0.02) * (1 + 0.4 * np.cos(p))      # noqa: E731
+    sky = patch("EB", depth=5.0, radius=12, shape=hole, full=True)
+    rings, sel = sky.observed_rings()
+    assert rings.npix < sky.npix / 8 and np.array_equal(rings.ninv_P[0], sky.ninv_P[0][sel]) and sky.observed_rings()[0] is rings
+    a = MAPLensing(noise=sky, spec=spec, **KW)
+    b = MAPLensing(noise=sky, spec=spec, prec="multigrid", cg_method="dual_fcg", **KW)
+    assert a.prec == "cap" and a.cg_method == "dual_fcg" and "on a plane" in a.describe()
+    d, st, x = check_solution(sky, a, b, 20)
+    z = a.wf.solve(st, d, tol=1e-6, maxiter=100, method="data")             # (another method, for which it is not used)
+    assert z[3]["converged"] and np.abs(z[0] - x[0]).max() < 1e-2 * np.abs(x[0]).max()
+    y = a.wf.solve(st, d, u0=x[2], tol=1e-6, maxiter=100, method="data")    # (from a solution without the unobserved rings)
+    assert y[3]["converged"] and y[3]["iters"] < z[3]["iters"]
+    # the filter of the quadratic estimate shares the preconditioner for phi = 0
+    assert a.wf_qe._get_cap_prec() is a.wf._get_cap_prec()
+    # with matrices between the rings
+    a.wf._ring_unl_cache = a.wf._ring_len_cache = None
+    a.wf._ring_unl_cache = CapRingPrecond(rings, a.wf._Clen_arr, "EB")
+    check_solution(sky, a, b, 15)
+    # for the temperature, and for high S/N at lmax in a large patch where the plane is not accurate enough
+    for N in patch("T", depth=20.0), patch("EB", depth=5.0):
+        assert "between the rings" in MAPLensing(noise=N, spec=spec, **KW).describe()
+
+
+def test_square_patch(spec):
+    shape = lambda t, p: np.maximum(np.abs(np.cos(p)), np.abs(np.sin(p))) * t < 8 * DEG                    # noqa: E731
+    for f, depth, its in ("EB", 5.0, 30), ("TEB", 30.0, 50):
+        square = patch(f, depth=depth, shape=shape)
+        a = MAPLensing(noise=square, spec=spec, **KW)
+        assert a.prec == "cap" and "on a plane" in a.describe()
+        check_solution(square, a, MAPLensing(noise=square, spec=spec, prec="multigrid", cg_method="dual_fcg", **KW), its)
+
+
+def test_plane_with_curl(spec):
+    # the lensing of the preconditioner is that of the operator, also for a curl potential
+    N = patch("EB", depth=5.0, radius=8)
+    a = MAPLensing(noise=N, spec=spec, **KW)
+    rng = np.random.default_rng(3)
+    big = np.zeros((81, 3, 3))
+    big[2:, 0, 0] = 30 * spec["pp"][2:81]
+    phi, omega = (maps.gaussian_alm(big, rng=rng)[0] for i in range(2))
+    r = tuple(rng.standard_normal((2, N.npix)) * (N.ninv_P[0] > 0))
+    exact = [CapDual(a.wf, a.wf._get_cap_prec(), a.op.deflection(phi, o)) for o in (omega, 0 * omega)]
+    size = lambda x: np.linalg.norm(np.stack(x))                                                            # noqa: E731
+    err = []
+    for D in exact:
+        D.plane.tol = D.plane.tol_many = 1e-3
+        err.append(size(np.subtract(exact[0].A(D.M(r)), r)) / size(r))
+    assert err[0] < 0.3 * err[1], err
+
+
+def test_patch_away_from_the_pole(spec):
+    hb = ducc0.healpix.Healpix_Base(64, "RING")
+    v = hb.pix2vec(np.arange(hb.npix()))
+    c = np.array([-np.sin(50 * DEG), 0, np.cos(50 * DEG)])
+    w = 1e4 * (v @ c > np.cos(8 * DEG)) * (1 + v[:, 1])
+    beam = gaussian_beam(20.0, 100, lmin=2)
+    N = CurvedPixelNoise.healpix(64, 100, ninv_T=w / 100, ninv_P=(w, 0.3 * w, 2 * w), beam_T=beam, beam_P=beam, fields="TEB", nthreads=1)
+    with pytest.warns(UserWarning, match="circle of [78].. degrees .* longitude 1[78].*latitude [34].*at_pole"):
+        MAPLensing(noise=N, spec=spec, **KW)
+    P = N.at_pole()
+    assert P.npix == np.sum(w > 0) and P.angles()[0].max() < 8.2 * DEG
+    # the transforms, with Q and U for the original meridians
+    C = spectra.matrices(spec, 100, response="len")[0]
+    x = maps.gaussian_alm(C, rng=1)
+    a, b = N.signal_to_data(np.stack(x)), P.signal_to_data(np.stack([P.to_patch(y) for y in x]))
+    assert all(np.abs(p[P.sel] - q).max() < 1e-6 * np.abs(q).max() for p, q in zip(a, b))
+    back = N.adj_beam([np.bincount(P.sel, q, N.npix) for q in b])
+    assert np.abs(np.stack([P.to_sky(y) for y in P.adj_beam(b)]) - back).max() < 1e-6 * np.abs(back).max()
+    # the same from the positions of the pixels
+    Q = PatchPixelNoise(*N.angles(), 100, w / 100, (w, 0.3 * w, 2 * w), beam, beam, wpix=N.wpix, nthreads=1, centre=P.centre)
+    assert np.allclose(np.stack(Q.signal_to_data(np.stack(x))), np.stack(P.signal_to_data(np.stack(x))), atol=1e-6)
+    # reconstruction from the original maps, with two choices of the point at the pole
+    N = CurvedPixelNoise.healpix(64, 100, ninv_P=(w, 0.3 * w, 2 * w), beam_P=beam, fields="EB", nthreads=1)
+    P, P2 = N.at_pole(), N.at_pole((P.centre[0] + 0.1, P.centre[1] - 0.05))
+    d = N.signal_to_data(maps.gaussian_alm(C, rng=1)[1:])
+    d = [None] + [x + y for x, y in zip(d, N.simulate_noise(4))]
+    u = []
+    for p in P, P2:
+        mp = MAPLensing(noise=p, spec=spec, **KW)
+        assert mp.prec == "cap"
+        u.append(p.to_sky(mp.run(*d, n_iter=2, cg_tol=1e-6).phi[-1]))
+    diff = maps.alm_power(u[1] - u[0]), maps.alm_power(u[0])
+    assert np.sum(diff[0][10:]) < 1e-2 * np.sum(diff[1][10:]), diff[0] / diff[1]
+    # data drawn for the observed pixels alone
+    d, phi = mp.simulate(np.random.default_rng(2))
+    assert len(d[1]) == P.npix and np.array_equal(P.prepare_data(*d)[1], d[2])
+    with pytest.raises(ValueError, match="PatchPixelNoise needs"):
+        MAPLensing(noise=P, spec=spec, **dict(KW, prec="multigrid"))
+
+
+def test_mean_field_of_patch(spec):
+    # the default (Monte Carlo) mean field, and the same patch at the pole without a change of frame
+    N = patch("EB", depth=20.0, radius=10, full=True)
+    kw = dict(KW, mf="hybrid")
+    a, b = (MAPLensing(noise=n, spec=spec, **kw) for n in (N, N.at_pole((0.0, np.pi / 2))))
+    d, _ = a.simulate(np.random.default_rng(3))
+    x, y = (m.run(*d, n_iter=2, cg_tol=1e-6, mf_sims=2).phi[-1] for m in (a, b))
+    z = MAPLensing(noise=N, spec=spec, **KW).run(*d, n_iter=2, cg_tol=1e-6).phi[-1]
+    size = lambda p: np.sqrt(np.sum(maps.alm_power(p)[2:]))                                                  # noqa: E731
+    assert size(x - y) < 1e-3 * size(x) < size(x - z)
+
+
+def test_enclosing_circle():
+    # half of a disc: the centre is that of its diameter, not the mean of the points
+    x = np.linspace(-1, 1, 201) * 10 * DEG
+    x, y = (a.ravel() for a in np.meshgrid(x, x[100:]))
+    k = np.hypot(x, y) <= 10 * DEG
+    lon, lat, r = enclosing_circle(np.pi / 2 - y[k], x[k])
+    assert np.hypot(lon, lat) < 1 * DEG and abs(r - 10 * DEG) < 0.3 * DEG
+
+
+def test_very_small_patch(spec):
+    # 1 deg^2, with the data-space equation from the lensing of the full sky
+    from qebias.iterative import CurvedLensingOp
+    N = patch("EB", lmax=500, nside=256, radius=0.6, depth=5.0)
+    beam = gaussian_beam(2.0, 500, lmin=2)
+    N = CurvedPixelNoise(N.geom, 500, ninv_P=N.ninv_P[0], beam_P=beam, fields="EB", wpix=N.wpix, nthreads=1)
+    a = MAPLensing(noise=N, spec=spec, Lmax=500, lmax_unl=700, mf="none", nthreads=1, cap=True)
+    assert a.prec == "cap" and N.npix < 30
+    d, phi = a.simulate(np.random.default_rng(4))
+    d = N.prepare_data(q=d[1], u=d[2])
+    _, _, u, info = a.wf.solve(a.op.deflection(phi), d, tol=1e-7, maxiter=60, method="dual_fcg")
+    assert info["converged"] and info["iters"] <= 12
+    full = CurvedLensingOp(500, 700, band=1700, nthreads=1)
+    st, y = full.deflection(phi), u._dual_y
+    e, b = N.adj_beam(N.apply_ninv_sqrt_pix(y))
+    e, b = full.forward(st, None, *a.wf.C(np.stack(full.adjoint(st, None, e, b)[1:])))[1:]
+    r = [p + q - s for p, q, s in zip(y, N.apply_ninv_sqrt_pix(N.signal_to_data(np.stack([e, b]))), N.apply_ninv_sqrt_pix(d))]
+    # a solution with this residual differs by much less than the noise
+    assert N.pix_dot(r, r) < 1e-3 * 2 * N.npix < N.pix_dot(y, y)
