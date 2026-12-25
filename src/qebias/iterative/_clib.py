@@ -1,4 +1,4 @@
-"""Loader of the iterative C kernels (_hodlr.c, _tiles.c): compiled at run time with $CC (default cc) into
+"""Loader of the iterative C kernels (_hodlr.c, _tiles.c, _flat.c): compiled at run time with $CC (default cc) into
 config.cache_dir(), returning None if compilation is unavailable so callers fall back cleanly to Python."""
 import ctypes
 import hashlib
@@ -99,6 +99,19 @@ def _setup_tiles(dll):
     dll.tiles_apply.restype, dll.tiles_apply.argtypes = i, [n, p, p, p, p, p, i, n, p, i]
 
 
+def _setup_flat(dll):
+    i, n, d, p = ctypes.c_int, ctypes.c_long, ctypes.c_double, ctypes.c_void_p
+    dll.permode_flat.restype, dll.permode_flat.argtypes = None, [n, i, i, p, p, p, p, p, p, n, n]
+    dll.dot_flat.restype, dll.dot_flat.argtypes = d, [n, i, p, p, p, n, n]
+    for s in ("d", "s"):
+        for name, args in (("scatter", [n, n, p, d, p, p, p, p, p, n, n]), ("gather", [n, n, n, p, d, p, p, p, p, p, n, n]),
+                           ("herm_pack", [n, p, p])):
+            f = getattr(dll, f"{name}_{s}")
+            f.restype, f.argtypes = None, args
+    dll.strips_apply.restype, dll.strips_apply.argtypes = i, [n, p, p, p, p, p, n, n, p, p, p]
+    dll.flat_tiles_apply.restype, dll.flat_tiles_apply.argtypes = i, [n, p, p, p, p, p, i, n, n, p, p, p]
+
+
 def lib():
     """The kernels of _hodlr.c, or None."""
     return _get("hodlr", _setup_hodlr)
@@ -107,3 +120,8 @@ def lib():
 def tiles():
     """The kernels of _tiles.c, or None."""
     return _get("tiles", _setup_tiles)
+
+
+def flat():
+    """The kernels of _flat.c, or None."""
+    return _get("flat", _setup_flat)

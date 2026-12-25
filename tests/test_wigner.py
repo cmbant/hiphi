@@ -151,3 +151,20 @@ def test_many_empty():
     assert len(r1) == 1 and r1[0].shape == (2,) and np.all(r1[0] == 0)
     r2 = corr.wigc_many([(np.zeros(0), 0, 0)], np.zeros(0), 5)
     assert len(r2) == 1 and r2[0].shape == (6,) and np.all(r2[0] == 0)
+
+
+def test_pairs():
+    """wig_pairs and wigc_pairs are wig and wigc for the spins s and -s."""
+    rng = np.random.default_rng(3)
+    lmax, theta = 30, np.sort(rng.uniform(0, np.pi, 40))
+    cl, x = rng.standard_normal((2, lmax + 1)), rng.standard_normal((2, 2, len(theta)))
+    for m, s in (((1, 3), 1), ((2, 4), 2), ((3, 5), 3)):
+        ref = [[corr.wig(c, theta, mi, t) for c, mi in zip(cl, m)] for t in (s, -s)]
+        assert np.allclose(corr.wig_pairs(cl, theta, m, s), ref, rtol=0, atol=1e-12)
+        ref = [corr.wigc(p, theta, mi, s, lmax) + corr.wigc(q, theta, mi, -s, lmax) for p, q, mi in zip(*x, m)]
+        assert np.allclose(corr.wigc_pairs(*x, theta, m, s, lmax), ref, rtol=0, atol=1e-12)
+    for lmax in (0, 1, 2):                                                       # below the larger spin
+        ref = [[corr.wig(c[:lmax + 1], theta, mi, t) for c, mi in zip(cl, (1, 3))] for t in (1, -1)]
+        assert np.allclose(corr.wig_pairs(cl[:, :lmax + 1], theta, (1, 3), 1), ref, rtol=0, atol=1e-12)
+        ref = [corr.wigc(p, theta, mi, 1, lmax) + corr.wigc(q, theta, mi, -1, lmax) for p, q, mi in zip(*x, (1, 3))]
+        assert np.allclose(corr.wigc_pairs(*x, theta, (1, 3), 1, lmax), ref, rtol=0, atol=1e-12)

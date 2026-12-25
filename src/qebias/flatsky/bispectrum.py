@@ -45,6 +45,8 @@ normalization "kappa" (sqrt(L(L+1)) for "deflection", 1 for "phi" and for other 
   T0(L1, L2, L3) = n_x n_y n_z T0u(v1, v2) / (R_x R_y R_z)                   N^(0)_{xhat yhat zhat}
   T2(L1, L2, L3) = n_x n_y n_z T2loop(v1, v2) / (R_x R_y R_z)                N^(1)_{T, xhat yhat zhat}
   pair_kernels(L1, L2, L3, clpp)  normalized (qv, wq, K, Q) from pair_loops  N^(2)_P = Q C^{kappa a}_{L3}
+  rings(L1, L2, L3, clpp)         8 Tr[G_x D G_y D G_z D] at the order of the signal (6-D quasi-Monte Carlo)
+  terms(L1, L2, L3, clpp)         all the terms of the bispectrum of reconstructions, or of reconstructions and tracers
   N2_M(Ls, clpp)                  second-order mean-squared power bias       (1/2) int_q R2_x conj(R2_y) C^pp C^pp
   N32_M(Ls, B)                    mean term of the N^(3/2) power bias of a lens bispectrum B (pair term: flatsky.n32)
   N32_cross(Ls, B)                N^(3/2) bias of the cross-spectrum with an external field
@@ -852,9 +854,6 @@ class FlatKernels:
                 grp_A.append(uA)
                 grp_off.append(len(tB))
 
-        half_w = 0.5 * self.edge
-        band_lo_in_a = np.ascontiguousarray(np.maximum(band_i0_a, band_i0_a - 0.5 + half_w), dtype=np.float64)
-        band_hi_in_a = np.ascontiguousarray(np.minimum(band_i1_a, band_i1_a + 0.5 - half_w), dtype=np.float64)
         grp_A_a = np.ascontiguousarray(grp_A, dtype=np.int32)
         grp_off_a = np.ascontiguousarray(grp_off, dtype=np.int32)
         tB_a = np.ascontiguousarray(tB, dtype=np.int32)
@@ -872,8 +871,6 @@ class FlatKernels:
         ed.leg_has_im = leg_has_im.ctypes.data
         ed.band_i0 = band_i0_a.ctypes.data
         ed.band_i1 = band_i1_a.ctypes.data
-        ed.band_lo_in = band_lo_in_a.ctypes.data
-        ed.band_hi_in = band_hi_in_a.ctypes.data
         ed.band_off = band_off_a.ctypes.data
         ed.ent_slot = ent_slot_a.ctypes.data
         ed.leg_w = leg_w_a.ctypes.data
@@ -891,7 +888,7 @@ class FlatKernels:
             ed.rmax2 = rmax * rmax
         else:
             ed.rmin2, ed.rmax2 = 1.0, 0.0
-        keep = (leg_s_a, leg_bmask, leg_has_im, band_i0_a, band_i1_a, band_lo_in_a, band_hi_in_a, band_off_a,
+        keep = (leg_s_a, leg_bmask, leg_has_im, band_i0_a, band_i1_a, band_off_a,
                 ent_slot_a, leg_w_a, grp_A_a, grp_off_a, tB_a, thr_a, thi_a)
         return ed, keep
 
@@ -1066,19 +1063,6 @@ class FlatKernels:
         if sd_r is not None and ed_r is not None:
             if ed_r.nterms == 0:
                 return np.zeros(nq_, complex) if np.ndim(q1) > 1 else 0.0j
-            if nq_ == 1:
-                lv = np.ascontiguousarray(self.lv, dtype=np.float64)
-                w = np.ascontiguousarray(self.w, dtype=np.float64)
-                re = ctypes.c_double(0.0)
-                _bispec_call("r2u_single_real_c",
-                    ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
-                    ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
-                    ctypes.c_double(float(q1s[0, 0])), ctypes.c_double(float(q1s[0, 1])),
-                    ctypes.c_double(float(q3s[0, 0])), ctypes.c_double(float(q3s[0, 1])),
-                    ctypes.c_int(_FIELD_CODE[kinds[0]]), ctypes.c_int(_FIELD_CODE[kinds[1]]),
-                    ctypes.byref(ed_r), ctypes.byref(sd_r), ctypes.byref(re), ctypes.c_int(self.nt))
-                val = complex(re.value, 0.0)
-                return np.array([val], complex) if np.ndim(q1) > 1 else val
             lv_nz, Gw = self._eval_Gw_nz_real(ed_r, L1, act)
             if len(lv_nz) == 0:
                 out = np.zeros(nq_, complex)
@@ -1534,7 +1518,7 @@ class FlatKernels:
         Q = _real(nxy / _fnorm(L3, norm, "lens") * S3u / denom)
         return qv, wq, K, Q
 
-    def T2(self, L1, L2, L3, clpp, norm="kappa", nq=(80, 32), qmin=2.0, q=None, qmax=None):
+    def T1(self, L1, L2, L3, clpp, norm="kappa", nq=(80, 32), qmin=2.0, q=None, qmax=None):
         """Normalized coupled first-order (N1-type) triple cumulant N^(1)_T of estimators x, y, z on the triangle
         (L1, L2, L3) (wrapper around T2loop, parallel to T0).  For squeezed triangles the three rings nearly cancel
         and need the 80 radial lens modes of the default nq (40 are up to 40% off).  Returns 0.0 if a normalizing response vanishes;
@@ -1549,6 +1533,100 @@ class FlatKernels:
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
         return _real(n * t2 / denom)
 
+    T2 = T1                # earlier name (T2 of terms and rings has three lens-induced covariances)
+
+    # ---- rings of three lens-induced covariances -------------------------------------------------------------------
+    def _ring_values(self, v, l, q, p, bisp):
+        """Sum over the placements of the second-order link of Tr[G f G f G f2], and Tr[G f G f G f] (if bisp), at the points
+        l, q, p (arrays (n, 2)): one CMB mode, and the lens modes of the first two links (_bispec.c, ring_lensed_c)."""
+        l, q, p, v = (np.ascontiguousarray(a, dtype=np.float64) for a in (l, q, p, v))
+        ests = self.x, self.y, self.z
+        g, b = np.zeros(len(l)), np.zeros(len(l)) if bisp else None
+        act = self._active(*ests)
+        if not act:
+            return g, b
+        name, (sd, keep) = "ring_lensed_real_c", self._spec_real_c(act)
+        eds = [self._pack_est_real(e, x, act) for e, x in zip(ests, v)] if sd is not None else [(None, None)]
+        if any(e[0] is None for e in eds):
+            name, (sd, keep) = "ring_lensed_c", self._spec_c(act)
+            eds = [self._pack_est(e, x, act) for e, x in zip(ests, v)]
+        if any(e[0].nterms == 0 for e in eds):
+            return g, b
+        ptr = lambda a: ctypes.c_void_p(None if a is None else a.ctypes.data)  # noqa: E731
+        _bispec_call(name, ctypes.c_long(len(l)), ptr(l), ptr(q), ptr(p), ptr(v), (ctypes.c_void_p * 3)(*(ctypes.addressof(e[0]) for e in eds)),
+                     ctypes.byref(sd), ptr(g), ptr(b), ctypes.c_int(self.nt))
+        return g, b
+
+    def rings(self, L1, L2, L3, clpp, bispectrum=None, norm="kappa", n=2 ** 16, nrep=8, qmin=2.0, qmax=None, seed=0):
+        """Rings of three lens-induced covariances in the third cumulant of the normalized estimators x, y, z,
+        8 Tr[G_x D G_y D G_z D], at the order of the signal: (T2) two first-order links and one of second order, whose lens modes are
+        contracted with those of the other two by clpp (three placements), and (T32) three first-order links with the bispectrum
+        of the lenses (as in terms; None: 0).  They are not removed by realization-dependent subtraction.
+
+        The integrals over one CMB mode and two lens modes in [qmin, qmax] (default 2 lmax) use nrep independently scrambled Sobol
+        sequences of n points (a power of two), with the density of the moduli adapted to the integrands in short first runs.
+        Returns (T2, T32), and their standard errors from the scatter of the sequences: with the defaults (about a second) typically
+        0.5-2% of T2, more where the placements cancel (some squeezed triangles).  The response spectra should reach lmax + min(qmax, 2000), as for the means of terms."""
+        from scipy.stats import qmc
+
+        from .n32 import phi_bispectrum
+        ests = self.x, self.y, self.z
+        self._check_L((L1, L2, L3), ests)
+        if int(nrep) < 2:
+            raise ValueError("nrep must be at least 2")
+        qmax = 2.0 * self.lmax if qmax is None else float(qmax)
+        if not 0 < qmin < qmax:
+            raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qmax}")
+        clpp = np.asarray(clpp, float)
+        if clpp.ndim != 1 or qmax - self.shift > len(clpp) - 1:
+            raise ValueError(f"clpp must be a one-dimensional array to qmax = {qmax:g}")
+        have = min(len(self.Cg), len(self.Cg if self.Ht is None else self.Ht)) - 1
+        need = self.lmax + min(int(np.ceil(qmax)), N2M_QMAX_MARGIN)
+        if have < need:
+            raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, needed for "
+                             "the second-order response (Cresp / gradgrad, or spec_lmax)")
+        v = self.vectors(L1, L2, L3)
+        nrm = 8 * np.prod([self._mean_norm(i, e, L, norm) for i, (e, L) in enumerate(zip(ests, (L1, L2, L3)))])
+        b = None if bispectrum is None else phi_bispectrum(bispectrum, norm, self.shift, qmin, qmax)
+
+        def run(n, seed, maps, bisp=False):
+            """The integrands at the points of one sequence, and the moduli (l, ln q, ln p); maps: nodes and cell densities."""
+            u = qmc.Sobol(6, seed=seed).random(n)
+            x, k, w = [], [], 1 / (2 * np.pi) ** 3
+            for j, (t, d) in enumerate(maps):
+                c = np.concatenate([[0.0], np.cumsum(d * np.diff(t))])
+                i = np.clip(np.searchsorted(c, u[:, 2 * j], side="right") - 1, 0, len(d) - 1)
+                x.append(t[i] + (u[:, 2 * j] - c[i]) / d[i])
+                r = np.exp(x[j]) if j else x[j]
+                w = w * r ** (2 if j else 1) / d[i]
+                a = 2 * np.pi * u[:, 2 * j + 1]
+                k.append(np.stack([r * np.cos(a), r * np.sin(a)], -1))
+            g, h = self._ring_values(v, *k, bisp)
+            _, q, p = k
+            g = g * w * _interp(clpp, self._t(q)) * _interp(clpp, self._t(p))
+            if bisp:
+                ok = np.flatnonzero(h)
+                h[ok] *= w[ok] * b(*(np.hypot(*m[ok].T) for m in (q, p, q + p)))
+            return x, g, h
+
+        nodes = [np.linspace(0, self._rmax() + self.edge / 2, 25)] + [np.linspace(np.log(qmin), np.log(qmax), 25)] * 2
+        maps = [(t, np.full(24, 1 / (t[-1] - t[0]))) for t in nodes]
+        rng = np.random.SeedSequence(seed).generate_state(int(nrep) + 2)
+        for s in rng[:2]:              # density proportional to the rms of the (normalized) integrands over the other variables
+            x, *gh = run(2 ** 14, s, maps, b is not None)
+            w = sum(y ** 2 / np.sum(y ** 2) for y in gh if y is not None and np.any(y))
+            if not np.any(w):
+                return np.zeros(2), np.zeros(2)
+            rms2 = [np.histogram(y, t, weights=w)[0] * d for y, (t, d) in zip(x, maps)]
+            rms2[1] = rms2[2] = rms2[1] + rms2[2]
+            maps = []
+            for t, y in zip(nodes, rms2):
+                y = np.sqrt(np.convolve(np.pad(y, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid"))
+                maps.append((t, 0.9 * y / np.sum(y * np.diff(t)) + 0.1 / (t[-1] - t[0])))
+        val = np.array([[np.mean(g), 0.0 if h is None else np.mean(h)] for _, g, h in (run(int(n), s, maps, b is not None) for s in rng[2:])])
+        val = np.real(nrm * val)
+        return val.mean(0), val.std(0, ddof=1) / np.sqrt(len(val))
+
     # ---- all the terms of a reconstruction bispectrum ---------------------------------------------------------------
     def _rotated(self, i):
         """These kernels with the estimators (x, y, z) replaced by the cyclic permutation that starts with the i-th."""
@@ -1559,12 +1637,13 @@ class FlatKernels:
         return k
 
     def terms(self, L1, L2, L3, clpp, tracers=(), bispectrum=None, norm="kappa", nq=(48, 32), nq_T2=(80, 32), qmin=2.0,
-              qmax=None):
+              qmax=None, n_rings=2 ** 16):
         """Terms of the bispectrum of three reconstructions (x, y, z), of two and a tracer a (tracers = [C^{kappa a}]) or
         of one and two tracers (tracers = [C^{kappa a}, C^{kappa b}]), at the multipoles L1, L2, L3 with the tracers last.
         clpp: the lensing power spectrum; the tracer spectra are arrays from L = 0 in the normalization norm of the lenses.
         bispectrum: optional B(L1, L2, L3) of the lenses (and tracers), a function of arrays of multipoles in the
-        normalization norm.  Returns a dictionary with
+        normalization norm; tabulate a slow one (TabulatedBispectrum), as the rings evaluate it at 10^5 to 10^6 triangles.  Returns
+        a dictionary with
 
           signal  the bispectrum (with bispectrum)
           M       second-order means, R C C for each reconstruction
@@ -1573,11 +1652,12 @@ class FlatKernels:
           P2      pairs with both covariances induced by lenses: response of N1 to a lens, Q C, and the N1 kernel
                   with the second-order mean of the third reconstruction
           P32     the N1 kernel with the bispectrum of the lenses (with bispectrum)
+          T2, T32 rings of three lens-induced covariances (three reconstructions): of second order in clpp, and with the
+                  bispectrum of the lenses (with bispectrum); see rings, which also gives their Monte Carlo errors
           raw     sum of all of these
-          rd      the sum after realization-dependent subtraction (maps.rd_bispectrum): signal + M + P2 + P32
+          rd      the sum after realization-dependent subtraction (maps.rd_bispectrum): signal + M + P2 + P32 + T2 + T32
 
-        Rings of three lens-induced covariances are not included (three reconstructions only; for equilateral triangles
-        about 0.2 of P2 + P32 at L = 1000 for low-noise polarization, less at lower L).  qmax is the largest lens mode of the loops, default 2 lmax.
+        qmax is the largest lens mode of the loops, default 2 lmax.  n_rings: points per sequence of rings (0: leave T2 and T32 out).
         For the second-order mean in P2 the response spectra and gradgrad must reach lmax + min(qmax, 2000), and lens modes
         beyond their range are left out."""
         if len(tracers) > 2:
@@ -1587,7 +1667,8 @@ class FlatKernels:
         legs = (self.x, self.y, self.z)[:n]
         self._check_L(L, legs + (None,) * len(tracers))
         clpp = np.asarray(clpp, float)
-        r = [self._mean_norm(i, e, L[i], norm) * self.response(np.array([L[i] + self.shift, 0.0]), e, "lens")
+        r = [(1.0 if self._norm(i, e, L[i]) != 0 else 0.0) if e.field == "lens" else
+             self._mean_norm(i, e, L[i], norm) * self.response(np.array([L[i] + self.shift, 0.0]), e, "lens")
              / _fnorm(L[i], norm, "lens") for i, e in enumerate(legs)]                    # 1 for lensing estimators
         for name, c, top in [("clpp", clpp, max(L[:n]))] + [("tracers", np.asarray(c), x) for c, x in zip(tracers, L[n:])]:
             if len(c) - 1 < top:
@@ -1609,7 +1690,11 @@ class FlatKernels:
                 raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, needed for "
                                  "the second-order response (Cresp / gradgrad, or spec_lmax)")
             o["T0"] = self.T0(*L, norm=norm)
-            o["T1"] = self.T2(*L, clpp, norm=norm, nq=nq_T2, qmin=qmin, qmax=qm)
+            o["T1"] = self.T1(*L, clpp, norm=norm, nq=nq_T2, qmin=qmin, qmax=qm)
+            if n_rings:
+                (o["T2"], t), _ = self.rings(*L, clpp, bispectrum, norm=norm, n=n_rings, qmin=qmin, qmax=qm)
+                if bispectrum is not None:
+                    o["T32"] = t
         for i in range(n):
             j, m = (i + 1) % 3, (i + 2) % 3
             k = self._rotated(i)
@@ -1635,7 +1720,7 @@ class FlatKernels:
                 o["P2"] += np.sum(w * r2 * _interp(clpp, q - self.shift) * _interp(clpp, p - self.shift))
         o = {a: _real(v) for a, v in o.items()}
         o["raw"] = sum(o.values())
-        o["rd"] = sum(o.get(a, 0.0) for a in ("signal", "M", "P2", "P32"))
+        o["rd"] = sum(o.get(a, 0.0) for a in ("signal", "M", "P2", "P32", "T2", "T32"))
         return o
 
     # ---- second-order mean-squared power-spectrum bias N^(2)_M ----------------------------------------------------
@@ -1756,7 +1841,7 @@ class FlatKernels:
         ("curl": field rotation from post-Born lensing or gravitational waves, cl = C^omegaomega of the curl potential;
         "rot": anisotropic birefringence; "tau", "amp", or "src": modulations and sources), e.g. the bias of a lensing power
         spectrum by rotation, or of a birefringence estimate by itself.  cl: the power spectrum indexed by multipole, to qmax
-        (default max(2 lmax, lmax + 2000), as N2_M; the N1 of a field with power at higher q needs a larger one).  norm: of the
+        (default 2 lmax, where the kernel vanishes beyond; pass a smaller qmax to truncate the lens modes).  norm: of the
         output, for lensing and curl estimators.  Correlations of the field with the unlensed CMB are not included."""
         Ls = np.atleast_1d(np.asarray(Ls, float))
         lmin_L = 1 if (self.x.field in ("lens", "curl") or self.y.field in ("lens", "curl")) else 0
@@ -1820,7 +1905,8 @@ class FlatKernels:
         for i, L in enumerate(Ls):
             Lv = np.array([L + self.shift, 0.0])
             nx, ny = self._mean_norm(0, self.x, L, norm), self._mean_norm(1, self.y, L, norm)
-            rx, ry = (self.response(Lv, e, "lens") for e in (self.x, self.y))
+            rx, ry = (self._norm(j, e, L) if e.field == "lens" else self.response(Lv, e, "lens")
+                      for j, e in enumerate((self.x, self.y)))
             out[i] = nx * np.conj(ny) * (rx * np.conj(my[i]) + mx[i] * np.conj(ry))
         return _real_arr(out)
 

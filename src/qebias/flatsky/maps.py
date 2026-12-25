@@ -18,6 +18,7 @@ to reuse the geometry, spin phases and interpolated leg/output weights across an
 """
 import itertools
 import warnings
+import weakref
 
 import numpy as np
 import ducc0
@@ -595,14 +596,14 @@ def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
     of the lattice sums: for temperature at lmax = 3000 the response of the actual lattice differs from the
     continuum by 0.1-0.4% (10 degree box) and up to 0.5% at its lowest mode (20 degrees), and by more for coarse
     lattices; calibrate with simulations (the cross-spectrum with the input) for that.  The interpolant of each
-    reconstruction, lattice and shift is computed once per callable (pass the same callable to calls that share
-    them); response="flat" makes one per call (in the MC helpers one for all their simulations)."""
+    reconstruction, lattice and shift is computed once and kept as long as the reconstruction: per callable, or for response="flat"
+    for all calls."""
     dl, dense, step, ratio = float(dl), int(dense), int(step), float(ratio)
     if not dl > 0:
         raise ValueError("dl must be positive")
     if dense < 0 or step < 1 or not ratio > 1:
         raise ValueError("need dense >= 0, step >= 1 and ratio > 1")
-    cache = {}
+    cache = weakref.WeakKeyDictionary()
 
     def response(rec, n, box, shift):
         from .biases import FlatSkyBiases
@@ -611,9 +612,13 @@ def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
             raise TypeError("flat_response needs a Reconstruction (with est, Ctot, Cresp, Lmax and field)")
         lx, ly = lgrid(n, box)
         t = np.hypot(lx, ly) - shift
-        key = (id(rec), int(n), float(box), float(shift))
-        hit = cache.get(key)
-        if hit is None or hit[0] is not rec:
+        key = (int(n), float(box), float(shift))
+        try:
+            tables = cache.setdefault(rec, {})
+        except TypeError:              # a stand-in for a Reconstruction without a hash or weak references
+            tables = {}
+        hit = tables.get(key)
+        if hit is None:
             # only the multipoles that the lattice samples: from below its smallest nonzero |L| to Lmax, and L = 0
             # for the mode L = 0 when shift <= 0 (where normalize_flat keeps it)
             Lo = int(max(0, min(np.floor(2 * np.pi / box - shift) - 1, rec.Lmax)))
@@ -680,8 +685,8 @@ def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
                     return out
             else:
                 f = lowf
-            hit = cache[key] = (rec, f, R0, float(Ln[-1]))
-        _, f, R0, Lend = hit
+            hit = tables[key] = (f, R0, float(Ln[-1]))
+        f, R0, Lend = hit
         out = f(np.minimum(t, Lend))          # (beyond the last node: modes that normalize_flat drops)
         if R0 is not None:
             out = np.where(np.hypot(lx, ly) == 0, R0, out)
@@ -691,11 +696,14 @@ def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
     return response
 
 
+_FLAT_RESPONSE = flat_response()          # that of response="flat"
+
+
 def _resolve_response(response):
     if isinstance(response, str):
         if response != "flat":
             raise ValueError(f"response must be None, 'flat' or a callable, not {response!r}")
-        return flat_response()
+        return _FLAT_RESPONSE
     return response
 
 

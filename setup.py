@@ -3,6 +3,7 @@ one the package still installs and compiles the kernels at first use (qebias/ful
 import hashlib
 import os
 import sys
+import sysconfig
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
@@ -17,7 +18,12 @@ class OptionalBuildExt(build_ext):
 
 
 omp = [] if sys.platform == "darwin" else ["-fopenmp"]
-native = ["-march=native"] if os.environ.get("QEBIAS_NATIVE", "1") == "1" else []
+if os.environ.get("QEBIAS_NATIVE", "1") == "1":
+    arch = ["-march=native"]
+elif sysconfig.get_platform().endswith(("x86_64", "amd64")):
+    arch = ["-mavx2", "-mfma"]          # to run elsewhere, e.g. wheels (a CPU without AVX2 compiles the kernels at first use)
+else:
+    arch = []
 
 
 def ext(name, src):
@@ -26,7 +32,8 @@ def ext(name, src):
     with open(src, "rb") as f:
         tag = hashlib.sha1(f.read()).hexdigest()
     return Extension(name, [src], define_macros=[("QEBIAS_PYMODULE", "1"), ("QEBIAS_SRC_HASH", f'"{tag}"')],
-                     extra_compile_args=["-O3"] + native + omp, extra_link_args=omp, libraries=["m"])
+                     depends=["src/qebias/_module.h"], extra_compile_args=["-O3"] + arch + omp, extra_link_args=omp,
+                     libraries=["m"])
 
 
 exts = [ext("qebias.fullsky._smaps", "src/qebias/fullsky/_smaps.c"),

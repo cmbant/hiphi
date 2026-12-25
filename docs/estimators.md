@@ -1,0 +1,104 @@
+# Estimators
+
+Everything in [biases](biases.md) and [simulations](simulations.md) works in the same way for all of these.
+
+## Other fields
+
+`Reconstruction(exp, fields, field=...)` takes one of `qb.FIELDS`:
+
+| `field` | distortion |
+|---|---|
+| `"lens"` (default), `"curl"` | gradient and curl lensing (`curl=True` is the same as `"curl"`) |
+| `"amp"` | amplitude modulation, delta X = x X for T and Q +- iU |
+| `"tau"` | patchy screening, X -> exp(-tau) X (the opposite response to `"amp"`) |
+| `"rot"` | rotation, Q + iU -> exp(2 i alpha)(Q + iU), alpha in radians |
+| `"src"` | unresolved point sources, delta <T(n) T(n')> = S(n) delta(n, n'), temperature only, S in muK^2 sr |
+
+```python
+tau = qb.Reconstruction(exp, "TEB", field="tau", spec=rec.spec)
+N0_tau, N1_tau = tau.N0(), tau.N1()        # norm applies only to lensing and curl: tau is not rescaled
+rot = qb.Reconstruction(exp, field="rot", pairs="EB", spec=rec.spec)
+R_src = rec.response("src")                # point-source response of the lensing estimator
+```
+
+The weights use the lensed spectra, and the estimators are normalized by their linear response to the field, which is
+all that is needed for a field that vanishes under the null hypothesis. Their N1, N2 and N2_M are those from lensing.
+`rec.primary_lensing()` is the lensing bias
+|R^phi/R|^2 C^phiphi of a non-lensing estimator that adds to its N1 (`rec.cross(other).primary_lensing()` for a cross-spectrum, e.g. tau x phi).
+
+**Amplitude and tau estimators with BB pairs.** The lensing B modes are of first order in the lenses, so when the
+observed B modes are mostly lensing, N2 and N2_M of these estimators are comparable to N1. `rec.N1()` warns when more
+than 30% of the B power in the band is lensing: add `rec.N2` and `rec.N2_M`, or leave the BB pair out with `pairs=`
+(e.g. `"TT,TE,EE,EB,TB"`, with `joint=True` for the joint filter). Lensing estimators, also those hardened against
+`"amp"`, are not affected.
+
+## Hu-Okamoto pairs
+
+`pairs="TT,TE,EE,EB,TB"` (any subset) builds the estimators from separately filtered fields, each pair XY taking both
+orderings. These are the conventional separable approximations (TE in particular is not the optimal TE-only estimator),
+so N0 and the response differ, and the normalized N0 is N0u / R^2. Without `pairs` the estimator is the global
+minimum-variance (GMV) one of the `fields`, with the joint inverse-covariance filter.
+
+## Bias hardening and crosses
+
+`rec.hardened("src")` (or `("src", "amp")`, any fields) subtracts the quadratic estimators of those fields with the same
+filter, weighted per L so that the response to each of them vanishes (Namikawa, Hanson & Takahashi 2013). It is a
+`Reconstruction` like any other.
+
+Sources with a common shape are hardened against with a profile, `rec.hardened(qb.Profile(u_l))`: the source field adds
+`u_l1 u_l2` times itself to the covariance of the temperature multipoles `l1`, `l2` (Sailer, Schaan & Ferraro 2020). A
+beam-deconvolved point source has `u_l = 1`; for clusters `u_l` is, for example, the square root of their power
+spectrum. `Reconstruction(exp, "T", field=qb.Profile(u_l))` is the estimator of the source field itself.
+
+`rec.cross(other)` accepts estimators of any fields and with different lmax.
+
+## Different maps for the two legs
+
+```python
+cut = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=2000, lmax_P=3000)
+rec2 = qb.Reconstruction(exp, "T", spec=rec.spec, exp_grad=cut, symmetrize="optimal")   # gradient leg to l = 2000
+splits = rec.cross(rec, noise_cross=0)                                       # two maps with independent noise
+```
+
+`exp_grad` makes the gradient leg from a second map with its own noise, cuts and filter, e.g. one cleaned of
+foregrounds. On its own this estimator is very noisy at low L: with these cuts the temperature N0 at L = 5 is 120 times
+that without the lower cut. `symmetrize=True` takes the mean with the maps exchanged (3.3 times), but is up to 10%
+noisier than the single estimator at high L. `symmetrize="optimal"` combines the two with the weights at each L that
+give the smallest N0, and is never noisier than either. `noise_cross` is the noise that the maps have in common: `None`
+for the same map with other cuts, `0` for independent noise, or cross-spectra `(N_T, N_P)`. The functions on maps then
+take a tuple of maps for each field (`qe_alm(rec, (t1, t2), (e1, e2), (b1, b2))`).
+
+## Shear and dilation
+
+These use a part of the angular dependence of the temperature weights, which can be less sensitive to foregrounds. There
+are two kinds.
+
+- `Reconstruction(exp, "T", weights="shear")` or `"dilation"`: the angular moments m = 2 and 0 of the full-sky weights
+  at fixed `l1 + l2`, orthogonal on the sphere (Carron & Lewis 2024) apart from the effect of the band limits at L near
+  lmax. They are sums of 21 (shear) or 17 (dilation) separable terms, with no approximation in the angular dependence.
+  The best dependence on `l1 + l2` is approximated, at a cost of about 10% or less in variance for `L <= lmax / 2`
+  (`rec.est.efficiency`; `weights_kw=dict(basis="full")` is closer to optimal, and slower).
+  `weights_kw=dict(sources="src")` (or a `Profile`) gives shear weights without response to these sources at each `l1 +
+  l2`. At low L this is much less sensitive to errors in the assumed profile than `Reconstruction(exp, "T",
+  weights="shear").hardened("src")`, which cancels only the total response but often has a lower noise. Use `lmin` of
+  about 30 or more.
+- `weights="squeezed-shear"` or `"squeezed-dilation"`: the approximate weights of the flat-sky limit `L << l` (Schaan &
+  Ferraro 2019; Qu, Challinor & Sherwin 2023). They have 2 terms and 1, so they are faster, and at low L their noise is
+  similar. At higher L they are not orthogonal to isotropic signals, and the noise is infinite where the response goes
+  through zero.
+
+## Your own estimator
+
+Any other separable estimator is a sum of products of two filtered maps ("legs", see `qebias/estimators.py`), and is
+used through `est=` of `Reconstruction` or the [lower-level classes](biases.md#lower-level). For example, continuing
+from the code there, an estimator of sources with a Gaussian profile from temperature, and its response to lensing:
+
+```python
+l = np.arange(lmax + 1)
+u = np.exp(-l * (l + 1) * np.radians(2 / 60) ** 2 / (16 * np.log(2)))   # profile of FWHM 2 arcmin
+F_T = qb.inverse_filter(Ctot, exp.lmin, exp.lmax_T, 0)                  # temperature only
+leg = qb.Leg(0, {0: u})                                                 # spin 0, u_l times the filtered T
+prof = qb.Estimator([qb.Term(leg, leg, 0.5 * np.ones(2 * lmax + 1))], F_T)
+pb = qb.FullSkyBiases(prof, prof, Ctot, Cg, Cperp=Cp)
+N0u, R_lens = pb.N0u().real, pb.response(field="lens").real
+```

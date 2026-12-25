@@ -1,0 +1,60 @@
+# Accuracy: simulations and other codes
+
+What the results were compared with, and how well they agree. Most of these are in `tests/`.
+
+## Exact calculations
+
+- `test_dense.py`: response, N0 and N1 against brute-force linear algebra at low lmax, for lensing, curl and random
+  general estimators; `test_fields.py`: the same for the other fields and Hu-Okamoto pairs.
+- `test_perp.py`: the perpendicular spectra in the response and N1, full sky against flat sky and against a direct
+  Wigner-3j evaluation.
+- `test_flat_twocentre.py`: flat-sky N1 at all L against the calculation for each multipole.
+- `test_n32.py`: the N^(3/2) pair term against lattice sums.
+
+## Other codes
+
+The tests are skipped where the code is not installed (`test_lensitbiases.py` needs `LENSITBIASES` pointing to a
+checkout).
+
+| code | compared | agreement |
+|---|---|---|
+| [plancklens](https://github.com/carronj/plancklens) | temperature source hardening (`ptt_bh_s`): response and N0 | 3e-6 |
+| | iterated N0 (`n0s.get_N0_iter`), with the same spectra in the response and `unresolved_E=False` | 1e-4 |
+| [tempura](https://github.com/simonsobs/tempura) | normalizations and cross-responses of Hu-Okamoto lensing, curl, amplitude, rotation and source estimators | 1e-5 |
+| [falafel](https://github.com/simonsobs/falafel) | estimators on maps | round-off |
+| [lensitbiases](https://github.com/NextGenCMB/lensitbiases) | flat-sky response and N1 | `test_lensitbiases.py` |
+| qescov | temperature N1; full-sky Gaussian bispectrum against the flat-sky `T0` | 0.4% (`T0`, sides >= 100) |
+| [delensalot](https://github.com/NextGenCMB/delensalot) | MAP estimates on the full sky | [dev/delensalot_comparison.md](../dev/delensalot_comparison.md) |
+| [LensIt](https://github.com/carronj/lensit) | flat-sky lensing, Wiener filter and MAP with masks | [dev/lensit_comparison.md](../dev/lensit_comparison.md) |
+| Fabbian, Lewis & Beck (2019) | N^(3/2) of the cross-spectrum with the true lenses for a CMB-S4-like survey, TT and EB, LSS and post-Born separately | 3-5% at 40 <= L <= 1000 |
+
+## Simulations of the biases
+
+- **N1 on the full sky** (`mc_n1_check.py`), polarization at 1 muK-arcmin and 30 <= l <= 1000, where N1 is 9-29% of N0:
+  agreement within the errors of 0.2-0.4% of N1 in ten bands from L = 30 to 1000, also for GMV. The curl estimators
+  agree once the pair bias N2 is added (chi^2 = 8.9 for eleven bands, 33 without it).
+- **N1 of other estimators** (1 muK-arcmin, 30 <= l <= 500): rotation within errors of 0.2-0.9% of N1, GMV x
+  polarization within 0.4-0.6%, and temperature amplitude and sources, whose N1 is below 0.6% of N0, within 1-3e-4 N0.
+  Source-hardened GMV on flat boxes to lmax 2000: within errors of 0.7-1.6%.
+- **N2**: for the polarization amplitude estimator at 1 muK-arcmin and lmax 500 the simulated bias exceeds N1 by 0.10 N0
+  at L < 30, and N1 + N2 reproduces it (chi^2 = 7.6 for six bands, 1370 for N1 alone).
+- **N^(3/2)** (`mc_n32_check.py`), lenses of local type, lmax 1000, 1 muK-arcmin GMV: the bias of the cross-spectrum is
+  0.998 +- 0.007 of the prediction and the pair term 1.000 +- 0.013.
+- **N1 from curl deflections**: 0.995 +- 0.006 of the prediction for EB.
+- **Response** (`mc_response_check.py`): the polarization response agrees to 0.05-0.13% at L >= 100, and the L = 1
+  responses within errors of 0.5-1%.
+
+## MAP reconstruction
+
+- The squared correlation with the input agrees with C^pp / (C^pp + N0 + N1) of `IterativeLensing` to within 0.01 in
+  bands above L = 100 for 1 muK-arcmin, 1 arcmin and lmax 3000 on the flat sky, and at 5 muK-arcmin and lmax 1500 on the
+  full sky. N1 matters here: without it the prediction is 3-4% high at L > 700 for polarization. At lmax 1000 the model
+  is within about 1% at L < 700, and at lmax 500 it is too optimistic above L of about 200.
+- The response is within 3% of `IterativeLensing.W` for lmax 2000-3000 (5% in the last band), but not at lower lmax: for
+  EB at 1.4 muK-arcmin and lmax 1000 it is about 25% higher at L = 500-700 and 60% higher at L = 700-1000.
+  `mp.expected_response()` includes this.
+- Debiased spectra from `calibrate_debias` recovered the input within about 2 sigma in every band for flat EB at 1 and 5
+  muK-arcmin and lmax 1200, isotropic EB on the sphere and masked flat EB, including bands with N0 up to 80 times the
+  signal. Check new configurations on simulations.
+- With `cap=True` the lenses of a patch of 10 degrees radius (lmax 1000, 4 muK-arcmin) agree with those of the full-sky
+  calculation to 0.4% rms (3% at L = 2-10), from the lensing of the sky beyond the cap.

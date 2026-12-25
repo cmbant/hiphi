@@ -91,8 +91,6 @@ class EstDataRealC(ctypes.Structure):
         ("leg_has_im", ctypes.c_void_p),
         ("band_i0", ctypes.c_void_p),
         ("band_i1", ctypes.c_void_p),
-        ("band_lo_in", ctypes.c_void_p),
-        ("band_hi_in", ctypes.c_void_p),
         ("band_off", ctypes.c_void_p),
         ("ent_slot", ctypes.c_void_p),
         ("leg_w", ctypes.c_void_p),
@@ -142,8 +140,8 @@ def _load():
     dll = ctypes.CDLL(library("qebias.flatsky._bispec", src, _compile))
     for name in (
         "eval_G_grid_c", "r2u_single_c", "r2u_c", "su_c", "t0u_c", "pair_loops_c", "ring110_c", "response_c",
-        "eval_G_grid_real_c", "r2u_single_real_c", "r2u_real_c", "su_real_c", "t0u_real_c",
-        "pair_loops_real_c", "ring110_real_c", "response_real_c", "n2_links_c", "n2_sum_f", "n2_sum_d",
+        "eval_G_grid_real_c", "r2u_real_c", "su_real_c", "t0u_real_c",
+        "pair_loops_real_c", "ring110_real_c", "response_real_c", "ring_lensed_c", "ring_lensed_real_c", "n2_links_c", "n2_sum_f", "n2_sum_d",
     ):
         getattr(dll, name).restype = ctypes.c_int   # 0, or nonzero when a heap allocation failed (see check_alloc)
     return dll

@@ -7,15 +7,11 @@
  * (lens, curl, amp, tau, rot, src; optional Cperp), and second-order responses f2 (gradient or
  * exact gradgrad tensor, lens and curl modes).  Identical to the reference numpy implementation up
  * to floating-point rounding.
+ * The *_real_c versions, for real TEB weights and spectra (all the usual estimators), work on several points at a time.
  */
 #ifdef QEBIAS_PYMODULE
-#include <Python.h>
-static struct PyModuleDef bispec_module = {PyModuleDef_HEAD_INIT, "_bispec", NULL, -1, NULL};
-PyMODINIT_FUNC PyInit__bispec(void) { return PyModule_Create(&bispec_module); }
-#ifdef QEBIAS_SRC_HASH
-/* hash of this file at build time: the loader recompiles when the source has changed since */
-const char *qebias_src_hash(void) { return QEBIAS_SRC_HASH; }
-#endif
+#include "../_module.h"
+QEBIAS_MODULE(_bispec)
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -24,8 +20,13 @@ const char *qebias_src_hash(void) { return QEBIAS_SRC_HASH; }
 
 #include <complex.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef __AVX__
+#include <immintrin.h>
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -1142,8 +1143,6 @@ typedef struct {
     const int *leg_has_im;       /* [nlegs] 1 if leg has any nonzero imaginary entry, else 0 */
     const int *band_i0;          /* [n_bands] */
     const int *band_i1;          /* [n_bands] */
-    const double *band_lo_in;    /* [n_bands] interior start where cov == 1 and t >= bi0 */
-    const double *band_hi_in;    /* [n_bands] interior end where cov == 1 and t < bi1 */
     const int *band_off;         /* [n_bands + 1] */
     const int *ent_slot;         /* [n_ent]: u * (2*na) + is_im * na + ia */
     const double *leg_w;         /* [(lmax + 1) * n_ent] */
@@ -1157,36 +1156,6 @@ typedef struct {
     double rmin2;
     double rmax2;
 } EstDataReal;
-
-static inline void calc_band_fast(int bi0, int bi1, double lo_in, double hi_in,
-                                  double t, double half_w, double inv_w, BandCoef *bc) {
-    if (__builtin_expect(t >= lo_in && t < hi_in, 1)) {
-        int i = (int)t;
-        double f = t - (double)i;
-        bc->i0 = i; bc->i1 = i + 1;
-        bc->w0 = 1.0 - f; bc->w1 = f;
-        return;
-    }
-    double hi = fmin(t + half_w, (double)bi1 + 0.5);
-    double lo = fmax(t - half_w, (double)bi0 - 0.5);
-    if (hi <= lo) {
-        bc->i0 = bi0; bc->i1 = bi0; bc->w0 = 0.0; bc->w1 = 0.0;
-        return;
-    }
-    double cov = (hi - lo) * inv_w;
-    if (cov > 1.0) cov = 1.0;
-    if (t <= (double)bi0) {
-        bc->i0 = bi0; bc->i1 = bi0; bc->w0 = cov; bc->w1 = 0.0;
-    } else if (t >= (double)bi1) {
-        bc->i0 = bi1; bc->i1 = bi1; bc->w0 = cov; bc->w1 = 0.0;
-    } else {
-        int i = (int)t;
-        double f = t - (double)i;
-        bc->i0 = i; bc->i1 = i + 1;
-        bc->w0 = (1.0 - f) * cov;
-        bc->w1 = f * cov;
-    }
-}
 
 static inline int interp_r4(const double *tab, int n_len, double t, double *out) {
     if (__builtin_expect(n_len <= 0 || t < -1.0 || t > (double)n_len, 0)) {
@@ -1210,26 +1179,6 @@ static inline int interp_r4(const double *tab, int n_len, double t, double *out)
     return 1;
 }
 
-static inline int interp_r2(const double *tab, int n_len, double t, double *out) {
-    if (__builtin_expect(n_len <= 0 || t < -1.0 || t > (double)n_len, 0)) {
-        out[0] = 0.0; out[1] = 0.0;
-        return 0;
-    }
-    int n = n_len - 1;
-    if (__builtin_expect(t >= 0.0 && t < (double)n, 1)) {
-        int i = (int)t;
-        double f = t - (double)i, f1 = 1.0 - f;
-        const double *a0 = tab + (size_t)i * 2;
-        const double *a1 = a0 + 2;
-        out[0] = a0[0] * f1 + a1[0] * f;
-        out[1] = a0[1] * f1 + a1[1] * f;
-        return 1;
-    }
-    const double *a = (t <= 0.0) ? tab : (tab + (size_t)n * 2);
-    out[0] = a[0]; out[1] = a[1];
-    return 1;
-}
-
 static inline int interp_r10(const double *tab, int n_len, double t, double *out) {
     if (__builtin_expect(n_len <= 0 || t < -1.0 || t > (double)n_len, 0)) {
         for (int k = 0; k < 10; k++) out[k] = 0.0;
@@ -1247,518 +1196,6 @@ static inline int interp_r10(const double *tab, int n_len, double t, double *out
     const double *a = (t <= 0.0) ? tab : (tab + (size_t)n * 10);
     for (int k = 0; k < 10; k++) out[k] = a[k];
     return 1;
-}
-
-/* Core real-TEB G evaluator given precomputed (r1, c1, s1) and (r2, c2, s2). */
-static inline int eval_G_teb_core(const EstDataReal *E, double shift, double edge, double inv_edge,
-                                  double r1, double c1, double s1,
-                                  double r2, double c2, double s2,
-                                  double *G) {
-    int na = E->na, nlegs = E->nlegs, n_ent = E->n_ent, n_bands = E->n_bands;
-    double t1 = r1 - shift, t2 = r2 - shift;
-    double half_w = 0.5 * edge;
-
-    BandCoef bc1_stk[MAX_STACK_BANDS], bc2_stk[MAX_STACK_BANDS];
-    BandCoef *bc1 = (n_bands <= MAX_STACK_BANDS) ? bc1_stk : (BandCoef *)malloc((size_t)n_bands * sizeof(BandCoef));
-    BandCoef *bc2 = (n_bands <= MAX_STACK_BANDS) ? bc2_stk : (BandCoef *)malloc((size_t)n_bands * sizeof(BandCoef));
-    if (!bc1 || !bc2) {
-        if (n_bands > MAX_STACK_BANDS) { free(bc1); free(bc2); }
-        return -1;
-    }
-    unsigned int bm1 = 0u, bm2 = 0u;
-    for (int b = 0; b < n_bands; b++) {
-        int bi0 = E->band_i0[b], bi1 = E->band_i1[b];
-        double lo_in = E->band_lo_in[b], hi_in = E->band_hi_in[b];
-        calc_band_fast(bi0, bi1, lo_in, hi_in, t1, half_w, inv_edge, &bc1[b]);
-        calc_band_fast(bi0, bi1, lo_in, hi_in, t2, half_w, inv_edge, &bc2[b]);
-        unsigned int bit = (n_bands <= 32) ? (1u << b) : 1u;
-        if (bc1[b].w0 != 0.0 || bc1[b].w1 != 0.0) bm1 |= bit;
-        if (bc2[b].w0 != 0.0 || bc2[b].w1 != 0.0) bm2 |= bit;
-    }
-    if (!bm1 || !bm2) {
-        if (n_bands > MAX_STACK_BANDS) { free(bc1); free(bc2); }
-        return 0;
-    }
-
-    int wlen = nlegs * 2 * na;
-    double W1_stk[MAX_STACK_LEGS * 6], W2_stk[MAX_STACK_LEGS * 6];
-    double *W1 = (nlegs <= MAX_STACK_LEGS) ? W1_stk : (double *)malloc((size_t)wlen * sizeof(double));
-    double *W2 = (nlegs <= MAX_STACK_LEGS) ? W2_stk : (double *)malloc((size_t)wlen * sizeof(double));
-    if (!W1 || !W2) {
-        if (nlegs > MAX_STACK_LEGS) { free(W1); free(W2); }
-        if (n_bands > MAX_STACK_BANDS) { free(bc1); free(bc2); }
-        return -1;
-    }
-    for (int k = 0; k < wlen; k++) { W1[k] = 0.0; W2[k] = 0.0; }
-
-    for (int b = 0; b < n_bands; b++) {
-        int e0 = E->band_off[b], e1 = E->band_off[b + 1];
-        if (bc1[b].w0 != 0.0 || bc1[b].w1 != 0.0) {
-            const double *ra = E->leg_w + (size_t)bc1[b].i0 * n_ent;
-            const double *rb = E->leg_w + (size_t)bc1[b].i1 * n_ent;
-            double w0 = bc1[b].w0, w1 = bc1[b].w1;
-            for (int e = e0; e < e1; e++) W1[E->ent_slot[e]] = ra[e] * w0 + rb[e] * w1;
-        }
-        if (bc2[b].w0 != 0.0 || bc2[b].w1 != 0.0) {
-            const double *ra = E->leg_w + (size_t)bc2[b].i0 * n_ent;
-            const double *rb = E->leg_w + (size_t)bc2[b].i1 * n_ent;
-            double w0 = bc2[b].w0, w1 = bc2[b].w1;
-            for (int e = e0; e < e1; e++) W2[E->ent_slot[e]] = ra[e] * w0 + rb[e] * w1;
-        }
-    }
-
-    int M = E->max_abs_s;
-    double p1r[13], p1i[13], p2r[13], p2i[13];
-    if (__builtin_expect(M <= 6, 1)) {
-        p1r[M] = 1.0; p1i[M] = 0.0;
-        p2r[M] = 1.0; p2i[M] = 0.0;
-        if (M >= 1) {
-            p1r[M + 1] = c1; p1i[M + 1] = s1; p1r[M - 1] = c1; p1i[M - 1] = -s1;
-            p2r[M + 1] = c2; p2i[M + 1] = s2; p2r[M - 1] = c2; p2i[M - 1] = -s2;
-            for (int k = 2; k <= M; k++) {
-                double r1_ = p1r[M + k - 1] * c1 - p1i[M + k - 1] * s1;
-                double i1_ = p1r[M + k - 1] * s1 + p1i[M + k - 1] * c1;
-                p1r[M + k] = r1_; p1i[M + k] = i1_; p1r[M - k] = r1_; p1i[M - k] = -i1_;
-                double r2_ = p2r[M + k - 1] * c2 - p2i[M + k - 1] * s2;
-                double i2_ = p2r[M + k - 1] * s2 + p2i[M + k - 1] * c2;
-                p2r[M + k] = r2_; p2i[M + k] = i2_; p2r[M - k] = r2_; p2i[M - k] = -i2_;
-            }
-        }
-    }
-
-    int nn = na * na;
-    for (int k = 0; k < nn; k++) G[k] = 0.0;
-    int any = 0;
-    int stride = 2 * na;
-    double complex e1c = c1 + I * s1, e2c = c2 + I * s2;
-
-    for (int g = 0; g < E->ngroups; g++) {
-        int uA = E->grp_A[g];
-        int sA = E->leg_s[uA];
-        int a_pure_real = (sA == 0 && !E->leg_has_im[uA]);
-        int t0 = E->grp_off[g], t1_ = E->grp_off[g + 1];
-        unsigned int mA = E->leg_bmask[uA];
-
-        /* Direction 1: A at l1, B at l2 */
-        if (bm1 & mA) {
-            double zbr0 = 0.0, zbr1 = 0.0, zbr2 = 0.0;
-            double zbi0 = 0.0, zbi1 = 0.0, zbi2 = 0.0;
-            int hit = 0;
-            for (int t = t0; t < t1_; t++) {
-                int uB = E->term_B[t];
-                if (!(bm2 & E->leg_bmask[uB])) continue;
-                hit = 1;
-                int sB = E->leg_s[uB];
-                double ebr, ebi;
-                if (__builtin_expect(M <= 6, 1)) { ebr = p2r[M + sB]; ebi = p2i[M + sB]; }
-                else { double complex ep = cpow_int(e2c, sB); ebr = creal(ep); ebi = cimag(ep); }
-                double hr = E->term_hr[t], hi = E->term_hi[t];
-                double zr = hr * ebr - hi * ebi;
-                double zi = hr * ebi + hi * ebr;
-                const double *wr = W2 + uB * stride;
-                if (!E->leg_has_im[uB]) {
-                    if (na == 3) {
-                        zbr0 += zr * wr[0]; zbr1 += zr * wr[1]; zbr2 += zr * wr[2];
-                        if (!a_pure_real) { zbi0 += zi * wr[0]; zbi1 += zi * wr[1]; zbi2 += zi * wr[2]; }
-                    } else if (na == 2) {
-                        zbr0 += zr * wr[0]; zbr1 += zr * wr[1];
-                        if (!a_pure_real) { zbi0 += zi * wr[0]; zbi1 += zi * wr[1]; }
-                    } else {
-                        zbr0 += zr * wr[0];
-                        if (!a_pure_real) zbi0 += zi * wr[0];
-                    }
-                } else {
-                    const double *wi = wr + na;
-                    if (na == 3) {
-                        zbr0 += zr * wr[0] - zi * wi[0]; zbi0 += zr * wi[0] + zi * wr[0];
-                        zbr1 += zr * wr[1] - zi * wi[1]; zbi1 += zr * wi[1] + zi * wr[1];
-                        zbr2 += zr * wr[2] - zi * wi[2]; zbi2 += zr * wi[2] + zi * wr[2];
-                    } else if (na == 2) {
-                        zbr0 += zr * wr[0] - zi * wi[0]; zbi0 += zr * wi[0] + zi * wr[0];
-                        zbr1 += zr * wr[1] - zi * wi[1]; zbi1 += zr * wi[1] + zi * wr[1];
-                    } else {
-                        zbr0 += zr * wr[0] - zi * wi[0]; zbi0 += zr * wi[0] + zi * wr[0];
-                    }
-                }
-            }
-            if (hit) {
-                any = 1;
-                const double *wr = W1 + uA * stride;
-                if (a_pure_real) {
-                    if (na == 3) {
-                        G[0] += wr[0] * zbr0; G[1] += wr[0] * zbr1; G[2] += wr[0] * zbr2;
-                        G[3] += wr[1] * zbr0; G[4] += wr[1] * zbr1; G[5] += wr[1] * zbr2;
-                        G[6] += wr[2] * zbr0; G[7] += wr[2] * zbr1; G[8] += wr[2] * zbr2;
-                    } else if (na == 2) {
-                        G[0] += wr[0] * zbr0; G[1] += wr[0] * zbr1;
-                        G[2] += wr[1] * zbr0; G[3] += wr[1] * zbr1;
-                    } else {
-                        G[0] += wr[0] * zbr0;
-                    }
-                } else {
-                    double ear, eai;
-                    if (__builtin_expect(M <= 6, 1)) { ear = p1r[M + sA]; eai = p1i[M + sA]; }
-                    else { double complex ep = cpow_int(e1c, sA); ear = creal(ep); eai = cimag(ep); }
-                    const double *wi = wr + na;
-                    if (na == 3) {
-                        double ar0 = ear * wr[0] - eai * wi[0], ai0 = ear * wi[0] + eai * wr[0];
-                        double ar1 = ear * wr[1] - eai * wi[1], ai1 = ear * wi[1] + eai * wr[1];
-                        double ar2 = ear * wr[2] - eai * wi[2], ai2 = ear * wi[2] + eai * wr[2];
-                        G[0] += ar0 * zbr0 - ai0 * zbi0; G[1] += ar0 * zbr1 - ai0 * zbi1; G[2] += ar0 * zbr2 - ai0 * zbi2;
-                        G[3] += ar1 * zbr0 - ai1 * zbi0; G[4] += ar1 * zbr1 - ai1 * zbi1; G[5] += ar1 * zbr2 - ai1 * zbi2;
-                        G[6] += ar2 * zbr0 - ai2 * zbi0; G[7] += ar2 * zbr1 - ai2 * zbi1; G[8] += ar2 * zbr2 - ai2 * zbi2;
-                    } else if (na == 2) {
-                        double ar0 = ear * wr[0] - eai * wi[0], ai0 = ear * wi[0] + eai * wr[0];
-                        double ar1 = ear * wr[1] - eai * wi[1], ai1 = ear * wi[1] + eai * wr[1];
-                        G[0] += ar0 * zbr0 - ai0 * zbi0; G[1] += ar0 * zbr1 - ai0 * zbi1;
-                        G[2] += ar1 * zbr0 - ai1 * zbi0; G[3] += ar1 * zbr1 - ai1 * zbi1;
-                    } else {
-                        double ar0 = ear * wr[0] - eai * wi[0], ai0 = ear * wi[0] + eai * wr[0];
-                        G[0] += ar0 * zbr0 - ai0 * zbi0;
-                    }
-                }
-            }
-        }
-
-        /* Direction 2: A at l2, B at l1 (transposed) */
-        if (bm2 & mA) {
-            double zbr0 = 0.0, zbr1 = 0.0, zbr2 = 0.0;
-            double zbi0 = 0.0, zbi1 = 0.0, zbi2 = 0.0;
-            int hit = 0;
-            for (int t = t0; t < t1_; t++) {
-                int uB = E->term_B[t];
-                if (!(bm1 & E->leg_bmask[uB])) continue;
-                hit = 1;
-                int sB = E->leg_s[uB];
-                double ebr, ebi;
-                if (__builtin_expect(M <= 6, 1)) { ebr = p1r[M + sB]; ebi = p1i[M + sB]; }
-                else { double complex ep = cpow_int(e1c, sB); ebr = creal(ep); ebi = cimag(ep); }
-                double hr = E->term_hr[t], hi = E->term_hi[t];
-                double zr = hr * ebr - hi * ebi;
-                double zi = hr * ebi + hi * ebr;
-                const double *wr = W1 + uB * stride;
-                if (!E->leg_has_im[uB]) {
-                    if (na == 3) {
-                        zbr0 += zr * wr[0]; zbr1 += zr * wr[1]; zbr2 += zr * wr[2];
-                        if (!a_pure_real) { zbi0 += zi * wr[0]; zbi1 += zi * wr[1]; zbi2 += zi * wr[2]; }
-                    } else if (na == 2) {
-                        zbr0 += zr * wr[0]; zbr1 += zr * wr[1];
-                        if (!a_pure_real) { zbi0 += zi * wr[0]; zbi1 += zi * wr[1]; }
-                    } else {
-                        zbr0 += zr * wr[0];
-                        if (!a_pure_real) zbi0 += zi * wr[0];
-                    }
-                } else {
-                    const double *wi = wr + na;
-                    if (na == 3) {
-                        zbr0 += zr * wr[0] - zi * wi[0]; zbi0 += zr * wi[0] + zi * wr[0];
-                        zbr1 += zr * wr[1] - zi * wi[1]; zbi1 += zr * wi[1] + zi * wr[1];
-                        zbr2 += zr * wr[2] - zi * wi[2]; zbi2 += zr * wi[2] + zi * wr[2];
-                    } else if (na == 2) {
-                        zbr0 += zr * wr[0] - zi * wi[0]; zbi0 += zr * wi[0] + zi * wr[0];
-                        zbr1 += zr * wr[1] - zi * wi[1]; zbi1 += zr * wi[1] + zi * wr[1];
-                    } else {
-                        zbr0 += zr * wr[0] - zi * wi[0]; zbi0 += zr * wi[0] + zi * wr[0];
-                    }
-                }
-            }
-            if (hit) {
-                any = 1;
-                const double *wr = W2 + uA * stride;
-                if (a_pure_real) {
-                    if (na == 3) {
-                        G[0] += zbr0 * wr[0]; G[1] += zbr0 * wr[1]; G[2] += zbr0 * wr[2];
-                        G[3] += zbr1 * wr[0]; G[4] += zbr1 * wr[1]; G[5] += zbr1 * wr[2];
-                        G[6] += zbr2 * wr[0]; G[7] += zbr2 * wr[1]; G[8] += zbr2 * wr[2];
-                    } else if (na == 2) {
-                        G[0] += zbr0 * wr[0]; G[1] += zbr0 * wr[1];
-                        G[2] += zbr1 * wr[0]; G[3] += zbr1 * wr[1];
-                    } else {
-                        G[0] += zbr0 * wr[0];
-                    }
-                } else {
-                    double ear, eai;
-                    if (__builtin_expect(M <= 6, 1)) { ear = p2r[M + sA]; eai = p2i[M + sA]; }
-                    else { double complex ep = cpow_int(e2c, sA); ear = creal(ep); eai = cimag(ep); }
-                    const double *wi = wr + na;
-                    if (na == 3) {
-                        double ar0 = ear * wr[0] - eai * wi[0], ai0 = ear * wi[0] + eai * wr[0];
-                        double ar1 = ear * wr[1] - eai * wi[1], ai1 = ear * wi[1] + eai * wr[1];
-                        double ar2 = ear * wr[2] - eai * wi[2], ai2 = ear * wi[2] + eai * wr[2];
-                        G[0] += zbr0 * ar0 - zbi0 * ai0; G[1] += zbr0 * ar1 - zbi0 * ai1; G[2] += zbr0 * ar2 - zbi0 * ai2;
-                        G[3] += zbr1 * ar0 - zbi1 * ai0; G[4] += zbr1 * ar1 - zbi1 * ai1; G[5] += zbr1 * ar2 - zbi1 * ai2;
-                        G[6] += zbr2 * ar0 - zbi2 * ai0; G[7] += zbr2 * ar1 - zbi2 * ai1; G[8] += zbr2 * ar2 - zbi2 * ai2;
-                    } else if (na == 2) {
-                        double ar0 = ear * wr[0] - eai * wi[0], ai0 = ear * wi[0] + eai * wr[0];
-                        double ar1 = ear * wr[1] - eai * wi[1], ai1 = ear * wi[1] + eai * wr[1];
-                        G[0] += zbr0 * ar0 - zbi0 * ai0; G[1] += zbr0 * ar1 - zbi0 * ai1;
-                        G[2] += zbr1 * ar0 - zbi1 * ai0; G[3] += zbr1 * ar1 - zbi1 * ai1;
-                    } else {
-                        double ar0 = ear * wr[0] - eai * wi[0], ai0 = ear * wi[0] + eai * wr[0];
-                        G[0] += zbr0 * ar0 - zbi0 * ai0;
-                    }
-                }
-            }
-        }
-    }
-
-    if (n_bands > MAX_STACK_BANDS) { free(bc1); free(bc2); }
-    if (nlegs > MAX_STACK_LEGS) { free(W1); free(W2); }
-    return any;
-}
-
-static inline int eval_G_teb_geom(const EstDataReal *E, double shift, double edge, double inv_edge,
-                                  double l1x, double l1y, double l2x, double l2y,
-                                  double *G, double *r1_out, double *r2_out,
-                                  double *c1_out, double *s1_out, double *c2_out, double *s2_out) {
-    if (E->nterms <= 0 || E->n_ent <= 0) return 0;
-    double r1_2 = l1x * l1x + l1y * l1y;
-    if (r1_2 < E->rmin2 || r1_2 > E->rmax2) return 0;
-    double r2_2 = l2x * l2x + l2y * l2y;
-    if (r2_2 < E->rmin2 || r2_2 > E->rmax2) return 0;
-
-    double r1 = sqrt(r1_2), r2 = sqrt(r2_2);
-    double c1 = 1.0, s1 = 0.0, c2 = 1.0, s2 = 0.0;
-    if (r1 > 0.0) { double inv = 1.0 / r1; c1 = l1x * inv; s1 = l1y * inv; }
-    if (r2 > 0.0) { double inv = 1.0 / r2; c2 = l2x * inv; s2 = l2y * inv; }
-    if (r1_out) *r1_out = r1;
-    if (r2_out) *r2_out = r2;
-    if (c1_out) *c1_out = c1;
-    if (s1_out) *s1_out = s1;
-    if (c2_out) *c2_out = c2;
-    if (s2_out) *s2_out = s2;
-
-    return eval_G_teb_core(E, shift, edge, inv_edge, r1, c1, s1, r2, c2, s2, G);
-}
-
-/* First-order response f_TEB(v1, v2, field) in real arithmetic (na in {1, 2, 3}). */
-static inline void eval_f_teb(const SpecDataReal *S,
-                              double v1x, double v1y, double c1, double s1,
-                              const double *Cg1, const double *Cp1, const double *Cl1,
-                              double v2x, double v2y, double c2, double s2,
-                              const double *Cg2, const double *Cp2, const double *Cl2,
-                              int field, double *F) {
-    int na = S->na;
-    if (field == FIELD_SRC) {
-        if (na == 3) {
-            F[0] = 1.0; F[1] = 0.0; F[2] = 0.0;
-            F[3] = 0.0; F[4] = 0.0; F[5] = 0.0;
-            F[6] = 0.0; F[7] = 0.0; F[8] = 0.0;
-        } else if (na == 1) {
-            F[0] = 1.0;
-        } else {
-            F[0] = 0.0; F[1] = 0.0; F[2] = 0.0; F[3] = 0.0;
-        }
-        return;
-    }
-
-    double dc = c1 * c2 + s1 * s2;
-    double ds = s1 * c2 - c1 * s2;
-    double c = dc * dc - ds * ds;
-    double s = 2.0 * ds * dc;
-
-    if (field == FIELD_LENS || field == FIELD_CURL) {
-        double Qx = v1x + v2x, Qy = v1y + v2y;
-        if (field == FIELD_CURL) { double tmp = Qx; Qx = -Qy; Qy = tmp; }
-        double d1 = Qx * v1x + Qy * v1y;
-        double d2 = Qx * v2x + Qy * v2y;
-        if (na == 3) {
-            double tt1 = d1 * Cg1[0], ee1 = d1 * Cg1[1], bb1 = d1 * Cg1[2], te1 = d1 * Cg1[3];
-            double tt2 = d2 * Cg2[0], ee2 = d2 * Cg2[1], bb2 = d2 * Cg2[2], te2 = d2 * Cg2[3];
-            F[0] = tt1 + tt2;
-            F[1] = c * te1 + te2;
-            F[2] = s * te1;
-            F[3] = te1 + c * te2;
-            F[4] = c * (ee1 + ee2);
-            F[5] = s * (ee1 + bb2);
-            F[6] = -s * te2;
-            F[7] = -s * (bb1 + ee2);
-            F[8] = c * (bb1 + bb2);
-            if (S->n_cp > 0) {
-                double dp1 = Qx * (-v1y) + Qy * v1x;
-                double dp2 = Qx * (-v2y) + Qy * v2x;
-                double tb1 = dp1 * Cp1[0], eb1 = dp1 * Cp1[1];
-                double tb2 = dp2 * Cp2[0], eb2 = dp2 * Cp2[1];
-                F[1] += -s * tb1;
-                F[2] += c * tb1 + tb2;
-                F[3] += s * tb2;
-                F[4] += s * (eb2 - eb1);
-                F[5] += c * (eb1 + eb2);
-                F[6] += tb1 + c * tb2;
-                F[7] += c * (eb1 + eb2);
-                F[8] += s * (eb1 - eb2);
-            }
-        } else if (na == 2) {
-            double ee1 = d1 * Cg1[1], bb1 = d1 * Cg1[2];
-            double ee2 = d2 * Cg2[1], bb2 = d2 * Cg2[2];
-            F[0] = c * (ee1 + ee2);
-            F[1] = s * (ee1 + bb2);
-            F[2] = -s * (bb1 + ee2);
-            F[3] = c * (bb1 + bb2);
-            if (S->n_cp > 0) {
-                double dp1 = Qx * (-v1y) + Qy * v1x;
-                double dp2 = Qx * (-v2y) + Qy * v2x;
-                double eb1 = dp1 * Cp1[1], eb2 = dp2 * Cp2[1];
-                F[0] += s * (eb2 - eb1);
-                F[1] += c * (eb1 + eb2);
-                F[2] += c * (eb1 + eb2);
-                F[3] += s * (eb1 - eb2);
-            }
-        } else {
-            F[0] = d1 * Cg1[0] + d2 * Cg2[0];
-        }
-        return;
-    }
-
-    if (field == FIELD_AMP || field == FIELD_TAU) {
-        double sg = (field == FIELD_AMP) ? 1.0 : -1.0;
-        if (na == 3) {
-            double tt1 = sg * Cl1[0], ee1 = sg * Cl1[1], bb1 = sg * Cl1[2], te1 = sg * Cl1[3];
-            double tt2 = sg * Cl2[0], ee2 = sg * Cl2[1], bb2 = sg * Cl2[2], te2 = sg * Cl2[3];
-            F[0] = tt1 + tt2;
-            F[1] = c * te1 + te2;
-            F[2] = s * te1;
-            F[3] = te1 + c * te2;
-            F[4] = c * (ee1 + ee2);
-            F[5] = s * (ee1 + bb2);
-            F[6] = -s * te2;
-            F[7] = -s * (bb1 + ee2);
-            F[8] = c * (bb1 + bb2);
-        } else if (na == 2) {
-            double ee1 = sg * Cl1[1], bb1 = sg * Cl1[2];
-            double ee2 = sg * Cl2[1], bb2 = sg * Cl2[2];
-            F[0] = c * (ee1 + ee2);
-            F[1] = s * (ee1 + bb2);
-            F[2] = -s * (bb1 + ee2);
-            F[3] = c * (bb1 + bb2);
-        } else {
-            F[0] = sg * (Cl1[0] + Cl2[0]);
-        }
-        return;
-    }
-
-    /* FIELD_ROT */
-    if (na == 3) {
-        double ee1 = Cl1[1], bb1 = Cl1[2], te1 = Cl1[3];
-        double ee2 = Cl2[1], bb2 = Cl2[2], te2 = Cl2[3];
-        F[0] = 0.0;
-        F[1] = -2.0 * s * te1;
-        F[2] = 2.0 * c * te1;
-        F[3] = 2.0 * s * te2;
-        F[4] = -2.0 * s * (ee1 - ee2);
-        F[5] = 2.0 * c * (ee1 - bb2);
-        F[6] = 2.0 * c * te2;
-        F[7] = 2.0 * c * (ee2 - bb1);
-        F[8] = 2.0 * s * (bb2 - bb1);
-    } else if (na == 2) {
-        double ee1 = Cl1[1], bb1 = Cl1[2];
-        double ee2 = Cl2[1], bb2 = Cl2[2];
-        F[0] = -2.0 * s * (ee1 - ee2);
-        F[1] = 2.0 * c * (ee1 - bb2);
-        F[2] = 2.0 * c * (ee2 - bb1);
-        F[3] = 2.0 * s * (bb2 - bb1);
-    } else {
-        F[0] = 0.0;
-    }
-}
-
-/* Rotate na x na real matrix G -> Ge = R(-a1) @ G @ R(a3) and pack 6 symmetric contraction coefficients
-   h = [Ge00, Ge11+Ge22, Ge11-Ge22, Ge12+Ge21, Ge01+Ge10, Ge02+Ge20]. */
-static inline void pack_rot_ge(int na, const double *G, double c2_1, double s2_1,
-                               double c2_3, double s2_3, double *h) {
-    if (na == 3) {
-        double t00 = G[0], t01 = G[1], t02 = G[2];
-        double t10 = c2_1 * G[3] - s2_1 * G[6];
-        double t11 = c2_1 * G[4] - s2_1 * G[7];
-        double t12 = c2_1 * G[5] - s2_1 * G[8];
-        double t20 = s2_1 * G[3] + c2_1 * G[6];
-        double t21 = s2_1 * G[4] + c2_1 * G[7];
-        double t22 = s2_1 * G[5] + c2_1 * G[8];
-
-        double e01 = t01 * c2_3 - t02 * s2_3;
-        double e02 = t01 * s2_3 + t02 * c2_3;
-        double e11 = t11 * c2_3 - t12 * s2_3;
-        double e12 = t11 * s2_3 + t12 * c2_3;
-        double e21 = t21 * c2_3 - t22 * s2_3;
-        double e22 = t21 * s2_3 + t22 * c2_3;
-
-        h[0] = t00;
-        h[1] = e11 + e22;
-        h[2] = e11 - e22;
-        h[3] = e12 + e21;
-        h[4] = e01 + t10;
-        h[5] = e02 + t20;
-    } else if (na == 2) {
-        double t11 = c2_1 * G[0] - s2_1 * G[2];
-        double t12 = c2_1 * G[1] - s2_1 * G[3];
-        double t21 = s2_1 * G[0] + c2_1 * G[2];
-        double t22 = s2_1 * G[1] + c2_1 * G[3];
-        double e11 = t11 * c2_3 - t12 * s2_3;
-        double e12 = t11 * s2_3 + t12 * c2_3;
-        double e21 = t21 * c2_3 - t22 * s2_3;
-        double e22 = t21 * s2_3 + t22 * c2_3;
-        h[0] = 0.0;
-        h[1] = e11 + e22;
-        h[2] = e11 - e22;
-        h[3] = e12 + e21;
-        h[4] = 0.0;
-        h[5] = 0.0;
-    } else {
-        h[0] = G[0];
-        h[1] = 0.0; h[2] = 0.0; h[3] = 0.0; h[4] = 0.0; h[5] = 0.0;
-    }
-}
-
-/* Evaluate scalar contraction h : (sg * R(-ap) H(p; v1, v2) R(ap)) for a single momentum p. */
-static inline double dot_f2_p_grad(const SpecDataReal *S, int na, const double *h,
-                                   double px, double py, double max_p2,
-                                   double v1x, double v1y, double v2x, double v2y, double sg) {
-    double r2 = px * px + py * py;
-    if (r2 == 0.0 || r2 > max_p2) return 0.0;
-    double fac = sg * (v1x * px + v1y * py) * (v2x * px + v2y * py);
-    if (fac == 0.0) return 0.0;
-    double rp = sqrt(r2);
-    double C[4];
-    if (!interp_r4(S->Cg_sd, S->n_cg, rp - S->shift, C)) return 0.0;
-    if (na == 1) return fac * h[0] * C[0];
-    double inv_r2 = 1.0 / r2;
-    double c2 = (px * px - py * py) * inv_r2;
-    double s2 = (2.0 * px * py) * inv_r2;
-    double c4 = c2 * c2 - s2 * s2;
-    double s4 = 2.0 * c2 * s2;
-    if (na == 2) return fac * (h[1] * C[1] + (h[2] * c4 + h[3] * s4) * C[2]);
-    return fac * (h[0] * C[0] + h[1] * C[1] + (h[2] * c4 + h[3] * s4) * C[2] + (h[4] * c2 + h[5] * s2) * C[3]);
-}
-
-static inline double dot_f2_p_exact(const SpecDataReal *S, int na, const double *h,
-                                    double px, double py, double max_p2,
-                                    double v1x, double v1y, double v2x, double v2y, double sg) {
-    double r2 = px * px + py * py;
-    if (r2 == 0.0 || r2 > max_p2) return 0.0;
-    double rp = sqrt(r2);
-    double H[10];
-    if (!interp_r10(S->Ht_teb, S->n_ht, rp - S->shift, H)) return 0.0;
-    double d1 = px * v1x + py * v1y, x1 = px * v1y - py * v1x;
-    double d2 = px * v2x + py * v2y, x2 = px * v2y - py * v2x;
-    double a00 = sg * (d1 * d2);
-    double a01 = sg * (d1 * x2 + x1 * d2);
-    double a11 = sg * (x1 * x2);
-    if (na == 1) return h[0] * (a00 * H[0] + a11 * H[4]);
-    double inv_r2 = 1.0 / r2;
-    double c2 = (px * px - py * py) * inv_r2;
-    double s2 = (2.0 * px * py) * inv_r2;
-    double c4 = c2 * c2 - s2 * s2;
-    double s4 = 2.0 * c2 * s2;
-    double m_S  = a00 * H[1] + a11 * H[5];
-    double m_D  = a00 * H[2] + a11 * H[6];
-    double m_EB = a01 * H[9];
-    if (na == 2) return h[1] * m_S + (h[2] * c4 + h[3] * s4) * m_D + (-h[2] * s4 + h[3] * c4) * m_EB;
-    double m_TT = a00 * H[0] + a11 * H[4];
-    double m_TE = a00 * H[3] + a11 * H[7];
-    double m_TB = a01 * H[8];
-    return h[0] * m_TT + h[1] * m_S
-         + (h[2] * c4 + h[3] * s4) * m_D + (-h[2] * s4 + h[3] * c4) * m_EB
-         + (h[4] * c2 + h[5] * s2) * m_TE + (-h[4] * s2 + h[5] * c2) * m_TB;
 }
 
 /* Add a fixed-p term (with v1 = -q, v2 = -L3, sign sg) to the 6-basis linear-in-q coefficients Mx[6], My[6]. */
@@ -2031,369 +1468,571 @@ static double r2u_sum_p_exact_simd(int nl, int na,
 
 /* ---- Exported Real-TEB entry points --------------------------------------------------------------- */
 
-int eval_G_grid_real_c(int nl, const double *lv, const double *w, double Lx, double Ly,
-                        double shift, double edge, const EstDataReal *E,
-                        double *G_out, int *nz_mask, int nthreads) {
-    int status = 0;
-    int nn = E->na * E->na;
-    double inv_edge = 1.0 / edge;
-    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nl > 256) reduction(|:status)
-    for (int a = 0; a < nl; a++) {
-        double lx = lv[2 * a], ly = lv[2 * a + 1];
-        double *Ga = G_out + (size_t)a * nn;
-        int ok = eval_G_teb_geom(E, shift, edge, inv_edge, lx, ly, Lx - lx, Ly - ly, Ga,
-                                 NULL, NULL, NULL, NULL, NULL, NULL);
-        if (ok < 0) status = 1;
-        if (ok > 0) {
-            double wa = w[a];
-            for (int k = 0; k < nn; k++) Ga[k] *= wa;
-            nz_mask[a] = 1;
-        } else {
-            for (int k = 0; k < nn; k++) Ga[k] = 0.0;
-            nz_mask[a] = 0;
-        }
+/* ---- vectors of VL points ----------------------------------------------------------------------------------------------
+   The kernels below work on VL points at a time, the number of doubles in a hardware vector (GCC / clang vector extensions).
+   Matrices are arrays of na x na vectors in the order [i * na + j]; na is a constant in each copy of the inlined functions (NA_CASES). */
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+#define VL 8
+#define VEACH(a) {a(0), a(1), a(2), a(3), a(4), a(5), a(6), a(7)}
+#define VSQRT(a) (vd)_mm512_sqrt_pd((__m512d)(a))
+#elif defined(__AVX__)
+#define VL 4
+#define VEACH(a) {a(0), a(1), a(2), a(3)}
+#define VSQRT(a) (vd)_mm256_sqrt_pd((__m256d)(a))
+#else
+#define VL 2
+#define VEACH(a) {a(0), a(1)}
+#define VSQRT(a) (vd){sqrt((a)[0]), sqrt((a)[1])}
+#endif
+#define AINL static inline __attribute__((always_inline))
+typedef double vd __attribute__((vector_size(8 * VL)));
+typedef int64_t vi __attribute__((vector_size(8 * VL)));
+#define VSEL(m, a, b) ((vd)(((vi)(m) & (vi)(a)) | (~(vi)(m) & (vi)(b))))
+/* One ordinary function name_1, name_2, name_3 for each na, and the inline name(na, ...) that calls it: the code of large functions is not
+   repeated in every kernel, which would take a minute to compile. */
+#define PER_NA(name, PARAMS, ...)                                                                                        \
+    static __attribute__((noinline)) void name##_1 PARAMS { name##_n(1, __VA_ARGS__); }                                  \
+    static __attribute__((noinline)) void name##_2 PARAMS { name##_n(2, __VA_ARGS__); }                                  \
+    static __attribute__((noinline)) void name##_3 PARAMS { name##_n(3, __VA_ARGS__); }
+#define NA_CALL(na, name, ...) NA_CASES(na, name##_1(__VA_ARGS__), name##_2(__VA_ARGS__), name##_3(__VA_ARGS__))
+#define NA_CASES(na, call1, call2, call3) do { if ((na) == 1) { call1; } else if ((na) == 2) { call2; } else { call3; } } while (0)
+
+AINL vd vset(double a) { return a + (vd){0.0}; }
+AINL vd vmin(vd a, vd b) { return VSEL(a < b, a, b); }
+AINL vd vmax(vd a, vd b) { return VSEL(a > b, a, b); }
+AINL vd vload(const double *a) { vd v; memcpy(&v, a, sizeof(v)); return v; }
+AINL double vsum(vd a) { double t = 0.0; for (int k = 0; k < VL; k++) t += a[k]; return t; }
+AINL int vany(vi m) { int64_t t = 0; for (int k = 0; k < VL; k++) t |= m[k]; return t != 0; }
+AINL vd vsqrt(vd a) { return VSQRT(a); }
+
+/* out[c] = w0 tab[i, c0 + c] + w1 tab[i + 1, c0 + c], c < nc, for a table with ncol columns (step 0: only the row i) */
+AINL void v_rows(const double *tab, int ncol, int c0, int nc, int step, vi i, vd w0, vd w1, vd *out) {
+    const double *r[VL];
+    for (int k = 0; k < VL; k++) r[k] = tab + (size_t)i[k] * ncol + c0;
+    for (int c = 0; c < nc; c++) {
+#define ROW0(k) r[k][c]
+#define ROW1(k) r[k][c + step]
+        out[c] = (vd)VEACH(ROW0) * w0 + (vd)VEACH(ROW1) * w1;
     }
-    return status;
 }
 
-int r2u_single_real_c(int nl, const double *lv, const double *w, double L1x, double L1y,
-                       double q1x, double q1y, double q3x, double q3y, int k1, int k2,
-                       const EstDataReal *Ex, const SpecDataReal *S,
-                       double *out_re, int nthreads) {
-    int status = 0;
-    int na = S->na;
-    double v1x = (k1 == FIELD_LENS) ? q1x : -q1y;
-    double v1y = (k1 == FIELD_LENS) ? q1y : q1x;
-    double v2x = (k2 == FIELD_LENS) ? q3x : -q3y;
-    double v2y = (k2 == FIELD_LENS) ? q3y : q3x;
-    int n_tab = (S->n_ht <= 0) ? S->n_cg : S->n_ht;
-    double max_p = (double)n_tab + S->shift + 1e-9;
-    double max_p2 = max_p * max_p;
-    double sr = 0.0;
-
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr) reduction(|:status)
-    for (int a = 0; a < nl; a++) {
-        double lx = lv[2 * a], ly = lv[2 * a + 1];
-        double lpx = L1x - lx, lpy = L1y - ly;
-        double rl, rlp, cl, sl, clp, slp, G[9];
-        EVAL_OR_SKIP(eval_G_teb_geom(Ex, S->shift, S->edge, S->inv_edge, lx, ly, lpx, lpy, G, &rl, &rlp, &cl, &sl, &clp, &slp));
-        double c2_1 = cl * cl - sl * sl, s2_1 = 2.0 * cl * sl;
-        double c2_3 = clp * clp - slp * slp, s2_3 = 2.0 * clp * slp;
-        double h[6];
-        pack_rot_ge(na, G, c2_1, s2_1, c2_3, s2_3, h);
-        double s_;
-        if (S->n_ht <= 0) {
-            s_ = dot_f2_p_grad(S, na, h, lx, ly, max_p2, v1x, v1y, v2x, v2y, 1.0)
-               + dot_f2_p_grad(S, na, h, lx - q1x, ly - q1y, max_p2, v1x, v1y, v2x, v2y, -1.0)
-               + dot_f2_p_grad(S, na, h, lx - q3x, ly - q3y, max_p2, v1x, v1y, v2x, v2y, -1.0)
-               + dot_f2_p_grad(S, na, h, -lpx, -lpy, max_p2, v1x, v1y, v2x, v2y, 1.0);
-        } else {
-            s_ = dot_f2_p_exact(S, na, h, lx, ly, max_p2, v1x, v1y, v2x, v2y, 1.0)
-               + dot_f2_p_exact(S, na, h, lx - q1x, ly - q1y, max_p2, v1x, v1y, v2x, v2y, -1.0)
-               + dot_f2_p_exact(S, na, h, lx - q3x, ly - q3y, max_p2, v1x, v1y, v2x, v2y, -1.0)
-               + dot_f2_p_exact(S, na, h, -lpx, -lpy, max_p2, v1x, v1y, v2x, v2y, 1.0);
-        }
-        sr += s_ * w[a];
-    }
-    *out_re = sr;
-    return status;
+/* Linear interpolation at t = r - shift of a table (n, ncol) as interp_r4: constant for one step beyond the ends, then zero. */
+static __attribute__((noinline)) void v_interp(const double *tab, int n, int ncol, const vd *r, double shift, vd *out) {
+    const vd t = *r - shift;
+    if (n <= 0) { for (int c = 0; c < ncol; c++) out[c] = vset(0.0); return; }
+    vd ok = (vd)((vi)(t >= -1.0) & (vi)(t <= (double)n));
+    vd x = vmin(vmax(t, vset(0.0)), vset((double)(n - 1)));
+    vd fl = __builtin_convertvector(__builtin_convertvector(vmin(x, vset((double)(n > 1 ? n - 2 : 0))), vi), vd);
+    vd f = x - fl;
+    v_rows(tab, ncol, 0, ncol, n > 1 ? ncol : 0, __builtin_convertvector(fl, vi), 1.0 - f, f, out);
+    for (int c = 0; c < ncol; c++) out[c] = (vd)((vi)out[c] & (vi)ok);
 }
 
-int r2u_real_c(int nl, const double *lv, const double *Gw, double L1x, double L1y,
-                int nq, const double *q1v, const double *q3v, int k1, int k2,
-                const SpecDataReal *S, double *out, int nthreads) {
-    if (nl <= 0 || nq <= 0) return 0;
-    int na = S->na, nn = na * na;
-    double M00 = 0.0, M01 = 0.0, M11 = 0.0;
-    /* Pack rotated Geff in 6 SoA arrays + lx, ly for cache-friendly inner loop over a */
-    double *buf = (double *)malloc((size_t)nl * 8 * sizeof(double));
-    if (!buf) return 1;
-    double *lx_a = buf;
-    double *ly_a = buf + nl;
-    double *g0_a = buf + (size_t)2 * nl;
-    double *g1_a = buf + (size_t)3 * nl;
-    double *g2_a = buf + (size_t)4 * nl;
-    double *g3_a = buf + (size_t)5 * nl;
-    double *g4_a = buf + (size_t)6 * nl;
-    double *g5_a = buf + (size_t)7 * nl;
+/* CMB modes: wavevector, modulus, cosine and sine of the angle, and the spectra that are needed */
+typedef struct { vd x, y, r, c, s, Ct[4], Cg[4], Cp[2], Cl[4]; } VLeg;
 
-    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nl > 256) reduction(+:M00,M01,M11)
-    for (int a = 0; a < nl; a++) {
-        double lx = lv[2 * a], ly = lv[2 * a + 1];
-        double l3x = lx - L1x, l3y = ly - L1y;
-        lx_a[a] = lx; ly_a[a] = ly;
-        double rl2 = lx * lx + ly * ly, r32 = l3x * l3x + l3y * l3y;
-        double c2_1 = 1.0, s2_1 = 0.0, c2_3 = 1.0, s2_3 = 0.0;
-        if (rl2 > 0.0) { double inv = 1.0 / rl2; c2_1 = (lx * lx - ly * ly) * inv; s2_1 = 2.0 * lx * ly * inv; }
-        if (r32 > 0.0) { double inv = 1.0 / r32; c2_3 = (l3x * l3x - l3y * l3y) * inv; s2_3 = 2.0 * l3x * l3y * inv; }
-        double h[6];
-        pack_rot_ge(na, Gw + (size_t)a * nn, c2_1, s2_1, c2_3, s2_3, h);
-        g0_a[a] = h[0]; g1_a[a] = h[1]; g2_a[a] = h[2]; g3_a[a] = h[3]; g4_a[a] = h[4]; g5_a[a] = h[5];
+AINL void v_leg(vd x, vd y, VLeg *l) {
+    vd r = vsqrt(x * x + y * y);
+    vi pos = (vi)(r > 0.0);
+    vd inv = 1.0 / VSEL(pos, r, vset(1.0));
+    l->x = x; l->y = y; l->r = r;
+    l->c = VSEL(pos, x * inv, vset(1.0));
+    l->s = y * inv;
+}
 
-        double ps[2][2] = {{lx, ly}, {l3x, l3y}};
-        double r2s[2] = {rl2, r32};
-        double c2s[2] = {c2_1, c2_3};
-        double s2s[2] = {s2_1, s2_3};
-        for (int sidx = 0; sidx < 2; sidx++) {
-            double r2 = r2s[sidx];
-            if (r2 == 0.0) continue;
-            double px = ps[sidx][0], py = ps[sidx][1];
-            double rp = sqrt(r2);
-            double c2 = c2s[sidx], s2 = s2s[sidx];
-            double c4 = c2 * c2 - s2 * s2, s4 = 2.0 * c2 * s2;
-            if (S->n_ht <= 0) {
-                double C[4];
-                if (!interp_r4(S->Cg_sd, S->n_cg, rp - S->shift, C)) continue;
-                double sc;
-                if (na == 3)
-                    sc = h[0] * C[0] + h[1] * C[1] + (h[2] * c4 + h[3] * s4) * C[2] + (h[4] * c2 + h[5] * s2) * C[3];
-                else if (na == 2)
-                    sc = h[1] * C[1] + (h[2] * c4 + h[3] * s4) * C[2];
-                else
-                    sc = h[0] * C[0];
-                M00 += sc * (px * px);
-                M01 += sc * (px * py);
-                M11 += sc * (py * py);
-            } else {
-                double H[10];
-                if (!interp_r10(S->Ht_teb, S->n_ht, rp - S->shift, H)) continue;
-                double T00, T01, T11;
-                if (na == 3) {
-                    T00 = h[0] * H[0] + h[1] * H[1] + (h[2] * c4 + h[3] * s4) * H[2] + (h[4] * c2 + h[5] * s2) * H[3];
-                    T11 = h[0] * H[4] + h[1] * H[5] + (h[2] * c4 + h[3] * s4) * H[6] + (h[4] * c2 + h[5] * s2) * H[7];
-                    T01 = (-h[2] * s4 + h[3] * c4) * H[9] + (-h[4] * s2 + h[5] * c2) * H[8];
-                } else if (na == 2) {
-                    T00 = h[1] * H[1] + (h[2] * c4 + h[3] * s4) * H[2];
-                    T11 = h[1] * H[5] + (h[2] * c4 + h[3] * s4) * H[6];
-                    T01 = (-h[2] * s4 + h[3] * c4) * H[9];
-                } else {
-                    T00 = h[0] * H[0]; T11 = h[0] * H[4]; T01 = 0.0;
+AINL VLeg v_neg(const VLeg *l) { VLeg m = *l; m.x = -l->x; m.y = -l->y; m.c = -l->c; m.s = -l->s; return m; }
+
+static void v_spec_t(const SpecDataReal *S, VLeg *l) { v_interp(S->Ct_teb, S->n_ct, 4, &l->r, S->shift, l->Ct); }
+
+static void v_spec(const SpecDataReal *S, int field, VLeg *l) {       /* the spectra of v_f */
+    if (field == FIELD_LENS || field == FIELD_CURL) {
+        v_interp(S->Cg_teb, S->n_cg, 4, &l->r, S->shift, l->Cg);
+        if (S->n_cp > 0) v_interp(S->Cp_teb, S->n_cp, 2, &l->r, S->shift, l->Cp);
+    } else if (field != FIELD_SRC) {
+        v_interp(S->Cl_teb, S->n_cl, 4, &l->r, S->shift, l->Cl);
+    }
+}
+
+/* Weights G(l1, l2) of the estimator E, symmetrized in the legs: real part of the sums over its terms. */
+AINL void v_G_n(int na, const EstDataReal *E, const SpecDataReal *S, const VLeg *l1, const VLeg *l2, vd *G) {
+    const VLeg *l[2] = {l1, l2};
+    const int M = E->max_abs_s, stride = 2 * na, nw = E->nlegs * stride;
+    vd W[2][nw], pr[2][2 * M + 1], pi[2][2 * M + 1];
+    unsigned int bm[2] = {0u, 0u};
+    for (int k = 0; k < na * na; k++) G[k] = vset(0.0);
+    for (int d = 0; d < 2; d++) {
+        for (int k = 0; k < nw; k++) W[d][k] = vset(0.0);
+        vd t = l[d]->r - S->shift, hw = vset(0.5 * S->edge);
+        for (int b = 0; b < E->n_bands; b++) {                    /* the band edges are smoothed over S->edge (calc_band) */
+            double b0 = E->band_i0[b], b1 = E->band_i1[b];
+            int e0 = E->band_off[b], ne = E->band_off[b + 1] - e0;
+            vd cov = (vmin(t + hw, vset(b1 + 0.5)) - vmax(t - hw, vset(b0 - 0.5))) * S->inv_edge;
+            if (!vany((vi)(cov > 0.0))) continue;
+            cov = vmin(vmax(cov, vset(0.0)), vset(1.0));
+            bm[d] |= (E->n_bands <= 32) ? (1u << b) : 1u;
+            vd x = vmin(vmax(t, vset(b0)), vset(b1));
+            vd fl = __builtin_convertvector(__builtin_convertvector(vmin(x, vset(b1 > b0 ? b1 - 1.0 : b0)), vi), vd);
+            vd f = x - fl, w[ne];
+            v_rows(E->leg_w, E->n_ent, e0, ne, b1 > b0 ? E->n_ent : 0, __builtin_convertvector(fl, vi), (1.0 - f) * cov, f * cov, w);
+            for (int e = 0; e < ne; e++) W[d][E->ent_slot[e0 + e]] = w[e];
+        }
+        if (!bm[d]) return;
+        pr[d][M] = vset(1.0); pi[d][M] = vset(0.0);
+        for (int k = 1; k <= M; k++) {
+            vd a = pr[d][M + k - 1], b = pi[d][M + k - 1];
+            pr[d][M + k] = pr[d][M - k] = a * l[d]->c - b * l[d]->s;
+            pi[d][M + k] = a * l[d]->s + b * l[d]->c;
+            pi[d][M - k] = -pi[d][M + k];
+        }
+    }
+    for (int g = 0; g < E->ngroups; g++) {
+        int uA = E->grp_A[g], sA = E->leg_s[uA], im = !(sA == 0 && !E->leg_has_im[uA]);
+        for (int d = 0; d < 2; d++) {                             /* leg A at l1 and B at l2, and the reverse */
+            const int o = 1 - d;
+            vd zr[3] = {{0.0}}, zi[3] = {{0.0}};
+            int hit = 0;
+            if (!(bm[d] & E->leg_bmask[uA])) continue;
+            for (int t = E->grp_off[g]; t < E->grp_off[g + 1]; t++) {
+                int uB = E->term_B[t], sB = M + E->leg_s[uB];
+                if (!(bm[o] & E->leg_bmask[uB])) continue;
+                hit = 1;
+                double hr = E->term_hr[t], hi = E->term_hi[t];
+                vd ar = hr * pr[o][sB] - hi * pi[o][sB], ai = hr * pi[o][sB] + hi * pr[o][sB];
+                const vd *w = W[o] + uB * stride;
+                for (int i = 0; i < na; i++) {
+                    zr[i] += ar * w[i];
+                    if (im) zi[i] += ai * w[i];
                 }
-                double cc = px * px, ss = py * py, cs = px * py;
-                M00 += cc * T00 - 2.0 * cs * T01 + ss * T11;
-                M11 += ss * T00 + 2.0 * cs * T01 + cc * T11;
-                M01 += cs * (T00 - T11) + (cc - ss) * T01;
+                if (E->leg_has_im[uB])
+                    for (int i = 0; i < na; i++) {
+                        zr[i] -= ai * w[na + i];
+                        if (im) zi[i] += ar * w[na + i];
+                    }
+            }
+            if (!hit) continue;
+            const vd *w = W[d] + uA * stride, *er = &pr[d][M + sA], *ei = &pi[d][M + sA];
+            for (int i = 0; i < na; i++) {
+                vd ar = im ? *er * w[i] - *ei * w[na + i] : w[i], ai = im ? *er * w[na + i] + *ei * w[i] : w[i];
+                for (int j = 0; j < na; j++) {
+                    int k = d ? j * na + i : i * na + j;
+                    G[k] += ar * zr[j];
+                    if (im) G[k] -= ai * zi[j];
+                }
             }
         }
     }
+}
 
-    int is_exact = (S->n_ht > 0);
+PER_NA(v_G, (const EstDataReal *E, const SpecDataReal *S, const VLeg *l1, const VLeg *l2, vd *G), E, S, l1, l2, G)
+#define v_G(na, ...) NA_CALL(na, v_G, __VA_ARGS__)
 
-    if (nq >= 4) {
-        #pragma omp parallel for schedule(dynamic, 4) num_threads(nthreads)
-        for (int q = 0; q < nq; q++) {
-            double q1x = q1v[2 * q], q1y = q1v[2 * q + 1];
-            double q3x = q3v[2 * q], q3y = q3v[2 * q + 1];
-            double v1x = (k1 == FIELD_LENS) ? q1x : -q1y;
-            double v1y = (k1 == FIELD_LENS) ? q1y : q1x;
-            double v2x = (k2 == FIELD_LENS) ? q3x : -q3y;
-            double v2y = (k2 == FIELD_LENS) ? q3y : q3x;
-            double tot = (v1x * v2x) * M00 + (v1x * v2y + v1y * v2x) * M01 + (v1y * v2y) * M11;
-            if (!is_exact) {
-                tot += r2u_sum_p_grad_simd(nl, na, lx_a, ly_a, g0_a, g1_a, g2_a, g3_a, g4_a, g5_a,
-                                           q1x, q1y, v1x, v1y, v2x, v2y, S->shift, S->n_cg, S->Cg_sd_soa)
-                     + r2u_sum_p_grad_simd(nl, na, lx_a, ly_a, g0_a, g1_a, g2_a, g3_a, g4_a, g5_a,
-                                           q3x, q3y, v1x, v1y, v2x, v2y, S->shift, S->n_cg, S->Cg_sd_soa);
-            } else {
-                tot += r2u_sum_p_exact_simd(nl, na, lx_a, ly_a, g0_a, g1_a, g2_a, g3_a, g4_a, g5_a,
-                                            q1x, q1y, v1x, v1y, v2x, v2y, S->shift, S->n_ht, S->Ht_teb_soa)
-                     + r2u_sum_p_exact_simd(nl, na, lx_a, ly_a, g0_a, g1_a, g2_a, g3_a, g4_a, g5_a,
-                                            q3x, q3y, v1x, v1y, v2x, v2y, S->shift, S->n_ht, S->Ht_teb_soa);
-            }
-            out[q] = tot;
-        }
+/* First-order response f(v1, v2) to field. */
+AINL void v_f_n(int na, const SpecDataReal *S, const VLeg *v1, const VLeg *v2, int field, vd *F) {
+    if (field == FIELD_SRC) {
+        for (int k = 0; k < na * na; k++) F[k] = vset(0.0);
+        if (na != 2) F[0] = vset(1.0);
+        return;
+    }
+    vd dc = v1->c * v2->c + v1->s * v2->s, ds = v1->s * v2->c - v1->c * v2->s;
+    vd c = dc * dc - ds * ds, s = 2.0 * ds * dc;
+    const int lens = field == FIELD_LENS || field == FIELD_CURL;
+    vd d1, d2, Qx = vset(0.0), Qy = vset(0.0);
+    const vd *C1 = v1->Cl, *C2 = v2->Cl;
+    if (lens) {
+        Qx = v1->x + v2->x; Qy = v1->y + v2->y;
+        if (field == FIELD_CURL) { vd t = Qx; Qx = -Qy; Qy = t; }
+        d1 = Qx * v1->x + Qy * v1->y;
+        d2 = Qx * v2->x + Qy * v2->y;
+        C1 = v1->Cg; C2 = v2->Cg;
     } else {
-        int n_tab = is_exact ? S->n_ht : S->n_cg;
-        double max_p = (double)n_tab + S->shift + 1e-9;
-        double max_p2 = max_p * max_p;
-        for (int q = 0; q < nq; q++) {
-            double q1x = q1v[2 * q], q1y = q1v[2 * q + 1];
-            double q3x = q3v[2 * q], q3y = q3v[2 * q + 1];
-            double v1x = (k1 == FIELD_LENS) ? q1x : -q1y;
-            double v1y = (k1 == FIELD_LENS) ? q1y : q1x;
-            double v2x = (k2 == FIELD_LENS) ? q3x : -q3y;
-            double v2y = (k2 == FIELD_LENS) ? q3y : q3x;
-            double sr = 0.0;
-            #pragma omp parallel for schedule(static) num_threads(nthreads) if(nl > 256) reduction(+:sr)
-            for (int a = 0; a < nl; a++) {
-                double lx = lx_a[a], ly = ly_a[a];
-                double h[6] = {g0_a[a], g1_a[a], g2_a[a], g3_a[a], g4_a[a], g5_a[a]};
-                if (!is_exact) {
-                    sr += dot_f2_p_grad(S, na, h, lx - q1x, ly - q1y, max_p2, v1x, v1y, v2x, v2y, -1.0)
-                        + dot_f2_p_grad(S, na, h, lx - q3x, ly - q3y, max_p2, v1x, v1y, v2x, v2y, -1.0);
-                } else {
-                    sr += dot_f2_p_exact(S, na, h, lx - q1x, ly - q1y, max_p2, v1x, v1y, v2x, v2y, -1.0)
-                        + dot_f2_p_exact(S, na, h, lx - q3x, ly - q3y, max_p2, v1x, v1y, v2x, v2y, -1.0);
-                }
-            }
-            out[q] = (v1x * v2x) * M00 + (v1x * v2y + v1y * v2x) * M01 + (v1y * v2y) * M11 + sr;
+        d1 = d2 = vset(field == FIELD_TAU ? -1.0 : 1.0);
+    }
+    if (field == FIELD_ROT) {
+        if (na == 1) { F[0] = vset(0.0); return; }
+        vd f[4] = {-2.0 * s * (C1[1] - C2[1]), 2.0 * c * (C1[1] - C2[2]), 2.0 * c * (C2[1] - C1[2]), 2.0 * s * (C2[2] - C1[2])};
+        for (int k = 0; k < 4; k++) F[na == 2 ? k : 4 + k + k / 2] = f[k];
+        if (na == 3) {
+            F[0] = vset(0.0);
+            F[1] = -2.0 * s * C1[3]; F[2] = 2.0 * c * C1[3];
+            F[3] = 2.0 * s * C2[3]; F[6] = 2.0 * c * C2[3];
+        }
+        return;
+    }
+    if (na != 2) F[0] = d1 * C1[0] + d2 * C2[0];
+    if (na == 1) return;
+    vd ee1 = d1 * C1[1], bb1 = d1 * C1[2], ee2 = d2 * C2[1], bb2 = d2 * C2[2];
+    vd f[4] = {c * (ee1 + ee2), s * (ee1 + bb2), -s * (bb1 + ee2), c * (bb1 + bb2)};
+    vd dp1 = vset(0.0), dp2 = vset(0.0);
+    const int perp = lens && S->n_cp > 0;
+    if (perp) {
+        dp1 = Qy * v1->x - Qx * v1->y;
+        dp2 = Qy * v2->x - Qx * v2->y;
+        vd eb1 = dp1 * v1->Cp[1], eb2 = dp2 * v2->Cp[1];
+        f[0] += s * (eb2 - eb1); f[1] += c * (eb1 + eb2); f[2] += c * (eb1 + eb2); f[3] += s * (eb1 - eb2);
+    }
+    for (int k = 0; k < 4; k++) F[na == 2 ? k : 4 + k + k / 2] = f[k];
+    if (na == 3) {
+        vd te1 = d1 * C1[3], te2 = d2 * C2[3];
+        F[1] = c * te1 + te2; F[2] = s * te1; F[3] = te1 + c * te2; F[6] = -s * te2;
+        if (perp) {
+            vd tb1 = dp1 * v1->Cp[0], tb2 = dp2 * v2->Cp[0];
+            F[1] -= s * tb1; F[2] += c * tb1 + tb2; F[3] += s * tb2; F[6] += tb1 + c * tb2;
         }
     }
-    free(buf);
+}
+
+PER_NA(v_f, (const SpecDataReal *S, const VLeg *v1, const VLeg *v2, int field, vd *F), S, v1, v2, field, F)
+#define v_f(na, ...) NA_CALL(na, v_f, __VA_ARGS__)
+
+/* Rotate G -> Ge = R(-a1) G R(a3), with a1 the angle of leg 1 and a3 that of leg 2 (up to sign), and pack the coefficients of the
+   symmetric contractions, h = [Ge00, Ge11 + Ge22, Ge11 - Ge22, Ge12 + Ge21, Ge01 + Ge10, Ge02 + Ge20]. */
+AINL void v_rot(int na, const vd *G, const VLeg *l1, const VLeg *l3, vd *h) {
+    for (int k = 0; k < 6; k++) h[k] = vset(0.0);
+    if (na != 2) h[0] = G[0];
+    if (na == 1) return;
+    vd c1 = l1->c * l1->c - l1->s * l1->s, s1 = 2.0 * l1->c * l1->s;
+    vd c3 = l3->c * l3->c - l3->s * l3->s, s3 = 2.0 * l3->c * l3->s;
+    const int o = na == 3 ? 4 : 0;
+    vd t11 = c1 * G[o] - s1 * G[o + na], t12 = c1 * G[o + 1] - s1 * G[o + na + 1];
+    vd t21 = s1 * G[o] + c1 * G[o + na], t22 = s1 * G[o + 1] + c1 * G[o + na + 1];
+    vd e11 = t11 * c3 - t12 * s3, e12 = t11 * s3 + t12 * c3, e21 = t21 * c3 - t22 * s3, e22 = t21 * s3 + t22 * c3;
+    h[1] = e11 + e22; h[2] = e11 - e22; h[3] = e12 + e21;
+    if (na == 3) {
+        h[4] = G[1] * c3 - G[2] * s3 + c1 * G[3] - s1 * G[6];
+        h[5] = G[1] * s3 + G[2] * c3 + s1 * G[3] + c1 * G[6];
+    }
+}
+
+/* Contraction of h with the term of f2 with the unlensed CMB mode p: v1_a v2_b H_ab(p), rotated by the angle of p. */
+AINL void v_f2_n(int na, const SpecDataReal *S, const vd *h, const VLeg *p, const vd *v, vd *res) {
+    const vd v1x = v[0], v1y = v[1], v2x = v[2], v2y = v[3];
+    vd c2 = p->c * p->c - p->s * p->s, s2 = 2.0 * p->c * p->s, c4 = c2 * c2 - s2 * s2, s4 = 2.0 * c2 * s2;
+    vd d1 = p->x * v1x + p->y * v1y, d2 = p->x * v2x + p->y * v2y, a00 = d1 * d2, H[10], out = vset(0.0);
+    vd D = h[2] * c4 + h[3] * s4, X = h[4] * c2 + h[5] * s2;
+    if (S->n_ht <= 0) {
+        v_interp(S->Cg_sd, S->n_cg, 4, &p->r, S->shift, H);
+        if (na != 2) out += h[0] * H[0];
+        if (na != 1) out += h[1] * H[1] + D * H[2];
+        if (na == 3) out += X * H[3];
+        *res = a00 * out;
+        return;
+    }
+    v_interp(S->Ht_teb, S->n_ht, 10, &p->r, S->shift, H);
+    vd x1 = p->x * v1y - p->y * v1x, x2 = p->x * v2y - p->y * v2x, a01 = d1 * x2 + x1 * d2, a11 = x1 * x2;
+    if (na != 2) out += h[0] * (a00 * H[0] + a11 * H[4]);
+    if (na != 1) out += h[1] * (a00 * H[1] + a11 * H[5]) + D * (a00 * H[2] + a11 * H[6]) + (h[3] * c4 - h[2] * s4) * (a01 * H[9]);
+    if (na == 3) out += X * (a00 * H[3] + a11 * H[7]) + (h[5] * c2 - h[4] * s2) * (a01 * H[8]);
+    *res = out;
+}
+
+PER_NA(v_f2, (const SpecDataReal *S, const vd *h, const VLeg *p, const vd *v, vd *res), S, h, p, v, res)
+
+AINL vd v_f2(int na, const SpecDataReal *S, const vd *h, const VLeg *p, vd v1x, vd v1y, vd v2x, vd v2y) {
+    const vd v[4] = {v1x, v1y, v2x, v2y};
+    vd res;
+    NA_CALL(na, v_f2, S, h, p, v, &res);
+    return res;
+}
+
+AINL void v_mul(int na, const vd *A, const vd *B, vd *C) {           /* C = A B */
+    for (int i = 0; i < na; i++)
+        for (int j = 0; j < na; j++) {
+            vd t = A[i * na] * B[j];
+            for (int k = 1; k < na; k++) t += A[i * na + k] * B[k * na + j];
+            C[i * na + j] = t;
+        }
+}
+
+AINL void v_mul_spec(int na, const vd *A, const vd *C, vd *B) {      /* B = A times the matrix of the spectra C = (TT, EE, BB, TE) */
+    for (int i = 0; i < na; i++) {
+        const vd *a = A + i * na;
+        vd *b = B + i * na;
+        if (na == 1) { b[0] = a[0] * C[0]; continue; }
+        if (na == 2) { b[0] = a[0] * C[1]; b[1] = a[1] * C[2]; continue; }
+        vd t = a[0] * C[0] + a[1] * C[3];
+        b[1] = a[0] * C[3] + a[1] * C[1];
+        b[2] = a[2] * C[2];
+        b[0] = t;
+    }
+}
+
+AINL void v_transpose(int na, const vd *A, vd *B) {
+    for (int i = 0; i < na; i++) for (int j = 0; j < na; j++) B[j * na + i] = A[i * na + j];
+}
+
+AINL vd v_dot(int na, const vd *A, const vd *B) {
+    vd t = A[0] * B[0];
+    for (int k = 1; k < na * na; k++) t += A[k] * B[k];
+    return t;
+}
+
+static inline int in_band(const EstDataReal *E, double x, double y) {
+    double r2 = x * x + y * y;
+    return r2 >= E->rmin2 && r2 <= E->rmax2;
+}
+
+/* Up to VL points with nv numbers each; vb_add returns 1 when the batch is full, and vb_pad fills the unused lanes with
+   the first point and zero for the last number (the weight, where there is one). */
+#define VB_MAX 6
+typedef struct { int n; long id[VL]; double v[VB_MAX][VL]; } VBatch;
+
+static inline int vb_add(VBatch *b, long id, int nv, const double *v) {
+    for (int j = 0; j < nv; j++) b->v[j][b->n] = v[j];
+    b->id[b->n] = id;
+    return ++b->n == VL;
+}
+
+static inline void vb_pad(VBatch *b, int nv) {
+    for (int k = b->n; k < VL; k++) for (int j = 0; j < nv; j++) b->v[j][k] = (j == nv - 1) ? 0.0 : b->v[j][0];
+}
+
+/* Loop over the points a = 0 ... nl - 1 of the grid lv in batches, on all threads: IN is the condition for a point (x, y) to be used, and
+   CALL adds a batch b (x, y and the weights w) to the thread's sum. */
+#define NBLOCK 512
+#define OMP(x) _Pragma(#x)
+#define GRID_SUM(nl, lv, w, IN, CALL, sum)                                                                      \
+    OMP(omp parallel for schedule(dynamic, 1) num_threads(nthreads) if((nl) > NBLOCK) reduction(+:sum))         \
+    for (int ib = 0; ib < (nl); ib += NBLOCK) {                                                                 \
+        VBatch b = {.n = 0};                                                                                    \
+        int end = (ib + NBLOCK < (nl)) ? ib + NBLOCK : (nl);                                                    \
+        for (int a = ib; a < end; a++) {                                                                        \
+            double x = (lv)[2 * a], y = (lv)[2 * a + 1];                                                        \
+            if (IN) vb_add(&b, a, 3, (double[]){x, y, (w)[a]});                                                 \
+            if (b.n == VL || (a == end - 1 && b.n)) {                                                           \
+                vb_pad(&b, 3);                                                                                  \
+                CALL;                                                                                           \
+                b.n = 0;                                                                                        \
+            }                                                                                                   \
+        }                                                                                                       \
+    }
+
+AINL int grid_batch(int na, const VBatch *b, double Lx, double Ly, const SpecDataReal *S, const EstDataReal *E, double *Gout, int *nz) {
+    VLeg l, m;
+    vd G[9], w = vload(b->v[2]);
+    v_leg(vload(b->v[0]), vload(b->v[1]), &l);
+    v_leg(Lx - l.x, Ly - l.y, &m);
+    v_G(na, E, S, &l, &m, G);
+    for (int j = 0; j < na * na; j++) {
+        G[j] *= w;
+        for (int k = 0; k < b->n; k++) {
+            Gout[(size_t)b->id[k] * na * na + j] = G[j][k];
+            nz[b->id[k]] |= G[j][k] != 0.0;
+        }
+    }
+    return b->n;
+}
+
+int eval_G_grid_real_c(int nl, const double *lv, const double *w, double Lx, double Ly,
+                       double shift, double edge, const EstDataReal *E, double *G_out, int *nz_mask, int nthreads) {
+    const SpecDataReal S_ = {.na = E->na, .shift = shift, .edge = edge, .inv_edge = 1.0 / edge}, *S = &S_;
+    int na = E->na, count = 0;
+    memset(G_out, 0, (size_t)nl * na * na * sizeof(double));
+    memset(nz_mask, 0, (size_t)nl * sizeof(int));
+    GRID_SUM(nl, lv, w, in_band(E, x, y) && in_band(E, Lx - x, Ly - y),
+             NA_CASES(na, count += grid_batch(1, &b, Lx, Ly, S, E, G_out, nz_mask),
+                      count += grid_batch(2, &b, Lx, Ly, S, E, G_out, nz_mask),
+                      count += grid_batch(3, &b, Lx, Ly, S, E, G_out, nz_mask)), count)
+    (void)count;
     return 0;
 }
 
-int su_real_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
-               int field, const EstDataReal *Ex, const EstDataReal *Ey, const SpecDataReal *S,
-               double *out_re, int nthreads) {
-    int status = 0;
-    int na = S->na;
-    int need_cg = (field == FIELD_LENS || field == FIELD_CURL);
-    int need_cl = (field == FIELD_AMP || field == FIELD_TAU || field == FIELD_ROT);
+AINL double response_batch(int na, const VBatch *b, double Lx, double Ly, int field, const EstDataReal *E, const SpecDataReal *S) {
+    VLeg l, m;
+    vd G[9], F[9];
+    v_leg(vload(b->v[0]), vload(b->v[1]), &l);
+    v_leg(Lx - l.x, Ly - l.y, &m);
+    v_spec(S, field, &l); v_spec(S, field, &m);
+    v_G(na, E, S, &l, &m, G);
+    v_f(na, S, &l, &m, field, F);
+    return vsum(v_dot(na, G, F) * vload(b->v[2]));
+}
+
+int response_real_c(int nl, const double *lv, const double *w, double Lx, double Ly, int field,
+                    const EstDataReal *E, const SpecDataReal *S, double *out_re, int nthreads) {
     double sr = 0.0;
-
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr) reduction(|:status)
-    for (int a = 0; a < nl; a++) {
-        double lx = lv[2 * a], ly = lv[2 * a + 1];
-        double l1mx = L1x - lx, l1my = L1y - ly;
-        double l2px = L2x + lx, l2py = L2y + ly;
-        double l2p2 = l2px * l2px + l2py * l2py;
-        if (l2p2 < Ey->rmin2 || l2p2 > Ey->rmax2) continue;
-        double rl, r1m, c_l, s_l, c_1m, s_1m;
-        double Gx[9], Gy[9];
-        EVAL_OR_SKIP(eval_G_teb_geom(Ex, S->shift, S->edge, S->inv_edge, lx, ly, l1mx, l1my, Gx,
-                             &rl, &r1m, &c_l, &s_l, &c_1m, &s_1m));
-        double r2p = sqrt(l2p2);
-        double c_2p = 1.0, s_2p = 0.0;
-        if (r2p > 0.0) { double inv = 1.0 / r2p; c_2p = l2px * inv; s_2p = l2py * inv; }
-        double c_ml = (rl > 0.0) ? -c_l : 1.0, s_ml = (rl > 0.0) ? -s_l : 0.0;
-        if (rl * rl < Ey->rmin2 || rl * rl > Ey->rmax2) continue;
-        EVAL_OR_SKIP(eval_G_teb_core(Ey, S->shift, S->edge, S->inv_edge, rl, c_ml, s_ml, r2p, c_2p, s_2p, Gy));
-
-        double Ct[4], Cg1[4], Cg2[4], Cp1[2], Cp2[2], Cl1[4], Cl2[4], F[9];
-        interp_r4(S->Ct_teb, S->n_ct, rl - S->shift, Ct);
-        if (need_cg) {
-            interp_r4(S->Cg_teb, S->n_cg, r1m - S->shift, Cg1);
-            interp_r4(S->Cg_teb, S->n_cg, r2p - S->shift, Cg2);
-            if (S->n_cp > 0) {
-                interp_r2(S->Cp_teb, S->n_cp, r1m - S->shift, Cp1);
-                interp_r2(S->Cp_teb, S->n_cp, r2p - S->shift, Cp2);
-            }
-        } else if (need_cl) {
-            interp_r4(S->Cl_teb, S->n_cl, r1m - S->shift, Cl1);
-            interp_r4(S->Cl_teb, S->n_cl, r2p - S->shift, Cl2);
-        }
-        eval_f_teb(S, l1mx, l1my, c_1m, s_1m, Cg1, Cp1, Cl1,
-                   l2px, l2py, c_2p, s_2p, Cg2, Cp2, Cl2, field, F);
-
-        double s_ = 0.0;
-        if (na == 3) {
-            /* T1[j, p] = sum_i Gx[i, j] * C[i, p] where C = [[TT,TE,0],[TE,EE,0],[0,0,BB]] */
-            double tt = Ct[0], ee = Ct[1], bb = Ct[2], te = Ct[3];
-            for (int j = 0; j < 3; j++) {
-                double t0 = Gx[j] * tt + Gx[3 + j] * te;
-                double t1 = Gx[j] * te + Gx[3 + j] * ee;
-                double t2 = Gx[6 + j] * bb;
-                s_ += (t0 * Gy[0] + t1 * Gy[3] + t2 * Gy[6]) * F[j * 3 + 0]
-                    + (t0 * Gy[1] + t1 * Gy[4] + t2 * Gy[7]) * F[j * 3 + 1]
-                    + (t0 * Gy[2] + t1 * Gy[5] + t2 * Gy[8]) * F[j * 3 + 2];
-            }
-        } else if (na == 2) {
-            double ee = Ct[1], bb = Ct[2];
-            for (int j = 0; j < 2; j++) {
-                double t0 = Gx[j] * ee, t1 = Gx[2 + j] * bb;
-                s_ += (t0 * Gy[0] + t1 * Gy[2]) * F[j * 2 + 0]
-                    + (t0 * Gy[1] + t1 * Gy[3]) * F[j * 2 + 1];
-            }
-        } else {
-            s_ = Gx[0] * Ct[0] * Gy[0] * F[0];
-        }
-        sr += 4.0 * w[a] * s_;
-    }
+    GRID_SUM(nl, lv, w, in_band(E, x, y) && in_band(E, Lx - x, Ly - y),
+             NA_CASES(S->na, sr += response_batch(1, &b, Lx, Ly, field, E, S), sr += response_batch(2, &b, Lx, Ly, field, E, S),
+                      sr += response_batch(3, &b, Lx, Ly, field, E, S)), sr)
     *out_re = sr;
-    return status;
+    return 0;
+}
+
+/* 4 Tr[Gx^T Ct Gy f^T]: legs l, L1 - l of x and -l, L2 + l of y */
+AINL double su_batch(int na, const VBatch *b, const double *L, int field, const EstDataReal *Ex, const EstDataReal *Ey,
+                     const SpecDataReal *S) {
+    VLeg l, m, n;
+    vd G[9], A[9], B[9], F[9];
+    v_leg(vload(b->v[0]), vload(b->v[1]), &l);
+    v_leg(L[0] - l.x, L[1] - l.y, &m);
+    v_leg(L[2] + l.x, L[3] + l.y, &n);
+    VLeg ml = v_neg(&l);
+    v_spec_t(S, &l); v_spec(S, field, &m); v_spec(S, field, &n);
+    v_G(na, Ex, S, &l, &m, G);
+    v_transpose(na, G, A);
+    v_mul_spec(na, A, l.Ct, B);
+    v_G(na, Ey, S, &ml, &n, G);
+    v_mul(na, B, G, A);
+    v_f(na, S, &m, &n, field, F);
+    return 4.0 * vsum(v_dot(na, A, F) * vload(b->v[2]));
+}
+
+int su_real_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
+              int field, const EstDataReal *Ex, const EstDataReal *Ey, const SpecDataReal *S, double *out_re, int nthreads) {
+    double sr = 0.0;
+    const double L[4] = {L1x, L1y, L2x, L2y};
+    GRID_SUM(nl, lv, w, in_band(Ex, x, y) && in_band(Ey, x, y) && in_band(Ex, L1x - x, L1y - y) && in_band(Ey, L2x + x, L2y + y),
+             NA_CASES(S->na, sr += su_batch(1, &b, L, field, Ex, Ey, S), sr += su_batch(2, &b, L, field, Ex, Ey, S),
+                      sr += su_batch(3, &b, L, field, Ex, Ey, S)), sr)
+    *out_re = sr;
+    return 0;
+}
+
+/* 8 Tr[Gx^T Ct Gy Ct Gz Ct]: legs l, L1 - l of x; -l, L2 + l of y; -L2 - l, l - L1 of z */
+AINL double t0u_batch(int na, const VBatch *b, const double *L, const EstDataReal *Ex, const EstDataReal *Ey, const EstDataReal *Ez,
+                      const SpecDataReal *S) {
+    VLeg l, m, n;
+    vd G[9], A[9], B[9];
+    v_leg(vload(b->v[0]), vload(b->v[1]), &l);
+    v_leg(L[0] - l.x, L[1] - l.y, &m);
+    v_leg(L[2] + l.x, L[3] + l.y, &n);
+    v_spec_t(S, &l); v_spec_t(S, &m); v_spec_t(S, &n);
+    VLeg ml = v_neg(&l), mm = v_neg(&m), mn = v_neg(&n);
+    v_G(na, Ex, S, &l, &m, G);
+    v_transpose(na, G, A);
+    v_mul_spec(na, A, l.Ct, B);
+    v_G(na, Ey, S, &ml, &n, G);
+    v_mul(na, B, G, A);
+    v_mul_spec(na, A, n.Ct, B);
+    v_G(na, Ez, S, &mn, &mm, G);
+    v_mul(na, B, G, A);
+    v_mul_spec(na, A, m.Ct, B);
+    vd t = B[0];
+    for (int k = 1; k < na; k++) t += B[k * (na + 1)];
+    return 8.0 * vsum(t * vload(b->v[2]));
 }
 
 int t0u_real_c(int nl, const double *lv, const double *w, double L1x, double L1y, double L2x, double L2y,
-                const EstDataReal *Ex, const EstDataReal *Ey, const EstDataReal *Ez, const SpecDataReal *S,
-                double *out_re, int nthreads) {
-    int status = 0;
-    int na = S->na;
+               const EstDataReal *Ex, const EstDataReal *Ey, const EstDataReal *Ez, const SpecDataReal *S,
+               double *out_re, int nthreads) {
     double sr = 0.0;
-
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr) reduction(|:status)
-    for (int a = 0; a < nl; a++) {
-        double lx = lv[2 * a], ly = lv[2 * a + 1];
-        double l1mx = L1x - lx, l1my = L1y - ly;
-        double l2px = L2x + lx, l2py = L2y + ly;
-        double l2p2 = l2px * l2px + l2py * l2py;
-        if (l2p2 < Ey->rmin2 || l2p2 > Ey->rmax2 || l2p2 < Ez->rmin2 || l2p2 > Ez->rmax2) continue;
-        double rl, r1m, c_l, s_l, c_1m, s_1m;
-        double Gx[9], Gy[9], Gz[9];
-        EVAL_OR_SKIP(eval_G_teb_geom(Ex, S->shift, S->edge, S->inv_edge, lx, ly, l1mx, l1my, Gx,
-                             &rl, &r1m, &c_l, &s_l, &c_1m, &s_1m));
-        double rl2 = rl * rl, r1m2 = r1m * r1m;
-        if (rl2 < Ey->rmin2 || rl2 > Ey->rmax2 || r1m2 < Ez->rmin2 || r1m2 > Ez->rmax2) continue;
-        double r2p = sqrt(l2p2);
-        double c_2p = 1.0, s_2p = 0.0;
-        if (r2p > 0.0) { double inv = 1.0 / r2p; c_2p = l2px * inv; s_2p = l2py * inv; }
-        double c_ml = (rl > 0.0) ? -c_l : 1.0, s_ml = (rl > 0.0) ? -s_l : 0.0;
-        EVAL_OR_SKIP(eval_G_teb_core(Ey, S->shift, S->edge, S->inv_edge, rl, c_ml, s_ml, r2p, c_2p, s_2p, Gy));
-        double c_m2p = (r2p > 0.0) ? -c_2p : 1.0, s_m2p = (r2p > 0.0) ? -s_2p : 0.0;
-        double c_m1m = (r1m > 0.0) ? -c_1m : 1.0, s_m1m = (r1m > 0.0) ? -s_1m : 0.0;
-        EVAL_OR_SKIP(eval_G_teb_core(Ez, S->shift, S->edge, S->inv_edge, r2p, c_m2p, s_m2p, r1m, c_m1m, s_m1m, Gz));
-
-        double C1[4], C2[4], C3[4];
-        interp_r4(S->Ct_teb, S->n_ct, rl - S->shift, C1);
-        interp_r4(S->Ct_teb, S->n_ct, r2p - S->shift, C2);
-        interp_r4(S->Ct_teb, S->n_ct, r1m - S->shift, C3);
-
-        double s_ = 0.0;
-        if (na == 3) {
-            /* Tr[Gx^T C1 Gy C2 Gz C3] */
-            double A[9], B[9];
-            double tt1 = C1[0], ee1 = C1[1], bb1 = C1[2], te1 = C1[3];
-            for (int j = 0; j < 3; j++) {
-                double t0 = Gx[j] * tt1 + Gx[3 + j] * te1;
-                double t1 = Gx[j] * te1 + Gx[3 + j] * ee1;
-                double t2 = Gx[6 + j] * bb1;
-                B[j * 3 + 0] = t0 * Gy[0] + t1 * Gy[3] + t2 * Gy[6];
-                B[j * 3 + 1] = t0 * Gy[1] + t1 * Gy[4] + t2 * Gy[7];
-                B[j * 3 + 2] = t0 * Gy[2] + t1 * Gy[5] + t2 * Gy[8];
-            }
-            double tt2 = C2[0], ee2 = C2[1], bb2 = C2[2], te2 = C2[3];
-            for (int j = 0; j < 3; j++) {
-                double t0 = B[j * 3 + 0] * tt2 + B[j * 3 + 1] * te2;
-                double t1 = B[j * 3 + 0] * te2 + B[j * 3 + 1] * ee2;
-                double t2 = B[j * 3 + 2] * bb2;
-                A[j * 3 + 0] = t0 * Gz[0] + t1 * Gz[3] + t2 * Gz[6];
-                A[j * 3 + 1] = t0 * Gz[1] + t1 * Gz[4] + t2 * Gz[7];
-                A[j * 3 + 2] = t0 * Gz[2] + t1 * Gz[5] + t2 * Gz[8];
-            }
-            s_ = A[0] * C3[0] + (A[1] + A[3]) * C3[3] + A[4] * C3[1] + A[8] * C3[2];
-        } else if (na == 2) {
-            double ee1 = C1[1], bb1 = C1[2], ee2 = C2[1], bb2 = C2[2], ee3 = C3[1], bb3 = C3[2];
-            double B00 = Gx[0] * ee1 * Gy[0] + Gx[2] * bb1 * Gy[2];
-            double B01 = Gx[0] * ee1 * Gy[1] + Gx[2] * bb1 * Gy[3];
-            double B10 = Gx[1] * ee1 * Gy[0] + Gx[3] * bb1 * Gy[2];
-            double B11 = Gx[1] * ee1 * Gy[1] + Gx[3] * bb1 * Gy[3];
-            double A00 = B00 * ee2 * Gz[0] + B01 * bb2 * Gz[2];
-            double A11 = B10 * ee2 * Gz[1] + B11 * bb2 * Gz[3];
-            s_ = A00 * ee3 + A11 * bb3;
-        } else {
-            s_ = Gx[0] * C1[0] * Gy[0] * C2[0] * Gz[0] * C3[0];
-        }
-        sr += 8.0 * w[a] * s_;
-    }
+    const double L[4] = {L1x, L1y, L2x, L2y};
+    GRID_SUM(nl, lv, w, in_band(Ex, x, y) && in_band(Ey, x, y) && in_band(Ex, L1x - x, L1y - y) && in_band(Ez, L1x - x, L1y - y)
+                        && in_band(Ey, L2x + x, L2y + y) && in_band(Ez, L2x + x, L2y + y),
+             NA_CASES(S->na, sr += t0u_batch(1, &b, L, Ex, Ey, Ez, S), sr += t0u_batch(2, &b, L, Ex, Ey, Ez, S),
+                      sr += t0u_batch(3, &b, L, Ex, Ey, Ez, S)), sr)
     *out_re = sr;
-    return status;
+    return 0;
+}
+
+/* The points of r2u_real_c: rotated weights h (as v_rot) and wavevectors in arrays buf[0 ... 7][a], and the terms of f2 with the CMB
+   modes l and l - L1, which are v1_a v2_b M_ab for all lens modes: sums of the tensor (Mxx, Mxy, Myy) */
+AINL void r2u_batch(int na, long a, int n, const double *lv, const double *Gw, double L1x, double L1y, const SpecDataReal *S,
+                    double *const *buf, double *M) {
+    double x[VL] = {0}, y[VL] = {0}, g[9][VL] = {{0}};
+    for (int k = 0; k < n; k++) {
+        x[k] = lv[2 * (a + k)]; y[k] = lv[2 * (a + k) + 1];
+        for (int j = 0; j < na * na; j++) g[j][k] = Gw[(size_t)(a + k) * na * na + j];
+    }
+    VLeg l, m;
+    vd G[9], h[6];
+    v_leg(vload(x), vload(y), &l);
+    v_leg(l.x - L1x, l.y - L1y, &m);
+    for (int j = 0; j < na * na; j++) G[j] = vload(g[j]);
+    v_rot(na, G, &l, &m, h);
+    for (int k = 0; k < n; k++) {
+        buf[0][a + k] = x[k]; buf[1][a + k] = y[k];
+        for (int j = 0; j < 6; j++) buf[2 + j][a + k] = h[j][k];
+    }
+    vd one = vset(1.0), nul = vset(0.0);
+    for (int i = 0; i < 2; i++) {
+        const VLeg *p = i ? &m : &l;
+        vd xx = v_f2(na, S, h, p, one, nul, one, nul), yy = v_f2(na, S, h, p, nul, one, nul, one);
+        M[0] += vsum(xx);
+        M[2] += vsum(yy);
+        M[1] += vsum(0.5 * (v_f2(na, S, h, p, one, one, one, one) - xx - yy));
+    }
+}
+
+int r2u_real_c(int nl, const double *lv, const double *Gw, double L1x, double L1y,
+               int nq, const double *q1v, const double *q3v, int k1, int k2,
+               const SpecDataReal *S, double *out, int nthreads) {
+    if (nl <= 0 || nq <= 0) return 0;
+    const int na = S->na, exact = S->n_ht > 0, nb = (nl + NBLOCK - 1) / NBLOCK;
+    double M0 = 0.0, M1 = 0.0, M2 = 0.0;
+    double *mem = (double *)malloc((size_t)nl * 8 * sizeof(double)), *buf[8];
+    if (!mem) return 1;
+    for (int j = 0; j < 8; j++) buf[j] = mem + (size_t)j * nl;
+
+    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nl > NBLOCK) reduction(+:M0,M1,M2)
+    for (int a = 0; a < nl; a += VL) {
+        double M[3] = {0.0, 0.0, 0.0};
+        int n = (a + VL <= nl) ? VL : nl - a;
+        NA_CASES(na, r2u_batch(1, a, n, lv, Gw, L1x, L1y, S, buf, M), r2u_batch(2, a, n, lv, Gw, L1x, L1y, S, buf, M),
+                 r2u_batch(3, a, n, lv, Gw, L1x, L1y, S, buf, M));
+        M0 += M[0]; M1 += M[1]; M2 += M[2];
+    }
+    for (int q = 0; q < nq; q++) out[q] = 0.0;
+    #pragma omp parallel for collapse(2) schedule(static) num_threads(nthreads) reduction(+:out[:nq])
+    for (int q = 0; q < nq; q++) {
+        for (int ib = 0; ib < nb; ib++) {
+            const double *q1 = q1v + 2 * q, *q3 = q3v + 2 * q;
+            double v1x = (k1 == FIELD_LENS) ? q1[0] : -q1[1], v1y = (k1 == FIELD_LENS) ? q1[1] : q1[0];
+            double v2x = (k2 == FIELD_LENS) ? q3[0] : -q3[1], v2y = (k2 == FIELD_LENS) ? q3[1] : q3[0];
+            int a = ib * NBLOCK, n = (a + NBLOCK <= nl) ? NBLOCK : nl - a;
+            double tot = (ib == 0) ? v1x * v2x * M0 + (v1x * v2y + v1y * v2x) * M1 + v1y * v2y * M2 : 0.0;
+            for (int i = 0; i < 2; i++) {
+                const double *u = i ? q3 : q1;
+                tot += exact ? r2u_sum_p_exact_simd(n, na, buf[0] + a, buf[1] + a, buf[2] + a, buf[3] + a, buf[4] + a, buf[5] + a,
+                                                    buf[6] + a, buf[7] + a,
+                                                    u[0], u[1], v1x, v1y, v2x, v2y, S->shift, S->n_ht, S->Ht_teb_soa)
+                             : r2u_sum_p_grad_simd(n, na, buf[0] + a, buf[1] + a, buf[2] + a, buf[3] + a, buf[4] + a, buf[5] + a,
+                                                    buf[6] + a, buf[7] + a,
+                                                   u[0], u[1], v1x, v1y, v2x, v2y, S->shift, S->n_cg, S->Cg_sd_soa);
+            }
+            out[q] += tot;
+        }
+    }
+    free(mem);
+    return 0;
+}
+
+/* pair_loops: the legs l, L1 - l of x are fixed, the batch has the legs l' = q - L1 + l and L2 - l' of y */
+typedef struct { VLeg l, m; vd Gt[9], Mx[6], My[6]; double L2[2], L3[2]; int kind0, kind1; } PairFix;
+
+AINL void pair_batch(int na, const VBatch *b, const PairFix *P, const EstDataReal *Ey, const SpecDataReal *S, vd *K, vd *St) {
+    VLeg n, k, p;
+    vd G[9], F[9], A[9], H[9], h[6], qx = vload(b->v[0]), qy = vload(b->v[1]);
+    v_leg(qx - P->m.x, qy - P->m.y, &n);
+    v_leg(P->L2[0] - n.x, P->L2[1] - n.y, &k);
+    v_G(na, Ey, S, &n, &k, G);
+    v_spec(S, P->kind0, &n); v_spec(S, P->kind1, &k);
+    v_f(na, S, &P->m, &n, P->kind0, F);
+    v_mul(na, P->Gt, F, A);                                  /* H^T = Gx f Gy, from the leg l to L2 - l' */
+    v_mul(na, A, G, H);
+    v_transpose(na, H, A);
+    v_f(na, S, &k, &P->l, P->kind1, F);
+    *K = v_dot(na, A, F);
+    if (P->kind0 != FIELD_LENS) {
+        v_spec(S, FIELD_LENS, &n);
+        v_f(na, S, &P->m, &n, FIELD_LENS, F);
+        v_mul(na, P->Gt, F, A);
+        v_mul(na, A, G, H);
+        v_transpose(na, H, A);
+    }
+    v_rot(na, A, &k, &P->l, h);
+    vd sx = vset(0.0), sy = vset(0.0), L3x = vset(P->L3[0]), L3y = vset(P->L3[1]);
+    for (int j = (na == 2); j < (na == 1 ? 1 : na == 2 ? 4 : 6); j++) { sx += h[j] * P->Mx[j]; sy += h[j] * P->My[j]; }
+    v_leg(qx + P->l.x, qy + P->l.y, &p);
+    *St = qx * sx + qy * sy + v_f2(na, S, h, &k, qx, qy, L3x, L3y) - v_f2(na, S, h, &p, qx, qy, L3x, L3y);
 }
 
 int pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, double L1y,
-                       double L2x, double L2y, int nq, const double *qv,
-                       int kind0, int kind1, const EstDataReal *Ey, const SpecDataReal *S,
-                       double *K_out, double *S_out, int nthreads) {
+                      double L2x, double L2y, int nq, const double *qv,
+                      int kind0, int kind1, const EstDataReal *Ey, const SpecDataReal *S,
+                      double *K_out, double *S_out, int nthreads) {
     int status = 0;
-    int na = S->na, nn = na * na;
+    const int na = S->na;
     double L3x = -L1x - L2x, L3y = -L1y - L2y;
-    int need_cl_0 = (kind0 == FIELD_AMP || kind0 == FIELD_TAU || kind0 == FIELD_ROT);
-    int need_cg_1 = (kind1 == FIELD_LENS || kind1 == FIELD_CURL || S->n_ht <= 0);
-    int need_cl_1 = (kind1 == FIELD_AMP || kind1 == FIELD_TAU || kind1 == FIELD_ROT);
-    int is_exact = (S->n_ht > 0);
-    int n_tab = is_exact ? S->n_ht : S->n_cg;
-    double max_p = (double)n_tab + S->shift + 1e-9;
-    double max_p2 = max_p * max_p;
-
     for (int k = 0; k < nq; k++) { K_out[k] = 0.0; S_out[k] = 0.0; }
 
     #pragma omp parallel num_threads(nthreads) reduction(|:status)
@@ -2405,334 +2044,265 @@ int pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, do
         #pragma omp for schedule(dynamic, 16)
         for (int a = 0; a < nl; a++) {
             if (status) continue;
-            double lax = lv[2 * a], lay = lv[2 * a + 1];
-            double l1mx = L1x - lax, l1my = L1y - lay;
-            const double *Gx = Gw + (size_t)a * nn;
+            double lx = lv[2 * a], ly = lv[2 * a + 1], mx = L1x - lx, my = L1y - ly;
+            double Mx[6] = {0.0}, My[6] = {0.0};
+            PairFix P = {.L2 = {L2x, L2y}, .L3 = {L3x, L3y}, .kind0 = kind0, .kind1 = kind1};
+            v_leg(vset(lx), vset(ly), &P.l);
+            v_leg(vset(mx), vset(my), &P.m);
+            v_spec(S, kind1, &P.l); v_spec(S, kind0, &P.m);
+            if (kind0 != FIELD_LENS) v_spec(S, FIELD_LENS, &P.m);
+            for (int k = 0; k < na * na; k++) P.Gt[k] = vset(Gw[(size_t)a * na * na + k]);
+            /* the terms of f2 with the CMB modes -L3 - l and -l, linear in q */
+            accum_fixed_qlinear(S, -L3x - lx, -L3y - ly, L3x, L3y, -1.0, Mx, My);
+            accum_fixed_qlinear(S, -lx, -ly, L3x, L3y, 1.0, Mx, My);
+            for (int k = 0; k < 6; k++) { P.Mx[k] = vset(Mx[k]); P.My[k] = vset(My[k]); }
 
-            double r_la = norm2d(lax, lay), r_l1m = norm2d(l1mx, l1my);
-            double c_la = 1.0, s_la = 0.0, c_l1m = 1.0, s_l1m = 0.0;
-            if (r_la > 0.0) { double inv = 1.0 / r_la; c_la = lax * inv; s_la = lay * inv; }
-            if (r_l1m > 0.0) { double inv = 1.0 / r_l1m; c_l1m = l1mx * inv; s_l1m = l1my * inv; }
-            double c2_la = c_la * c_la - s_la * s_la, s2_la = 2.0 * c_la * s_la;
-
-            double Cg_la[4], Cp_la[2], Cl_la[4], Cg_l1m[4], Cp_l1m[2], Cl_l1m[4];
-            interp_r4(S->Cg_teb, S->n_cg, r_l1m - S->shift, Cg_l1m);
-            if (S->n_cp > 0) interp_r2(S->Cp_teb, S->n_cp, r_l1m - S->shift, Cp_l1m);
-            if (need_cl_0) interp_r4(S->Cl_teb, S->n_cl, r_l1m - S->shift, Cl_l1m);
-            if (need_cg_1) {
-                interp_r4(S->Cg_teb, S->n_cg, r_la - S->shift, Cg_la);
-                if (S->n_cp > 0) interp_r2(S->Cp_teb, S->n_cp, r_la - S->shift, Cp_la);
-            }
-            if (need_cl_1) interp_r4(S->Cl_teb, S->n_cl, r_la - S->shift, Cl_la);
-
-            /* Hoist BOTH fixed-p terms of f2 (p_s0 = -L3 - la, p_s01 = -la) combined into Mx_fix, My_fix! */
-            double Mx_fix[6] = {0, 0, 0, 0, 0, 0};
-            double My_fix[6] = {0, 0, 0, 0, 0, 0};
-            accum_fixed_qlinear(S, -L3x - lax, -L3y - lay, L3x, L3y, -1.0, Mx_fix, My_fix);
-            accum_fixed_qlinear(S, -lax, -lay, L3x, L3y, 1.0, Mx_fix, My_fix);
-
+            VBatch b = {.n = 0};
             for (int q = 0; q < nq; q++) {
                 double qx = qv[2 * q], qy = qv[2 * q + 1];
-                double lbx = qx - l1mx, lby = qy - l1my;
-                double l2mx = L2x - lbx, l2my = L2y - lby;
-                double r_lb, r_l2m, c_lb, s_lb, c_l2m, s_l2m, Gy[9];
-                EVAL_OR_SKIP(eval_G_teb_geom(Ey, S->shift, S->edge, S->inv_edge, lbx, lby, l2mx, l2my, Gy,
-                                     &r_lb, &r_l2m, &c_lb, &s_lb, &c_l2m, &s_l2m));
-
-                double Cg_lb[4], Cp_lb[2], Cl_lb[4], Cg_l2m[4], Cp_l2m[2], Cl_l2m[4];
-                interp_r4(S->Cg_teb, S->n_cg, r_lb - S->shift, Cg_lb);
-                if (S->n_cp > 0) interp_r2(S->Cp_teb, S->n_cp, r_lb - S->shift, Cp_lb);
-                if (need_cl_0) interp_r4(S->Cl_teb, S->n_cl, r_lb - S->shift, Cl_lb);
-                if (need_cg_1) {
-                    interp_r4(S->Cg_teb, S->n_cg, r_l2m - S->shift, Cg_l2m);
-                    if (S->n_cp > 0) interp_r2(S->Cp_teb, S->n_cp, r_l2m - S->shift, Cp_l2m);
+                if (in_band(Ey, qx - mx, qy - my) && in_band(Ey, L2x - qx + mx, L2y - qy + my)) vb_add(&b, q, 2, (double[]){qx, qy});
+                if (b.n == VL || (q == nq - 1 && b.n)) {
+                    vd K, T;
+                    vb_pad(&b, 2);
+                    NA_CASES(na, pair_batch(1, &b, &P, Ey, S, &K, &T), pair_batch(2, &b, &P, Ey, S, &K, &T),
+                             pair_batch(3, &b, &P, Ey, S, &K, &T));
+                    for (int k = 0; k < b.n; k++) { Kt[b.id[k]] += K[k]; St[b.id[k]] += T[k]; }
+                    b.n = 0;
                 }
-                if (need_cl_1) interp_r4(S->Cl_teb, S->n_cl, r_l2m - S->shift, Cl_l2m);
-
-                double F1[9], H[9], F2[9];
-                eval_f_teb(S, l1mx, l1my, c_l1m, s_l1m, Cg_l1m, Cp_l1m, Cl_l1m,
-                           lbx, lby, c_lb, s_lb, Cg_lb, Cp_lb, Cl_lb, kind0, F1);
-                if (na == 3) {
-                    double T[9];
-                    for (int i = 0; i < 3; i++) {
-                        double g0 = Gx[i * 3 + 0], g1 = Gx[i * 3 + 1], g2 = Gx[i * 3 + 2];
-                        T[i * 3 + 0] = g0 * F1[0] + g1 * F1[3] + g2 * F1[6];
-                        T[i * 3 + 1] = g0 * F1[1] + g1 * F1[4] + g2 * F1[7];
-                        T[i * 3 + 2] = g0 * F1[2] + g1 * F1[5] + g2 * F1[8];
-                    }
-                    for (int i = 0; i < 3; i++) {
-                        double t0 = T[i * 3 + 0], t1 = T[i * 3 + 1], t2 = T[i * 3 + 2];
-                        H[0 * 3 + i] = t0 * Gy[0] + t1 * Gy[3] + t2 * Gy[6];
-                        H[1 * 3 + i] = t0 * Gy[1] + t1 * Gy[4] + t2 * Gy[7];
-                        H[2 * 3 + i] = t0 * Gy[2] + t1 * Gy[5] + t2 * Gy[8];
-                    }
-                } else if (na == 2) {
-                    double t00 = Gx[0] * F1[0] + Gx[1] * F1[2], t01 = Gx[0] * F1[1] + Gx[1] * F1[3];
-                    double t10 = Gx[2] * F1[0] + Gx[3] * F1[2], t11 = Gx[2] * F1[1] + Gx[3] * F1[3];
-                    H[0] = t00 * Gy[0] + t01 * Gy[2];
-                    H[1] = t10 * Gy[0] + t11 * Gy[2];
-                    H[2] = t00 * Gy[1] + t01 * Gy[3];
-                    H[3] = t10 * Gy[1] + t11 * Gy[3];
-                } else {
-                    H[0] = Gx[0] * F1[0] * Gy[0];
-                }
-
-                eval_f_teb(S, l2mx, l2my, c_l2m, s_l2m, Cg_l2m, Cp_l2m, Cl_l2m,
-                           lax, lay, c_la, s_la, Cg_la, Cp_la, Cl_la, kind1, F2);
-                double sk = 0.0;
-                for (int k = 0; k < nn; k++) sk += H[k] * F2[k];
-                Kt[q] += sk;
-
-                const double *Hs = H;
-                double Hs_buf[9];
-                if (__builtin_expect(kind0 != FIELD_LENS, 0)) {
-                    eval_f_teb(S, l1mx, l1my, c_l1m, s_l1m, Cg_l1m, Cp_l1m, Cl_l1m,
-                               lbx, lby, c_lb, s_lb, Cg_lb, Cp_lb, Cl_lb, FIELD_LENS, F1);
-                    if (na == 3) {
-                        double T[9];
-                        for (int i = 0; i < 3; i++) {
-                            double g0 = Gx[i * 3 + 0], g1 = Gx[i * 3 + 1], g2 = Gx[i * 3 + 2];
-                            T[i * 3 + 0] = g0 * F1[0] + g1 * F1[3] + g2 * F1[6];
-                            T[i * 3 + 1] = g0 * F1[1] + g1 * F1[4] + g2 * F1[7];
-                            T[i * 3 + 2] = g0 * F1[2] + g1 * F1[5] + g2 * F1[8];
-                        }
-                        for (int i = 0; i < 3; i++) {
-                            double t0 = T[i * 3 + 0], t1 = T[i * 3 + 1], t2 = T[i * 3 + 2];
-                            Hs_buf[0 * 3 + i] = t0 * Gy[0] + t1 * Gy[3] + t2 * Gy[6];
-                            Hs_buf[1 * 3 + i] = t0 * Gy[1] + t1 * Gy[4] + t2 * Gy[7];
-                            Hs_buf[2 * 3 + i] = t0 * Gy[2] + t1 * Gy[5] + t2 * Gy[8];
-                        }
-                    } else if (na == 2) {
-                        double t00 = Gx[0] * F1[0] + Gx[1] * F1[2], t01 = Gx[0] * F1[1] + Gx[1] * F1[3];
-                        double t10 = Gx[2] * F1[0] + Gx[3] * F1[2], t11 = Gx[2] * F1[1] + Gx[3] * F1[3];
-                        Hs_buf[0] = t00 * Gy[0] + t01 * Gy[2];
-                        Hs_buf[1] = t10 * Gy[0] + t11 * Gy[2];
-                        Hs_buf[2] = t00 * Gy[1] + t01 * Gy[3];
-                        Hs_buf[3] = t10 * Gy[1] + t11 * Gy[3];
-                    } else {
-                        Hs_buf[0] = Gx[0] * F1[0] * Gy[0];
-                    }
-                    Hs = Hs_buf;
-                }
-
-                /* Rotate Hs by R(-a_l2m) on left and R(a_la) on right -> 6 symmetric contraction coeffs */
-                double c2_l2m = c_l2m * c_l2m - s_l2m * s_l2m;
-                double s2_l2m = 2.0 * c_l2m * s_l2m;
-                double h[6];
-                pack_rot_ge(na, Hs, c2_l2m, s2_l2m, c2_la, s2_la, h);
-
-                /* Combined hoisted fixed-p terms (p_s0 and p_s01) */
-                double sx = h[0] * Mx_fix[0] + h[1] * Mx_fix[1] + h[2] * Mx_fix[2]
-                          + h[3] * Mx_fix[3] + h[4] * Mx_fix[4] + h[5] * Mx_fix[5];
-                double sy = h[0] * My_fix[0] + h[1] * My_fix[1] + h[2] * My_fix[2]
-                          + h[3] * My_fix[3] + h[4] * My_fix[4] + h[5] * My_fix[5];
-                double ss = qx * sx + qy * sy;
-
-                /* Dynamic p1 = l2m (sign +1, reuse c2_l2m, s2_l2m, and Cg_l2m for grad!) */
-                if (!is_exact) {
-                    double fac1 = (qx * l2mx + qy * l2my) * (L3x * l2mx + L3y * l2my);
-                    if (fac1 != 0.0) {
-                        double S_eb = 0.5 * (Cg_l2m[1] + Cg_l2m[2]);
-                        double D_eb = 0.5 * (Cg_l2m[1] - Cg_l2m[2]);
-                        double c4 = c2_l2m * c2_l2m - s2_l2m * s2_l2m;
-                        double s4 = 2.0 * c2_l2m * s2_l2m;
-                        if (na == 3)
-                            ss += fac1 * (h[0] * Cg_l2m[0] + h[1] * S_eb
-                                          + (h[2] * c4 + h[3] * s4) * D_eb + (h[4] * c2_l2m + h[5] * s2_l2m) * Cg_l2m[3]);
-                        else if (na == 2)
-                            ss += fac1 * (h[1] * S_eb + (h[2] * c4 + h[3] * s4) * D_eb);
-                        else
-                            ss += fac1 * h[0] * Cg_l2m[0];
-                    }
-                    /* Dynamic p2 = -q - la (sign -1) */
-                    ss += dot_f2_p_grad(S, na, h, -qx - lax, -qy - lay, max_p2, -qx, -qy, -L3x, -L3y, -1.0);
-                } else {
-                    if (r_l2m > 0.0) {
-                        double H1[10];
-                        if (interp_r10(S->Ht_teb, S->n_ht, r_l2m - S->shift, H1)) {
-                            double d1 = -(l2mx * qx + l2my * qy), x1 = -(l2mx * qy - l2my * qx);
-                            double d2 = -(l2mx * L3x + l2my * L3y), x2 = -(l2mx * L3y - l2my * L3x);
-                            double a00 = d1 * d2, a01 = d1 * x2 + x1 * d2, a11 = x1 * x2;
-                            if (na == 1) {
-                                ss += h[0] * (a00 * H1[0] + a11 * H1[4]);
-                            } else {
-                                double c4 = c2_l2m * c2_l2m - s2_l2m * s2_l2m;
-                                double s4 = 2.0 * c2_l2m * s2_l2m;
-                                double m_S = a00 * H1[1] + a11 * H1[5];
-                                double m_D = a00 * H1[2] + a11 * H1[6];
-                                double m_EB = a01 * H1[9];
-                                if (na == 2) {
-                                    ss += h[1] * m_S + (h[2] * c4 + h[3] * s4) * m_D + (-h[2] * s4 + h[3] * c4) * m_EB;
-                                } else {
-                                    double m_TT = a00 * H1[0] + a11 * H1[4];
-                                    double m_TE = a00 * H1[3] + a11 * H1[7];
-                                    double m_TB = a01 * H1[8];
-                                    ss += h[0] * m_TT + h[1] * m_S
-                                        + (h[2] * c4 + h[3] * s4) * m_D + (-h[2] * s4 + h[3] * c4) * m_EB
-                                        + (h[4] * c2_l2m + h[5] * s2_l2m) * m_TE + (-h[4] * s2_l2m + h[5] * c2_l2m) * m_TB;
-                                }
-                            }
-                        }
-                    }
-                    ss += dot_f2_p_exact(S, na, h, -qx - lax, -qy - lay, max_p2, -qx, -qy, -L3x, -L3y, -1.0);
-                }
-                St[q] += ss;
             }
         }
-
         if (!status) {
             #pragma omp critical
             for (int k = 0; k < nq; k++) { K_out[k] += Kt[k]; S_out[k] += St[k]; }
         }
-
         free(Kt);
         free(St);
     }
     return status;
 }
 
-int ring110_real_c(int nl, const double *lv, const double *G1w,
-                    double L1x, double L1y, double L2x, double L2y,
-                    int nq, const double *qv, const double *wq_cl,
-                    const EstDataReal *E2, const EstDataReal *E3, const SpecDataReal *S,
-                    double *out_re, int nthreads) {
-    int status = 0;
-    int na = S->na, nn = na * na;
-    double sr = 0.0;
+/* ring110: the legs l, L1 - l of estimator 1 are fixed, the batch has l' = q - l, L2 - l' of 2 and l' - L2, -L1 - l' of 3 */
+typedef struct { VLeg l, m; vd Gt[9]; double L1[2], L2[2]; } RingFix;
 
-    #pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads) reduction(+:sr) reduction(|:status)
-    for (int a = 0; a < nl; a++) {
-        double lax = lv[2 * a], lay = lv[2 * a + 1];
-        double l1mx = L1x - lax, l1my = L1y - lay;
-        const double *G1 = G1w + (size_t)a * nn;
-
-        double r_la = norm2d(lax, lay), r_l1m = norm2d(l1mx, l1my);
-        double c_la = 1.0, s_la = 0.0, c_l1m = 1.0, s_l1m = 0.0;
-        if (r_la > 0.0) { double inv = 1.0 / r_la; c_la = lax * inv; s_la = lay * inv; }
-        if (r_l1m > 0.0) { double inv = 1.0 / r_l1m; c_l1m = l1mx * inv; s_l1m = l1my * inv; }
-
-        double Cg_la[4], Cg_l1m[4], Cp_la[2], Cp_l1m[2];
-        interp_r4(S->Cg_teb, S->n_cg, r_la - S->shift, Cg_la);
-        interp_r4(S->Cg_teb, S->n_cg, r_l1m - S->shift, Cg_l1m);
-        if (S->n_cp > 0) {
-            interp_r2(S->Cp_teb, S->n_cp, r_la - S->shift, Cp_la);
-            interp_r2(S->Cp_teb, S->n_cp, r_l1m - S->shift, Cp_l1m);
-        }
-
-        double loc = 0.0;
-        for (int q = 0; q < nq; q++) {
-            double qx = qv[2 * q], qy = qv[2 * q + 1];
-            double lbx = qx - lax, lby = qy - lay;
-            double m1bx = -L1x - lbx, m1by = -L1y - lby;
-            double m1b2 = m1bx * m1bx + m1by * m1by;
-            if (m1b2 < E3->rmin2 || m1b2 > E3->rmax2) continue;
-            double l2mx = L2x - lbx, l2my = L2y - lby;
-            double l2m2 = l2mx * l2mx + l2my * l2my;
-            if (l2m2 < E3->rmin2 || l2m2 > E3->rmax2 || l2m2 < E2->rmin2 || l2m2 > E2->rmax2) continue;
-            double lb2 = lbx * lbx + lby * lby;
-            if (lb2 < E2->rmin2 || lb2 > E2->rmax2) continue;
-
-            double r_lb = sqrt(lb2), r_l2m = sqrt(l2m2), r_m1b = sqrt(m1b2);
-            double c_lb = 1.0, s_lb = 0.0, c_l2m = 1.0, s_l2m = 0.0, c_m1b = 1.0, s_m1b = 0.0;
-            if (r_lb > 0.0) { double inv = 1.0 / r_lb; c_lb = lbx * inv; s_lb = lby * inv; }
-            if (r_l2m > 0.0) { double inv = 1.0 / r_l2m; c_l2m = l2mx * inv; s_l2m = l2my * inv; }
-            if (r_m1b > 0.0) { double inv = 1.0 / r_m1b; c_m1b = m1bx * inv; s_m1b = m1by * inv; }
-
-            double G2[9], G3[9];
-            EVAL_OR_SKIP(eval_G_teb_core(E2, S->shift, S->edge, S->inv_edge, r_lb, c_lb, s_lb, r_l2m, c_l2m, s_l2m, G2));
-            double c_ml2m = (r_l2m > 0.0) ? -c_l2m : 1.0, s_ml2m = (r_l2m > 0.0) ? -s_l2m : 0.0;
-            EVAL_OR_SKIP(eval_G_teb_core(E3, S->shift, S->edge, S->inv_edge, r_l2m, c_ml2m, s_ml2m, r_m1b, c_m1b, s_m1b, G3));
-
-            double Ct[4], Cg_lb[4], Cg_m1b[4], Cp_lb[2], Cp_m1b[2];
-            interp_r4(S->Ct_teb, S->n_ct, r_l2m - S->shift, Ct);
-            interp_r4(S->Cg_teb, S->n_cg, r_lb - S->shift, Cg_lb);
-            interp_r4(S->Cg_teb, S->n_cg, r_m1b - S->shift, Cg_m1b);
-            if (S->n_cp > 0) {
-                interp_r2(S->Cp_teb, S->n_cp, r_lb - S->shift, Cp_lb);
-                interp_r2(S->Cp_teb, S->n_cp, r_m1b - S->shift, Cp_m1b);
-            }
-
-            double F1[9], F2[9];
-            eval_f_teb(S, lax, lay, c_la, s_la, Cg_la, Cp_la, NULL,
-                       lbx, lby, c_lb, s_lb, Cg_lb, Cp_lb, NULL, FIELD_LENS, F1);
-            eval_f_teb(S, l1mx, l1my, c_l1m, s_l1m, Cg_l1m, Cp_l1m, NULL,
-                       m1bx, m1by, c_m1b, s_m1b, Cg_m1b, Cp_m1b, NULL, FIELD_LENS, F2);
-
-            double v_ = 0.0;
-            if (na == 3) {
-                double H[9];
-                double tt = Ct[0], ee = Ct[1], bb = Ct[2], te = Ct[3];
-                for (int p = 0; p < 3; p++) {
-                    double t0 = G2[p * 3 + 0] * tt + G2[p * 3 + 1] * te;
-                    double t1 = G2[p * 3 + 0] * te + G2[p * 3 + 1] * ee;
-                    double t2 = G2[p * 3 + 2] * bb;
-                    H[p * 3 + 0] = t0 * G3[0] + t1 * G3[3] + t2 * G3[6];
-                    H[p * 3 + 1] = t0 * G3[1] + t1 * G3[4] + t2 * G3[7];
-                    H[p * 3 + 2] = t0 * G3[2] + t1 * G3[5] + t2 * G3[8];
-                }
-                for (int j = 0; j < 3; j++) {
-                    double a0 = G1[j] * F1[0] + G1[3 + j] * F1[3] + G1[6 + j] * F1[6];
-                    double a1 = G1[j] * F1[1] + G1[3 + j] * F1[4] + G1[6 + j] * F1[7];
-                    double a2 = G1[j] * F1[2] + G1[3 + j] * F1[5] + G1[6 + j] * F1[8];
-                    v_ += (a0 * H[0] + a1 * H[3] + a2 * H[6]) * F2[j * 3 + 0]
-                        + (a0 * H[1] + a1 * H[4] + a2 * H[7]) * F2[j * 3 + 1]
-                        + (a0 * H[2] + a1 * H[5] + a2 * H[8]) * F2[j * 3 + 2];
-                }
-            } else if (na == 2) {
-                double ee = Ct[1], bb = Ct[2];
-                double h00 = G2[0] * ee * G3[0] + G2[1] * bb * G3[2];
-                double h01 = G2[0] * ee * G3[1] + G2[1] * bb * G3[3];
-                double h10 = G2[2] * ee * G3[0] + G2[3] * bb * G3[2];
-                double h11 = G2[2] * ee * G3[1] + G2[3] * bb * G3[3];
-                for (int j = 0; j < 2; j++) {
-                    double a0 = G1[j] * F1[0] + G1[2 + j] * F1[2];
-                    double a1 = G1[j] * F1[1] + G1[2 + j] * F1[3];
-                    v_ += (a0 * h00 + a1 * h10) * F2[j * 2 + 0]
-                        + (a0 * h01 + a1 * h11) * F2[j * 2 + 1];
-                }
-            } else {
-                v_ = G1[0] * F1[0] * G2[0] * Ct[0] * G3[0] * F2[0];
-            }
-            loc += v_ * wq_cl[q];
-        }
-        sr += loc;
-    }
-    *out_re = 8.0 * sr;
-    return status;
+AINL double ring110_batch(int na, const VBatch *b, const RingFix *P, const EstDataReal *E2, const EstDataReal *E3, const SpecDataReal *S) {
+    VLeg n, k, p;
+    vd G[9], F[9], A[9], B[9];
+    v_leg(vload(b->v[0]) - P->l.x, vload(b->v[1]) - P->l.y, &n);
+    v_leg(P->L2[0] - n.x, P->L2[1] - n.y, &k);
+    v_leg(-P->L1[0] - n.x, -P->L1[1] - n.y, &p);
+    VLeg mk = v_neg(&k);
+    v_spec_t(S, &k); v_spec(S, FIELD_LENS, &n); v_spec(S, FIELD_LENS, &p);
+    v_f(na, S, &P->l, &n, FIELD_LENS, F);
+    v_mul(na, P->Gt, F, A);
+    v_G(na, E2, S, &n, &k, G);
+    v_mul(na, A, G, B);
+    v_mul_spec(na, B, k.Ct, A);
+    v_G(na, E3, S, &mk, &p, G);
+    v_mul(na, A, G, B);
+    v_f(na, S, &P->m, &p, FIELD_LENS, F);
+    return vsum(v_dot(na, B, F) * vload(b->v[2]));
 }
 
-int response_real_c(int nl, const double *lv, const double *w, double Lx, double Ly, int field,
-                     const EstDataReal *E, const SpecDataReal *S, double *out_re, int nthreads) {
-    int status = 0;
-    int na = S->na, nn = na * na;
-    int need_cg = (field == FIELD_LENS || field == FIELD_CURL);
-    int need_cl = (field == FIELD_AMP || field == FIELD_TAU || field == FIELD_ROT);
+int ring110_real_c(int nl, const double *lv, const double *G1w, double L1x, double L1y, double L2x, double L2y,
+                   int nq, const double *qv, const double *wq_cl, const EstDataReal *E2, const EstDataReal *E3, const SpecDataReal *S,
+                   double *out_re, int nthreads) {
+    const int na = S->na;
     double sr = 0.0;
 
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr) reduction(|:status)
+    #pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads) reduction(+:sr)
     for (int a = 0; a < nl; a++) {
         double lx = lv[2 * a], ly = lv[2 * a + 1];
-        double lmx = Lx - lx, lmy = Ly - ly;
-        double r1, r2, c1, s1, c2, s2, G[9], F[9];
-        EVAL_OR_SKIP(eval_G_teb_geom(E, S->shift, S->edge, S->inv_edge, lx, ly, lmx, lmy, G, &r1, &r2, &c1, &s1, &c2, &s2));
-        double Cg1[4], Cg2[4], Cp1[2], Cp2[2], Cl1[4], Cl2[4];
-        if (need_cg) {
-            interp_r4(S->Cg_teb, S->n_cg, r1 - S->shift, Cg1);
-            interp_r4(S->Cg_teb, S->n_cg, r2 - S->shift, Cg2);
-            if (S->n_cp > 0) {
-                interp_r2(S->Cp_teb, S->n_cp, r1 - S->shift, Cp1);
-                interp_r2(S->Cp_teb, S->n_cp, r2 - S->shift, Cp2);
+        RingFix P = {.L1 = {L1x, L1y}, .L2 = {L2x, L2y}};
+        v_leg(vset(lx), vset(ly), &P.l);
+        v_leg(vset(L1x - lx), vset(L1y - ly), &P.m);
+        v_spec(S, FIELD_LENS, &P.l); v_spec(S, FIELD_LENS, &P.m);
+        for (int i = 0; i < na; i++) for (int j = 0; j < na; j++) P.Gt[j * na + i] = vset(G1w[((size_t)a * na + i) * na + j]);
+
+        VBatch b = {.n = 0};
+        for (int q = 0; q < nq; q++) {
+            double qx = qv[2 * q], qy = qv[2 * q + 1], x = qx - lx, y = qy - ly;
+            if (in_band(E3, -L1x - x, -L1y - y) && in_band(E3, L2x - x, L2y - y) && in_band(E2, L2x - x, L2y - y) && in_band(E2, x, y))
+                vb_add(&b, q, 3, (double[]){qx, qy, wq_cl[q]});
+            if (b.n == VL || (q == nq - 1 && b.n)) {
+                vb_pad(&b, 3);
+                NA_CASES(na, sr += ring110_batch(1, &b, &P, E2, E3, S), sr += ring110_batch(2, &b, &P, E2, E3, S),
+                         sr += ring110_batch(3, &b, &P, E2, E3, S));
+                b.n = 0;
             }
-        } else if (need_cl) {
-            interp_r4(S->Cl_teb, S->n_cl, r1 - S->shift, Cl1);
-            interp_r4(S->Cl_teb, S->n_cl, r2 - S->shift, Cl2);
         }
-        eval_f_teb(S, lx, ly, c1, s1, Cg1, Cp1, Cl1, lmx, lmy, c2, s2, Cg2, Cp2, Cl2, field, F);
-        double s_ = 0.0;
-        for (int k = 0; k < nn; k++) s_ += G[k] * F[k];
-        sr += s_ * w[a];
     }
-    *out_re = sr;
+    *out_re = 8.0 * sr;
+    return 0;
+}
+
+/* ---- rings of three lens-induced covariances --------------------------------------------------------------------------
+   Values at n points (l, q, p) of the sum over the cyclic orders (1, 2, 3) of the estimators of Tr[G_1 f G_2 f G_3 f2], with the
+   second-order link between the estimators 3 and 1 (g), and of Tr[G_1 f G_2 f G_3 f] with three first-order links (b, if not NULL).
+   Legs: x0, x1 = V1 - x0 of estimator 1; x2, x3 = V2 - x2; x4, x5 = V3 - x4; the lens modes are q = x1 + x2 and p = x3 + x4, and the
+   third link has the lens mode(s) x5 + x0 = -q - p.  V: the wavevectors of the three estimators, summing to zero.
+   The integrand is large where any of the legs is small.  Each of them in turn is therefore the sampled mode l (channel ch), with
+   the weights |x_ch|^-2 / sum_m |x_m|^-2, which sum to one. */
+static inline double ring_legs(const double *l, const double *q, const double *p, const double *const *v, int ch, const double *rmin2,
+                               const double *rmax2, double x[6][2]) {
+    for (int d = 0; d < 2; d++) {
+        double t[2] = {q[d], p[d]};
+        x[ch][d] = l[d];
+        x[ch ^ 1][d] = v[ch / 2][d] - l[d];
+        for (int j = ch / 2; j < 2; j++) { x[2 * j + 2][d] = t[j] - x[2 * j + 1][d]; x[2 * j + 3][d] = v[j + 1][d] - x[2 * j + 2][d]; }
+        for (int j = ch / 2; j > 0; j--) { x[2 * j - 1][d] = t[j - 1] - x[2 * j][d]; x[2 * j - 2][d] = v[j - 1][d] - x[2 * j - 1][d]; }
+    }
+    double tot = 0.0, r2ch = x[ch][0] * x[ch][0] + x[ch][1] * x[ch][1];
+    for (int m = 0; m < 6; m++) {
+        double r2 = x[m][0] * x[m][0] + x[m][1] * x[m][1];
+        if (r2 < rmin2[m / 2] || r2 > rmax2[m / 2] || r2 == 0.0) return 0.0;
+        tot += r2ch / r2;
+    }
+    return 1.0 / tot;
+}
+
+/* x: the six legs of each point (12 numbers), the lens modes and the weights */
+typedef struct { int n; long id[VL]; double x[6][2][VL], q[2][VL], p[2][VL], w[VL]; } RingBatch;
+
+AINL void ring_batch(int na, RingBatch *b, const EstDataReal *const *E, const SpecDataReal *S, double *g, double *bs) {
+    VLeg x[6], y;
+    vd G[9], F[9], O[9], T[9], h[6], w = vload(b->w);
+    vd qx = vload(b->q[0]), qy = vload(b->q[1]), px = vload(b->p[0]), py = vload(b->p[1]);
+    for (int m = 0; m < 6; m++) {
+        v_leg(vload(b->x[m][0]), vload(b->x[m][1]), &x[m]);
+        if (bs || (m > 0 && m < 5)) v_spec(S, FIELD_LENS, &x[m]);
+    }
+    v_G(na, E[0], S, &x[0], &x[1], O);
+    for (int j = 1; j < 3; j++) {                            /* O = G1 f G2 f G3, from the leg 0 to the leg 5 */
+        v_f(na, S, &x[2 * j - 1], &x[2 * j], FIELD_LENS, F);
+        v_mul(na, O, F, T);
+        v_G(na, E[j], S, &x[2 * j], &x[2 * j + 1], G);
+        v_mul(na, T, G, O);
+    }
+    v_transpose(na, O, T);
+    v_rot(na, T, &x[5], &x[0], h);
+    vd s = v_f2(na, S, h, &x[5], qx, qy, px, py) + v_f2(na, S, h, &x[0], qx, qy, px, py);
+    v_leg(x[5].x + qx, x[5].y + qy, &y);
+    s -= v_f2(na, S, h, &y, qx, qy, px, py);
+    v_leg(x[5].x + px, x[5].y + py, &y);
+    s -= v_f2(na, S, h, &y, qx, qy, px, py);
+    s *= w;
+    for (int k = 0; k < b->n; k++) g[b->id[k]] += s[k];
+    if (bs) {
+        v_f(na, S, &x[5], &x[0], FIELD_LENS, F);
+        s = w * v_dot(na, T, F);
+        for (int k = 0; k < b->n; k++) bs[b->id[k]] += s[k];
+    }
+    b->n = 0;
+}
+
+int ring_lensed_real_c(long n, const double *l, const double *q, const double *p, const double *V, const EstDataReal *const *E,
+                       const SpecDataReal *S, double *g, double *b, int nthreads) {
+    const int na = S->na;
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads)
+    for (long ib = 0; ib < n; ib += NBLOCK) {
+        long end = (ib + NBLOCK < n) ? ib + NBLOCK : n;
+        RingBatch B = {.n = 0};
+        for (long k = ib; k < end; k++) { g[k] = 0.0; if (b) b[k] = 0.0; }
+        for (int i = 0; i < 3; i++) {
+            const EstDataReal *e[3] = {E[i], E[(i + 1) % 3], E[(i + 2) % 3]};
+            const double *v[3] = {V + 2 * i, V + 2 * ((i + 1) % 3), V + 2 * ((i + 2) % 3)};
+            const double lo[3] = {e[0]->rmin2, e[1]->rmin2, e[2]->rmin2}, hi[3] = {e[0]->rmax2, e[1]->rmax2, e[2]->rmax2};
+            double *bs = i ? NULL : b;
+            for (long ic = 6 * ib; ic < 6 * end; ic++) {
+                long k = ic / 6;
+                double x[6][2], wt = ring_legs(l + 2 * k, q + 2 * k, p + 2 * k, v, ic % 6, lo, hi, x);
+                if (wt > 0.0) {
+                    int j = B.n++;
+                    for (int d = 0; d < 2; d++) {
+                        for (int m = 0; m < 6; m++) B.x[m][d][j] = x[m][d];
+                        B.q[d][j] = q[2 * k + d];
+                        B.p[d][j] = p[2 * k + d];
+                    }
+                    B.w[j] = wt;
+                    B.id[j] = k;
+                }
+                if (B.n == VL || (ic == 6 * end - 1 && B.n)) {
+                    for (int j = B.n; j < VL; j++) {
+                        for (int d = 0; d < 2; d++) {
+                            for (int m = 0; m < 6; m++) B.x[m][d][j] = B.x[m][d][0];
+                            B.q[d][j] = B.p[d][j] = 0.0;
+                        }
+                        B.w[j] = 0.0;
+                    }
+                    NA_CASES(na, ring_batch(1, &B, e, S, g, bs), ring_batch(2, &B, e, S, g, bs), ring_batch(3, &B, e, S, g, bs));
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static inline void mat_mul_c(int na, const double complex *A, const double complex *B, double complex *C) {
+    for (int i = 0; i < na; i++)
+        for (int j = 0; j < na; j++) {
+            double complex v = 0.0;
+            for (int k = 0; k < na; k++) v += A[i * na + k] * B[k * na + j];
+            C[i * na + j] = v;
+        }
+}
+
+/* The same in the complex spin basis, for any spectra and estimators (real part). */
+int ring_lensed_c(long n, const double *l, const double *q, const double *p, const double *V, const EstData *const *E,
+                  const SpecData *S, double *g, double *b, int nthreads) {
+    int status = 0;
+    int na = S->na, nn = na * na;
+
+    #pragma omp parallel for schedule(dynamic, 256) num_threads(nthreads) reduction(|:status)
+    for (long k = 0; k < n; k++) {
+        double qx = q[2 * k], qy = q[2 * k + 1], px = p[2 * k], py = p[2 * k + 1];
+        double sum = 0.0, sumb = 0.0;
+        for (int ic = 0; ic < 18; ic++) {
+            int i = ic / 6;
+            const EstData *e[3] = {E[i], E[(i + 1) % 3], E[(i + 2) % 3]};
+            const double *v[3] = {V + 2 * i, V + 2 * ((i + 1) % 3), V + 2 * ((i + 2) % 3)};
+            const double lo[3] = {e[0]->rmin2, e[1]->rmin2, e[2]->rmin2}, hi[3] = {e[0]->rmax2, e[1]->rmax2, e[2]->rmax2};
+            double x[6][2], r[6];
+            double complex u[6], G[3][9], Cg[6][9], Cp[6][9];
+            double wt = ring_legs(l + 2 * k, q + 2 * k, p + 2 * k, v, ic % 6, lo, hi, x);
+            if (wt == 0.0) continue;
+            int ok = 1;
+            for (int j = 0; j < 3 && ok > 0; j++)
+                ok = eval_G_geom(e[j], S->shift, S->edge, x[2 * j][0], x[2 * j][1], x[2 * j + 1][0], x[2 * j + 1][1], G[j],
+                                 &r[2 * j], &r[2 * j + 1], &u[2 * j], &u[2 * j + 1]);
+            EVAL_OR_SKIP(ok);
+            for (int m = 0; m < 6; m++) {
+                interp_mat(S->Cg_pair, S->n_cg, nn, r[m] - S->shift, Cg[m]);
+                if (S->n_cp > 0) interp_mat(S->Cp_pair, S->n_cp, nn, r[m] - S->shift, Cp[m]);
+            }
+            double complex F[9], T[9], O[9], a = 0.0;    /* O = G1 f G2 f G3, from leg 0 to leg 5 */
+            memcpy(O, G[0], (size_t)nn * sizeof(double complex));
+            for (int m = 1; m < 5; m += 2) {
+                eval_f_vals(S, x[m][0], x[m][1], u[m], Cg[m], Cp[m], NULL,
+                            x[m + 1][0], x[m + 1][1], u[m + 1], Cg[m + 1], Cp[m + 1], NULL, FIELD_LENS, F);
+                mat_mul_c(na, O, F, T);
+                mat_mul_c(na, T, G[(m + 1) / 2], O);
+            }
+            /* f2(x5, x0) with the phases of the legs, as r2u_single_c */
+            for (int t = 0; t < nn; t++) F[t] = 0.0;
+            accum_f2_term(S, x[5][0], x[5][1], qx, qy, px, py, 1.0, F);
+            accum_f2_term(S, x[5][0] + qx, x[5][1] + qy, qx, qy, px, py, -1.0, F);
+            accum_f2_term(S, x[5][0] + px, x[5][1] + py, qx, qy, px, py, -1.0, F);
+            accum_f2_term(S, -x[0][0], -x[0][1], qx, qy, px, py, 1.0, F);
+            for (int t = 0; t < na; t++)
+                for (int w = 0; w < na; w++)
+                    a += O[w * na + t] * F[t * na + w] * cpow_int(conj(u[5]), S->b_vals[t]) * cpow_int(conj(u[0]), S->b_vals[w]);
+            sum += wt * creal(a);
+            if (b && i == 0) {
+                eval_f_vals(S, x[5][0], x[5][1], u[5], Cg[5], Cp[5], NULL, x[0][0], x[0][1], u[0], Cg[0], Cp[0], NULL, FIELD_LENS, F);
+                double complex y = 0.0;
+                for (int t = 0; t < na; t++)
+                    for (int w = 0; w < na; w++) y += O[w * na + t] * F[t * na + w];
+                sumb += wt * creal(y);
+            }
+        }
+        g[k] = sum;
+        if (b) b[k] = sumb;
+    }
     return status;
 }
 

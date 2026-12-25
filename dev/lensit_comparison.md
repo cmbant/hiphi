@@ -3,7 +3,8 @@
 `dev/compare_lensit.py` (usage in its docstring) runs both codes on the same masked simulations; LensIt at commit dfbb1bf,
 with its Python 2 integer divisions patched in memory. It checks the lensing operator and its adjoint, the Wiener filter
 at the true phi, the likelihood gradient, and the MAP without a mean field. Sharp masks, 4' beam, lmax 1500 (unlensed
-2000), four cores of an otherwise idle machine. LensIt lenses on a grid of twice the resolution; qebias on the data grid by
+2000), four cores of an otherwise idle machine. The qebias times are from before the compiled flat-sky kernels
+(`iterative/_flat.c`), which make its masked filter 1.4 to 2.5 times faster. LensIt lenses on a grid of twice the resolution; qebias on the data grid by
 default.
 
 ## Consistency

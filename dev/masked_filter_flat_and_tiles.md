@@ -1,7 +1,9 @@
 # Notes: flat-sky masked Wiener filter (strip blocks and tiles), and tiles on the sphere
 
 What was implemented for the flat sky (`iterative/flatstrip.py`) and for tiles on the sphere (`iterative/curvedtiles.py`), the
-measurements behind the choices, and what was tried and not used. The prototype scripts are in the git history.
+measurements behind the choices, and what was tried and not used. The prototype scripts are in the git history. Flat-sky times
+here are from before the compiled kernels of `iterative/_flat.c`, which make the solves about twice as fast
+(current times: `docs/wiener_filter.md`).
 
 ## 0. Outcome, and what an independent review changed
 
@@ -115,7 +117,7 @@ review of the plan (agy) contributed most of the differences from the prototype:
 | tile size from pi / l_eff and from the width of the gap left by the strips | fixed pixel sizes failed for oversampled maps and at n = 512 |
 
 Dense check (n = 24, unpreconditioned condition number 3e4 to 5e4): 1.5 to 2.8 with strips and tiles. Timings are in
-the README. Also changed: a field without any data no longer fails in the strip set-up; the quadratic-estimator and MAP
+`docs/wiener_filter.md`. Also changed: a field without any data no longer fails in the strip set-up; the quadratic-estimator and MAP
 filters share their factorization and, on the flat sky too, the `phi = 0` solution of the data.
 
 A second pair of reviews, of the code, found: NaN, and a zero solution reported as converged, for unequal Q and U weights
@@ -307,7 +309,7 @@ lmax deep inside the mask, which the taper of the interior term leaves out; with
 | lensed `phi`, deep masked `EB` | the same | `"delens"` (cheap iterations), `"dual_fcg"` for one cut |
 | depth variation without a mask, deep `EB` | `"dual_fcg"` | `"whitened"` |
 | mean-field simulations | batched (`solve_zero_batch`) | batched |
-| cap of the block memory | `ring_lmax` | none (up to 0.7 GB for `TEB` on 15 degrees at n = 512, lmax 3000; 3.4 GB for `EB` on 45 degrees) |
+| cap of the block memory | `ring_lmax` | none (up to 0.7 GB for `TEB` on 15 degrees at n = 512, lmax 3000; 3.4 GB for `EB` on 45 degrees; half of this with the compiled kernels) |
 
 Before this work the flat sky had none of the blocks: it failed on the patch edge (over 2000 iterations at 3 muK-arcmin), and
 separately on depth variation (about 1900). 

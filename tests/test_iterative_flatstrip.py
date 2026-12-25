@@ -216,11 +216,11 @@ def test_strip_block_without_weak_modes(fields):
         M = _StripBlockPrecond(op, noise, S, fields, ax, wT, wP)
         nf = len(FIELDS[fields])
         m = sum(len(b[1]) for b in M.blocks)
-        types = {b[3].dtype.name for b in M.blocks}
+        types = {b[3].real.dtype.name for b in M.blocks}                         # (packed as real numbers with the compiled kernels)
         if snr == 3.0:
-            assert 0 < m < nf * np.sum(op.band_dat[:, :n // 2 + 1]) and "complex64" in types
+            assert 0 < m < nf * np.sum(op.band_dat[:, :n // 2 + 1]) and "float32" in types
         elif snr == 300.0:
-            assert "complex128" in types
+            assert "float64" in types
         A, P = _real_matrices(op, noise, S, M, nf)
         ev, V = np.linalg.eigh(A)
         keep = ev > 0.5

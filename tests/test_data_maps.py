@@ -451,3 +451,42 @@ def test_end_of_hardened(cmb, field, against, pairs, lost):
         warnings.simplefilter("ignore")
         n = r.hardened(against).N0()
     assert not np.any(n[list(lost)]) and np.all(n >= 0) and np.all(np.delete(n, lost)[2:-3] > 0)
+
+
+def test_optimal_symmetrization(cmb, exps):
+    """symmetrize="optimal": the smallest N0 at each L of the combinations of the two orders of the maps, with a consistent N0, N1 and
+    estimator on maps, also after hardening and for maps with different noise."""
+    e0, e1, e2 = exps
+    L = np.arange(5, 780)
+    for fields, g, gain, kw in (("T", e1, 0.95, {}), ("TEB", e1, 0.95, {}), ("T", e2, 1.0, dict(noise_cross=0)),
+                                ("T", e1, 0.95, dict(weights="squeezed-dilation")), ("TEB", e1, 0.98, dict(curl=True))):
+        kw = dict(spec=cmb, Lmax=800, exp_grad=g, symmetrize="optimal", **kw)
+        best = qb.Reconstruction(e0, fields, **kw)
+        one, mean = (qb.Reconstruction(e0, fields, **{**kw, "symmetrize": s}) for s in (False, True))
+        for harden in (False, True) if fields == "T" else (False,):
+            x = [r.hardened("src") if harden else r for r in (one, mean, best)]
+            n1, nm, nb = (r.N0()[L] for r in x)
+            assert np.all(nb <= np.minimum(n1, nm) * (1 + 1e-6)) and np.min(nb / nm) < gain, (fields, harden)
+        if fields == "T":
+            assert np.abs(x[2].response("src")[L]).max() < 1e-8 * np.abs(best.response("src")[L]).max()
+            assert x[2].symmetrize == "optimal"
+        # no other weights are better
+        for d in (-0.02, 0.02):
+            y = qb.Reconstruction(e0, fields, **kw)
+            y.est = y._weight_orders(y._order_weights(*(y._order(i).est for i in (0, 1))) * np.array([[1 + d], [1]]))
+            assert np.all(y.N0()[L] >= best.N0()[L] * (1 - 1e-9))
+    # the same estimator as one of one data map: N1 and the maps
+    kw = dict(spec=cmb, Lmax=800, exp_grad=e1)
+    r = qb.Reconstruction(e0, "T", symmetrize="optimal", **kw)
+    s = qb.Reconstruction(e0, spec=cmb, Lmax=800, est=_absorbed(r.est))
+    assert np.allclose(r.N0()[1:], s.N0()[1:], rtol=1e-10, atol=0)
+    c = dict(beta_max=np.radians(5), rk=np.radians(4))
+    assert np.allclose(r.N1(flat=True, **c), s.N1(flat=True, **c), rtol=1e-8, atol=0)
+    sky = maps.gaussian_alm(s.Ctot, rng=1)
+    a = maps.qe_alm(s, *sky)
+    assert np.allclose(maps.qe_alm(r, *sky), a, rtol=0, atol=1e-10 * np.abs(a).max())
+    # equal maps: the usual estimator
+    u, v = qb.Reconstruction(e0, "T", spec=cmb, Lmax=800), qb.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e0, symmetrize="optimal")
+    assert np.allclose(u.N0(), v.N0(), rtol=1e-9)
+    with pytest.raises(ValueError, match="symmetrize must be"):
+        qb.Reconstruction(e0, "T", symmetrize="best", **kw)

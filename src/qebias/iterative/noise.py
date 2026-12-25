@@ -21,6 +21,7 @@ from .. import config
 from ..flatsky import maps as _fm
 from ..maps import CapTransform, GLGrid, gaussian_alm, pad_m, ring_adjoint, ring_synthesis, rotate_alm, truncate_alm
 from ..spectra import ARCMIN
+from .flatband import Band
 from .operators import _alm_l, _pixel_angles, rdot
 from .wiener import FIELDS, PerMode
 
@@ -1108,7 +1109,7 @@ class FlatPixelNoise:
         self.band_dat = (t < float(lmax_dat) + 0.5) & ~nyq
         self._bT = np.where(self.band_dat, _fm._interp(self.beam_T, t, band=True), 0.0)
         self._bP = np.where(self.band_dat, _fm._interp(self.beam_P, t, band=True), 0.0)
-        self._neg = (-np.arange(self.n)) % self.n
+        self.band = Band(self.band_dat, self.nthreads)
         self.fsky, self.is_uniform = self._sky_stats()
 
     def _sky_stats(self):
@@ -1142,11 +1143,6 @@ class FlatPixelNoise:
                 uniform = False
         return float(np.mean(fskys)) if fskys else 0.0, uniform
 
-    def _eb_from_p(self, P):
-        Pm = np.conj(P[self._neg][:, self._neg])
-        a, c = np.conj(self.e2) * P, self.e2 * Pm
-        return 0.5 * (a + c), -0.5j * (a - c)
-
     def prepare_data(self, t=None, q=None, u=None):
         shape = (self.n, self.n)
         out = []
@@ -1167,37 +1163,30 @@ class FlatPixelNoise:
             out.extend([qa, ua])
         return tuple(out)
 
-    def signal_to_data(self, x_dat, nthreads=None):
-        """P B x_dat: stacked (n, n) Fourier coefficients -> tuple of real (n, n) pixel maps."""
-        nt = self.nthreads if nthreads is None else int(nthreads)
-        out = []
-        k = 0
+    def _synth(self, x, wT, wP, nthreads):
+        out, f = [], 1 / self.box ** 2
         if "T" in self.fields:
-            a = np.ascontiguousarray(self._bT * x_dat[k], dtype=np.complex128)
-            out.append(ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=nt).real / self.box ** 2)
-            k += 1
+            out.append(self.band.real(self.n, x[0], w=wT, factor=f, nthreads=nthreads))
         if "E" in self.fields:
-            P = np.ascontiguousarray((self._bP * x_dat[k] + 1j * self._bP * x_dat[k + 1]) * self.e2, dtype=np.complex128)
-            m = ducc0.fft.c2c(P, axes=(0, 1), forward=False, inorm=0, nthreads=nt) / self.box ** 2
+            m = self.band.real_pol(self.n, x[-2], x[-1], self.e2, w=wP, factor=f, nthreads=nthreads)
             out.extend([m.real, m.imag])
         return tuple(out)
 
+    def _adj_synth(self, pix, wT, wP, nthreads):
+        parts = []
+        if "T" in self.fields:
+            parts.append(self.band.fourier(pix[0], w=wT, nthreads=nthreads)[None])
+        if "E" in self.fields:
+            parts.append(self.band.fourier_pol(pix[-2] + 1j * pix[-1], self.e2, w=wP, nthreads=nthreads))
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+    def signal_to_data(self, x_dat, nthreads=None):
+        """P B x_dat: stacked (n, n) Fourier coefficients -> tuple of real (n, n) pixel maps."""
+        return self._synth(x_dat, self._bT, self._bP, nthreads)
+
     def adj_beam(self, pix, nthreads=None):
         """B^T P^T pix: tuple of real (n, n) pixel maps -> stacked (n, n) Fourier coefficients."""
-        nt = self.nthreads if nthreads is None else int(nthreads)
-        parts = []
-        k = 0
-        if "T" in self.fields:
-            a = ducc0.fft.c2c(np.ascontiguousarray(pix[k], dtype=np.complex128), axes=(0, 1), forward=True,
-                              inorm=0, nthreads=nt)
-            parts.append(self._bT * a)
-            k += 1
-        if "E" in self.fields:
-            P = ducc0.fft.c2c(np.ascontiguousarray(pix[k] + 1j * pix[k + 1], dtype=np.complex128), axes=(0, 1),
-                              forward=True, inorm=0, nthreads=nt)
-            eo, bo = self._eb_from_p(P)
-            parts.extend([self._bP * eo, self._bP * bo])
-        return np.stack(parts)
+        return self._adj_synth(pix, self._bT, self._bP, nthreads)
 
     def apply_ninv_pix(self, pix):
         out = []
@@ -1273,35 +1262,11 @@ class FlatPixelNoise:
 
     def unbeamed_synth(self, x_dat, single_prec=False):
         """Unbeamed synthesis P x_dat (harmonic dat space -> tuple of real (n, n) pixel maps)."""
-        out = []
-        k = 0
-        if "T" in self.fields:
-            a = np.ascontiguousarray(np.where(self.band_dat, x_dat[k], 0.0), dtype=np.complex128)
-            out.append(ducc0.fft.c2c(a, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads).real / self.box ** 2)
-            k += 1
-        if "E" in self.fields:
-            e = np.where(self.band_dat, x_dat[k], 0.0)
-            b = np.where(self.band_dat, x_dat[k + 1], 0.0)
-            P = np.ascontiguousarray((e + 1j * b) * self.e2, dtype=np.complex128)
-            m = ducc0.fft.c2c(P, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads) / self.box ** 2
-            out.extend([m.real, m.imag])
-        return tuple(out)
+        return self._synth(x_dat, None, None, None)
 
     def unbeamed_adj(self, pix, single_prec=False):
         """Unbeamed adjoint P^T pix (tuple of real (n, n) pixel maps -> stacked (n, n) Fourier coefficients)."""
-        parts = []
-        k = 0
-        if "T" in self.fields:
-            a = ducc0.fft.c2c(np.ascontiguousarray(pix[k], dtype=np.complex128), axes=(0, 1), forward=True,
-                              inorm=0, nthreads=self.nthreads)
-            parts.append(np.where(self.band_dat, a, 0.0))
-            k += 1
-        if "E" in self.fields:
-            P = ducc0.fft.c2c(np.ascontiguousarray(pix[k] + 1j * pix[k + 1], dtype=np.complex128), axes=(0, 1),
-                              forward=True, inorm=0, nthreads=self.nthreads)
-            eo, bo = self._eb_from_p(P)
-            parts.extend([np.where(self.band_dat, eo, 0.0), np.where(self.band_dat, bo, 0.0)])
-        return np.stack(parts)
+        return self._adj_synth(pix, None, None, None)
 
     def pix_dot(self, a, b):
         """Euclidean pixel inner product sum_p a_p b_p over active pixel maps."""

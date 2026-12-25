@@ -23,6 +23,7 @@ import ducc0
 
 from .. import config
 from ..maps import CapGrid, CapTransform, GLGrid, packed_index, ring_adjoint, ring_synthesis
+from .flatband import Band
 
 
 def _lmax(n):
@@ -524,6 +525,8 @@ class FlatLensingOp:
     identity; lmax_unl + lmax_dat + Lmax keeps the remapped field free of aliasing); epsilon: NUFFT accuracy.  T, E
     and B are the coefficients of real fields (Hermitian grids), as everywhere in flatsky.maps."""
 
+    single_prec_ok = True
+
     def __init__(self, n, box, lmax_dat, lmax_unl=None, band=None, m=None, epsilon=1e-7, shift=0.5, nthreads=None):
         self.n, self.box, self.shift = int(n), float(box), float(shift)
         self.lmax_dat = float(lmax_dat)
@@ -538,7 +541,6 @@ class FlatLensingOp:
         self.lx, self.ly = np.meshgrid(k, k, indexing="ij")
         r = np.hypot(self.lx, self.ly)
         self.e2 = np.where(r > 0, ((self.lx + 1j * self.ly) / np.where(r > 0, r, 1.0)) ** 2, 1.0)
-        self._e2c = np.conj(self.e2)
         t = r - self.shift
         self.t = t
         self.band_dat = t < self.lmax_dat + 0.5
@@ -552,12 +554,10 @@ class FlatLensingOp:
         x = np.arange(self.m) * self.box / self.m
         X, Y = np.meshgrid(x, x, indexing="ij")
         self._grid = np.stack([X.ravel(), Y.ravel()], -1)
-        self._idx = np.fft.fftfreq(self.n, 1.0 / self.n).astype(int) % self.m      # n-grid modes inside the m grid
-        # Contiguous scatter/gather half-widths for n -> m and minimal active subgrid _nu for band_unl NUFFTs
-        self._pn, self._qn = (self.n + 1) // 2, self.n // 2
-        kmax_u = int(np.floor((self.lmax_unl + self.shift + 0.5) / dk))
-        self._nu = min(self.n, 2 * kmax_u + 2) if 2 * kmax_u + 2 < self.n else self.n
-        self._pu, self._qu = (self._nu + 1) // 2, self._nu // 2
+        # the modes in the bands and all but the Nyquist frequency, and the smallest grid for the transforms at the deflected points
+        self.B_dat, self.B_unl, self._all = (Band(b, self.nthreads) for b in (self.band_dat, self.band_unl, ~nyq))
+        self._nu = min(self.n, 2 * self.B_unl.kmax + 2)
+        self._zero = np.zeros((self.n, self.n), complex)
 
     # ---- helpers -----------------------------------------------------------------------------------------------
     @staticmethod
@@ -569,58 +569,25 @@ class FlatLensingOp:
             dst[-q:, -q:] = src[-q:, -q:]
         return dst
 
-    def _to_m(self, a):
-        """n x n Fourier coefficients -> m x m (zero padded, FFT ordering)."""
-        if self.m == self.n:
-            return np.ascontiguousarray(a, np.complex128)
-        return self._copy_quads(np.zeros((self.m, self.m), np.complex128), a, self._pn, self._qn)
-
-    def _from_m(self, A):
-        if self.m == self.n:
-            return A
-        return self._copy_quads(np.empty((self.n, self.n), np.complex128), A, self._pn, self._qn)
-
     def _real(self, a):
-        """Values on the m x m grid of the field with n x n coefficients a: box^-2 sum_l a(l) exp(i l.n)."""
-        return ducc0.fft.c2c(self._to_m(a), axes=(0, 1), forward=False, inorm=0,
-                             nthreads=self.nthreads) / self.box ** 2
+        """Values on the m x m grid of the real field with n x n coefficients a: box^-2 sum_l a(l) exp(i l.n)."""
+        return self._all.real(self.m, a, factor=1 / self.box ** 2)
 
-    def _fourier(self, v):
-        """Coefficients (n x n) of values v on the m x m grid: dx^2 sum_n v(n) exp(-i l.n)."""
-        P = ducc0.fft.c2c(np.ascontiguousarray(v.reshape(self.m, self.m), np.complex128),
-                          axes=(0, 1), forward=True, inorm=0, nthreads=self.nthreads)
-        return self._from_m(P) * (self.box / self.m) ** 2
-
-    def _p_from_eb(self, e, b):
-        return (e + 1j * b) * self.e2
-
-    def _eb_from_p(self, P):
-        """(E, B) from the coefficients P(l) of Q + iU: E + iB = conj(e2) P(l), E - iB = e2 conj(P(-l))."""
-        Pm = np.empty_like(P)                                            # conj(P(-l)), by reversed slices
-        Pm[0, 0] = P[0, 0]
-        Pm[0, 1:] = P[0, :0:-1]
-        Pm[1:, 0] = P[:0:-1, 0]
-        Pm[1:, 1:] = P[:0:-1, :0:-1]
-        np.conj(Pm, out=Pm)
-        Pm *= self.e2
-        a = self._e2c * P
-        e = a + Pm
-        e *= 0.5
-        a -= Pm
-        a *= -0.5j
-        return e, a
+    def _fourier(self, v, band=None):
+        """Coefficients (n x n, in the band) of a real field v on the m x m grid: dx^2 sum_n v(n) exp(-i l.n)."""
+        return (band or self._all).fourier(v.reshape(self.m, self.m), factor=(self.box / self.m) ** 2)
 
     # ---- deflection ---------------------------------------------------------------------------------------------
     def deflection(self, phi, omega=None):
         """State for the potential phi (n x n coefficients) and optionally the curl potential omega: the deflected
-        points of the m x m grid (wrapped into the box)."""
+        points of the m x m grid (wrapped into the box).  Modes at the Nyquist frequency are left out."""
         ax = 1j * self.lx * phi
         ay = 1j * self.ly * phi
         if omega is not None:
             ax = ax - 1j * self.ly * omega
             ay = ay + 1j * self.lx * omega
         is_zero = (not np.any(phi)) and (omega is None or not np.any(omega))
-        a = np.stack([self._real(ax).real.ravel(), self._real(ay).real.ravel()], -1)
+        a = np.stack([self._real(ax).ravel(), self._real(ay).ravel()], -1)
         return dict(coord=np.ascontiguousarray(np.mod(self._grid + a, self.box)), alpha=a,
                     is_zero=is_zero, _phi=phi, _omega=omega, _plans={})
 
@@ -632,100 +599,95 @@ class FlatLensingOp:
         if phi is None or (not np.any(phi) and (omega is None or not np.any(omega))):
             J = np.ones(self.m * self.m)
         else:
-            axx = self._real(-self.lx * self.lx * phi).real.ravel()
-            axy = self._real(-self.lx * self.ly * phi).real.ravel()
-            ayy = self._real(-self.ly * self.ly * phi).real.ravel()
+            axx = self._real(-self.lx * self.lx * phi).ravel()
+            axy = self._real(-self.lx * self.ly * phi).ravel()
+            ayy = self._real(-self.ly * self.ly * phi).ravel()
             ayx = axy
             if omega is not None and np.any(omega):
-                oxy = self._real(self.lx * self.ly * omega).real.ravel()
+                oxy = self._real(self.lx * self.ly * omega).ravel()
                 axx = axx + oxy
                 ayy = ayy - oxy
-                axy = axy + self._real(self.ly * self.ly * omega).real.ravel()
-                ayx = ayx - self._real(self.lx * self.lx * omega).real.ravel()
+                axy = axy + self._real(self.ly * self.ly * omega).ravel()
+                ayx = ayx - self._real(self.lx * self.lx * omega).ravel()
             J = np.clip((1.0 + axx) * (1.0 + ayy) - axy * ayx, 0.2, 5.0)
         st["_J"] = J
         return J
 
-    def _plans(self, st, eps):
+    @staticmethod
+    def _coord(st, single_prec):
+        return st["coord"].astype(np.float32) if single_prec else st["coord"]
+
+    def _plans(self, st, eps, single_prec=False):
         plans = st.get("_plans")
         if plans is None:
             return None
-        pair = plans.get(eps)
+        key = (eps, "single") if single_prec else eps
+        pair = plans.get(key)
         if pair is None and hasattr(ducc0.nufft, "plan"):
             shape = (self._nu, self._nu)
-            p_u2nu = ducc0.nufft.plan(nu2u=False, coord=st["coord"], grid_shape=shape, epsilon=eps,
+            coord = self._coord(st, single_prec)
+            p_u2nu = ducc0.nufft.plan(nu2u=False, coord=coord, grid_shape=shape, epsilon=eps,
                                       nthreads=self.nthreads, periodicity=self.box, fft_order=True)
-            p_nu2u = ducc0.nufft.plan(nu2u=True, coord=st["coord"], grid_shape=shape, epsilon=eps,
+            p_nu2u = ducc0.nufft.plan(nu2u=True, coord=coord, grid_shape=shape, epsilon=eps,
                                       nthreads=self.nthreads, periodicity=self.box, fft_order=True)
             pair = (p_u2nu, p_nu2u)
-            plans[eps] = pair
+            plans[key] = pair
         return pair
 
-    def _u2nu(self, c, st, epsilon=None):
+    def _u2nu(self, st, a, b=None, w=None, e2=None, epsilon=None, single_prec=False):
+        """box^-2 sum_l c(l) exp(i l.x) at the deflected points x, for l in the band lmax_unl and c = w a, or w e2 (a + i b)."""
         eps = self.epsilon if epsilon is None else float(epsilon)
-        sub = (np.ascontiguousarray(c, np.complex128) if self._nu == self.n
-               else self._copy_quads(np.empty((self._nu, self._nu), np.complex128), c, self._pu, self._qu))
-        pair = self._plans(st, eps)
+        single_prec = single_prec and eps >= 1e-6                                 # (the limit of ducc0 for single precision)
+        sub = self.B_unl.scatter(self._nu, a, b, w=w, e2=e2, factor=1 / self.box ** 2, single=single_prec)
+        pair = self._plans(st, eps, single_prec)
         if pair is not None:
-            return pair[0].u2nu(grid=sub, forward=False) / self.box ** 2
-        return ducc0.nufft.u2nu(grid=sub, coord=st["coord"], forward=False,
-                                epsilon=eps, nthreads=self.nthreads, periodicity=self.box,
-                                fft_order=True) / self.box ** 2
+            return pair[0].u2nu(grid=sub, forward=False)
+        return ducc0.nufft.u2nu(grid=sub, coord=self._coord(st, single_prec), forward=False, epsilon=eps, nthreads=self.nthreads,
+                                periodicity=self.box, fft_order=True)
 
-    def _nu2u(self, v, st, epsilon=None):
+    def _nu2u(self, st, v, e2=None, epsilon=None, single_prec=False):
+        """dx^2 sum_x v(x) exp(-i l.x) for l in the band lmax_unl, or with e2 the E and B modes of v = Q + i U."""
         eps = self.epsilon if epsilon is None else float(epsilon)
-        pts = np.ascontiguousarray(v, np.complex128)
-        pair = self._plans(st, eps)
+        single_prec = single_prec and eps >= 1e-6                                 # (the limit of ducc0 for single precision)
+        pts = np.ascontiguousarray(v, np.complex64 if single_prec else np.complex128)
+        pair = self._plans(st, eps, single_prec)
         if pair is not None:
-            sub = pair[1].nu2u(points=pts, forward=True) * (self.box / self.m) ** 2
+            sub = pair[1].nu2u(points=pts, forward=True)
         else:
-            sub = np.zeros((self._nu, self._nu), np.complex128)
-            ducc0.nufft.nu2u(points=pts, coord=st["coord"], forward=True,
-                             epsilon=eps, nthreads=self.nthreads, periodicity=self.box, fft_order=True, out=sub)
-            sub *= (self.box / self.m) ** 2
-        if self._nu == self.n:
-            return sub
-        return self._copy_quads(np.zeros((self.n, self.n), np.complex128), sub, self._pu, self._qu)
+            sub = ducc0.nufft.nu2u(points=pts, coord=self._coord(st, single_prec), forward=True, epsilon=eps, nthreads=self.nthreads,
+                                   periodicity=self.box, fft_order=True, out=np.zeros((self._nu, self._nu), pts.dtype))
+        return self.B_unl.gather(sub, e2=e2, factor=(self.box / self.m) ** 2)
 
     # ---- transforms -----------------------------------------------------------------------------------------------
-    def forward(self, st, T=None, E=None, B=None, weight=None, epsilon=None):
+    def forward(self, st, T=None, E=None, B=None, weight=None, epsilon=None, single_prec=False):
         """D(phi) (T, E, B): unlensed n x n coefficients (band lmax_unl) -> lensed coefficients (band lmax_dat).
-        Optional real-space `weight` (length m^2, e.g. Jacobian) multiplies the deflected map before projection."""
-        t = None
+        Optional real-space `weight` (length m^2, e.g. Jacobian) multiplies the deflected map before projection.
+        single_prec: single-precision transforms at the deflected points, if epsilon >= 1e-6."""
+        out, kw = [None, None, None], dict(epsilon=epsilon, single_prec=single_prec)
+        dA = (self.box / self.m) ** 2
         if T is not None:
-            v = self._u2nu(np.where(self.band_unl, T, 0), st, epsilon)
+            v = self._u2nu(st, T, **kw).real
+            out[0] = self._fourier(v if weight is None else v * weight, self.B_dat)
+        if E is not None or B is not None:
+            v = self._u2nu(st, self._zero if E is None else E, B, e2=self.e2, **kw)
             if weight is not None:
                 v = v * weight
-            t = np.where(self.band_dat, self._fourier(v), 0)
-        if E is None and B is None:
-            return t, None, None
-        e = np.zeros((self.n, self.n), complex) if E is None else np.where(self.band_unl, E, 0)
-        b = np.zeros((self.n, self.n), complex) if B is None else np.where(self.band_unl, B, 0)
-        v = self._u2nu(self._p_from_eb(e, b), st, epsilon)
-        if weight is not None:
-            v = v * weight
-        P = self._fourier(v)
-        eo, bo = self._eb_from_p(P)
-        return t, np.where(self.band_dat, eo, 0), np.where(self.band_dat, bo, 0)
+            out[1:] = self.B_dat.fourier_pol(v.reshape(self.m, self.m), self.e2, factor=dA)
+        return tuple(out)
 
-    def adjoint(self, st, T=None, E=None, B=None, weight=None, epsilon=None):
+    def adjoint(self, st, T=None, E=None, B=None, weight=None, epsilon=None, single_prec=False):
         """D(phi)^T: lensed-frame n x n coefficients (band lmax_dat) -> unlensed frame (band lmax_unl)."""
-        t = None
+        out, kw = [None, None, None], dict(epsilon=epsilon, single_prec=single_prec)
+        f = 1 / self.box ** 2
         if T is not None:
-            v = self._real(np.where(self.band_dat, T, 0)).ravel()
+            v = self.B_dat.real(self.m, T, factor=f).ravel()
+            out[0] = self._nu2u(st, v if weight is None else v * weight, **kw)
+        if E is not None or B is not None:
+            v = self.B_dat.real_pol(self.m, self._zero if E is None else E, B, self.e2, factor=f).ravel()
             if weight is not None:
-                v = v * weight
-            t = np.where(self.band_unl, self._nu2u(v, st, epsilon), 0)
-        if E is None and B is None:
-            return t, None, None
-        e = np.zeros((self.n, self.n), complex) if E is None else np.where(self.band_dat, E, 0)
-        b = np.zeros((self.n, self.n), complex) if B is None else np.where(self.band_dat, B, 0)
-        v = self._real(self._p_from_eb(e, b)).ravel()
-        if weight is not None:
-            v = v * weight
-        P = self._nu2u(v, st, epsilon)
-        eo, bo = self._eb_from_p(P)
-        return t, np.where(self.band_unl, eo, 0), np.where(self.band_unl, bo, 0)
+                v *= weight
+            out[1:] = self._nu2u(st, v, e2=self.e2, **kw)
+        return tuple(out)
 
     # ---- helpers shared with the Wiener filter ------------------------------------------------------------------
     def ells(self, space):
@@ -746,21 +708,18 @@ class FlatLensingOp:
         (band)."""
         tb, eb_, bb = xbar
         tw, ew, bw = xwf
-        vx = np.zeros(self.m * self.m)
-        vy = np.zeros(self.m * self.m)
-        zero = np.zeros((self.n, self.n), complex)
+        vx, vy = np.zeros(self.m * self.m), np.zeros(self.m * self.m)
+        f = 1 / self.box ** 2
         if tb is not None and tw is not None:
-            Tbar = self._real(np.where(self.band_dat, tb, 0)).real.ravel()
-            T = np.where(self.band_unl, tw, 0)
-            vx += Tbar * self._u2nu(1j * self.lx * T, st).real
-            vy += Tbar * self._u2nu(1j * self.ly * T, st).real
+            Tbar = self.B_dat.real(self.m, tb, factor=f).ravel()
+            g = self._u2nu(st, tw, e2=1j * self.lx - self.ly)                        # dT/dx + i dT/dy
+            vx += Tbar * g.real
+            vy += Tbar * g.imag
         if (eb_ is not None or bb is not None) and (ew is not None or bw is not None):
-            Pbar = self._real(self._p_from_eb(np.where(self.band_dat, zero if eb_ is None else eb_, 0),
-                                              np.where(self.band_dat, zero if bb is None else bb, 0))).ravel()
-            P = self._p_from_eb(np.where(self.band_unl, zero if ew is None else ew, 0),
-                                np.where(self.band_unl, zero if bw is None else bw, 0))
-            vx += np.real(np.conj(Pbar) * self._u2nu(1j * self.lx * P, st))
-            vy += np.real(np.conj(Pbar) * self._u2nu(1j * self.ly * P, st))
+            Pbar = self.B_dat.real_pol(self.m, self._zero if eb_ is None else eb_, bb, self.e2, factor=f).ravel()
+            for v, l in ((vx, self.lx), (vy, self.ly)):
+                g = self._u2nu(st, self._zero if ew is None else ew, bw, w=l, e2=self.e2)     # (without the factor i)
+                v += Pbar.imag * g.real - Pbar.real * g.imag                                  # Re(conj(Pbar) i g)
         Vx, Vy = self._fourier(vx), self._fourier(vy)
         keep = self.band_phi(Lmax)
         gp = np.where(keep, -1j * (self.lx * Vx + self.ly * Vy), 0)

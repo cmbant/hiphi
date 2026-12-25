@@ -1,0 +1,169 @@
+# Iterative (MAP) reconstruction from maps
+
+`qebias.iterative.MAPLensing` finds the maximum a posteriori lensing potential of T, E, B data on the full sky (packed
+`alm`, the default) or a periodic flat box (`sky="flat"`, n x n Fourier grids in the conventions of `flatsky.maps`), as
+in Hirata & Seljak (2003) and Carron & Lewis (2017). It starts from the Wiener-filtered quadratic estimate (`init="qe"`;
+or `"newton"`, `"zero"`) and minimizes with L-BFGS.
+
+```python
+import numpy as np, qebias as qb
+from qebias.iterative import MAPLensing
+
+exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=3000, lmax_P=3000)
+mp = MAPLensing(exp, "TEB", sky="flat", n=512, box=np.radians(15.0))  # lmax_unl = lmax + 500, Lmax = lmax
+(t, e, b), phi_in = mp.simulate(rng=1)    # lensed CMB + noise for this solver
+
+res = mp.run(t, e, b, n_iter=8)           # phi[0]=0, phi[1]=QE start, phi[2:]=L-BFGS; res.info: J, gnorm, cg
+kappa_hat = res.normalized()              # kappa with approximately unit response (mp.expected_response())
+b_tmpl = res.b_template()                 # lensing B-mode template
+it = mp.forecast(n_iter=6)                # model for this solver: IterativeLensing with Lmax_delens = mp.Lmax
+L, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   # rho^2 ~ C^pp / (C^pp + N0 + N1) of it
+```
+
+This run takes 16 s on four cores (7 s for `"EB"`).
+
+## Options
+
+- **Range of multipoles.** `lmax_unl` must exceed the data band to model the power lensed into it (default lmax + 500;
+  with `lmax_unl = lmax` the EB power at lmax 1000 is 1.4 times too large at L > 500). `Lmax` must reach the lenses that
+  matter (default lmax; for lmax of 1000 or less take about 2000, since lenses left out bias the rest by 5% at L =
+  200-400). On the flat sky the grid must reach `lmax_unl`.
+- **Convergence.** `run()` iterates until the gradient is `grad_tol` (1e-3) of that at `phi = 0` (`res.converged`), at
+  most `n_iter` (60) times: 3-10 for most data, 20-40 for polarization at 1 muK-arcmin and lmax 1000. `init=res`
+  continues an earlier run, and `callback=f` calls `f(phi, info)` after each iteration (return `True` to stop). The
+  Wiener filter has the tolerance `cg_tol`, looser in the first iterations (`cg_tol_adapt`).
+- **Mean field.** For isotropic noise `mf="analytic"` (the default) is the average over lenses with the power of `phi`:
+  exact near `phi = 0` and within about 5% of simulations at `L >= 100` for a MAP estimate. `mf="linear"` is the
+  response at `phi = 0` alone, which is too large for deep polarization at low lmax, and `mf="none"` leaves it out.
+- **Simulations.** `mp.simulate(rng, phi=None, lmax_sim=None, Lmax_sim=None, omega=None)` draws the unlensed CMB and the
+  lenses, and adds the beam, pixels and noise of the noise model. `omega` adds a curl potential. With `phi` given, calls
+  with the same seed share the CMB and the noise.
+- **Response.** `mp.expected_response()`, the default of `res.normalized()`, is the model for the sky that the solver
+  assumes. For `EB` at `lmax=1000` and 1.4-4.2 muK-arcmin simulations agree with it to 6% for L < 700 and 10% up to L =
+  1000, where it is up to 55% above `it.W`; use `mp.empirical_response` if that is not enough.
+- `res.b_template()` is built from the B map used to reconstruct `phi`, so subtracting it from that map has the usual
+  internal-delensing bias.
+- `CurvedLensingOp` and `FlatLensingOp` used directly for simulations need `band=lmax_dat + lmax_unl + Lmax`: the
+  remapped field is not band limited, and their default band gives lensed B modes wrong by tens of per cent.
+
+## Masks and anisotropic noise
+
+For pixel maps pass a noise model as `noise=`: `CurvedPixelNoise.healpix`, `CurvedPixelNoise.gl` or other `ducc0` ring
+geometries, or `FlatPixelNoise`. It has inverse-variance maps (diagonal or 2x2 in Q and U) that are zero in masked
+pixels, and beams per multipole. `run()` then takes the maps `t=T, q=Q, u=U`.
+
+```python
+import ducc0, numpy as np, qebias as qb
+from qebias.iterative import CurvedPixelNoise, MAPLensing, gaussian_beam
+
+nside, lmax = 64, 128
+hb = ducc0.healpix.Healpix_Base(nside, "RING")
+th, ph = hb.pix2ang(np.arange(hb.npix())).T
+mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)      # |b| > 20 deg Galactic cut
+aniso = 0.6 + 0.8 * (0.5 * (1.0 + np.sin(th) * np.cos(ph)))               # anisotropic scan depth
+ninv_T = mask * aniso * (4.0 * np.pi / hb.npix()) / (10.0 * qb.spectra.ARCMIN) ** 2
+noise = CurvedPixelNoise.healpix(nside, lmax, ninv_T=ninv_T, beam_T=gaussian_beam(30.0, lmax), fields="T")
+
+mp = MAPLensing(spec=qb.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl=lmax + 30, noise=noise)  # +30: T at low lmax
+(T_obs, _, _), phi_in = mp.simulate(rng=1)
+res = mp.run(t=T_obs, n_iter=6, mf_sims=12, mf_seed=7)
+```
+
+By default (`mf="hybrid"`) the mean field is a Monte Carlo one at `phi = 0` (`res.mf0`, `res.mf_qe`, which can be reused
+over realizations) with the analytic response at finite `phi` for the mean depth of the observed area. `mf="mc"`
+evaluates a Monte Carlo mean field at every `phi`, with common random numbers. The analytic response is applied to the
+lenses weighted by the depth (the square root of the inverse variance relative to its mean over the observed area):
+without this, a negative response (low L of deep polarization) would let the lenses in an unobserved or shallow area
+grow without limit. With polarization the depth is that of the polarization, so in an area with temperature data alone
+the response is left out. At the MAP lenses it agrees with simulated mean fields to about 0.3% of the curvature (Fisher
+information plus prior) at every L, within their Monte Carlo error, for 2 muK-arcmin polarization in a patch of 5
+degrees radius. Five iterations are not converged there: the amplitude of the lenses changes by several per cent more
+with the default number.
+
+The solver chooses the method and the preconditioner of the Wiener filter; `mp.describe()` says which, and how much
+memory they take. See [Wiener filter](wiener_filter.md) for the choices, their limits and timings. Apodizing cuts that
+are not along the pixel rings by 1-2 degrees avoids a slowdown from the staircase of HEALPix pixels, and with an S/N per
+mode above about 2000 at `lmax`, raise `lmax` towards the beam scale.
+
+## Small patches
+
+For data on a patch that fits in a circle, turn the centre of the patch to the north pole and use only the rings and the
+orders `m <~ l sin(theta)` that reach it. This makes no flat-sky approximation.
+
+```python
+patch = CurvedPixelNoise.healpix(nside, lmax, ninv_P=ninv, beam_P=beam, fields="EB").at_pole()
+mp = MAPLensing(noise=patch, spec=spec, cap=True)
+phi = patch.to_sky(mp.run(q=q, u=u).phi[-1])                              # q, u: the original full maps
+```
+
+The maps are not rotated or interpolated: the pixels stay as they are, at arbitrary points of the cap. `PatchPixelNoise`
+can also be given the positions of the pixels of any other map projection. Coefficients are in the rotated frame, and
+`patch.to_sky` and `patch.to_patch` convert them. The sky is lensed in the cap and left unlensed outside; the margin
+around the patch follows from `lmax` and the beam (`cap=radius` in radians sets it).
+
+For quadratic estimators `maps.CapGrid` replaces `GLGrid`:
+
+```python
+alm = [maps.rotate_alm(a, lon, lat) for a in (tlm, elm, blm)]            # of the masked maps; lon, lat (radians): centre of the patch
+grid = maps.CapGrid(2 * rec.lmax + rec.Lmax, np.radians(10 + 4), rec.Lmax)       # patch of radius 10 degrees and a margin
+xbar = maps.qe_alm(rec, *alm, grid=grid)
+```
+
+For a patch of 10 degrees radius on two threads:
+
+| step | `lmax` | full sky | cap | gain |
+|---|---|---|---|---|
+| GMV quadratic estimator | 1000 | 1.18 s | 0.22 s | 5 |
+| | 3000 | 17.8 s | 2.0 s | 9 |
+| lensing T, E, B | 3000 | 12.4 s | 0.55 s | 23 |
+| its transpose | 3000 | 12.1 s | 0.61 s | 20 |
+
+The transforms use the method of [Carron & Reinecke (2026)](https://arxiv.org/abs/2603.17166), which should be cited if
+you use them, with the authors' C++ code [capsht](https://github.com/carronj/capsht) where that is installed (`git clone
+--recursive`, then `pip install`; about 1.5 times faster), and otherwise with the transforms of ducc0.
+
+## Debiasing the power spectrum
+
+**With simulations (recommended).** The noise bias of the MAP spectrum is calibrated on MAP reconstructions of
+simulations:
+
+```python
+edges = np.array([60.0, 120.0, 200.0, 300.0, 450.0, 650.0, 900.0, 1200.0])
+sims = [mp.simulate(rng=i, lmax_sim=mp.lmax + 1500, Lmax_sim=2 * mp.lmax) for i in range(40)]    # (data, phi_in)
+cal = mp.calibrate_debias([mp.run(*d) for d, _ in sims], [p for _, p in sims], it=mp.forecast(), edges=edges)
+cl_kk_hat = cal.debiased_spectrum(res)                 # calibrated total noise and realization-dependent correction
+```
+
+- For isotropic noise the calibration has a normalization and a fitted transfer per band. For masks or varying depth
+  give pairs of reconstructions that share `phi_in` (`phis_hat_b=`); the band-power response then replaces a scalar
+  `fsky`, and `mode="paired"` measures the noise from their difference.
+- The noise `cal.N_mc` includes N1 and the Monte Carlo noise of the mean field: do not subtract them again. Run the
+  simulations with the `mf` mode of the data.
+- `cal.rdn0(res)` adds a realization-dependent shift from the delensed fields of the data, at no extra cost. It has zero
+  mean over the calibration simulations.
+- `cal.calibration_covariance(res)` and `cal.calibration_error(res)` are the uncertainty from the finite number of
+  simulations.
+- The simulations need the full lensing power of the sky. `mp.simulate` stops the lenses at `mp.Lmax` and the unlensed
+  CMB at `mp.lmax_unl` unless told otherwise as above, which makes N0 about 6% too low for EB at 3 muK-arcmin with lmax
+  = Lmax = 1000.
+
+**Without MAP simulations.** For isotropic noise the model of
+[IterativeLensing](biases.md#model-of-iterative-reconstruction) gives the response, N0 and N1:
+
+```python
+from qebias.iterative import bin_spectrum
+it = mp.forecast()
+rdn0, _ = res.rdn0(data=(t, e, b), it=it, edges=edges)
+n1 = bin_spectrum(mp, it.N1(flat=True), edges)
+cl_kk = res.debiased_spectrum(mp.map_wiener(it=it), rdn0=rdn0, n1=n1, edges=edges)
+```
+
+This is adequate for noise of 5 muK-arcmin or more, or in bands dominated by the signal. For deep polarization, low lmax
+or varying depth use the calibration.
+
+**Mean-field noise.** `res.mf_noise_bias()` is a linear estimate of the bias from the Monte Carlo noise of the mean
+field, and `res.split_half_mf(data)` runs two MAP solves with independent halves of it.
+
+**Curl.** `res.delensed_curl()` is a curl null test at no extra cost, from the gradient with respect to the curl
+potential. `MAPLensing(..., curl=True, cloo=...)` reconstructs phi and the curl potential jointly (`res.omega`,
+`res.normalized(W_curl, field="curl")`).

@@ -2,6 +2,7 @@
 grid response against FlatSkyBiases, and triangles with an L = 1 side."""
 import numpy as np
 import pytest
+from scipy.stats import qmc
 
 import qebias as qb
 from qebias.estimators import Estimator
@@ -234,27 +235,27 @@ def test_pair_kernels_and_T2(cmb):
     n1, n2, n3 = (qb.field_norm(L, "kappa", f) for L, f in ((L1, "curl"), (L2, "lens"), (L3, "lens")))
     assert np.allclose(K, (n1 * n2 * Ku / (R1 * R2)).real, rtol=1e-13)
     assert np.isclose(Q, (n1 * n2 / n3 * S3u / (R1 * R2)).real, rtol=1e-13)
-    t2 = k.T2(L1, L2, L3, cmb["pp"], nq=(10, 8))
+    t2 = k.T1(L1, L2, L3, cmb["pp"], nq=(10, 8))
     t2_ref = (n1 * n2 * n3 * k.T2loop(v1, v2, cmb["pp"], nq=(10, 8)) / (R1 * R2 * R3)).real
     assert np.isclose(t2, t2_ref, rtol=1e-13)
     # parity-odd curl T2 flips sign when L2 <-> L3 (reversed triangle orientation)
-    t2_swap = k.T2(L1, L3, L2, cmb["pp"], nq=(10, 8))
+    t2_swap = k.T1(L1, L3, L2, cmb["pp"], nq=(10, 8))
     assert np.isclose(t2_swap, -t2, rtol=3e-2)
     # qmax: the same as passing the lens-mode grid explicitly
     qg = k.qgrid((8, 6), 2.0, 400.0)
     assert np.allclose(k.pair_kernels(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=400.0)[2],
                        k.pair_kernels(L1, L2, L3, cmb["pp"], q=qg)[2], rtol=1e-14)
-    assert np.isclose(k.T2(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=400.0), k.T2(L1, L2, L3, cmb["pp"], q=qg), rtol=1e-14)
+    assert np.isclose(k.T1(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=400.0), k.T1(L1, L2, L3, cmb["pp"], q=qg), rtol=1e-14)
     assert np.max(np.hypot(*k.pair_kernels(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=400.0)[0].T)) < 400.0
     with pytest.raises(ValueError, match="qmin < qmax"):
-        k.T2(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=1.0)
+        k.T1(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=1.0)
     # zero response (T curl at L=1) returns zeros
     rCurlT = qb.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=400)
     rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=400)
     kc = rCurlT.bispectrum(rT, rT, f2="grad", nr=32, nphi=24, resp=(rCurlT.response(), rT.response(), rT.response()))
     _, _, Kz, Qz = kc.pair_kernels(1, 200, 200, cmb["pp"], nq=(8, 6))
     assert np.all(Kz == 0.0) and Qz == 0.0
-    assert kc.T2(1, 200, 200, cmb["pp"], nq=(8, 6)) == 0.0
+    assert kc.T1(1, 200, 200, cmb["pp"], nq=(8, 6)) == 0.0
 
 
 def test_N2_M(cmb):
@@ -379,13 +380,15 @@ def test_real_fast_path_matches_complex(cmb, case):
     L1, L2, L3 = 220.0, 170.0, 260.0
     v1, v2, v3 = k.vectors(L1, L2, L3)
     pp = cmb["pp"]
+    pts = np.random.default_rng(0).normal(size=(3, 40, 2)) * 120
 
     def run():
         _, _, Ku, S3u = k.pair_loops(v1, v2, pp, nq=(8, 6))
         return np.concatenate([np.atleast_1d(np.asarray(z, complex)).ravel() for z in (
             k.R2u(v1, -v2, -v3), k.R2u(v1, -v2, -v3, kinds=("curl", "lens")), k.Su(v1, v2), k.Su(v1, v2, "curl"),
             k.T0u(v1, v2), Ku, S3u, k.T2loop(v1, v2, pp, nq=(6, 4)), k.N2_Mu([150.0], pp, nq=(8, 6)),
-            k.R(L1, np.array([150.0, 200.0]), np.array([200.0, 250.0])), k.response([100.0, 300.0]))])
+            k.R(L1, np.array([150.0, 200.0]), np.array([200.0, 250.0])), k.response([100.0, 300.0]),
+            *k._ring_values(k.vectors(L1, L2, L3), *pts, True))])
 
     fast = run()
     assert any(v[1] is not None for v in k._spec_real_cache.values())        # the fast path was taken
@@ -477,6 +480,49 @@ def test_real_fast_edge_cases(cmb):
         assert np.isclose(Sf, Sc, rtol=1e-12, atol=1e-14 * max(abs(Sc), 1e-300))
 
 
+@pytest.mark.parametrize("fields", ["T", "EB"])
+def test_rings(cmb, fields):
+    """Rings of three lens-induced covariances against a plain quasi-Monte Carlo integral of the building blocks G, f and f2, written out for
+    each placement of the second-order link, and another order of the triangle."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    rec = qb.Reconstruction(exp, fields, spec=cmb, Lmax=400)
+    k, pp, tri = rec.bispectrum(), np.asarray(cmb["pp"]), (200, 150, 250)
+    q0, qmax = 40.0, 500.0
+    B = lambda a, b, c: 1e-3 * (1 + (a + b + c) / 300.0) ** -3  # noqa: E731
+    val, err = k.rings(*tri, pp, B, qmin=q0, qmax=qmax)
+    perm, e2 = k.rings(250, 150, 200, pp, B, qmin=q0, qmax=qmax, seed=1)
+    assert np.all(np.abs(val - perm) < 5 * np.hypot(err, e2)) and err[0] < 0.03 * abs(val[0])
+    b32, e32 = k.rings(*tri, 0 * pp, B, qmin=q0, qmax=qmax)                 # the bispectrum term alone
+    assert b32[0] == 0 and abs(b32[1] - val[1]) < 5 * np.hypot(e32[1], err[1]) and e32[1] < 0.15 * abs(b32[1])
+
+    vec = lambda r, a: np.stack([r * np.cos(2 * np.pi * a), r * np.sin(2 * np.pi * a)], -1)  # noqa: E731
+    C = lambda x: np.interp(np.hypot(*x.T) - k.shift, np.arange(len(pp)), pp)  # noqa: E731
+    rm, v = k._rmax() + k.edge, k.vectors(*tri)
+    ref = []
+    for seed in range(12):
+        u = qmc.Sobol(6, seed=seed).random(2 ** 15)
+        r1, q1, p1 = rm * u[:, 0], q0 * (qmax / q0) ** u[:, 2], q0 * (qmax / q0) ** u[:, 4]
+        l1, q, p = vec(r1, u[:, 1]), vec(q1, u[:, 3]), vec(p1, u[:, 5])
+        w = 8 * rm * r1 / (2 * np.pi) * (q1 * p1 * np.log(qmax / q0) / (2 * np.pi)) ** 2
+        tot = np.zeros(2)
+        for i in range(3):
+            a, b, c = v[i], v[(i + 1) % 3], v[(i + 2) % 3]
+            l2 = q - (a - l1)
+            l3 = p - (b - l2)
+            x = l1, a - l1, l2, b - l2, l3, c - l3
+            ok = np.all([np.hypot(*y.T) < rm for y in x], 0)
+            x1, x2, x3, x4, x5, x6 = (y[ok] for y in x)
+            open_ = k.G(k.x, x1, x2) @ k.f(x2, x3) @ k.G(k.x, x3, x4) @ k.f(x4, x5) @ k.G(k.x, x5, x6)
+            tot[0] += np.sum((w * C(q) * C(p))[ok] * np.einsum("nab,nba->n", open_, k.f2(x6, x1, -q[ok], -p[ok])).real)
+            if i == 0:
+                m = np.array([q1[ok], p1[ok], np.hypot(*(q + p)[ok].T)])
+                b3 = np.where((m[2] > q0) & (m[2] < qmax), B(*(m - 0.5)) / np.prod((m ** 2 - 0.25) / 2, axis=0), 0)
+                tot[1] += np.sum(w[ok] * b3 * np.einsum("nab,nba->n", open_, k.f(x6, x1)).real)
+        ref.append(tot / len(u) * np.prod([L * (L + 1) / 2 / k.R_of(k.x, L).real for L in tri]))
+    m, sd = np.mean(ref, 0), np.std(ref, 0, ddof=1) / 12 ** 0.5
+    assert np.all(np.abs(m - val) < 5 * np.hypot(sd, err)) and np.all(sd < [0.1 * abs(val[0]), 0.2 * abs(val[1])]), (m / val, sd / val, err / val)
+
+
 def test_loop_grid_and_short_spectra(cmb):
     """The normalized loop kernels use the coarser loop grid by default (explicit nr, nphi: that grid throughout), and
     S3u warns when the response spectra stop short."""
@@ -486,7 +532,7 @@ def test_loop_grid_and_short_spectra(cmb):
     tri, nq = (100, 150, 200), (16, 12)
     q = [kk.pair_kernels(*tri, r.clpp, nq=nq)[3] for kk in (k, f, c)]
     assert q[0] == pytest.approx(q[2], rel=1e-12) and q[0] == pytest.approx(q[1], rel=5e-3) and q[0] != q[1]
-    t = [kk.T2(*tri, r.clpp, nq=nq) for kk in (k, f, c)]
+    t = [kk.T1(*tri, r.clpp, nq=nq) for kk in (k, f, c)]
     assert t[0] == pytest.approx(t[2], rel=1e-12) and t[0] == pytest.approx(t[1], rel=2e-2)
     n = [kk.N2_M([50, 200], r.clpp, nq=nq) for kk in (k, f, c)]
     assert np.allclose(n[0], n[2], rtol=1e-12) and np.allclose(n[0], n[1], rtol=5e-3)
@@ -502,3 +548,23 @@ def test_loop_grid_and_short_spectra(cmb):
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         short.pair_kernels(150, 150, 140, r.clpp, nq=(4, 4))
+    with pytest.raises(ValueError, match="response spectra end at 450"):
+        short.rings(150, 150, 150, r.clpp, qmax=500, n=2 ** 10, nrep=2)
+
+
+def test_resp_normalization_terms_and_n32m(cmb):
+    """Passing resp=rec.response() keeps unit lensing normalization in terms() and does not mix loop-grid response with
+    resp in N32_M()."""
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=400, lmax_P=400)
+    rec = qb.Reconstruction(exp, "EB", Lmax=450, spec=cmb)
+    B = lambda a, b, c: np.full(np.shape(a), 1e-12)  # noqa: E731
+    k_grid = rec.bispectrum()
+    k_resp = rec.bispectrum(resp=rec.response())
+    t_resp = k_resp.terms(10, 10, 10, rec.clpp, bispectrum=B, n_rings=0)
+    assert np.isclose(t_resp["signal"], 1e-12, rtol=1e-12)
+    m_grid = k_grid.N32_M([10, 30, 100], B, nq=(12, 8))
+    m_resp = k_resp.N32_M([10, 30, 100], B, nq=(12, 8))
+    R_full = rec.response()[[10, 30, 100]].real
+    R_loop = np.array([k_grid._loops().R_of(rec.est, L).real for L in (10, 30, 100)])
+    # Only the second-order leg m_x(L) changes by R_loop / R_full (linear leg rx / R_full == 1 identically)
+    assert np.allclose(m_resp / m_grid, R_loop / R_full, rtol=1e-10)

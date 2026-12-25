@@ -83,7 +83,7 @@ def test_flat_identity_adjoint_direct():
         pts = op._grid + st["alpha"]
         direct = np.einsum("kl,pkl->p", X[0], np.exp(1j * (pts[:, 0, None, None] * op.lx
                                                           + pts[:, 1, None, None] * op.ly))) / box ** 2
-        assert np.abs(op._u2nu(X[0], st) - direct).max() < 1e-10 * np.abs(direct).max()
+        assert np.abs(op._u2nu(st, X[0]) - direct).max() < 1e-10 * np.abs(direct).max()
 
 
 def test_operator_edge_cases_and_weighted_adjoint(curved):

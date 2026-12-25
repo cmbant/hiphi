@@ -22,11 +22,12 @@ response(field=...) gives cross-responses (e.g. of a lensing estimator to point 
 Hu-Okamoto estimators: pairs="TT,TE,EE,EB,TB" (a subset) with separately filtered fields.
 """
 import warnings
+from copy import copy
 
 import numpy as np
 
 from . import spectra as _spectra
-from .estimators import (Estimator, Profile, _check_field, _data_cov_maps, _is_source, _used_fields, field_pairs,
+from .estimators import (Estimator, Profile, Term, _check_field, _data_cov_maps, _is_source, _used_fields, field_pairs,
                          harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
 from .flatsky import FlatN2, FlatN32, FlatSkyBiases, TabulatedBispectrum
 from .flatsky.biases import _check_Ls
@@ -137,7 +138,8 @@ class Reconstruction:
     the weighted leg) is made, e.g. a map cleaned of foregrounds, or cut at a lower lmax; exp is then the map of the other
     leg.  noise_cross: the noise common to the two maps: None: they are the same map, with different cuts (the noise
     must then be the same); 0: independent noise; or (N_T, N_P), cross-spectra of their noise from l = 0.
-    symmetrize=True: the mean of the estimator and the one with the two maps exchanged.  Each map has its own
+    symmetrize=True: the mean of the estimator and the one with the two maps exchanged; "optimal": their combination with the
+    smallest N0 at each L, never noisier than either or the mean.  Each map has its own
     inverse-variance filter.  The maps enter the map-level functions as tuples (maps.qe_alm), and Ctot has the shape (2, 2,
     lmax + 1, 3, 3)."""
 
@@ -158,7 +160,11 @@ class Reconstruction:
         self.field, self.curl = field, field == "curl"
         self.exp, self.fields, self.pairs, self.custom = exp, fields, pairs, est is not None
         self.exps = [exp] if exp_grad is None else [exp, exp_grad]
-        self.symmetrize = bool(symmetrize)
+        if not (isinstance(symmetrize, (bool, int, np.bool_, np.integer)) or symmetrize == "optimal"):
+            raise ValueError(f"symmetrize must be False, True or 'optimal', not {symmetrize!r}")
+        if symmetrize == "optimal" and est is not None:
+            raise ValueError("symmetrize='optimal' is for the estimators built here, not for est=")
+        self.symmetrize = symmetrize if symmetrize == "optimal" else bool(symmetrize)
         if exp_grad is None and (noise_cross is not None or symmetrize):
             raise ValueError("noise_cross and symmetrize are for an estimator of two data maps (exp_grad)")
         if est is not None and est.nmaps != len(self.exps):
@@ -226,12 +232,12 @@ class Reconstruction:
                 Fs.append(F)
             F = Fs[0] if len(Fs) == 1 else np.array(Fs)
             if squeeze:
-                est = squeezed(lmax, self.Clen, F, weights.split("-")[1], Lmax=self.Lmax, symmetrize=symmetrize)
+                est = squeezed(lmax, self.Clen, F, weights.split("-")[1], Lmax=self.Lmax, symmetrize=bool(symmetrize))
             elif moments:
                 est = moment(lmax, self.Cresp, F, weights, Lmax=self.Lmax, **(weights_kw or {}))
             else:
                 est = quadratic(lmax, Cw, F, field, fields, pairs, Lmax=self.Lmax,
-                                Cperp=Cperp if perp_weights else None, symmetrize=symmetrize)
+                                Cperp=Cperp if perp_weights else None, symmetrize=bool(symmetrize))
             self._bb_lens = max(_bb_lensing_fraction(field, fields, pairs, e, C, self.Clen)
                                 for e, C in zip(self.exps, Cmaps))
         else:
@@ -257,6 +263,38 @@ class Reconstruction:
         self.est = est
         self._full = self._lb = None
         self._R = None
+        if self.symmetrize == "optimal":
+            self._mean = est                                       # with equal weights (for hardened)
+            self.est = self._weight_orders(self._order_weights(*(self._order(i).est for i in (0, 1))))
+
+    def _order(self, i):
+        """The reconstruction with one half of a symmetrized estimator: the gradient leg from map 1 (i = 0) or map 0"""
+        n = len(self._mean.terms) // 2
+        out = copy(self)
+        out.est = copy(self._mean)
+        out.est.terms = self._mean.terms[i * n:(i + 1) * n]
+        out.symmetrize = True                                  # (for the source estimators of hardened)
+        out._full = out._lb = out._R = None
+        return out
+
+    def _weight_orders(self, w):
+        """The symmetrized estimator with its two halves multiplied by w[0]_L and w[1]_L"""
+        n = len(self._mean.terms) // 2
+        est = copy(self._mean)
+        est.terms = [Term(t.A, t.B, np.asarray(t.h) * w[i // n]) for i, t in enumerate(self._mean.terms)]
+        return est
+
+    def _order_weights(self, a, b):
+        """Weights (2, Lmax + 1) of the unnormalized estimators a and b in their minimum-variance combination, C^-1 R for their
+        N0 matrix C and responses R (for a unit sum of |w|); equal where a and b are the same estimator."""
+        def biases(x, y):
+            return FullSkyBiases(x, y, self.Ctot, self.Cresp, self.Lmax, Cperp=self.Cperp, Clen=self.Clen)
+        Ra, Rb = (np.real(biases(x, x).response(field=self.field)) for x in (a, b))
+        Na, Nb, Nab = (np.real(biases(x, y).N0u()) for x, y in ((a, a), (b, b), (a, b)))
+        w = np.array([Nb * Ra - Nab * Rb, Na * Rb - Nab * Ra]) * np.where(Ra + Rb < 0, -1.0, 1.0)
+        size = np.abs(w).sum(axis=0)
+        ok = (Na * Nb - Nab ** 2 > 1e-8 * Na * Nb) & (size > 0)
+        return np.where(ok, w / np.where(ok, size, 1.0), 0.5)
 
     @property
     def clpp(self):
@@ -381,6 +419,16 @@ class Reconstruction:
             raise ValueError(f"already hardened against {self.hardened_against}: pass all the fields in one call")
         if self.field in against:
             raise ValueError(f"cannot harden a {self.field!r} estimator against its own field")
+        if self.symmetrize == "optimal":                # the weights with the smallest N0 after the hardening
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                w = self._order_weights(*(self._order(i).hardened(against, source_fields).est for i in (0, 1)))
+            rec = copy(self)
+            rec.est, rec.symmetrize = self._weight_orders(w), True
+            rec._full = rec._lb = rec._R = None
+            rec = rec.hardened(against, source_fields)
+            rec.symmetrize = "optimal"
+            return rec
         srcs = []
         for f in against:
             fl = source_fields or ("T" if _is_source(f) else self.fields)
@@ -425,7 +473,6 @@ class Reconstruction:
                           f"{len(bad)} multipoles from L = {bad[0]}: left unhardened there", stacklevel=2)
         a = np.real_if_close(a)
         est = harden(self.est, srcs, a)
-        from copy import copy
         rec = copy(self)
         rec.est = est
         rec.hardened_against = against

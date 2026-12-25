@@ -207,6 +207,27 @@ def test_kernel_library_freshness(tmp_path):
     assert library("qebias.fullsky._smaps", str(tmp_path / "missing.c"), fail) == built
 
 
+def test_kernel_library_cpu(tmp_path, monkeypatch):
+    """A build for instructions that the CPU does not have is not used."""
+    import ctypes
+    import hashlib
+    import types
+    import qebias.fullsky._clib as cl
+    src = tmp_path / "_smaps.c"
+    src.write_bytes(b"x")
+    tag = hashlib.sha1(b"x").hexdigest().encode()
+
+    class Build:
+        def __init__(self, ok):
+            self.qebias_src_hash = type("F", (), {"__call__": lambda self: tag})()
+            self.qebias_cpu_ok = lambda: ok
+    for ok, used in ((1, "built"), (0, "compiled")):
+        monkeypatch.setattr(cl, "importlib", types.SimpleNamespace(
+            import_module=lambda name: types.SimpleNamespace(__file__="built")))
+        monkeypatch.setattr(cl, "ctypes", types.SimpleNamespace(CDLL=lambda path, ok=ok: Build(ok), c_char_p=ctypes.c_char_p))
+        assert cl.library("m", str(src), lambda: "compiled") == used
+
+
 def test_flat_lattice_and_band_checks(cmb):
     """normalize_flat warns when the lattice stops below the filter's lmax (unless given a response of the lattice), and
     the Monte Carlo helpers refuse annuli beyond the reconstruction's Lmax."""

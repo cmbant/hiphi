@@ -353,3 +353,28 @@ def test_flat_response_lattice(cmb):
         normalize_flat(a, xbar, box2, response="lattice")
     with pytest.raises(ValueError, match="dense"):
         flat_response(dense=-1)
+
+
+def test_flat_response_shared(cmb, monkeypatch):
+    """response="flat" computes the flat-sky response of a reconstruction and lattice once for all calls, and does not keep the
+    reconstruction."""
+    import gc
+    import weakref
+    import qebias as qb
+    from qebias.flatsky import biases, flat_response, normalize_flat
+    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    r = qb.Reconstruction(exp, "T", Lmax=300, spec=cmb)
+    calls, old = [], biases.FlatSkyBiases.response
+    monkeypatch.setattr(biases.FlatSkyBiases, "response", lambda self, *a, **k: calls.append(1) or old(self, *a, **k))
+    n, box = 64, np.radians(20.0)
+    x = np.ones((n, n), complex)
+    a = normalize_flat(r, x, box, response="flat")
+    first = len(calls)
+    b = normalize_flat(r, x, box, response="flat")
+    assert first > 0 and len(calls) == first
+    np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(a, normalize_flat(r, x, box, response=flat_response()))
+    ref = weakref.ref(r)
+    del r
+    gc.collect()
+    assert ref() is None

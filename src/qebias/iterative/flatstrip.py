@@ -20,6 +20,9 @@ tiles, carry the part that is global across the box."""
 
 import numpy as np
 
+from . import _clib
+from .flatband import run_threads
+
 FIELDS = {"T": [0], "EB": [1, 2], "TEB": [0, 1, 2]}
 
 
@@ -35,7 +38,7 @@ class _StripBlockPrecond:
     for T and E of a mode fully correlated), and the other modes solved exactly, the product with the operator of the
     reference weights has eigenvalues at most 1 + e/2 + (e + e^2/4)^1/2 <= 1.56, below the limit of 2 of the sweeps.
     Blocks with a signal to noise below SNR_SINGLE are kept in single precision (with 1e4, rounding errors double the
-    iterations of solves to a tolerance of 1e-9).
+    iterations of solves to a tolerance of 1e-9).  With the kernels of _flat.c only the upper triangles are kept.
 
     A profile f(i + s j) couples (k_x, k_y) to (k_x + q, k_y + s q): the blocks are labelled by j = k_y - s k_x and
     run over k_x, with the same circulant fhat(q) (s = 0 for axis 0)."""
@@ -72,6 +75,8 @@ class _StripBlockPrecond:
         keep = (snr >= self.SNR_MIN) & band[..., None]
         rows = np.arange(n)
 
+        dll = _clib.flat()
+
         def build(j):
             cj = (j + sh * rows) % n                 # k_y of each k_x in block j
             f, i = np.nonzero(keep[rows, cj].T)
@@ -90,7 +95,12 @@ class _StripBlockPrecond:
                              np.eye(len(i), dtype=np.complex128), check_finite=False)
             Hinv = 0.5 * (Hinv + Hinv.conj().T)
             single = np.max(snr[i, cj[i], f]) < self.SNR_SINGLE
-            return j, f, i, np.ascontiguousarray(Hinv, dtype=np.complex64 if single else np.complex128)
+            if dll is None:
+                return j, f, i, np.ascontiguousarray(Hinv, dtype=np.complex64 if single else np.complex128)
+            m = len(i)
+            A = np.empty(m * (m + 1), np.float32 if single else np.float64)
+            (dll.herm_pack_s if single else dll.herm_pack_d)(m, np.ascontiguousarray(Hinv).ctypes.data, A.ctypes.data)
+            return j, f, i, A
 
         js = range(n // 2 + 1)
         nt = max(1, int(getattr(noise, "nthreads", 1) or 1))
@@ -108,12 +118,29 @@ class _StripBlockPrecond:
                 a, b, an, bn = idx, cj, neg[idx], neg[cj]
             f = f * n * n
             self._flat.append((f + a * n + b, f + an * n + bn if 0 < j < n - j else None, Hinv))
-        # chunks of blocks of similar total size (cost of a block ~ its number of matrix entries), one per thread
+        self._nbytes = int(sum(b[3].nbytes for b in self.blocks))
         self._nt = nt
+        self._packed = dll is not None
+        if self._packed:
+            self._flat = [tuple(None if a is None else np.ascontiguousarray(a, t) for a, t in zip(b, (np.int64, np.int64, b[2].dtype)))
+                          for b in self._flat]
+            self._set_args()
+            return
+        # chunks of blocks of similar total size (cost of a block ~ its number of matrix entries), one per thread
         cost = np.cumsum([b[3].size for b in self.blocks])
         cuts = np.searchsorted(cost, cost[-1] * np.arange(1, nt) / nt) if len(cost) else []
         self._chunks = [[self._flat[i] for i in c] for c in np.split(np.arange(len(self.blocks)), cuts) if len(c)]
-        self._nbytes = int(sum(b[3].nbytes for b in self.blocks))
+
+    def _set_args(self):
+        """Sizes and addresses of the arrays of the blocks, for the kernel."""
+        ptr = lambda k: np.array([0 if a[k] is None else a[k].ctypes.data for a in self._flat], np.uintp)  # noqa: E731
+        self._args = (np.array([len(b[0]) for b in self._flat], np.int64), ptr(2),
+                      np.array([b[2].dtype == np.float32 for b in self._flat], np.int8), ptr(0), ptr(1))
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self._packed:                                                         # (a copy has its own arrays)
+            self._set_args()
 
     def factor_nbytes(self):
         return self._nbytes
@@ -121,10 +148,17 @@ class _StripBlockPrecond:
     def apply_dat_batch(self, R, M_iso_dat=None):
         """Apply to a batch (K, nf, n, n) of Hermitian grids (blocks in parallel over the noise model's threads when
         there is enough work)."""
-        from .wiener import _blas_single_thread, _get_ring_pool
         X = np.ascontiguousarray(R, dtype=np.complex128)
         K = X.shape[0]
         out = X.copy()
+        if self._packed:
+            nt, block = self._nt if K * self._nbytes > 8e6 else 1, np.zeros(1, np.int_)
+            args = (len(self._flat), *(a.ctypes.data for a in self._args), K, X.size // K, X.ctypes.data, out.ctypes.data,
+                    block.ctypes.data)
+            if any(run_threads(lambda _: _clib.flat().strips_apply(*args), range(nt), nt)):
+                raise MemoryError("strips_apply")
+            return out
+        from .wiener import _blas_single_thread, _get_ring_pool
         x, o = X.reshape(K, -1), out.reshape(K, -1)
 
         def run(blocks):
@@ -338,6 +372,10 @@ class _TileSchwarz:
         for (g, p, _), V in zip(jobs, Vs[len(full):]):
             items.append((flat(g, p)[None], V))
         items.sort(key=lambda t: -t[0].shape[0] * t[1].size)
+        # the same for the kernel: each tile with its indices and factor
+        items = [(np.ascontiguousarray(idx, np.int64), np.ascontiguousarray(V)) for idx, V in items]
+        self._tiles = [(i, V) for idx, V in items for i in idx]
+        self._set_args()
         self._chunks = [items[a::nt] for a in range(min(nt, len(items)))]
         self._diag = np.zeros(nc * n * n)                    # the identity part of the tile inverses
         for idx, _ in items:
@@ -346,6 +384,17 @@ class _TileSchwarz:
         self.max_rank = max((V.shape[1] for V in Vs), default=0)
         self._nbytes = int(sum(V.nbytes for V in Vs))
         self._dtype = dtype
+
+    def _set_args(self):
+        """Sizes of the tiles and addresses of their arrays, for the kernel."""
+        t = self._tiles
+        self._args = (np.array([len(i) for i, _ in t], np.int64), np.array([V.shape[1] for _, V in t], np.int64),
+                      *(np.array([a[k].ctypes.data for a in t], np.uintp) for k in (1, 0)))
+        self._start = {}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._set_args()                                                         # (a copy has its own arrays)
 
     def factor_nbytes(self):
         return self._nbytes
@@ -366,7 +415,7 @@ class _TileSchwarz:
         return self.S(self.noise.adj_beam(tuple(m), nthreads))
 
     def apply_dat_batch(self, R, M_iso_dat=None):
-        from .wiener import _blas_single_thread, _get_ring_pool
+        from .wiener import _get_ring_pool
         K, npix = len(R), len(self._diag)
         pool = _get_ring_pool(self._nt) if self._nt > 1 else None
 
@@ -379,6 +428,42 @@ class _TileSchwarz:
 
         Z, m = zip(*pmap(pre, R))
         m = np.stack(m)
+        y = self._diag * m
+        dll = _clib.flat()
+        if dll is None:
+            self._apply_tiles(m, y, pool)
+        else:
+            start, args = self._batches(K), [a.ctypes.data for a in self._args]
+            batch = np.zeros(1, np.int_)
+
+            def run(o):
+                if dll.flat_tiles_apply(len(start) - 1, start.ctypes.data, *args, int(self._dtype == np.float32), K, npix, m.ctypes.data,
+                                        o.ctypes.data, batch.ctypes.data):
+                    raise MemoryError("flat_tiles_apply")
+                return o
+
+            nt = max(1, min(self._nt, len(start) - 1))
+            for o in run_threads(run, [y] + [np.zeros_like(y) for _ in range(nt - 1)], nt)[1:]:
+                y += o
+
+        def post(a, nth):
+            return a[0] + self.F(self._adj(self._root_dw(a[1].reshape(self.nc, self.n, self.n)), nth))
+
+        return np.stack(pmap(post, list(zip(Z, y))))
+
+    def _batches(self, K, nmax=8):
+        """Limits of the batches for flat_tiles_apply: up to nmax products of successive tiles and K vectors with the same factor."""
+        if K not in self._start:
+            f = np.repeat(self._args[2], K)                                      # (address of the factor)
+            new = np.flatnonzero(np.r_[True, f[1:] != f[:-1]]) if len(f) else np.zeros(0, int)
+            end = np.r_[new[1:], len(f)] if len(new) else new
+            self._start[K] = np.concatenate([np.arange(a, b, nmax) for a, b in zip(new, end)] + [[len(f)]]).astype(np.int64)
+        return self._start[K]
+
+    def _apply_tiles(self, m, y, pool):
+        """y += V V^T m summed over the tiles, without a compiler."""
+        from .wiener import _blas_single_thread
+        K, npix = m.shape
         mf = m.astype(self._dtype, copy=False)
 
         def run(items):
@@ -393,15 +478,9 @@ class _TileSchwarz:
                         o[k] += np.bincount(idx.ravel(), weights=y[k].ravel(), minlength=npix)
             return o
 
-        y = self._diag * m
         with _blas_single_thread():
             for o in (pool.map(run, self._chunks) if pool else map(run, self._chunks)):
                 y += o
-
-        def post(a, nth):
-            return a[0] + self.F(self._adj(self._root_dw(a[1].reshape(self.nc, self.n, self.n)), nth))
-
-        return np.stack(pmap(post, list(zip(Z, y))))
 
     def apply_dat(self, r, M_iso_dat=None):
         return self.apply_dat_batch(np.asarray(r)[None])[0]

@@ -66,6 +66,33 @@ def test_inactive_without_eb(cmb):
     assert not fun.active and P == 0 and not np.any(dR) and not np.any(dRc)
 
 
+def test_masked_response_bounded():
+    """The mean-field response of deep polarization is negative at low L, by more than the prior.  With a mask it must not make the
+    objective decrease without limit for lenses in the unobserved area; with every pixel observed it is unchanged."""
+    pytest.importorskip("camb")
+    cmb = spectra.camb_spectra(3000)
+    ld, lu, n, box = 2000, 2500, 256, np.radians(15.0)
+    x = (np.arange(n) - n / 2) * 15 / n
+    r = np.hypot(*np.meshgrid(x, x, indexing="ij"))
+    kw = dict(spec=cmb, Lmax=ld, lmax_unl=lu, mf="hybrid", curl=True)
+    out = []
+    for w in (np.ones((n, n)), (r < 5) * 1.0):
+        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=w * (box / n) ** 2 / (2 * spectra.ARCMIN) ** 2,
+                                            beam_P=qb.iterative.gaussian_beam(2.0, ld), fields="EB")
+        mp = MAPLensing(noise=noise, **kw)
+        phi = np.where(mp.keep, mp.simulate(3)[1], 0)
+        phi = 10 * np.where(mp.keep, np.fft.fft2(np.fft.ifft2(np.where(mp.op.t < 100, phi, 0)) * (r > 6)), 0)
+        out.append((mp, mp.dot(phi, mp.prior * phi + mp._mf_analytic(phi)[1]) / mp.dot(phi, mp.prior * phi)))
+    (full, _), (masked, ratio) = out
+    low = full.keep & (full.op.t < 60)
+    assert np.all(full.Rmf[low] < -full.prior[low]) and full._mf_mask is None
+    assert ratio > 0.8
+    # in the observed area the response is the same as without a mask
+    phi = np.where(masked.keep, np.fft.fft2(np.fft.ifft2(np.where(masked.op.t < 300, masked.simulate(4)[1], 0)) * np.exp(-(r / 1.5) ** 2)), 0)
+    a, b = masked.dot(masked._mf_analytic(phi)[1], phi), masked.dot(masked.Rmf * phi + masked._mf_finite(phi)[1], phi)
+    assert np.isclose(a, b, rtol=1e-4)
+
+
 @pytest.mark.parametrize("curl", [False, True])
 @pytest.mark.parametrize("sky", ["full", "flat"])
 def test_solver_gradient(cmb, sky, curl):
@@ -196,7 +223,7 @@ def test_masked_hybrid_response(cmb):
         mc = MCMeanField(mp.op, mp.wf, ld, n_sims=6, seed=9)
         g = mc.evaluate(st, cg_tol=1e-4)[0] - mc.evaluate(None, cg_tol=1e-4)[0]
         y = np.where(mp.keep & (mp.op.t >= 150), phi, 0)
-        model = mp.dot(mp.Rmf * phi + mp._mf_finite(phi)[1], y)
+        model = mp.dot(mp._mf_analytic(phi)[1], y)
         ratio = mp.dot(g, y) / model
         assert mp.dot(g, y) < 0.7 * mp.dot(mp.Rmf * phi, y)
     assert abs(ratio - 1) < 0.12
@@ -255,3 +282,126 @@ def test_run_deep_polarization_steps(cmb):
     assert np.all(np.diff(J) < 0)
     assert all(i["step"] == 1 for i in info[2:])
     assert info[-1]["gnorm"] < 0.15 * info[1]["gnorm"]
+
+
+@pytest.mark.parametrize("sky", ["full", "flat"])
+def test_masked_analytic_above_lmax_dat(cmb, sky):
+    """_observed_part keeps modes with lmax_dat < L <= Lmax (not truncated to lmax_dat) and matches the finite-difference
+    gradient of the objective on both curved and flat skies."""
+    ld, Lmax, lu = 40, 70, 60
+    beam = qb.iterative.gaussian_beam(10.0, ld, lmin=2)
+    nv = (1.0 * spectra.ARCMIN) ** 2
+    if sky == "flat":
+        n, box = 48, 2 * np.pi / 4.5
+        mask = np.where(np.arange(n) < 30, 1.0, 0.0)[:, None] * np.ones(n)
+        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=mask * (box / n) ** 2 / nv, beam_P=beam, fields="EB")
+    else:
+        gl = maps.GLGrid(2 * Lmax, ld, nthreads=1)
+        mask = np.arange(gl.wpix.size) < 0.6 * gl.wpix.size
+        noise = qb.iterative.CurvedPixelNoise.gl(2 * Lmax, ld, ninv_P=mask * gl.wpix / nv, beam_P=beam, fields="EB")
+    mp = MAPLensing(noise=noise, spec=cmb, Lmax=Lmax, lmax_unl=lu, epsilon=1e-11, nthreads=2)
+    rng = np.random.default_rng(7)
+    _, phi = mp.simulate(rng)
+    _, v = mp.simulate(rng)
+    hi = mp.keep & ((mp._lidx > ld) if sky == "full" else (mp.op.t > ld + 1))
+    phi_hi = np.where(hi, phi, 0.0)
+    J0, g0, _ = mp._mf_analytic(phi_hi)
+    assert mp.dot(g0, g0) > 0.1 * mp.dot(mp.Rmf * phi_hi, mp.Rmf * phi_hi)
+    # Exact adjoint and finite-difference gradient check across all L <= Lmax
+    assert np.isclose(mp.dot(mp._observed_part(phi, mp.keep), v), mp.dot(phi, mp._observed_part(v, mp.keep, True)), rtol=1e-12)
+    h = 1e-4
+    Jp = mp._mf_analytic(phi + h * v)[0]
+    Jm = mp._mf_analytic(phi - h * v)[0]
+    assert np.isclose((Jp - Jm) / (2 * h), mp.dot(mp._mf_analytic(phi)[1], v), rtol=1e-5)
+
+
+@pytest.mark.parametrize("pixels", ["gl", "healpix", "patch"])
+def test_observed_part_unresolved_lens_modes(cmb, pixels):
+    """For Lmax > lmax_dat, on pixels that only resolve lmax_dat, _observed_part is that of a grid that resolves Lmax"""
+    ld, Lmax, r = 100, 200, 0.35 if pixels == "patch" else 2.0
+    beam, nv = qb.iterative.gaussian_beam(30.0, ld), spectra.ARCMIN ** 2
+
+    def solver(fine):
+        g = maps.GLGrid(4 * Lmax if fine else 2 * ld, ld, nthreads=1)
+        geom, wpix = g.geom, g.wpix
+        if pixels == "healpix" and not fine:
+            one = qb.iterative.CurvedPixelNoise.healpix(64, ld, ninv_P=np.ones(12 * 64 ** 2), beam_P=beam, fields="EB")
+            geom, wpix = one.geom, one.wpix
+        th, _ = qb.iterative.operators._pixel_angles(geom)
+        w = 1 / (1 + np.exp((th - r) / 0.03)) * (th < r + 0.05)                 # an edge that the data resolve
+        noise = qb.iterative.CurvedPixelNoise(geom, ld, ninv_P=w ** 2 * wpix / nv, beam_P=beam, fields="EB", wpix=wpix)
+        if pixels == "patch":
+            noise = noise.at_pole((0.0, np.pi / 2))
+        return MAPLensing(noise=noise, spec=cmb, Lmax=Lmax, lmax_unl=150, nthreads=2, prec="cap" if pixels == "patch" else "auto")
+
+    mp, ref = solver(False), solver(True)
+    k = mp._lidx * (mp._lidx + 1.0)
+    phi = mp.simulate(1)[1]
+    a, b = (k * m._observed_part(phi, m.keep) for m in (mp, ref))
+    for lo in range(0, Lmax, 50):
+        s = (mp._lidx > lo) & (mp._lidx <= lo + 50)
+        assert np.linalg.norm((a - b)[s]) < 0.02 * np.linalg.norm(b[s])
+    if pixels != "patch":
+        mp._mf_mask, mp._mf_grid = np.ones_like(mp._mf_mask), None
+        assert np.allclose(mp._observed_part(phi, mp.keep), phi, rtol=0, atol=2e-3 * np.abs(phi).max())
+
+
+def test_observed_weight_area_and_empty_pol(cmb):
+    """_observed_weight uses area weighting (wpix) on non-equal-area grids and falls back to T when ninv_P is all zeros."""
+    from qebias.iterative.solver import _observed_weight
+    gl = maps.GLGrid(64, 30, nthreads=1)
+    th, _ = qb.iterative.operators._pixel_angles(gl.geom)
+    mask = (np.abs(np.cos(th)) > np.sin(np.radians(10.0))).astype(float)
+    dens = mask * (0.2 + 0.8 * np.sin(th) ** 2)
+    noise_gl = qb.iterative.CurvedPixelNoise.gl(64, 30, ninv_P=dens * gl.wpix / (5.0 * spectra.ARCMIN) ** 2,
+                                                beam_P=qb.iterative.gaussian_beam(30.0, 30), fields="EB")
+    w_eff = np.sum(dens * dens * gl.wpix) / np.sum(dens * gl.wpix)
+    assert np.allclose(_observed_weight(noise_gl), np.sqrt(dens / w_eff), rtol=1e-12)
+    # TEB with zero polarization weight must not produce NaN
+    n, box, ld = 32, np.radians(15.0), 150
+    wT = (np.arange(n)[:, None] < 20) * (box / n) ** 2 / (6.0 * spectra.ARCMIN) ** 2 * np.ones(n)
+    noise_t = qb.iterative.FlatPixelNoise(n, box, ld, ninv_T=wT, ninv_P=np.zeros((n, n)),
+                                          beam_T=qb.iterative.gaussian_beam(5.0, ld), beam_P=qb.iterative.gaussian_beam(5.0, ld),
+                                          fields="TEB")
+    M = _observed_weight(noise_t)
+    assert np.all(np.isfinite(M)) and np.isclose(M.max(), 1.0) and np.any(M == 0.0)
+
+
+def test_deep_in_shallow_bounded():
+    """An unmasked sky with a deep patch inside a shallow background (noise.fsky == 1, _mf_fsky < 1) still masks the
+    analytic mean field so low-L lenses in the shallow region stay bounded."""
+    pytest.importorskip("camb")
+    cmb = spectra.camb_spectra(3000)
+    ld, lu, n, box = 2000, 2500, 256, np.radians(15.0)
+    x = (np.arange(n) - n / 2) * 15.0 / n
+    X, Y = np.meshgrid(x, x, indexing="ij")
+    r = np.hypot(X, Y)
+    w_map = np.where(r < 2.5, 1.0, 0.0025)
+    noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=w_map * (box / n) ** 2 / (1.0 * spectra.ARCMIN) ** 2,
+                                        beam_P=qb.iterative.gaussian_beam(2.0, ld), fields="EB")
+    mp = MAPLensing(noise=noise, sky="flat", spec=cmb, Lmax=ld, lmax_unl=lu, mf="hybrid")
+    assert noise.fsky == 1.0 and mp._mf_fsky < 0.2 and mp._mf_mask is not None
+    low = mp.keep & (mp.op.t < 60)
+    env = np.exp(-((X - 5.0) ** 2 + (Y - 5.0) ** 2) / (2 * 1.5 ** 2))
+    phi = np.where(low, np.fft.fft2(env) * (box / n) ** 2, 0.0)
+    phi *= 1e-6 / np.sqrt(mp.dot(phi, mp.prior * phi))
+    _, g_mf, _ = mp._mf_analytic(phi)
+    assert mp.dot(phi, mp.prior * phi + g_mf) > 0.8 * mp.dot(phi, mp.prior * phi)
+
+
+def test_line_search_after_mean_field_error(cmb, monkeypatch):
+    """A step to lenses where the finite-phi mean field does not converge is shortened, and does not end the run"""
+    from qebias.iterative.meanfield import MeanFieldError
+    exp = qb.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=60, lmax_P=60)
+    mp = MAPLensing(exp, "EB", spec=cmb, Lmax=60, lmax_unl=80, nthreads=2, sky="flat", n=48, box=2 * np.pi / 6)
+    data, _ = mp.simulate(3)
+    f, calls = mp._mf_finite, []
+
+    def finite(*a):
+        calls.append(1)
+        if len(calls) == 3:                                  # the first step after phi = 0 and the starting point
+            raise MeanFieldError("test")
+        return f(*a)
+    monkeypatch.setattr(mp, "_mf_finite", finite)
+    res = mp.run(e=data[1], b=data[2], n_iter=2)
+    assert len(calls) > 3 and [i["step"] for i in res.info][2] == 0.5

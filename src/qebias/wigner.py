@@ -74,6 +74,21 @@ def wig(cl, theta, s1, s2):
     return d_m_plus_s if s2 > 0 else d_m_minus_s
 
 
+def wig_pairs(cl, theta, m, s):
+    """[wig(cl_i, theta, m_i, s), wig(cl_i, theta, m_i, -s)] for real cl (number of m, lmax + 1) and different m_i >= s > 0, from one
+    transform for each m: (2, number of m, len(theta))."""
+    cl = np.asarray(cl, float)
+    if cl.shape[1] <= max(m):
+        cl = np.pad(cl, ((0, 0), (0, max(m) + 1 - cl.shape[1])))
+    nm, lmax = len(cl), cl.shape[1] - 1
+    alm = np.zeros((2, nm * (lmax + 1)), complex)
+    alm[0] = (cl * np.sqrt((2 * np.arange(lmax + 1) + 1) / (4 * np.pi))).ravel()
+    leg = ducc0.sht.alm2leg(alm=alm, spin=s, lmax=lmax, mval=_U(*m), mstart=_U(*(i * (lmax + 1) for i in range(nm))),
+                            theta=np.ascontiguousarray(theta, float), nthreads=config.NTHREADS)
+    a, b = leg[0].real.T, leg[1].imag.T                                             # (see wig)
+    return np.stack([-a - b, (-1) ** s * (b - a)])
+
+
 def geometry(tc, pc, ty, py):
     """Angle beta between centre c = (tc, pc) and points y = (ty, py), and the angles psi_c, psi_y at c and at y of
     the great circle from c to y (from e_theta towards e_phi; at y continuing away from c)."""
@@ -291,3 +306,17 @@ def wigc_many(jobs, theta, lmax):
                         for p, (k, f, _) in enumerate(im):
                             out[k] = out[k] + f * res[p]
     return out
+
+
+def wigc_pairs(xp, xm, theta, m, s, lmax):
+    """Adjoint of `wig_pairs`: wigc(xp_i, theta, m_i, s, lmax) + wigc(xm_i, theta, m_i, -s, lmax) for real xp, xm (number of m, len(theta))."""
+    xp, xm = np.atleast_2d(xp), (-1) ** s * np.atleast_2d(xm)
+    if lmax < max(m):
+        return wigc_pairs(xp, (-1) ** s * xm, theta, m, s, max(m))[:, :lmax + 1]
+    nm = len(xp)
+    leg = np.stack([-(xp + xm), 1j * (xm - xp)]).transpose(0, 2, 1).astype(complex)
+    out = ducc0.sht.leg2alm(leg=np.ascontiguousarray(leg), spin=s, lmax=lmax, mval=_U(*m), mstart=_U(*(i * (lmax + 1) for i in range(nm))),
+                            theta=np.ascontiguousarray(theta, float), nthreads=config.NTHREADS)[0].real.reshape(nm, -1).copy()
+    for o, mi in zip(out, m):
+        o[:max(mi, s)] = 0
+    return out * np.sqrt(4 * np.pi / (2 * np.arange(lmax + 1) + 1))

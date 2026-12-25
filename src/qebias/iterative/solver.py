@@ -36,11 +36,12 @@ from .. import config
 from .. import spectra as _spectra
 from ..flatsky import maps as _fm
 from ..flatsky.maps import _interp, annular_power
-from ..maps import alm_power, gaussian_alm, packed_index, truncate_alm
+from ..maps import CapGrid, GLGrid, alm_power, gaussian_alm, packed_index, ring_adjoint, ring_synthesis, truncate_alm
 from ..reconstruction import norm_factor
-from .operators import CapLensingOp, CurvedLensingOp, FlatLensingOp
+from .flatband import Band
+from .operators import CapLensingOp, CurvedLensingOp, FlatLensingOp, _cut
 from .wiener import PerMode, WienerFilter, FIELDS
-from .meanfield import MCMeanField, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat
+from .meanfield import MCMeanField, MeanFieldError, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise, PatchPixelNoise, enclosing_circle
 from .flatstrip import _depth_range, strip_axes, strip_footprint_ok
 
@@ -179,8 +180,20 @@ def _warn_cg(what, n_bad, n, of="solves"):
     """Warn when n_bad of n conjugate-gradient solves stopped at cg_maxiter before reaching cg_tol."""
     if n_bad:
         warnings.warn(f"{what} did not reach cg_tol in {n_bad} of {n} {of}: raise cg_maxiter, or try another "
-                      "cg_method / prec if they were set by hand (the README lists the regimes that do not "
+                      "cg_method / prec if they were set by hand (docs/wiener_filter.md lists the regimes that do not "
                       "converge)", RuntimeWarning, stacklevel=3)
+
+
+def _observed_weight(noise):
+    """Weight M of the lenses in the analytic mean field, with M^2 the inverse variance relative to its mean over the observed
+    area (_eff_ninv_and_fsky): 0 where there are no data, and 1 everywhere for a uniform depth.  The mean of M^2 is the
+    effective sky fraction.  From the polarization where there is some, as the large negative mean-field responses are of its data."""
+    ninv = None if noise.ninv_P is None else 0.5 * (noise.ninv_P[0] + noise.ninv_P[2])
+    if ninv is None or not np.any(ninv > 0):
+        ninv = noise.ninv_T
+    area = noise.wpix if hasattr(noise, "wpix") else noise.dx2
+    w = ninv / area
+    return np.sqrt(w * np.sum(ninv) / np.sum(ninv * w))
 
 
 def _iso_inv_cov(C, Ninv, fields):
@@ -350,13 +363,19 @@ class MAPLensing:
         F0_obs = self.F0 if noise.is_isotropic else _iso_inv_cov(self.C, Ninv_obs, fields)
         # mean-field response of a potential confined to the observed area: the depth of that area, and the power of
         # phi per observed area (fsky_eff; a phi spread over the masked sky would respond as fsky_eff times this)
-        if mf == "hybrid":
+        if not noise.is_isotropic and mf in ("linear", "hybrid"):
             from .debias import _eff_ninv_and_fsky
-            Ninv_mf, self._mf_fsky = _eff_ninv_and_fsky(noise)
+            Ninv_mf, fsky_eff = _eff_ninv_and_fsky(noise)
             pol = Ninv_mf[:, 2, 2] > 0
             if np.any(pol):                                            # the finite-phi term is of the B data alone
-                self._mf_fsky = float(np.max(Ninv_full[pol, 2, 2] / Ninv_mf[pol, 2, 2]))
+                fsky_eff = float(np.max(Ninv_full[pol, 2, 2] / Ninv_mf[pol, 2, 2]))
+            part = fsky_eff < 0.999
+            if mf == "hybrid" or part:
+                self._mf_fsky = fsky_eff
+            else:
+                Ninv_mf, self._mf_fsky = Ninv_full, 1.0
         else:
+            part = False
             Ninv_mf, self._mf_fsky = Ninv_full, 1.0
         F0_mf = self.F0 if noise.is_isotropic else _iso_inv_cov(self.C, Ninv_mf, fields)
 
@@ -379,6 +398,14 @@ class MAPLensing:
         cpp_mode = per(clpp) if sky == "full" else np.where(keep, clpp_mode, 0.0)
         self.prior = np.where(keep, 1.0 / np.where(keep, cpp_mode, 1.0), 0.0)
         self.RF = per(RF)
+        # Where part of the sky is not observed (or depth is non-uniform), the analytic mean field is that of the observed part
+        # of kappa (_observed_part): in an unobserved or shallow area, where the data do not balance a negative R^MF, it can
+        # exceed the prior (low L of deep polarization), and phi would grow without limit
+        self._mf_mask = _observed_weight(noise) if part and mf in ("linear", "hybrid") else None
+        self._mf_obs_band = (None if self._mf_mask is None or sky == "full"
+                             else noise.band if self.Lmax <= noise.lmax_dat
+                             else Band((self.op.t < self.Lmax + 0.5) & ~self.op.nyq, self.nthreads))
+        self._mf_grid = None
         self.Rmf = per(Rmf) if mf in ("analytic", "linear", "hybrid") else np.zeros_like(self.prior)
         # finite-phi correction to R^MF (a functional of the power spectra of phi and Omega)
         self._mf_fun, Rh, Rh_c = None, self.Rmf, None
@@ -1067,6 +1094,55 @@ class MAPLensing:
         S = np.bincount(i, (1 - f) * p, self.Lmax + 1) + np.bincount(np.minimum(i + 1, self.Lmax), f * p, self.Lmax + 1)
         return S * 4 * np.pi / self.op.box ** 2 / (2 * np.arange(self.Lmax + 1) + 1)
 
+    def _mf_weight_grid(self):
+        """Geometry, and M times the pixel weights, for lens modes beyond lmax_dat, which the pixels of the data may not resolve: the
+        harmonics of M to lmax_dat, smoothed so that an edge does not ring, on a grid that integrates the products exactly"""
+        if self._mf_grid is None:
+            noise, ld = self.noise, self.noise.lmax_dat
+            m = noise._adjoint(self._mf_mask[None] * noise.wpix, 0, self.nthreads)[0]
+            m = m * np.exp(-4.0 * (packed_index(ld)[0] / ld) ** 2)
+            band = 2 * self.Lmax + ld
+            if isinstance(noise, PatchPixelNoise):
+                grid = CapGrid(band, min(noise._loc[:, 0].max() + 15.0 / ld, np.pi), max(self.Lmax, ld), nthreads=self.nthreads)
+            else:
+                grid = GLGrid(band, max(self.Lmax, ld), nthreads=self.nthreads, thin=True)
+            self._mf_grid = grid.geom, grid.wpix * ring_synthesis(m[None], 0, ld, grid.geom, nthreads=self.nthreads)[0]
+        return self._mf_grid
+
+    def _observed_part(self, a, keep, transpose=False):
+        """The potential whose convergence k a is multiplied by the mask M (_observed_weight), k^-1 P k a with P the multiplication
+        of a map by M (transpose: k P k^-1 a); a itself without a mask."""
+        if self._mf_mask is None:
+            return a
+        noise, M = self.noise, self._mf_mask
+        l = self._lidx if self.sky == "full" else np.maximum(self.op.t, 0)
+        k = np.where(keep, l * (l + 1.0), 1.0)
+        x = a / k if transpose else k * a
+        if self.sky == "full":
+            if self.Lmax <= noise.lmax_dat:
+                y = noise._synth(_cut(x, noise.lmax_dat)[None], 0, self.nthreads)
+                x = _cut(noise._adjoint(M * noise.wpix * y, 0, self.nthreads)[0], self.Lmax)
+            else:
+                geom, w = self._mf_weight_grid()
+                y = ring_synthesis(np.asarray(x, complex)[None], 0, self.Lmax, geom, nthreads=self.nthreads)
+                x = ring_adjoint(w * y, 0, self.Lmax, geom, nthreads=self.nthreads)[0]
+        else:
+            y = self._mf_obs_band.real(noise.n, x, factor=1 / noise.box ** 2, nthreads=self.nthreads)
+            x = self._mf_obs_band.fourier(M * y, factor=noise.dx2, nthreads=self.nthreads)
+        return np.where(keep, k * x if transpose else x / k, 0)
+
+    def _mf_analytic(self, phi, om=None):
+        """Objective and gradients of the analytic mean field of the observed part of the lenses: the linear and finite-phi terms"""
+        p = self._observed_part(phi, self.keep)
+        o = None if om is None else self._observed_part(om, self.keep_curl)
+        J, g, gc = self._mf_finite(p, o)
+        a = self.Rmf * p
+        J, g = J + 0.5 * self.dot(p, a), self._observed_part(a + g, self.keep, True)
+        if om is not None:
+            a = self.Rmf_curl * o
+            J, gc = J + 0.5 * self.dot(o, a), self._observed_part(a + gc, self.keep_curl, True)
+        return J, g, gc
+
     def _mf_finite(self, phi, om=None):
         """Objective and gradients of the finite-phi correction to the mean field (zero for the other modes than "analytic"
         and "hybrid")."""
@@ -1135,10 +1211,10 @@ class MAPLensing:
             J = J_data + 0.5 * self.dot(phi, A)
             return J, A + g_mf - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info, mf=mf_info)
         # mean field: linear and finite-phi terms, and the value at phi = 0 where there is one
-        Pf, gf, gf_c = self._mf_finite(phi, om)
+        Pf, gf, gf_c = self._mf_analytic(phi, om)
         aux = dict(xwf=xwf, xbar=xbar, u=u, cg=info)
         with_mf0 = mf0 is not None and self._mf_const
-        A = (self.Rmf + self.prior) * phi
+        A = self.prior * phi
         J = J_data + 0.5 * self.dot(phi, A) + Pf
         G = A + gf - gqd
         if with_mf0:
@@ -1147,7 +1223,7 @@ class MAPLensing:
             G = G + g0
         if not self.curl:
             return J, G, aux
-        Ac = (self.Rmf_curl + self.prior_curl) * om
+        Ac = self.prior_curl * om
         J += 0.5 * self.dot(om, Ac)
         Gc = Ac + gf_c - gqd_c
         if with_mf0:
@@ -1317,8 +1393,12 @@ class MAPLensing:
                     step = 1.0
                     for _ in range(max_backtrack):
                         x_new = self._vadd(x, p, step)
-                        J_new, G_new, aux_new = self.evaluate(x_new, d, u0=aux["u"], cg_tol=tol_next,
-                                                              cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+                        try:
+                            J_new, G_new, aux_new = self.evaluate(x_new, d, u0=aux["u"], cg_tol=tol_next,
+                                                                  cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+                        except MeanFieldError:                      # (lenses that are far too large)
+                            step *= 0.5
+                            continue
                         gn_try = np.sqrt(self._vdot(G_new, self._vprecond(G_new)))
                         if has_exact_J:
                             ok = np.isfinite(J_new) and np.isfinite(gn_try) and J_new <= J + 1e-4 * step * slope

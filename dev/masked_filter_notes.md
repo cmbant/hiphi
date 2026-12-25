@@ -53,7 +53,7 @@ existing real-field harmonic inner products `alm_dot` (curved) and `flat_dot` (f
 - **Curved sky:** $P^\dagger$ is `ducc0.sht.adjoint_synthesis(..., spin=0|2)` with **no** extra pixel-area factor
   (the pixel area $\Omega_p$ already resides in $N_{\rm pix}^{-1} = \Omega_p / N_0$).
 - **Flat box:** $P^\dagger$ is `ducc0.fft.c2c(..., forward=True)` with **no** extra $\Delta x^2$ factor (and
-  `op._eb_from_p` for spin 2).
+  `op.B_dat.gather` for spin 2).
 - **Exact isotropic regression:** When $N_{\rm pix}^{-1} = \Omega_p / N_0$ is uniform and unmasked on a Gauss-Legendre
   grid of `band >= 2 * lmax_dat` or on an $n \times n$ flat periodic box,
   $$B^\dagger P^\dagger N_{\rm pix}^{-1} P B = \mathrm{diag}\!\left(\frac{B_\ell^2}{N_0}\right) = \mathcal{N}_{\rm iso}^{-1}$$
@@ -103,8 +103,8 @@ Convenience constructors on `CurvedPixelNoise`:
 - `CurvedPixelNoise.gl(band, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB", nthreads=None)`
 - `CurvedPixelNoise(geom, lmax_dat, ..., wpix=None)` for any custom `ducc0` ring geometry.
 - `noise.at_pole()` / `PatchPixelNoise(theta, phi, lmax_dat, ...)` for a small patch anywhere on the sky, with
-  `MAPLensing(cap=True)`: `CapLensingOp` and the preconditioners of `caprings.py` and `capflat.py`, described in the README
-  (small patches) and not in these notes.
+  `MAPLensing(cap=True)`: `CapLensingOp` and the preconditioners of `caprings.py` and `capflat.py`, described in `docs/iterative.md`
+  and `docs/wiener_filter.md` (small patches) and not in these notes.
 
 And helper `gaussian_beam(fwhm_arcmin, lmax, lmin=2)` returning $\exp(-\tfrac{1}{2}\ell(\ell+1)\sigma_b^2)$ zeroed
 below `lmin`.

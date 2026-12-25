@@ -63,8 +63,8 @@ def lib():
 
 def library(module, src, compile):
     """Path of the kernels: the extension module built at install time, unless the C source beside it is not the one
-    it was built from (an editable install whose source was edited or updated since), when the source is compiled
-    at run time instead of silently using the stale build."""
+    it was built from (an editable install whose source was edited or updated since) or it was built for instructions
+    that this CPU does not have, when the source is compiled at run time instead."""
     try:
         path = importlib.import_module(module).__file__
     except ImportError:
@@ -80,16 +80,16 @@ def library(module, src, compile):
     except OSError:
         return path                     # installed without the source
     try:
-        built = ctypes.CDLL(path).qebias_src_hash
-        built.restype = ctypes.c_char_p
-        if built().decode() == tag:
+        dll = ctypes.CDLL(path)
+        dll.qebias_src_hash.restype = ctypes.c_char_p
+        if dll.qebias_src_hash().decode() == tag and dll.qebias_cpu_ok():
             return path
     except (AttributeError, OSError):
         pass                            # built before the hash was recorded
     try:
         return compile()
     except (subprocess.CalledProcessError, OSError) as exc:
-        raise ImportError(f"{module} is out of date and rebuilding {os.path.basename(src)} failed. "
+        raise ImportError(f"{module} is out of date (or not for this CPU) and rebuilding {os.path.basename(src)} failed. "
                           "Install a matching binary build or rebuild the editable install.") from exc
 
 

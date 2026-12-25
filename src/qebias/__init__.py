@@ -1,8 +1,9 @@
 """
-qebias: Gaussian (N0), first-order (N1) and second-order pair (N2) biases of quadratic estimators, on the full sky and
-the flat sky, for any estimator with separable weights (lensing and curl, temperature, polarization and GMV, Hu-Okamoto
-pairs, other fields: amplitude modulation or patchy tau, polarization rotation, point sources; cross spectra of two
-estimators).
+qebias: biases of CMB quadratic estimators, and quadratic and iterative (MAP) lensing reconstruction from maps, on the full
+sky and the flat sky.  The Gaussian (N0), first-order (N1) and second-order (N2) biases, the N^(3/2) of the lens bispectrum
+and the biases of reconstruction bispectra are for any estimator with separable weights (lensing and curl, temperature,
+polarization and GMV, Hu-Okamoto pairs, other fields: amplitude modulation or patchy tau, polarization rotation, point
+sources) and for cross-spectra of two estimators.  Guides are in docs/ and example notebooks in examples/.
 
   estimators   Leg, Term, Estimator (general separable estimators); lensing(), quadratic() (any FIELDS),
                inverse_filter(), teb_matrix(); squeezed(): shear and dilation weights of the flat-sky limit L << l
@@ -19,6 +20,8 @@ estimators).
   Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0 (and
                   semi-analytic RDN0), N1, N2, N2_M and bispectrum kernels for an Experiment, with CAMB spectra
                   computed when none are given; IterativeLensing for analytic iterative biases
+  maps            estimators on the sphere, simulations, realization-dependent N0, splits, Monte Carlo N1; flatsky
+                  has the same for a periodic box
   iterative       map-level MAP lensing reconstruction (MAPLensing) on the full sky and the flat sky
 
 All low-level bias classes (FullSkyBiases, FlatSkyBiases, LensingBiases, FlatN2) return unnormalized quantities: for

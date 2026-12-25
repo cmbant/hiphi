@@ -52,6 +52,9 @@ def test_terms():
     assert np.isclose(o["M"], k.R(300, 200, 400) * C[1] * C[2] + k.R(200, 400, 300) * C[0] * C[2] + k.R(400, 300, 200) * C[0] * C[1], rtol=1e-3)
     assert np.isclose(o["P1"], k.S(300, 200, 400) * C[2] + k.S(200, 400, 300) * C[0] + k.S(400, 300, 200) * C[1], rtol=1e-3)
     assert np.isclose(o["raw"] - o["rd"], o["P1"] + o["T0"] + o["T1"])
+    assert np.allclose([o["T2"], o["T32"]], k.rings(*L, rec.clpp, B, qmax=1000)[0]) and o["T2"] != 0
+    q = k.terms(*L, rec.clpp, n_rings=0, **kw)
+    assert "T2" not in q and np.isclose(q["rd"], o["M"] + o["P2"])
     p = k.terms(400, 300, 200, rec.clpp, bispectrum=B, **kw)          # another order of the same triangle
     for a in o:
         assert np.isclose(o[a], p[a], rtol=2e-2, atol=2e-3 * abs(o["raw"])), a

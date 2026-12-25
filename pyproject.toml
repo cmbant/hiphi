@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "qebias"
 version = "0.1.0"
-description = "Fast full-sky and flat-sky N0, N1 and N2 biases of CMB quadratic estimators with general separable weights"
+description = "Biases of CMB quadratic estimators with general separable weights, and quadratic and iterative lensing reconstruction, on the full and flat sky"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "scipy>=1.10", "ducc0>=0.42"]
@@ -22,7 +22,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "qebias.fullsky" = ["_smaps.c"]
 "qebias.flatsky" = ["_bispec.c"]
-"qebias.iterative" = ["_hodlr.c", "_tiles.c"]
+"qebias.iterative" = ["_hodlr.c", "_tiles.c", "_flat.c"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

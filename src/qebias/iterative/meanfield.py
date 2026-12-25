@@ -143,12 +143,10 @@ class _ScatterEB:
         self.ld, self.lu, self.Lmax = int(ld), int(lu), int(Lmax)
         mu, self.w = wigner.gl_unit((self.lu + self.ld + self.Lmax) // 2 + 2)
         self.th = np.arccos(mu)
+        # C^BB = (C^{2,2} - C^{2,-2}) / 2 for E alone; the l factors of the spins 2 + 1 and 2 - 1 of E, squared and multiplied
         l = np.arange(self.lu + 1.0)
-        self.terms = []                      # projection spin, spins of C, deflection component and sign, l factor
-        for sp, sg in ((2, 1.0), (-2, -1.0)):                        # C^BB = (C^{2,2} - C^{2,-2}) / 2 for E alone
-            u, v, up, vp = _eth(l, 2), _ethbar(l, 2), _eth(l, sp), _ethbar(l, sp)
-            self.terms += [(sp, (3, sp + 1), 0, sg, u * up), (sp, (1, sp - 1), 0, sg, v * vp),
-                           (sp, (3, sp - 1), 1, -sg, u * vp), (sp, (1, sp + 1), 1, -sg, v * up)]
+        u, v = _eth(l, 2), _ethbar(l, 2)
+        self.u2, self.v2, self.uv = u * u, v * v, 2 * u * v
 
     def lenses(self, clpp, cloo=None):
         """The correlation functions of the deflection components (returned, not kept: threads may share self)."""
@@ -158,16 +156,20 @@ class _ScatterEB:
         return (wigner.wig(f * (c[0] + c[1]), self.th, 1, 1), wigner.wig(f * (c[0] - c[1]), self.th, 1, -1))
 
     def forward(self, C, a):
-        out = 0.0
-        for sp in (2, -2):
-            x = sum(g * a[k] * wigner.wig(f * C, self.th, *s) for p, s, k, g, f in self.terms if p == sp)
-            out = out + wigner.wigc(self.w * x, self.th, 2, sp, self.ld)
-        return np.pi / 4 * out
+        (d11, d31), (d1m, d3m) = wigner.wig_pairs([self.v2 * C, self.uv * C], self.th, (1, 3), 1)
+        (d33,), (d33m,) = wigner.wig_pairs([self.u2 * C], self.th, (3,), 3)
+        return np.pi / 4 * wigner.wigc_pairs(self.w * (a[0] * (d33 + d11) - a[1] * d31), self.w * (a[0] * d3m - a[1] * (d33m + d1m)),
+                                             self.th, (2,), 2, self.ld)[0]
 
     def adjoint(self, F, a):
-        x = {sp: self.w * wigner.wig(np.asarray(F, float), self.th, 2, sp) for sp in (2, -2)}
-        return np.pi / 4 * sum(f * wigner.wigc(g * a[k] * x[sp], self.th, *s, self.lu)
-                               for sp, s, k, g, f in self.terms)
+        (x,), (y,) = self.w * wigner.wig_pairs([np.asarray(F, float)], self.th, (2,), 2)
+        c11, c31 = wigner.wigc_pairs([a[0] * x, -a[1] * x], [-a[1] * y, a[0] * y], self.th, (1, 3), 1, self.lu)
+        c33, = wigner.wigc_pairs(a[0] * x, -a[1] * y, self.th, (3,), 3, self.lu)
+        return np.pi / 4 * (self.u2 * c33 + self.v2 * c11 + self.uv * c31)
+
+
+class MeanFieldError(RuntimeError):
+    """The finite-phi mean field has no solution that converges (lenses that are far too large)"""
 
 
 class MeanFieldFunctional:
@@ -234,7 +236,7 @@ class MeanFieldFunctional:
             if err < tol:
                 break
         else:
-            raise RuntimeError("the finite-phi mean-field equations did not converge")
+            raise MeanFieldError("the finite-phi mean-field equations did not converge")
         cres = self._cres(s)
         b = np.maximum(self.K.forward(cres, a), 0)
         inv_r = nb / (1 + nb * b)

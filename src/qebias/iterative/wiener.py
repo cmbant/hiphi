@@ -109,13 +109,16 @@ class PerMode:
                     Mt[..., i, j] = np.where(band, _interp(a, ell), 0)
             self.table, self.idx = Mt.reshape(-1, nf, nf), np.arange(ell.size).reshape(ell.shape)
             self._curved_lmax = None
+            self._band = op.B_dat if space == "dat" else op.B_unl
         self.nf = nf
+
+    _band = None                         # flat sky: the modes to which the map is restricted (flatband.Band)
 
     def _new(self, table):
         out = object.__new__(PerMode)
         out.table = np.ascontiguousarray(table, dtype=np.float64)
         out.idx, out.nf = self.idx, self.nf
-        out._curved_lmax = self._curved_lmax
+        out._curved_lmax, out._band = self._curved_lmax, self._band
         return out
 
     def _entries(self):
@@ -179,6 +182,8 @@ class PerMode:
                     out.view(np.float64).ctypes.data_as(p_f64),
                 )
                 return out
+        if self._band is not None and np.ndim(x) == 3:
+            return self._band.permode([e[:3] for e in self._entries()], x, self.nf)
         out = np.empty(np.shape(x), complex)
         done = [False] * self.nf
         for i, j, c, direct in self._entries():
@@ -219,10 +224,17 @@ def _apply_D(op, st, x, fields, adjoint=False, weight=None, epsilon=None, single
     if grad_only_P and getattr(op, "grad_only_ok", False):
         kw["grad_only_P"] = True
     out = fn(st, *args, **kw) if kw else fn(st, *args)
-    return np.stack([out[i] for i in FIELDS[fields]])
+    out = [out[i] for i in FIELDS[fields]]
+    both = out[-1].base
+    if fields == "EB" and both is not None and both is out[0].base and both.shape == (2,) + out[0].shape:
+        return both                                                             # (the flat operator makes E and B as one array)
+    return out[0][None] if len(out) == 1 else np.stack(out)
 
 
 def _dot(op, a, b):
+    band = getattr(op, "B_unl", None)                 # (flat sky: the vectors of the solvers are zero outside the wider band)
+    if band is not None:
+        return (band if op.lmax_unl >= op.lmax_dat else op.B_dat).dot(a, b) / op.box ** 2
     return sum(op.dot(x, y) for x, y in zip(a, b))
 
 
@@ -1091,17 +1103,18 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_after_fork)
 
 
-def _get_ring_pool(nt):
+def _get_ring_pool(nt, use="solver"):
+    """A pool of nt threads; tasks must not wait for tasks of the same pool (`use`: the name of the pool)."""
     with _BLAS_GUARD_LOCK:
-        return _get_ring_pool_locked(nt)
+        return _get_ring_pool_locked(nt, use)
 
 
-def _get_ring_pool_locked(nt):
-    pool = _RING_POOLS.get(nt)
+def _get_ring_pool_locked(nt, use):
+    pool = _RING_POOLS.get((nt, use))
     if pool is None:
         import atexit
         pool = ThreadPoolExecutor(max_workers=nt)
-        _RING_POOLS[nt] = pool
+        _RING_POOLS[nt, use] = pool
         atexit.register(pool.shutdown, False)
     return pool
 
