@@ -96,7 +96,6 @@ def test_reconstruction_options(cmb):
 
 def test_spectra_ranges_and_cross(cmb):
     """Spectra that stop too early are refused; CrossReconstruction normalizes by R^a conj(R^b)."""
-    import warnings
     exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=100, lmax_P=100)
     rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
     rP = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=100)
@@ -143,10 +142,6 @@ def test_spectra_ranges_and_cross(cmb):
         qb.FlatSkyBiases(rT.est, rT.est, rT.Ctot[:50], rT.Cresp)
     with pytest.raises(ValueError, match="Cresp"):
         qb.FullSkyBiases(rT.est, rT.est, rT.Ctot, rT.Cresp[:50])
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        rT.hybrid.N1u(rT.clpp, Lswitch=2, Lmax=20)
-    assert any("truncation angles" in str(m.message) for m in w)
 
 
 def test_argument_guards(cmb):

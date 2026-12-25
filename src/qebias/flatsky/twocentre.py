@@ -24,7 +24,7 @@ from scipy.special import erf
 
 from .. import config, wigner
 from ..bessel import j_small_orders, jn_upto
-from ..estimators import COMPS
+from ..estimators import COMPS, n1_angles
 from ..fullsky._clib import check_alloc, lib as _clib
 from ..fullsky.biases import _pairs, _h
 
@@ -175,12 +175,12 @@ def _canon_prod(r1, r2):
     return (i1, i2, f1 ^ f2)
 
 
-def n1u(fb, clpp, Lmax, Lp, beta_max=np.radians(8.0), Lsplit=100, rk=np.radians(6.0), os_=32, taper=0.2,
+def n1u(fb, clpp, Lmax, Lp, beta_max=None, Lsplit=100, rk=None, os_=32, taper=0.2,
         cap_taper=0.5, R_low=np.radians(25.0), low_taper=0.3, box_pad=2.0, nr_fac=0.20, beta_extra=2.0,
         ring_fac=3.0, margin=40, sigma=20.0, matrix=False, verbose=False, kernels=None, smooth=1.0):
     """Unnormalized flat-sky N1 of FlatSkyBiases fb for L = 0..Lmax by the two-centre method (accurate for L >~ 30
     with the default separations), and with matrix=True its derivative with respect to C^phiphi_L' (L' <= Lp).
-    Returns (N1u, matrix or None, info).  Parameters as FullSkyBiases.N1u, and: Lsplit, sigma: centre and width of
+    Returns (N1u, matrix or None, info).  Parameters as FullSkyBiases.N1u (beta_max and rk: default estimators.n1_angles), and: Lsplit, sigma: centre and width of
     the erf partition between the ring (low L') and Cartesian (high L') passes; R_low, low_taper, nr_fac: radius,
     taper fraction and radial nodes (per unit of the band 2 lmax + Lsplit + 4 sigma and radius) of the rings;
     box_pad: side of the Cartesian box over the cap diameter; ring_fac: extra wavenumber room for the cap taper.
@@ -192,6 +192,7 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=np.radians(8.0), Lsplit=100, rk=np.radians(
     histogram; the scalar pass contracts the samples with the transposed operation applied to C^phiphi, so that
     N1u = matrix @ clpp to rounding error for any C^phiphi, including one cut off below 2 lmax."""
     lmax = fb.lmax
+    beta_max, rk = (a if v is None else v for v, a in zip((beta_max, rk), n1_angles(lmax)))
     cl = np.asarray(clpp, float)[:Lp + 1].copy()
     cl[0] = 0.0                                              # a lens monopole does not deflect
     info = {}

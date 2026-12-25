@@ -178,6 +178,7 @@ class FlatN32(FlatN2):
         P = super()._prep(L)
         for k in ("X4h_self", "X4h_canon", "Y1h_self", "Y1h_canon", "X4h", "Y1h"):        # (of the other ring)
             P.pop(k, None)
+        P.update(M1=self._Htab(P["l1"]), M2=self._Htab(P["l2"]))
         u1, u2 = P["u1"], P["u2"]
         V = self._first(P["l1"])
         P["FA"] = u1[None, :, None] * V                                    # f = P_a [FA_a(l1) conj(u(l3)) + u(l1) HA_a(l3)]

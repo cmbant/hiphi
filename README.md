@@ -52,8 +52,8 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 ```
 
 `Lmax` (the largest reconstruction multipole) defaults to 2 lmax. With lmax = 3000 the full-sky N1 at all L <= 3000
-takes about 0.7, 1.6 and 3 minutes for T, polarization and GMV on three threads (longer with `matrix=True`), and N2 at two
-multipoles 10, 29 and 70 s (default nq=(32, 16), dl=30 at this lmax). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
+takes about 0.5, 1.6 and 3.3 minutes for T, polarization and GMV on three threads (longer with `matrix=True`), and N2 at two
+multipoles 2, 3 and 9 s (default nq=(32, 16), dl=30 at this lmax). The example notebook `examples/biases.ipynb` computes N0, RDN0, N1, N2
 and N2_M and plots them, and runs map-level quadratic and MAP reconstructions and the Monte Carlo RDN0 and N1 on
 simulations.
 

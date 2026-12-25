@@ -2,7 +2,6 @@
 xbar(L) = sum_terms h(|L|) i^S exp(-i S phi_L) box^-2 sum_l1 a(l1) b(L - l1), for several estimators, plus the shared
 list call.  The statistical normalization (<xbar conj(xbar)> = box^2 N0u, <xbar phi*> = box^2 R C^phiphi) was checked
 with Gaussian and first-order lensed simulations (1-3 per cent per band, consistent with the simulation noise)."""
-import warnings
 
 import numpy as np
 import pytest
@@ -260,9 +259,7 @@ def test_mc_n1_flat(cmb):
         diff += [(X[0][0], X[1][1]), (X[1][0], X[0][1])]
     edges = np.array([30, 170, 340, 500])
     Lc, m, e = mc_n1_flat(rec, same, diff, box, edges, group=2)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)      # default truncation angles at lmax 500: 6e-4 of N1
-        an = annular_average(rec.N1(), n, box, edges)
+    an = annular_average(rec.N1(), n, box, edges)
     assert np.all(edges[:-1] < Lc) and np.all(Lc < edges[1:])
     assert np.all(np.abs(m - an) < 4 * e) and np.all(an[1:] > 4 * e[1:])
     assert np.all(an > 0.08 * annular_average(rec.N0(), n, box, edges))

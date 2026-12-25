@@ -282,6 +282,14 @@ class Estimator:
         return out
 
 
+def n1_angles(lmax):
+    """Default truncation angles (radians) of the two-centre N1: the largest separation of the two estimator points, and the
+    margin of the cap of lens positions around them.  5 and 4 degrees change N1 at L > 30 by less than about 1e-3 of its value (and
+    1e-4 of N0) for lmax of 2000 or more; they are scaled up as 1 / lmax below that, as the kernels are wider."""
+    f = min(max(1.0, 2000 / max(lmax, 1)), 12.0)
+    return np.radians(5.0) * f, np.radians(4.0) * f
+
+
 def lens_lmax(clpp, Lpmax, lmax):
     """Largest lens multipole L' of an N1 calculation: Lpmax, or by default 2 lmax (every lens mode that couples two
     CMB multipoles <= lmax).  C^phiphi must reach it: a shorter clpp raises rather than silently dropping lens modes."""
