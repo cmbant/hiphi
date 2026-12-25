@@ -208,6 +208,8 @@ def _camb_pars(lmax, pars, lens_potential_accuracy, full_sky, kw):
     import camb
     fid = _FIDUCIAL
     if pars is None:
+        if lens_potential_accuracy is None and _version_tuple(camb.__version__) < (2,):
+            lens_potential_accuracy = 4
         pars = camb.set_params(**{**fid, **kw}, lmax=max(lmax, CAMB_LMIN), lens_potential_accuracy=lens_potential_accuracy,
                                lens_output_margin=CAMB_MARGIN)
         pars.NonLinear = camb.model.NonLinear_both
@@ -265,7 +267,7 @@ class CambLensing:
     spectra(clpp_res) is the dict of camb_spectra with the lensed, gradient and gradient-gradient spectra lensed by
     the residual C^phiphi clpp_res (pp stays the full C^phiphi; pp_res is added).  Arguments as camb_spectra."""
 
-    def __init__(self, lmax, pars=None, lens_potential_accuracy=4, full_sky=None, **kw):
+    def __init__(self, lmax, pars=None, lens_potential_accuracy=None, full_sky=None, **kw):
         camb = _import_camb()
         has_full = camb_full_sky_available()
         self.full_sky = has_full if full_sky is None else bool(full_sky)
@@ -292,7 +294,7 @@ def _camb_build_id():
         return ""
 
 
-def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sky=None, **kw):
+def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full_sky=None, **kw):
     """Spectra from CAMB (requires the camb package) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
     len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L)
     and kk (C^kappakappa_L), and, when CAMB provides them (get_lensed_gradient_gradient_cls), gradgrad: the
@@ -303,6 +305,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=4, full_sk
     CAMB version and build.
     The lensed spectra come from a CAMB calculation accurate to at least max(lmax, CAMB_LMIN = 2500), with a lensing
     margin of CAMB_MARGIN (and pars must allow that).
+    lens_potential_accuracy: as for camb.set_params, by default automatic (4 for CAMB 1).
     full_sky: full-sky gradient and gradient-gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation;
     default: when available.  The result has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
     full-sky perpendicular spectra at l < 30 change by up to 50% without it (they are small there)."""
