@@ -190,3 +190,13 @@ def test_cap_lensing_op_zero_and_single_prec():
     f64 = cap.forward(st, *X, single_prec=False)
     for a, b in zip(f32, f64):
         assert np.max(np.abs(a - b)) < 1e-5 * np.max(np.abs(b))
+
+
+def test_cap_transform_needs_its_lmax():
+    T = maps.CapTransform(60, np.array([[0.1, 1.0], [0.2, 2.0]]), 1e-8, backend="ducc0")
+    a = np.zeros((1, maps.nalm(60, 60)), complex)
+    a[0, :maps.nalm(60, 10)] = 1
+    assert np.allclose(T.synthesis(a, 0), T.synthesis(a[:, :maps.nalm(60, 10)], 0), atol=1e-10)
+    for l in (40, 59, 61):
+        with pytest.raises(ValueError, match="lmax"):
+            T.synthesis(np.ones((1, maps.nalm(l, l)), complex), 0)

@@ -957,7 +957,8 @@ class CurvedPixelNoise:
 
 
 def enclosing_circle(theta, phi, n=30):
-    """(longitude, latitude, radius) of the smallest circle on the sphere around points (exact active-set search for points in a hemisphere)."""
+    """(longitude, latitude, radius) of the smallest circle on the sphere around points: exact (active-set search) for points in a
+    hemisphere, otherwise approximate"""
     theta = np.asarray(theta, float).ravel()
     phi = np.asarray(phi, float).ravel()
     if len(theta) == 0 or len(theta) != len(phi):
@@ -1020,7 +1021,14 @@ def enclosing_circle(theta, phi, n=30):
             cm = v.mean(1)
             if np.linalg.norm(cm) < 1e-3:
                 return 0.0, np.pi / 2, float(np.max(theta))
-            c = cm / np.linalg.norm(cm)
+            c = cm / np.linalg.norm(cm)                       # (not in a hemisphere: steps towards the farthest point, keeping the best)
+            best = -2.0, c
+            for i in range(300):
+                k = int(np.argmin(c @ v))
+                best = max(best, (float(c @ v[:, k]), c), key=lambda x: x[0])
+                c = c + (v[:, k] - c) / (i + 2)
+                c = c / max(np.linalg.norm(c), 1e-12)
+            c = best[1]
             break
         dS = c_new @ v[:, active]
         active = [idx for idx, val in zip(active, dS) if val <= d_new + 1e-7]

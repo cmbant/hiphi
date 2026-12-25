@@ -341,6 +341,10 @@ def test_cap_parallel_batch_and_curl(spec):
             assert np.max(np.abs(xw_b - xw_s)) < 1e-4 * np.max(np.abs(xw_s))
             assert np.max(np.abs(xb_b - xb_s)) < 1e-4 * np.max(np.abs(xb_s))
         if mode == "plane":
+            mp.wf._get_cap_plane_unl(mp.wf._get_cap_prec()).apply_dual_bj = lambda r: tuple(-a for a in r)      # fails: the other one is used
+            xw = mp.wf.solve_zero_batch(ds, tol=1e-6, maxiter=80, method="dual_fcg")
+            assert all(x[3]["converged"] and np.allclose(x[0], y[0], atol=1e-4 * np.abs(y[0]).max()) for x, y in zip(xw, batched))
+            mp = MAPLensing(noise=noise, spec=spec, Lmax=80, lmax_unl=110, mf="hybrid", curl=True, nthreads=2, cap=True)
             res = mp.run(*mp.simulate(np.random.default_rng(9))[0], n_iter=2, mf_sims=4, cg_tol=1e-5)
             assert res.omega is not None and len(res.omega) == len(res.phi)
             assert res.b_template().shape == mp.wf.unstack(res.xbar)[1].shape

@@ -431,10 +431,9 @@ class CapTransform:
         if self._npts == 0:
             rt = np.float32 if alm.dtype == np.complex64 else np.float64
             return np.empty((ncomp, 0), rt) if map is None else map
-        if alm.shape[-1] < nalm(self.lmax, self.mmax):
-            alm = pad_m(alm, self.lmax, self.mmax)
-        else:
-            alm = cut_m(alm, self.lmax, self.mmax)
+        if alm.shape[-1] not in nalm(self.lmax, np.arange(self.lmax + 1)):
+            raise ValueError(f"alm of length {alm.shape[-1]} is not that for lmax = {self.lmax} and some largest m")
+        alm = pad_m(alm, self.lmax, self.mmax)
         if self._capsht is not None:
             kw = self._ckw if nt == self.nthreads else dict(self._ckw, nthreads=nt)
             return self._capsht.synthesis_general_cap(alm=np.ascontiguousarray(alm), spin=spin, mode=mode, map=map, **kw)

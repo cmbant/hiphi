@@ -5446,6 +5446,10 @@ class WienerFilter:
                 y, r, it, res, fcg_bnorm = _solve_dual_fcg(
                     cap_w.A, cap_w.M, b, noise_obs, tol=tol, maxiter=maxiter, m_trunc=8
                 )
+                if not res[-1] <= tol and it < maxiter:       # (breakdown: continue with the other one, as solve() does)
+                    y, r, it2, res2, _ = _solve_dual_fcg(cap_w.A, base.clone_for_worker(1).apply_dual_bj, b, noise_obs, y0=y, tol=tol,
+                                                         maxiter=maxiter - it, m_trunc=6)
+                    it, res = it + it2, res + res2
                 xbar = noise_obs.adj_beam(noise_obs.apply_ninv_sqrt_pix(y), nthreads=1)
                 xbar_u = xbar if same_l else np.stack([_cut(a, lu) for a in xbar])
                 if go and "E" in fields:
