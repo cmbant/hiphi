@@ -5151,7 +5151,7 @@ class WienerFilter:
             )
             self.prec_mode = "twolevel" if use_2lvl else "iso"
             self.M = _TwoLevelPrecond(op, noise, C_arr, fields, self.M_iso, chol_max=chol_max) if use_2lvl else self.M_iso
-        # Isotropic-only attributes (kept identical for backwards compatibility with existing callers/tests)
+        # For the mean inverse noise, isotropic (exact for isotropic noise, otherwise an approximation)
         self.Ninv = PerMode(op, Ninv_mean, "dat", fields)
         self.N = self.Ninv.pinv()
         keep = (np.abs(np.einsum("kii->ki", self.Ninv.table)) > 0).astype(float)
@@ -5191,11 +5191,7 @@ class WienerFilter:
                     prec=self._requested_prec, chol_max=self._chol_max, ring_lmax=self._ring_lmax)
 
     def __setstate__(self, state):
-        if "_C_arr" in state:     # state from versions that serialized the instance dictionary
-            self.__dict__.update(state)
-            self._requested_prec = state.get("_requested_prec", self.prec_mode)
-        else:
-            self.__init__(**state)
+        self.__init__(**state)
 
     def _get_M_iso_len(self):
         """Isotropic preconditioner of "whitened" at a lensed phi: as M_iso, with the inverse noise of each field

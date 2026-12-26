@@ -159,7 +159,7 @@ def tabulated(bispectrum, bnorm, Ls, qmin, qmax, shift=0.5):
     if type(bispectrum) is not LensBispectrum:
         return TabulatedBispectrum(bispectrum, lmax, lmin, slope=slope, shift=shift)
     key = tuple(bispectrum.parts), bispectrum.fit, lmax, lmin, slope, float(shift)
-    tables = bispectrum.__dict__.setdefault("_tables", {})
+    tables = bispectrum._tables
     table = tables.get(key)
     if table is None:
         table = TabulatedBispectrum(bispectrum, lmax, lmin, slope=slope, shift=shift)

@@ -1134,12 +1134,7 @@ class FlatKernels(PackedEstimators):
         qv = np.stack([R * np.cos(TH), R * np.sin(TH)], -1).reshape(-1, 2)
         return qv, (np.outer(wr * r, np.full(int(nq[1]), 2 * np.pi / int(nq[1]))) / (2 * np.pi) ** 2).ravel()
 
-    def _chunks(self, nq, chunk):
-        m = max(1, int(chunk) // nq)
-        for i in range(0, len(self.lv), m):
-            yield slice(i, i + m)
-
-    def pair_loops(self, L1, L2, clpp, nq=(48, 32), qmin=2.0, chunk=200000, kinds=("lens", "lens"), q=None,
+    def pair_loops(self, L1, L2, clpp, nq=(48, 32), qmin=2.0, kinds=("lens", "lens"), q=None,
                    qmax=None):
         """Terms of the pair cumulant <xbar(L1) ybar(L2)>_CMB,c with no isotropic link, to third order in the lenses
         (unnormalized; L1, L2 wavevectors, L3 = -L1 - L2):
@@ -1152,8 +1147,7 @@ class FlatKernels(PackedEstimators):
         q of qgrid(nq, qmin, qmax) (or q = (modes, weights)), their weights, Ku(q) and S3u; divide by R_x(L1)
         R_y(L2) (and apply field_norm per lensing/curl leg: n_x(L1) n_y(L2) for Ku, n_x(L1) n_y(L2) / n_lens(L3) for
         S3u) to normalize.  kinds: the fields of the two first-order links of Ku ("lens", "curl", ...; S3u is always
-        for lensing).  chunk: retained for API compatibility (unused by the C/OpenMP kernel).  At L2 = -L1, int_q Ku
-        C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra should reach
+        for lensing).  At L2 = -L1, int_q Ku C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra should reach
         lmax + min(|L3|, max(|L1|, |L2|)) for S3u (at most 2 lmax for |L1|, |L2| <= lmax; zero beyond, with a warning when
         the band reaches further)."""
         _check_kinds(kinds, tuple(_FIELD_CODE))
@@ -1210,7 +1204,7 @@ class FlatKernels(PackedEstimators):
         cl = _interp(np.asarray(clpp, float), self._t(qv))
         return qv, wq, 2 * K, 4 * np.sum(wq * cl * S)
 
-    def _ring110(self, L1, L2, L3, ests, qv, wq, chunk):
+    def _ring110(self, L1, L2, L3, ests, qv, wq):
         """Isotropic link between estimators 2 and 3; estimator 1 has first-order links to both, with lens modes q
         and -q (legs: 1 (l, L1 - l); 2 (l', L2 - l'); 3 (l' - L2, -L1 - l'); l' = q - l)."""
         e1, e2, e3 = ests
@@ -1257,19 +1251,18 @@ class FlatKernels(PackedEstimators):
             ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
         return complex(re.value, im.value)
 
-    def T2loop(self, L1, L2, clpp, nq=(80, 32), qmin=2.0, chunk=400000, q=None, qmax=None):
+    def T2loop(self, L1, L2, clpp, nq=(80, 32), qmin=2.0, q=None, qmax=None):
         """Coupled first-order (N1-type) term of the triple cumulant <xbar(L1) ybar(L2) zbar(L3)>, L3 = -L1 - L2
         (unnormalized): rings of the three estimators with one isotropic link and two first-order links
         whose lens modes are contracted with C^phiphi, summed over the estimator with the two lens links.  Divide by
         R_x(L1) R_y(L2) R_z(L3) and multiply by field_norm per lensing/curl leg to normalize.  Lens modes as
-        pair_loops (qgrid(nq, qmin, qmax), default qmax 2 lmax, or q).  chunk: retained for API compatibility (unused
-        by the C/OpenMP kernel)."""
+        pair_loops (qgrid(nq, qmin, qmax), default qmax 2 lmax, or q)."""
         L1, L2 = self._vec(L1), self._vec(L2)
         L3 = -L1 - L2
         qv, wq = self._lens_modes(clpp, nq, qmin, qmax, q)
         wq = wq * _interp(np.asarray(clpp, float), self._t(qv))
         x, y, z = self.x, self.y, self.z
-        return sum(self._ring110(a, b, c, e, qv, wq, chunk) for a, b, c, e in
+        return sum(self._ring110(a, b, c, e, qv, wq) for a, b, c, e in
                    ((L1, L2, L3, (x, y, z)), (L2, L1, L3, (y, x, z)), (L3, L2, L1, (z, y, x))))
 
     # ---- normalized kernels on triangles of multipoles ------------------------------------------------------------
