@@ -34,6 +34,7 @@ from .flatsky import FlatN2, FlatN32, FlatSkyBiases, TabulatedBispectrum
 from .flatsky.biases import _check_Ls
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
+from .lens_bispectrum import LensBispectrum
 from .moments import moment
 
 
@@ -607,7 +608,7 @@ class Reconstruction:
         out = k.N2_M(Ls, self.clpp if clpp is None else clpp, norm=norm, nq=nq, qmin=qmin, qmax=qmax, **mkw)
         return np.where(np.abs(self._response()[Ls]) > 0, out, 0.0)
 
-    def N32(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, tabulate=False, parts=False, dl=None, nq=(24, 12),
+    def N32(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, tabulate=None, parts=False, dl=None, nq=(24, 12),
             nq_mean=(40, 32), qmin=2.0, qmax=None, nthreads=None, **kw):
         """N^(3/2) bias of the power spectrum at the multipoles Ls (flat sky): the terms of first order in the bispectrum of the
         lenses (large-scale structure and post-Born), which RDN0 does not remove (flatsky.n32): the mean term,
@@ -617,7 +618,8 @@ class Reconstruction:
         convergence (bnorm="kappa"; "phi" or "deflection" for these fields), e.g. a LensBispectrum.  tabulate=True
         interpolates it from a table (flatsky.n32.TabulatedBispectrum) from qmin - shift to qmax, worthwhile for a function
         slower than about a microsecond a triangle, as it is evaluated at 10^7-10^8 triangles; the function must then be
-        defined to 2 qmax.  parts=True returns (mean, pair) in place of the sum.  f2: the second-order response, as for N2.
+        defined to 2 qmax.  The default (None) does so for a LensBispectrum only.  parts=True returns (mean, pair) in place of
+        the sum.  f2: the second-order response, as for N2.
         qmin, qmax: range of the lens modes (default to lmax + 2000).  dl, nq: lattice spacing (default lmax / 70, at most 40)
         and polar grid of the pair term, as N2; nq_mean: polar grid of the mean term.  kw: FlatN32 / FlatN32.N32u options
         (shift, half, batch, single, verbose) or mirror (for the mean term)."""
@@ -627,7 +629,8 @@ class Reconstruction:
     def N32_cross(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
         """N^(3/2) bias of the cross-spectrum of this reconstruction with an external field a, e.g. galaxies, at the multipoles
         Ls (flat sky, FlatKernels.N32_cross).  bispectrum: B(L1, L2, L3) of two lens modes (L1 and L2, in the normalization bnorm) and a
-        (L3), a function of arrays of multipoles.  kw: FlatKernels grid options or mirror."""
+        (L3), a function of arrays of multipoles; it is evaluated at only about 600 triangles for each L, so there is no table here
+        (for many L, pass a TabulatedBispectrum).  kw: FlatKernels grid options or mirror."""
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
@@ -818,7 +821,7 @@ def _n32(a, b, m, ea, eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, 
     if len(Ls) == 0:
         z = np.zeros(0, float)
         return (z, z.copy()) if parts else z
-    if tabulate:
+    if isinstance(bispectrum, LensBispectrum) if tabulate is None else tabulate:
         pos = Ls[Ls > 0]
         lmin_t = max(min(qmin - shift, float(np.min(pos)) if len(pos) else qmin), 0.5)
         slope = {"kappa": 1.0, "deflection": 2.0, "phi": 3.0}[bnorm]
@@ -1108,7 +1111,7 @@ class CrossReconstruction:
                                self.b._n2_response(Ls, m.shift), Ls, norm,
                                self.a.field, self.b.field, self.a._response()[Ls] * self.b._response()[Ls])
 
-    def N32(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, tabulate=False, parts=False, dl=None, nq=(24, 12),
+    def N32(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, tabulate=None, parts=False, dl=None, nq=(24, 12),
             nq_mean=(40, 32), qmin=2.0, qmax=None, nthreads=None, **kw):
         """N^(3/2) bias of the cross-spectrum of the two reconstructions; arguments as Reconstruction.N32."""
         return _n32(self.a, self.b, self._m, self.ea, self.eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, nq,

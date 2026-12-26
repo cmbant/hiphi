@@ -41,7 +41,7 @@ class LensBispectrum:
     same instance; B.select(parts, fit) is a copy with another choice that shares the tables, to pass to N32 or N32_cross.
     pars: camb.CAMBparams (default the fiducial model of spectra.camb_spectra, with changes in kw).
     kmax: of the calculated matter power, in 1/Mpc (above it a power law).  The result is zero if one of the sides is.
-    Use with TabulatedBispectrum for several calls, or N32(..., tabulate=True)."""
+    N32 interpolates it from a table; use a TabulatedBispectrum for several calls, or for FlatKernels.terms."""
 
     def __init__(self, pars=None, parts=("lss", "postborn"), fit="GM", nchi=200, kmax=40.0, **kw):
         from scipy.interpolate import RectBivariateSpline

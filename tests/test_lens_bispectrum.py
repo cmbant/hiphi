@@ -126,3 +126,32 @@ def test_published_n32(parts, pars, pair):
     for B, want in zip(parts, FLB[pair]):
         got = 100 * np.real(rec.N32_cross(LS, B, nq=(24, 20))) / kk
         assert np.allclose(got, want, rtol=0.06, atol=0), (got, want)
+
+
+def test_n32_tabulates_by_default(model, cmb):
+    """N32 interpolates a LensBispectrum from a table unless tabulate=False, and other functions only on request."""
+    exp = qb.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=200, lmax_P=200)
+    rec = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=220)
+    n = []
+
+    class Counted(qb.LensBispectrum):
+        def __init__(self):
+            self.__dict__.update(model.__dict__)
+
+        def __call__(self, *L):
+            n.append(np.size(L[0]))
+            return super().__call__(*L)
+
+    B, kw = Counted(), dict(dl=20.0, nq=(8, 8), nq_mean=(16, 12), qmax=600.0)
+    table = np.prod((48, 40, 17))
+    for r in (rec, rec.cross(rec)):
+        n.clear()
+        default = r.N32([60, 140], B, **kw)
+        assert n == [table]                                # one evaluation, of the table
+        assert np.allclose(default, r.N32([60, 140], B, tabulate=True, **kw), rtol=1e-10, atol=0)
+        n.clear()
+        direct = r.N32([60, 140], B, tabulate=False, **kw)
+        assert len(n) > 1 and table not in n
+        assert np.allclose(default, direct, rtol=2e-3)
+    n.clear()
+    assert np.allclose(rec.N32([60, 140], lambda *L: B(*L), **kw), direct, rtol=1e-10, atol=0) and table not in n
