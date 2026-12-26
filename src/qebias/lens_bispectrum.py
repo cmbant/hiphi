@@ -40,6 +40,7 @@ class LensBispectrum:
     B.lss(L1, L2, L3, fit=None), B.postborn(...) and B.terms(...) give the terms separately, for any fit, from the
     same instance; B.select(parts, fit) is a copy with another choice that shares the tables, to pass to N32 or N32_cross.
     pars: camb.CAMBparams (default the fiducial model of spectra.camb_spectra, with changes in kw).
+    kmax: of the calculated matter power, in 1/Mpc (above it a power law).  The result is zero if one of the sides is.
     Use with TabulatedBispectrum for several calls, or N32(..., tabulate=True)."""
 
     def __init__(self, pars=None, parts=("lss", "postborn"), fit="GM", nchi=200, kmax=40.0, **kw):

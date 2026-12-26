@@ -116,10 +116,13 @@ def test_single_batch_aliasing_and_fallbacks(cmb):
         mc = qb.FlatN32(x, y, C, B, bnorm="phi", dl=20.0, qmax=300.0, nthreads=2)
         assert np.allclose(mc.N32u([40, 80], nq=(6, 8), single=False),
                            mc.N32u([40, 80], nq=(6, 8), half=False, single=False), rtol=1e-10)
-    # qmax > lr + lmax: n_P must prevent aliasing in loop_P / ring_P
-    Cshort = spectra.matrices(cmb, 180)[1]
-    ms = qb.FlatN32(est("T"), est("T"), Cshort, B, bnorm="phi", dl=40.0, qmax=400.0, nthreads=1)
+    # qmax well above the cuts of the CMB: the lattice of ring_P must cover all lens modes
+    class Large(qb.FlatN32):
+        n_P = property(lambda self: 2 * super().n_P)
+
     q = np.array([70.0, 50.0])
+    ms, ml = (c(est("T"), est("T"), spectra.matrices(cmb, 180)[1], B, bnorm="phi", dl=40.0, qmax=900.0, nthreads=1) for c in (qb.FlatN32, Large))
+    assert ml.n_P > ms.n_P and np.isclose(ms.ring_P(60, q), ml.ring_P(60, q), rtol=1e-10, atol=0)
     assert np.allclose((ms.ring32(60, q), ms.ring_P(60, q)), ms.pair_direct(60, q), rtol=1e-10)
     # Mixed-parity real auto-spectrum (lens + curl: refl=False, auto=True) and complex estimator (use_spin_red=False)
     e_l, e_c = est("EB"), est("EB", curl=True)

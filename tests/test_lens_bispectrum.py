@@ -89,14 +89,11 @@ def test_edge_cases_and_continuity(model, pars):
         k = (np.array([500.0, 5000.0])[:, None] + 0.5) / model.chi
         for f in model._abc(k, "GM"):
             assert np.all(f[:, model._lin_z] == 1.0)
-    # Squeezed-triangle continuity across k = kmax (no step-function spikes)
-    Ls = np.linspace(800.0, 2600.0, 37)
+    # P(k) continues smoothly above kmax: no steps as L crosses kmax chi
+    B, x = qb.LensBispectrum(pars, kmax=5.0), (10.0, np.linspace(800.0, 2600.0, 37), np.linspace(800.0, 2600.0, 37))
     for part in ("lss", "postborn"):
-        v = getattr(model, part)(10.0, Ls, Ls)
-        assert np.all(np.isfinite(v))
-        # Second differences of log|v| stay smooth (old hard kmax cliff gave ~10% jumps)
-        d2 = np.diff(np.log(np.abs(v)), 2)
-        assert np.max(np.abs(d2)) < 0.01, (part, np.max(np.abs(d2)))
+        v = getattr(B, part)(*x)
+        assert np.max(np.abs(np.diff(np.log(np.abs(v)), 2))) < 0.006 and np.allclose(v, getattr(model, part)(*x), rtol=0.01, atol=0)
     for bad in (dict(nchi=0), dict(kmax=0.0)):
         with pytest.raises(ValueError):
             qb.LensBispectrum(pars, **bad)
