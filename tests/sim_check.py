@@ -41,10 +41,10 @@ os.environ.setdefault("OMP_NUM_THREADS", "2")
 import numpy as np  # noqa: E402
 import ducc0  # noqa: E402
 
-from hiphi import FullSkyBiases as Biases, config   # noqa: E402
-from hiphi import maps as qe_maps   # noqa: E402
-from hiphi.estimators import lensing, teb_matrix, inverse_filter   # noqa: E402
-from hiphi.spectra import camb_spectra, white_noise   # noqa: E402
+from hiphi import FullSkyBiases as Biases, config  # noqa: E402
+from hiphi import maps as qe_maps  # noqa: E402
+from hiphi.estimators import lensing, teb_matrix, inverse_filter  # noqa: E402
+from hiphi.spectra import camb_spectra, white_noise  # noqa: E402
 
 NTH = 2
 config.set_nthreads(NTH)

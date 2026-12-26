@@ -80,7 +80,7 @@ def test_lowL_L0_and_edge_cases(cmb, lmax=8):
     assert np.allclose(n1_ls0, n1_ref, rtol=1e-12, atol=1e-14 * np.abs(n1_ref).max())
     _, rows_wide = fbT.N1u_lowL(cmb["pp"], 4, Lpmax=2 * lmax + 6, matrix=True)
     assert rows_wide.shape == (5, 2 * lmax + 7) and np.all(rows_wide[:, 2 * lmax + 1:] == 0)
-  # 4. hiphi.maps export & qe_alm on zero-weight leg
+    # 4. hiphi.maps export & qe_alm on zero-weight leg
     e_zw = lensing(lmax, teb_matrix(lmax, TT=np.zeros(lmax + 1)), F, "T")
     z = np.zeros((lmax + 1) * (lmax + 2) // 2, complex)
     z[2] = 1.0
