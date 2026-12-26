@@ -46,8 +46,8 @@ pol = qb.Reconstruction(exp, "EB", Lmax=3000, spec=rec.spec)
 x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), x.N2(Ls)
 ```
 
-The full-sky N1 at all L <= 3000 takes about 0.5, 1.6 and 3.3 minutes for T, polarization and GMV on three threads, and
-`rec.N1(flat=True)` less than half of that with the same output.
+The full-sky N1 at all L <= 3000 takes about 20 s, 50 s and 1.6 minutes for T, polarization and GMV on three threads, and
+`rec.N1(flat=True)` about half of that with the same output.
 
 A MAP reconstruction of a simulated patch (`run` takes 7 s on four cores; `normalized` calculates a model of the response,
 which takes several times longer with CAMB before 2.0.6):
