@@ -149,21 +149,24 @@ class TabulatedBispectrum:
 
 def tabulated(bispectrum, bnorm, Ls, qmin, qmax, shift=0.5):
     """TabulatedBispectrum of B(L1, L2, L3) in the normalization bnorm for lens modes in [qmin, qmax] and the multipoles Ls.
-    The tables of a LensBispectrum are kept with it, for the next call with the same range."""
+    The tables of a LensBispectrum (not of a subclass, which may depend on more) are kept with it, for the next call with the
+    same range."""
     Ls = np.asarray(Ls, float)
     pos = Ls[Ls > 0]
     lmin = max(min(qmin - shift, float(np.min(pos)) if len(pos) else qmin), 0.5)
     lmax = max(float(qmax), float(np.max(Ls, initial=0)) + 1)
     slope = {"kappa": 1.0, "deflection": 2.0, "phi": 3.0}[bnorm]
-    if not isinstance(bispectrum, LensBispectrum):
+    if type(bispectrum) is not LensBispectrum:
         return TabulatedBispectrum(bispectrum, lmax, lmin, slope=slope, shift=shift)
     key = tuple(bispectrum.parts), bispectrum.fit, lmax, lmin, slope, float(shift)
-    tables = bispectrum._tables
-    if key not in tables:
+    tables = bispectrum.__dict__.setdefault("_tables", {})
+    table = tables.get(key)
+    if table is None:
+        table = TabulatedBispectrum(bispectrum, lmax, lmin, slope=slope, shift=shift)
         if len(tables) >= 32:                                  # (0.3 MB each)
             tables.clear()
-        tables[key] = TabulatedBispectrum(bispectrum, lmax, lmin, slope=slope, shift=shift)
-    return tables[key]
+        tables[key] = table
+    return table
 
 
 class FlatN32(FlatN2):

@@ -129,18 +129,12 @@ def test_published_n32(parts, pars, pair):
 
 
 @pytest.fixture
-def counted(model):
-    """A LensBispectrum without tables that records the number of triangles of each call in n."""
-    class Counted(qb.LensBispectrum):
-        def __init__(self):
-            self.__dict__.update(model.__dict__)
-            self._tables, self.n = {}, []
-
-        def __call__(self, *L):
-            self.n.append(np.size(L[0]))
-            return super().__call__(*L)
-
-    return Counted()
+def counted(model, monkeypatch):
+    """The model without tables, and the number of triangles of each call of it."""
+    B, n, call = model.select(), [], qb.LensBispectrum.__call__
+    B._tables = {}
+    monkeypatch.setattr(qb.LensBispectrum, "__call__", lambda self, *L: (n.append(np.size(L[0])), call(self, *L))[1])
+    return B, n
 
 
 TABLE = 48 * 40 * 17                                       # triangles of a table
@@ -150,33 +144,53 @@ def test_n32_tabulates_by_default(counted, cmb):
     """N32 interpolates a LensBispectrum from a table unless tabulate=False, and other functions only on request."""
     exp = qb.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=200, lmax_P=200)
     rec = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=220)
-    B, Ls, kw = counted, [60, 140], dict(dl=20.0, nq=(8, 8), nq_mean=(16, 12), qmax=600.0)
+    (B, n), Ls, kw = counted, [60, 140], dict(dl=20.0, nq=(8, 8), nq_mean=(16, 12), qmax=600.0)
     default = rec.N32(Ls, B, **kw)
-    assert B.n == [TABLE]                                  # one evaluation, of the table, which is kept
+    assert n == [TABLE]                                  # one evaluation, of the table, which is kept
     assert np.allclose(default, rec.N32(Ls, B, tabulate=True, **kw), rtol=1e-10, atol=0)
     assert np.allclose(default, rec.cross(rec).N32(Ls, B, **kw), rtol=1e-10, atol=0)
-    assert B.n == [TABLE]
+    assert n == [TABLE]
     lss, pb = (rec.N32(Ls, B.select(p), **kw) for p in ("lss", "postborn"))          # not from the table of the sum
-    assert B.n == [TABLE] * 3 and np.allclose(lss + pb, default, rtol=1e-3)
-    B.n.clear()
+    assert n == [TABLE] * 3 and np.allclose(lss + pb, default, rtol=1e-3)
+    n.clear()
     direct = rec.N32(Ls, B, tabulate=False, **kw)
     assert np.allclose(rec.N32(Ls, lambda *L: B(*L), **kw), direct, rtol=1e-10, atol=0)
-    assert len(B.n) > 2 and TABLE not in B.n
+    assert len(n) > 2 and TABLE not in n
     assert np.allclose(default, direct, rtol=2e-3)
+
+
+def test_kept_tables(counted):
+    """Tables are kept for each range, normalization, part and fit, but not for a subclass."""
+    from qebias.flatsky.n32 import tabulated
+    B, n = counted
+    a = tabulated(B, "kappa", [60], 2.0, 600.0)
+    assert tabulated(B, "kappa", [100], 2.0, 600.0) is a and tabulated(B.select(), "kappa", [60], 2.0, 600.0) is a
+    others = [tabulated(B, "kappa", [60], 2.0, 700.0), tabulated(B, "kappa", [60], 20.0, 600.0), tabulated(B, "phi", [60], 2.0, 600.0),
+              tabulated(B.select("lss"), "kappa", [60], 2.0, 600.0), tabulated(B.select(fit="SC"), "kappa", [60], 2.0, 600.0)]
+    assert n == [TABLE] * 6 and len({id(t) for t in [a, *others]}) == 6
+
+    class Scaled(qb.LensBispectrum):
+        def __call__(self, *L):
+            return self.amp * super().__call__(*L)
+
+    S, x = B.select(), np.array([200.0])
+    S.__class__ = Scaled
+    for S.amp in (1.0, 2.0):
+        assert np.allclose(tabulated(S, "kappa", [60], 2.0, 600.0)(x, x, x), S(x, x, x), rtol=1e-3)
 
 
 def test_terms_tabulate(counted):
     """rings and terms interpolate a LensBispectrum from the same table, and terms without rings evaluates it directly."""
     exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
     rec = qb.Reconstruction(exp, "T", spec_lmax=1000)
-    k, L, B = rec.bispectrum(nr=96, nphi=64), (150, 100, 200), counted
+    k, L, (B, n) = rec.bispectrum(nr=96, nphi=64), (150, 100, 200), counted
     kw = dict(nq=(24, 16), nq_T2=(16, 16), qmax=600)
     r, _ = k.rings(*L, rec.clpp, B, n=2 ** 10, qmax=600)
-    assert B.n == [TABLE]
+    assert n == [TABLE]
     o = k.terms(*L, rec.clpp, bispectrum=B, n_rings=2 ** 10, **kw)
-    assert B.n == [TABLE, 1] and np.isclose(o["T32"], r[1], rtol=1e-10, atol=0)      # 1: the signal
+    assert n == [TABLE, 1] and np.isclose(o["T32"], r[1], rtol=1e-10, atol=0)      # 1: the signal
     d = k.terms(*L, rec.clpp, bispectrum=lambda *x: B(*x), n_rings=2 ** 10, **kw)
     assert d.keys() == o.keys() and all(np.isclose(o[a], d[a], rtol=1e-2) for a in o)
-    B.n.clear()
+    n.clear()
     q = k.terms(*L, rec.clpp, bispectrum=B, n_rings=0, **kw)
-    assert np.isclose(q["P32"], d["P32"], rtol=1e-10, atol=0) and TABLE not in B.n
+    assert np.isclose(q["P32"], d["P32"], rtol=1e-10, atol=0) and TABLE not in n
