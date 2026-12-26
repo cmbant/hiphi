@@ -5,6 +5,7 @@ import ducc0
 import numpy as np
 
 from ..maps import CapTransform, cap_mmax, packed_index
+from .noise import _map_P
 from .operators import rdot
 
 
@@ -59,7 +60,7 @@ class CapFlatPrecond:
         self._rel = x - lo
         self.box = np.ptp(x, axis=0).max() + pad
         self.WT = np.sqrt(noise.ninv_T[use]).astype(np.float32) if "T" in fields else None
-        self.WP = None if "E" not in fields else tuple(None if a is None else a[use].astype(np.float32) for a in noise._w_sqrt_P)
+        self.WP = None if "E" not in fields else _map_P(noise._w_sqrt_P, lambda a: a[use].astype(np.float32))
         self._init_grid(C, Clen, lu)
         if self.lens:
             self._init_deflection(st)

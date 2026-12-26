@@ -2,15 +2,11 @@
 it was built from the present source, or else a shared library compiled at run time with $CC (default cc) into
 config.cache_dir()."""
 import ctypes
-import hashlib
 import os
-import shlex
-import subprocess
-import sysconfig
 import threading
 
 from .. import config
-from ..fullsky._clib import _cpu_id, check_alloc, library  # noqa: F401  (check_alloc: re-exported)
+from ..fullsky._clib import check_alloc, library  # noqa: F401  (check_alloc: re-exported)
 
 _LIB = None
 _LOCK = threading.Lock()
@@ -106,26 +102,6 @@ class EstDataRealC(ctypes.Structure):
     ]
 
 
-def _compile():
-    here = os.path.dirname(os.path.abspath(__file__))
-    src = os.path.join(here, "_bispec.c")
-    cc = os.environ.get("CC", "cc")
-    with open(src, "rb") as f:
-        tag = hashlib.sha1(f.read() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
-    so = os.path.join(config.cache_dir(), f"hiphi_bispec_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
-    if not os.path.exists(so):
-        tmp = f"{so}.{os.getpid()}.{threading.get_ident()}.tmp"
-        cmd = shlex.split(cc)
-        base = cmd + ["-O3", "-shared", "-fPIC", src, "-o", tmp, "-lm"]
-        try:
-            subprocess.check_call(cmd + ["-O3", "-march=native", "-fno-math-errno", "-fno-trapping-math", "-fopenmp"]
-                                  + base[len(cmd) + 1:])
-        except (subprocess.CalledProcessError, OSError):
-            subprocess.check_call(base)
-        os.replace(tmp, so)
-    return so
-
-
 def lib():
     global _LIB
     if _LIB is None:
@@ -137,10 +113,10 @@ def lib():
 
 def _load():
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bispec.c")
-    dll = ctypes.CDLL(library("hiphi.flatsky._bispec", src, _compile))
+    dll = ctypes.CDLL(library("hiphi.flatsky._bispec", src))
     config.OPENMP_LIBS.append(dll)
     for name in (
-        "eval_G_grid_c", "r2u_single_c", "r2u_c", "su_c", "t0u_c", "pair_loops_c", "ring110_c", "response_c",
+        "eval_G_grid_c", "r2u_c", "su_c", "t0u_c", "pair_loops_c", "ring110_c", "response_c",
         "eval_G_grid_real_c", "r2u_real_c", "su_real_c", "t0u_real_c",
         "pair_loops_real_c", "ring110_real_c", "response_real_c", "ring_lensed_c", "ring_lensed_real_c",
         "n2_prep_h_c", "n2_links_c", "n2_sum_f", "n2_sum_d",

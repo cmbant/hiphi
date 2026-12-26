@@ -22,7 +22,7 @@ For pixel noise:
 - high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside`,
   `"whitened"` if `lmax_unl = lmax_dat` and otherwise `"delens"`) with a per-m ring-block preconditioner
   (`prec="multigrid"`/`"ring"`), also for beam-limited `T`/`TEB` cuts (ring-block `"whitened"` CG is equivalent at `phi
-  = 0` but needs 100+ iterations, or fails, at a lensed `phi`). HEALPix maps need `nside` of at least `lmax / 2` there
+  = 0` for one mask axis, but needs 100+ iterations, or fails, at a lensed `phi`). HEALPix maps need `nside` of at least `lmax / 2` there
   (above 2.5 `nside` the solver warns), and an unmasked constant depth on HEALPix is treated as pixel noise, since its
   quadrature is not exact.
 

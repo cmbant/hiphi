@@ -208,7 +208,7 @@ def test_qe_flat_conjugate_groups(cmb):
     """qe_flat takes the conjugate halves of an estimator from their partners (Hermitian skies) with the result of
     the full evaluation, for one and two skies, even and odd grids, and leaves non-Hermitian skies to the full one."""
     import hiphi
-    import hiphi.flatsky.maps as fm
+    from hiphi import maps
     from hiphi.flatsky import gaussian_teb
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=100)
     R = hiphi.Reconstruction
@@ -219,11 +219,11 @@ def test_qe_flat_conjugate_groups(cmb):
     def both(*a, **k):
         out = []
         for flag in (False, True):
-            fm._STRUCTURAL_CONJ = flag
+            maps._STRUCTURAL_CONJ = flag
             try:
                 out.append(qe_flat(*a, **k))
             finally:
-                fm._STRUCTURAL_CONJ = True
+                maps._STRUCTURAL_CONJ = True
         return out
 
     for n in (96, 97):
@@ -378,3 +378,67 @@ def test_flat_response_shared(cmb, monkeypatch):
     del r
     gc.collect()
     assert ref() is None
+
+
+def test_oversampled_map(cmb):
+    """A map with modes far above the band limits gives the estimate of the lattice of the modes used, and zero beyond."""
+    import hiphi
+    from hiphi.flatsky import gaussian_teb
+    rec = hiphi.Reconstruction(hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=100), "TEB", spec=cmb, Lmax=140)
+    curl = hiphi.Reconstruction(rec.exp, "TEB", curl=True, spec=cmb, Lmax=140)
+    dk = 6.0
+    box = 2 * np.pi / dk
+    m = 2 * int(140.5 / dk) + 1
+    sel = np.r_[:(m + 1) // 2, -(m // 2):0]
+    for n in (128, 129):
+        d = gaussian_teb(rec.Ctot, n, box, rng=1)
+        noise = np.random.default_rng(2).standard_normal((n, n))
+        d = tuple(a + 1e-3 * np.fft.fft2(noise) for a in d)                       # (all modes, up to the Nyquist frequency)
+        for r in (rec, [rec, curl]):
+            big = np.atleast_3d(np.array(qe_flat(r, *d, box)).T).T
+            small = np.atleast_3d(np.array(qe_flat(r, *(a[np.ix_(sel, sel)] for a in d), box)).T).T
+            assert np.allclose(big[:, sel[:, None], sel], small, rtol=1e-11, atol=1e-13 * np.max(np.abs(small)))
+            big[:, sel[:, None], sel] = 0
+            assert not np.any(big)
+    assert qe_flat(hiphi.Reconstruction(rec.exp, "T", spec=cmb, Lmax=140), d[0], None, None, box).shape == (129, 129)
+
+
+def test_teb_maps():
+    """teb_from_maps: the spin-2 field Q + iU of E and B modes, the round trip, and the same maps as FlatPixelNoise."""
+    from hiphi.flatsky import gaussian_teb, maps_from_teb, teb_from_maps
+    from hiphi.iterative import FlatPixelNoise
+    C = np.zeros((70, 3, 3))                                                     # below the Nyquist frequency
+    C[2:] = np.array([[2.0, 0.5, 0], [0.5, 1.0, 0], [0, 0, 0.3]])
+    box = 1.3
+    for n in (32, 33):
+        d = gaussian_teb(C, n, box, rng=3)
+        T, Q, U = maps_from_teb(*d, box)
+        lx, ly = lgrid(n, box)
+        X = -(d[1] + 1j * d[2]) * np.exp(2j * np.arctan2(ly, lx))
+        assert np.allclose(np.fft.ifft2(X) * (n / box) ** 2, Q + 1j * U, atol=1e-12 * np.abs(Q).max())
+        assert all(np.allclose(a, b, atol=1e-12 * np.abs(b).max()) for a, b in zip(teb_from_maps(T, Q, U, box), d))
+        noise = FlatPixelNoise(n, box, 69, ninv_T=np.ones((n, n)), ninv_P=np.ones((n, n)), beam_T=np.ones(70), beam_P=np.ones(70))
+        assert all(np.allclose(a, b, atol=1e-11 * np.abs(b).max()) for a, b in zip(noise.signal_to_data(np.array(d)), (T, Q, U)))
+        assert teb_from_maps(None, Q, U, box)[0] is None and maps_from_teb(d[0], None, None, box)[1] is None
+    with pytest.raises(ValueError, match="both Q and U"):
+        teb_from_maps(T, Q, None, box)
+    with pytest.raises(ValueError, match=r"\(n, n\)"):
+        teb_from_maps(T[:-1], Q, U, box)
+
+
+def test_annular_ranges():
+    """annular_average raises for annuli beyond the end of the spectrum, and lmax cuts the modes of both functions."""
+    from hiphi.flatsky import annular_average, annular_power
+    n, box, edges = 64, 2 * np.pi / 5, [20, 80, 150]
+    spec = 1.0 / (np.arange(121) + 10.0)
+    with pytest.raises(ValueError, match="beyond the end of the spectrum at 120"):
+        annular_average(spec, n, box, edges)
+    lx, ly = lgrid(n, box)
+    t = np.hypot(lx, ly) - 0.5
+    a = np.where(t < 120.5, 1.0, 0.0) * box
+    L, p = annular_power(a, box, edges)
+    assert p[1] < 0.6
+    L, p = annular_power(a, box, edges, lmax=120)
+    assert np.allclose(p, 1) and L[1] < 120
+    assert np.isclose(annular_average(spec, n, box, edges, lmax=120)[1],
+                      np.interp(t, np.arange(121), spec)[(t >= 80) & (t < 120.5)].mean())

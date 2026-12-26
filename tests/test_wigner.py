@@ -186,3 +186,41 @@ def test_pairs():
         assert np.allclose(corr.wig_pairs(cl[:, :lmax + 1], theta, (1, 3), 1), ref, rtol=0, atol=1e-12)
         ref = [corr.wigc(p, theta, mi, 1, lmax) + corr.wigc(q, theta, mi, -1, lmax) for p, q, mi in zip(*x, (1, 3))]
         assert np.allclose(corr.wigc_pairs(*x, theta, (1, 3), 1, lmax), ref, rtol=0, atol=1e-12)
+
+
+def test_w3j_1():
+    """The 3j symbols (1, l, l + d; m, m1, -m - m1) against the sum of Racah."""
+    from math import factorial as f, sqrt
+    from hiphi.fullsky.biases import _w3j_1
+
+    def racah(a, b, c, al, be, ga):
+        if min(a, b, c) < 0 or not abs(a - b) <= c <= a + b or abs(al) > a or abs(be) > b or abs(ga) > c:
+            return 0.0
+        k0, k1 = max(0, b - c - al, a - c + be), min(a + b - c, a - al, b + be)
+        s = sum((-1) ** k / (f(k) * f(a + b - c - k) * f(a - al - k) * f(b + be - k) * f(c - b + al + k) * f(c - a - be + k))
+                for k in range(k0, k1 + 1))
+        t = f(a + b - c) * f(a - b + c) * f(b + c - a) / f(a + b + c + 1)
+        return (-1) ** (a - b - ga) * sqrt(t * f(a + al) * f(a - al) * f(b + be) * f(b - be) * f(c + ga) * f(c - ga)) * s
+
+    for m in (-1, 0, 1):
+        for m1 in range(-3, 4):
+            for d in (-1, 0, 1):
+                ref = [racah(1, n, n + d, m, m1, -m - m1) for n in range(21)]
+                assert np.allclose(_w3j_1(m, m1, d, 20), ref, rtol=0, atol=1e-13)
+
+
+def test_many_abs_m_lt_abs_s():
+    """wig_many and wigc_many swap |m| < |s| to match wig and wigc to round-off."""
+    th, w = corr.gl_nodes(250)
+    rng = np.random.default_rng(7)
+    cl = rng.standard_normal(121) / (np.arange(121) + 1.0)
+    xi = w * rng.standard_normal(len(th))
+    pairs = [(0, 2), (0, -2), (1, 2), (1, -2), (1, 3), (-1, 3), (-1, -3)]
+    got = corr.wig_many([(cl, m, s) for m, s in pairs], th)
+    for (m, s), a in zip(pairs, got):
+        ref = corr.wig(cl, th, m, s)
+        assert np.allclose(a, ref, rtol=0, atol=1e-14 * np.abs(ref).max())
+    got_c = corr.wigc_many([(xi, m, s) for m, s in pairs], th, 120)
+    for (m, s), a in zip(pairs, got_c):
+        ref = corr.wigc(xi, th, m, s, 120)
+        assert np.allclose(a, ref, rtol=0, atol=1e-14 * np.abs(ref).max())

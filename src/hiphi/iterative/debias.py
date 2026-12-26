@@ -71,19 +71,14 @@ def bin_spectrum(mp, spec1d, edges):
     edges = np.asarray(edges, float)
     if mp.sky == "full":
         return _bin_curved(spec1d[:mp.Lmax + 1], edges)
-    return fm.annular_average(spec1d, mp.op.n, mp.op.box, edges, shift=mp.op.shift)
+    return fm.annular_average(spec1d, mp.op.n, mp.op.box, edges, shift=mp.op.shift, lmax=mp.Lmax)
 
 
 def map_power(mp, a, b=None, edges=None):
     """Auto- or cross-power spectrum of potential maps `a` (and optional `b`) in the layout of `mp`:
       * curved sky: maps.alm_power(a, b) (length Lmax + 1), or (2L + 1)-weighted band averages when `edges` is given;
       * flat sky: annular band powers (flatsky.maps.annular_power) in `edges` (required), as MAPLensing.band_power."""
-    if mp.sky == "full":
-        cl = np.real(maps.alm_power(a, b))
-        return cl if edges is None else _bin_curved(cl, edges)
-    if edges is None:
-        raise ValueError("the flat sky needs band edges")
-    return fm.annular_power(a, mp.op.box, edges, b=b, shift=mp.op.shift)[1]
+    return mp.band_power(a, b, edges)[1]
 
 
 def grad_qd_pair(mp, st, xbar1, xwf1, xbar2, xwf2, curl=False):
@@ -292,23 +287,6 @@ def _draw_lenses(mp, clpp, rng):
     if mp.sky == "full":
         return maps.gaussian_alm(Cp, len(clpp) - 1, rng=rng)[0]
     return fm.gaussian_teb(Cp, mp.op.n, mp.op.box, rng=rng, shift=mp.op.shift, nthreads=mp.nthreads)[0]
-
-
-def _draw_phi(mp, clpp, rng):
-    """Draw a Gaussian potential field in the layout of `mp`'s phi from 1D spectrum `clpp`."""
-    clpp = np.asarray(clpp, float)
-    Luse = min(mp.Lmax, len(clpp) - 1)
-    Cp = np.zeros((Luse + 1, 3, 3))
-    Cp[:, 0, 0] = np.maximum(clpp[:Luse + 1], 0.0)
-    Cp[0, 0, 0] = 0.0
-    if mp.sky == "full":
-        p = maps.gaussian_alm(Cp, Luse, rng=rng)[0]
-        if Luse < mp.Lmax:
-            from .operators import _cut
-            p = _cut(p, mp.Lmax)
-        return np.where(mp.keep, p, 0.0)
-    p = fm.gaussian_teb(Cp, mp.op.n, mp.op.box, rng=rng, shift=mp.op.shift, nthreads=mp.nthreads)[0]
-    return np.where(mp.keep, p, 0.0)
 
 
 def _combine_data(mp, sig, noi):

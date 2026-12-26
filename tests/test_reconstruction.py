@@ -484,3 +484,40 @@ def test_input_guards_and_hardened_rows(cmb):
     a = h.full.N1u_lowL(cl, 12)                            # -M rows from +M
     b = h.full.N1u_lowL(cl, 12, msym=False)
     assert np.abs(a - b).max() < 1e-10 * np.abs(b).max()
+
+
+def test_camb_keywords_and_noise_checks():
+    """NonLinear is a default of camb_spectra, not imposed, and noise spectra have to be >= 0."""
+    import hiphi
+    from hiphi import spectra
+    camb = pytest.importorskip("camb")
+    from camb import model
+    lin = spectra._camb_pars(500, None, 1, False, dict(NonLinear=model.NonLinear_none))
+    assert lin.NonLinear == model.NonLinear_none
+    assert spectra._camb_pars(500, None, 1, False, {}).NonLinear == model.NonLinear_both and camb
+    for bad in (np.nan, -1e-8):
+        N = np.full(301, 1e-6)
+        N[100] = bad
+        with pytest.raises(ValueError, match="l = 100"):
+            hiphi.Experiment(6.0, 1.4, N_T=N, N_P=np.full(301, 1e-6), lmin=2, lmax_T=300, lmax_P=300)
+
+
+def test_count_pairs_brute_force(cmb):
+    """The number of pairs of modes that contribute at a multipole, against a loop over all of them."""
+    import hiphi
+    from hiphi.reconstruction import _count_pairs
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=5, lmin_P=7, lmax_T=20, lmax_P=24)
+    est = hiphi.Reconstruction(exp, "TEB", spec=cmb).est
+    use = [np.flatnonzero(est.filter(0)[:, i, i]) for i in range(3)]
+    for pairs in ([(0, 0)], [(1, 2)], [(0, 0), (0, 1), (1, 1), (0, 2), (1, 2), (2, 2)]):
+        for L in (1, 2, 30, 39, 40, 45, 48):
+            for odd in (False, True):
+                n = set()
+                for i, j in pairs:
+                    for l1 in use[i]:
+                        for l2 in use[j]:
+                            p = (l1 + l2 + L + (i == 2) + (j == 2) + odd) % 2
+                            if abs(l1 - l2) <= L <= l1 + l2 and p == 0:
+                                if (l1 + l2 + L) % 2 == 0 or (i, l1) != (j, l2):
+                                    n.add(frozenset([(i, l1), (j, l2)]))
+                assert _count_pairs(est, pairs, L, odd) == len(n)

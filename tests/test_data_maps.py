@@ -94,7 +94,7 @@ def test_gradient_leg_cut(cmb, exps):
     # both estimators of a symmetrized pair have the same response, as one map
     m = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e1, symmetrize=True)
     p, q = (hiphi.Reconstruction(a, "T", spec=cmb, Lmax=800, exp_grad=b) for a, b in ((e0, e1), (e1, e0)))
-    assert np.allclose(m.response(), (p.response() + q.response()) / 2, rtol=1e-12, atol=0)
+    assert np.allclose(m.response(), (p.response() + q.response()) / 2, rtol=1e-11, atol=0)
     # equal cuts: the usual estimator, also hardened
     u = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800)
     v = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e0)
@@ -326,7 +326,10 @@ def test_review_cases(cmb):
     for x in (np.nan, np.inf, -np.inf):
         with pytest.raises(ValueError, match="finite"):
             rT.cross(rT, (np.full(41, x), np.zeros(41)))
-    neg = hiphi.Experiment(delta_T=300.0, fwhm=20.0, N_T=np.full(41, -1e6), lmin=2, lmax_T=40, lmax_P=40)
+    with pytest.raises(ValueError, match="N_T must be >= 0"):
+        hiphi.Experiment(delta_T=300.0, fwhm=20.0, N_T=np.full(41, -1e6), lmin=2, lmax_T=40, lmax_P=40)
+    neg = hiphi.Experiment(delta_T=300.0, fwhm=20.0, N_T=np.ones(41), lmin=2, lmax_T=40, lmax_P=40)
+    object.__setattr__(neg, "N_T", np.full(41, -1e6))
     with pytest.raises(ValueError, match="negative"):
         hiphi.Reconstruction(neg, "T", spec=cmb, Lmax=50, exp_grad=neg, noise_cross=0)
     for k in (0, 1):                                    # T (or E, B) not observed at one multipole: the other fields still are

@@ -83,6 +83,9 @@ class Experiment:
                 v = np.asarray(v, dtype=float)
                 if v.ndim != 1:
                     raise ValueError(f"{k} must be a one-dimensional array of noise power from l = 0")
+                if not np.all(v >= 0):          # (nan or negative)
+                    raise ValueError(f"{k} must be >= 0 (inf at multipoles that are not observed), not {v[~(v >= 0)][0]} at l = "
+                                     f"{np.flatnonzero(~(v >= 0))[0]}")
                 object.__setattr__(self, k, tuple(v))
 
     @property
@@ -208,6 +211,17 @@ def _import_camb():
     return camb
 
 
+def _full_sky(full_sky, pars, kw):
+    """The full_sky argument of camb_spectra with its default, after checking the arguments"""
+    has_full = camb_full_sky_available()
+    if full_sky and not has_full:
+        import camb
+        raise ValueError(f"full_sky=True needs CAMB >= 2.0.6 (installed: {camb.__version__})")
+    if pars is not None and kw:
+        raise ValueError(f"cannot pass both pars and CAMB parameter keywords ({', '.join(sorted(kw))})")
+    return has_full if full_sky is None else bool(full_sky)
+
+
 def camb_full_sky_available():
     """True if the installed CAMB computes full-sky lensed gradient spectra (get_lensed_gradient_cls(full_sky=...))."""
     import inspect
@@ -215,18 +229,15 @@ def camb_full_sky_available():
     return "full_sky" in inspect.signature(camb.CAMBdata.get_lensed_gradient_cls).parameters
 
 
-
 _FIDUCIAL = dict(H0=67.5, ombh2=0.022, omch2=0.122, mnu=0.06, tau=0.055, As=2.1e-9, ns=0.965)
 
 
 def _camb_pars(lmax, pars, lens_potential_accuracy, full_sky, kw):
-    """The CAMB parameters of camb_spectra (a copy of pars checked for the accuracy of the lensed spectra)."""
+    """The CAMB parameters of camb_spectra (pars itself, checked for the accuracy of the lensed spectra)."""
     import camb
-    fid = _FIDUCIAL
     if pars is None:
-        pars = camb.set_params(**{**fid, **kw}, lmax=max(lmax, CAMB_LMIN), lens_potential_accuracy=lens_potential_accuracy,
-                               lens_output_margin=CAMB_MARGIN)
-        pars.NonLinear = camb.model.NonLinear_both
+        pars = camb.set_params(**{"NonLinear": camb.model.NonLinear_both, **_FIDUCIAL, **kw}, lmax=max(lmax, CAMB_LMIN),
+                               lens_potential_accuracy=lens_potential_accuracy, lens_output_margin=CAMB_MARGIN)
         pars.Accuracy.AccurateBB = bool(full_sky)
         return pars
     if not pars.DoLensing:
@@ -283,12 +294,7 @@ class CambLensing:
 
     def __init__(self, lmax, pars=None, lens_potential_accuracy=None, full_sky=None, **kw):
         camb = _import_camb()
-        has_full = camb_full_sky_available()
-        self.full_sky = has_full if full_sky is None else bool(full_sky)
-        if self.full_sky and not has_full:
-            raise ValueError(f"full_sky=True needs CAMB >= 2.0.6 (installed: {camb.__version__})")
-        if pars is not None and kw:
-            raise ValueError(f"cannot pass both pars and CAMB parameter keywords ({', '.join(sorted(kw))})")
+        self.full_sky = _full_sky(full_sky, pars, kw)
         self.lmax = lmax
         self.results = camb.get_results(_camb_pars(lmax, pars, lens_potential_accuracy, self.full_sky, kw))
 
@@ -324,18 +330,11 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full
     default: when available.  The result has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
     full-sky perpendicular spectra at l < 30 change by up to 50% without it (they are small there)."""
     camb = _import_camb()
-    has_full = camb_full_sky_available()
-    if full_sky is None:
-        full_sky = has_full
-    elif full_sky and not has_full:
-        raise ValueError(f"full_sky=True needs CAMB >= 2.0.6 (installed: {camb.__version__})")
-    if pars is not None and kw:
-        raise ValueError(f"cannot pass both pars and CAMB parameter keywords ({', '.join(sorted(kw))})")
-    fid = _FIDUCIAL
+    full_sky = _full_sky(full_sky, pars, kw)
     fn = None
     if cache and pars is None:
-        key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 10, "lm": (CAMB_MARGIN, CAMB_LMIN),
+        key = "_".join(f"{k}{v}" for k, v in sorted({**_FIDUCIAL, **kw, "lpa": lens_potential_accuracy,
+                                                      "camb": camb.__version__, "fmt": 11, "lm": (CAMB_MARGIN, CAMB_LMIN),
                                                       "gg": hasattr(camb.CAMBdata, "get_lensed_gradient_gradient_cls"),
                                                       "full": bool(full_sky), "lib": _camb_build_id()}.items()))
         try:

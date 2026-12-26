@@ -515,6 +515,8 @@ class MCMeanField:
         self.method = method
         self.curl = bool(curl)
         self.curved = np.issubdtype(op.ells("dat").dtype, np.integer)
+        if isinstance(seed, (int, np.integer)):          # not the random numbers of simulate(seed), the data of many tests
+            seed = [int(seed), 0x6d66]
         rng = np.random.default_rng(seed)
         nf = len(FIELDS[wf.fields])
         self.Xs = [wf.S(_draw_white_unl(op, nf, rng)) for _ in range(self.n_sims)] if method != "noi" else None

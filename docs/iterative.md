@@ -69,7 +69,13 @@ error of the noise power has similar effects. Unlensed spectra 2% too high chang
 
 For pixel maps pass a noise model as `noise=`: `CurvedPixelNoise.healpix`, `CurvedPixelNoise.gl` or other `ducc0` ring
 geometries, or `FlatPixelNoise`. It has inverse-variance maps (diagonal or 2x2 in Q and U) that are zero in masked
-pixels, and beams per multipole. `run()` then takes the maps `t=T, q=Q, u=U`.
+pixels, and beams per multipole. `run()` then takes the maps `t=T, q=Q, u=U`. For white noise of `depth` muK-arcmin the
+weight is `mask * pixel_area / (depth * hiphi.spectra.ARCMIN)**2`, with the depth of Q and U (`sqrt(2)` times that of T for
+the same detectors) for `ninv_P`.
+
+The model of the sky has no monopole or dipole. Remove them from a masked T map outside the mask, with the same weights: an
+offset or a residual dipole of 10 muK (`|b| > 20` degrees, 10 muK-arcmin) changes the filtered T by of order 100% at `l <
+10`, and by several per cent up to `l` of about 100.
 
 ```python
 import ducc0, numpy as np, hiphi
@@ -88,8 +94,9 @@ mp = MAPLensing(spec=hiphi.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl
 res = mp.run(t=T_obs, n_iter=6, mf_sims=12, mf_seed=7)
 ```
 
-By default (`mf="hybrid"`) the mean field is a Monte Carlo one at `phi = 0` (`res.mf0`, `res.mf_qe`, which can be reused
-over realizations) with the analytic response at finite `phi` for the mean depth of the observed area. Its simulations
+By default (`mf="hybrid"`) the mean field is a Monte Carlo one at `phi = 0` (`res.mf0`, `res.mf_qe`, which the solver
+keeps for its next runs with the same `mf_sims`, `mf_seed` and tolerances, whatever the data) with the analytic response
+at finite `phi` for the mean depth of the observed area. Its simulations
 are filtered to a looser tolerance than the data (`mf_cg_tol`), which makes an error far below their Monte Carlo noise.
 For temperature alone, `mf_method="std"` has two to six times less variance than the default at L < 30, for patches of
 15-20 degrees, and more at L > 200. `mf="mc"`

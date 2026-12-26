@@ -70,6 +70,7 @@ import numpy as np
 from .. import config
 from ..estimators import COMPS, MODULATIONS, _U, _UI, cov_to_spin
 from ..lens_bispectrum import LensBispectrum
+from ..wigner import gl_unit
 from ._clib import EstDataRealC, SpecDataC, SpecDataRealC, call as _bispec_call
 from .n2 import PackedEstimators, _interp_cell as _interp, gradgrad_frame
 
@@ -186,6 +187,8 @@ class FlatKernels(PackedEstimators):
         if (edge is not None and not edge > 0) or (dl is not None and not dl > 0) or not all(
                 n is None or n > 0 for n in (nr, nphi)):
             raise ValueError("edge, dl, nr and nphi must be positive")
+        if (grid == "polar" and dl is not None) or (grid == "cart" and (nr is not None or nphi is not None)):
+            raise ValueError("dl is for grid='cart', and nr and nphi are for grid='polar'")
         lm = {e.lmax for e in (self.x, self.y, self.z)}
         if len(lm) != 1:
             raise ValueError("the estimators must have the same lmax (pad them with estimators.pad)")
@@ -276,7 +279,7 @@ class FlatKernels(PackedEstimators):
         n = np.maximum(4, np.round(nr * lens / lens.sum()).astype(int))
         rs, ws = [], []
         for a_, b_, n_ in zip(a, b, n):
-            x_, w_ = np.polynomial.legendre.leggauss(int(n_))
+            x_, w_ = gl_unit(int(n_))
             rs.append(a_ + 0.5 * (b_ - a_) * (x_ + 1))
             ws.append(0.5 * (b_ - a_) * w_)
         return np.concatenate(rs), np.concatenate(ws)
@@ -300,6 +303,17 @@ class FlatKernels(PackedEstimators):
             raise ValueError(f"clpp ends at L' = {len(clpp) - 1} < the largest lens mode {top:.0f}: give C^phiphi to "
                              "there (or a smaller qmax to truncate the lens modes deliberately)")
         return qv, wq
+
+    def _resp_end(self):
+        """The last multipole of the spectra of the second-order response"""
+        return min(len(self.Cg), len(self.Cg if self.Ht is None else self.Ht)) - 1
+
+    def _check_resp(self, qmax):
+        """Raise if the spectra of the second-order response do not reach the CMB modes for lens modes to qmax."""
+        need = self.lmax + min(int(np.ceil(qmax)), N2M_QMAX_MARGIN)
+        if self._resp_end() < need:
+            raise ValueError(f"the response spectra end at {self._resp_end()} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, "
+                             "needed for the second-order response (Cresp / gradgrad, or spec_lmax)")
 
     # ---- C kernel helpers (active-component packing & caching) -------------------------------------------------
     def _active(self, *ests):
@@ -959,22 +973,6 @@ class FlatKernels(PackedEstimators):
             out = out_r.astype(np.complex128)
             return out if np.ndim(q1) > 1 else out[0]
         sd, skeep = self._spec_c(act)
-        if nq_ == 1:
-            ed, ekeep = self._pack_est(est, L1, act)
-            if ed.nterms == 0:
-                return np.zeros(1, complex) if np.ndim(q1) > 1 else 0.0j
-            lv = np.ascontiguousarray(self.lv, dtype=np.float64)
-            w = np.ascontiguousarray(self.w, dtype=np.float64)
-            re, im = ctypes.c_double(0.0), ctypes.c_double(0.0)
-            _bispec_call("r2u_single_c",
-                ctypes.c_int(len(lv)), ctypes.c_void_p(lv.ctypes.data), ctypes.c_void_p(w.ctypes.data),
-                ctypes.c_double(float(L1[0])), ctypes.c_double(float(L1[1])),
-                ctypes.c_double(float(q1s[0, 0])), ctypes.c_double(float(q1s[0, 1])),
-                ctypes.c_double(float(q3s[0, 0])), ctypes.c_double(float(q3s[0, 1])),
-                ctypes.c_int(_FIELD_CODE[kinds[0]]), ctypes.c_int(_FIELD_CODE[kinds[1]]),
-                ctypes.byref(ed), ctypes.byref(sd), ctypes.byref(re), ctypes.byref(im), ctypes.c_int(self.nt))
-            val = complex(re.value, im.value)
-            return np.array([val], complex) if np.ndim(q1) > 1 else val
         lv_nz, Gw = self._eval_Gw_nz(est, L1, act)
         if len(lv_nz) == 0:
             out = np.zeros(nq_, complex)
@@ -1125,7 +1123,7 @@ class FlatKernels(PackedEstimators):
         qmax = 2 * self.lmax if qmax is None else qmax
         if not 0 < qmin < qmax:
             raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qmax}")
-        x, w = np.polynomial.legendre.leggauss(int(nq[0]))
+        x, w = gl_unit(int(nq[0]))
         a, b = np.log(qmin), np.log(qmax)
         r = np.exp(0.5 * (b - a) * (x + 1) + a)
         wr = 0.5 * (b - a) * w * r
@@ -1150,25 +1148,32 @@ class FlatKernels(PackedEstimators):
         for lensing).  At L2 = -L1, int_q Ku C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra
         should reach lmax + min(|L3|, max(|L1|, |L2|)) for S3u (at most 2 lmax for |L1|, |L2| <= lmax; zero beyond, with a
         warning when the band reaches further)."""
+        qv, wq = self._lens_modes(clpp, nq, qmin, qmax, q)
+        K, S = self._pair_loops(L1, L2, qv, kinds)
+        cl = _interp(np.asarray(clpp, float), self._t(qv))
+        return qv, wq, K, np.sum(wq * cl * S)
+
+    def _pair_loops(self, L1, L2, qv, kinds, second=True):
+        """Ku of pair_loops at the lens modes qv, and the integrand of S3u without its C^phiphi (second=False: None, faster)"""
         _check_kinds(kinds, tuple(_FIELD_CODE))
         k0, k1 = self._field_code(kinds[0]), self._field_code(kinds[1])
         L1, L2 = self._vec(L1), self._vec(L2)
-        qv, wq = self._lens_modes(clpp, nq, qmin, qmax, q)
         # f2 has the CMB at l + L3 and l + q = -(L3 + L2 - l'), with l and L1 - l, and l' and L2 - l', in the band
         need = 0
         for Li in (L1, L2):
             in_band = np.hypot(*(Li - self.lv).T) <= self._rmax()
             if np.any(in_band):
                 need = max(need, int(np.hypot(*(self.lv[in_band] - L1 - L2).T).max() - self.shift))
-        have = min(len(self.Cg), len(self.Ht) if self.Ht is not None else len(self.Cg)) - 1
-        if have < need:
+        have = self._resp_end()
+        if have < need and second:
             warnings.warn(f"the response spectra end at {have} < {need}: S3u (Q of pair_kernels) lacks the CMB modes beyond; "
                           "pass a larger spec_lmax (the kernel K is not affected)", UserWarning, stacklevel=2)
         qv_c = np.ascontiguousarray(qv, dtype=np.float64)
         nq_ = len(qv_c)
         act = self._active(self.x, self.y)
         K = np.zeros(nq_, dtype=np.complex128)
-        S = np.zeros(nq_, dtype=np.complex128)
+        S = np.zeros(nq_, dtype=np.complex128) if second else None
+        ptr = lambda a: ctypes.c_void_p(None if a is None else a.ctypes.data)  # noqa: E731
         if act and nq_ > 0:
             sd_r, srkeep = self._spec_real_c(act)
             ex_r, ekx_r = (self._pack_est_real(self.x, L1, act) if sd_r is not None else (None, None))
@@ -1178,7 +1183,7 @@ class FlatKernels(PackedEstimators):
                     lv_nz, Gw = self._eval_Gw_nz_real(ex_r, L1, act)
                     if len(lv_nz) > 0:
                         Kr = np.zeros(nq_, dtype=np.float64)
-                        Sr = np.zeros(nq_, dtype=np.float64)
+                        Sr = np.zeros(nq_, dtype=np.float64) if second else None
                         _bispec_call("pair_loops_real_c",
                             ctypes.c_int(len(lv_nz)), ctypes.c_void_p(lv_nz.ctypes.data),
                             ctypes.c_void_p(Gw.ctypes.data),
@@ -1186,9 +1191,9 @@ class FlatKernels(PackedEstimators):
                             ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
                             ctypes.c_int(nq_), ctypes.c_void_p(qv_c.ctypes.data),
                             ctypes.c_int(k0), ctypes.c_int(k1), ctypes.byref(ey_r), ctypes.byref(sd_r),
-                            ctypes.c_void_p(Kr.ctypes.data), ctypes.c_void_p(Sr.ctypes.data), ctypes.c_int(self.nt))
+                            ptr(Kr), ptr(Sr), ctypes.c_int(self.nt))
                         K = Kr.astype(np.complex128)
-                        S = Sr.astype(np.complex128)
+                        S = Sr.astype(np.complex128) if second else None
             else:
                 lv_nz, Gw = self._eval_Gw_nz(self.x, L1, act)
                 ey, eky = self._pack_est(self.y, L2, act)
@@ -1200,9 +1205,8 @@ class FlatKernels(PackedEstimators):
                         ctypes.c_double(float(L2[0])), ctypes.c_double(float(L2[1])),
                         ctypes.c_int(nq_), ctypes.c_void_p(qv_c.ctypes.data),
                         ctypes.c_int(k0), ctypes.c_int(k1), ctypes.byref(ey), ctypes.byref(sd),
-                        ctypes.c_void_p(K.ctypes.data), ctypes.c_void_p(S.ctypes.data), ctypes.c_int(self.nt))
-        cl = _interp(np.asarray(clpp, float), self._t(qv))
-        return qv, wq, 2 * K, 4 * np.sum(wq * cl * S)
+                        ptr(K), ptr(S), ctypes.c_int(self.nt))
+        return 2 * K, 4 * S if second else None
 
     def _ring110(self, L1, L2, L3, ests, qv, wq):
         """Isotropic link between estimators 2 and 3; estimator 1 has first-order links to both, with lens modes q
@@ -1430,22 +1434,26 @@ class FlatKernels(PackedEstimators):
                      ctypes.byref(sd), ptr(g), ptr(b), ctypes.c_int(self.nt))
         return g, b
 
-    def rings(self, L1, L2, L3, clpp, bispectrum=None, norm="kappa", n=2 ** 16, nrep=8, qmin=2.0, qmax=None, seed=0):
+    def rings(self, L1, L2, L3, clpp, bispectrum=None, norm="kappa", bnorm="kappa", n=2 ** 16, nrep=8, qmin=2.0,
+              qmax=None, seed=0):
         """Rings of three lens-induced covariances in the third cumulant of the normalized estimators x, y, z,
         8 Tr[G_x D G_y D G_z D], at the order of the signal: (T2) two first-order links and one of second order, whose lens modes are
         contracted with those of the other two by clpp (three placements), and (T32) three first-order links with the bispectrum
-        of the lenses (as in terms; None: 0; a LensBispectrum is interpolated from a table).  They are not removed by
+        of the lenses, in the normalization bnorm (as in terms; None: 0; a LensBispectrum is interpolated from a table).  They are not removed by
         realization-dependent subtraction.
 
         The integrals over one CMB mode and two lens modes in [qmin, qmax] (default 2 lmax) use nrep independently scrambled Sobol
         sequences of n points (a power of two), with the density of the moduli adapted to the integrands in short first runs.
         Returns (T2, T32), and their standard errors from the scatter of the sequences: with the defaults (about a second) typically
-        0.5-2% of T2, more where the placements cancel (some squeezed triangles).  The response spectra should reach lmax + min(qmax, 2000), as for the means of terms."""
+        0.5-2% of T2, more where the placements cancel (some squeezed triangles) or for three different estimators (3-6% of T2 and
+        6-14% of T32 for T, EB and TEB, and up to 30% of T2 with a curl).
+        The response spectra should reach lmax + min(qmax, 2000), as for the means of terms."""
         from scipy.stats import qmc
 
-        from .n32 import phi_bispectrum, tabulated
+        from .n32 import _check_table, phi_bispectrum, tabulated
         ests = self.x, self.y, self.z
         self._check_L((L1, L2, L3), ests)
+        _fnorm(1.0, bnorm, "lens")
         if int(nrep) < 2:
             raise ValueError("nrep must be at least 2")
         qmax = 2.0 * self.lmax if qmax is None else float(qmax)
@@ -1454,16 +1462,13 @@ class FlatKernels(PackedEstimators):
         clpp = np.asarray(clpp, float)
         if clpp.ndim != 1 or qmax - self.shift > len(clpp) - 1:
             raise ValueError(f"clpp must be a one-dimensional array to qmax = {qmax:g}")
-        have = min(len(self.Cg), len(self.Cg if self.Ht is None else self.Ht)) - 1
-        need = self.lmax + min(int(np.ceil(qmax)), N2M_QMAX_MARGIN)
-        if have < need:
-            raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, needed for "
-                             "the second-order response (Cresp / gradgrad, or spec_lmax)")
+        self._check_resp(qmax)
+        _check_table(bispectrum, qmax)
         v = self.vectors(L1, L2, L3)
         nrm = 8 * np.prod([self._mean_norm(i, e, L, norm) for i, (e, L) in enumerate(zip(ests, (L1, L2, L3)))])
         if isinstance(bispectrum, LensBispectrum):
-            bispectrum = tabulated(bispectrum, norm, (L1, L2, L3), qmin, qmax, self.shift)
-        b = None if bispectrum is None else phi_bispectrum(bispectrum, norm, self.shift, qmin, qmax)
+            bispectrum = tabulated(bispectrum, bnorm, (L1, L2, L3), qmin, qmax, self.shift)
+        b = None if bispectrum is None else phi_bispectrum(bispectrum, bnorm, self.shift, qmin, qmax)
 
         def run(n, seed, maps, bisp=False):
             """The integrands at the points of one sequence, and the moduli (l, ln q, ln p); maps: nodes and cell densities."""
@@ -1512,14 +1517,15 @@ class FlatKernels(PackedEstimators):
         k.resp = None if self.resp is None else tuple(self.resp[j] for j in o)
         return k
 
-    def terms(self, L1, L2, L3, clpp, tracers=(), bispectrum=None, norm="kappa", nq=(48, 32), nq_T2=(80, 32), qmin=2.0,
-              qmax=None, n_rings=2 ** 16):
+    def terms(self, L1, L2, L3, clpp, tracers=(), bispectrum=None, norm="kappa", bnorm="kappa", nq=(48, 32), nq_T1=(80, 32),
+              qmin=2.0, qmax=None, n_rings=2 ** 16):
         """Terms of the bispectrum of three reconstructions (x, y, z), of two and a tracer a (tracers = [C^{kappa a}]) or
         of one and two tracers (tracers = [C^{kappa a}, C^{kappa b}]), at the multipoles L1, L2, L3 with the tracers last.
         clpp: the lensing power spectrum; the tracer spectra are arrays from L = 0 in the normalization norm of the lenses.
-        bispectrum: optional B(L1, L2, L3) of the lenses (and tracers), a function of arrays of multipoles in the
-        normalization norm.  The rings evaluate it at 10^5 to 10^6 triangles: a LensBispectrum is interpolated from a table for
-        them; tabulate another slow function (TabulatedBispectrum).  Returns a dictionary with
+        bispectrum: optional B(L1, L2, L3) of the lenses, in the normalization bnorm (convergence by default, that of a
+        LensBispectrum), and the tracers, as they are: a function of arrays of multipoles.  The rings evaluate it at 10^5 to 10^6 triangles: a LensBispectrum is interpolated from a table for
+        them; tabulate another slow function (TabulatedBispectrum, only for a function symmetric in all three arguments, so not
+        with a tracer).  Returns a dictionary with
 
           signal  the bispectrum (with bispectrum)
           M       second-order means, R C C for each reconstruction
@@ -1529,10 +1535,12 @@ class FlatKernels(PackedEstimators):
                   with the second-order mean of the third reconstruction
           P32     the N1 kernel with the bispectrum of the lenses (with bispectrum)
           T2, T32 rings of three lens-induced covariances (three reconstructions): of second order in clpp, and with the
-                  bispectrum of the lenses (with bispectrum); see rings, which also gives their Monte Carlo errors
+                  bispectrum of the lenses (with bispectrum); see rings
+          T2_err, T32_err  their Monte Carlo errors, not included in the sums
           raw     sum of all of these
           rd      the sum after realization-dependent subtraction (maps.rd_bispectrum): signal + M + P2 + P32 + T2 + T32
 
+        nq, nq_T1: (radial, angular) lens modes of the pair loops, and of T1, which needs more.
         qmax is the largest lens mode of the loops, default 2 lmax.  n_rings: points per sequence of rings (0: leave T2 and T32 out).
         For the second-order mean in P2 the response spectra and gradgrad must reach lmax + min(qmax, 2000), and lens modes
         beyond their range are left out."""
@@ -1542,6 +1550,7 @@ class FlatKernels(PackedEstimators):
         n = 3 - len(tracers)
         legs = (self.x, self.y, self.z)[:n]
         self._check_L(L, legs + (None,) * len(tracers))
+        _fnorm(1.0, bnorm, "lens")
         clpp = np.asarray(clpp, float)
         r = [(_fnorm(L[i], norm, e.field) / _fnorm(L[i], norm, "lens") if self._norm(i, e, L[i]) != 0 else 0.0)
              if e.field in ("lens", None) else
@@ -1553,24 +1562,30 @@ class FlatKernels(PackedEstimators):
         P = [r[i] * _fnorm(L[i], norm, "lens") ** 2 * _interp(clpp, L[i]) for i in range(n)]
         P += [_interp(np.asarray(c, float), x) for c, x in zip(tracers, L[n:])]
         o = dict.fromkeys(("M", "P1", "T0", "T1", "P2"), 0.0)
-        b, qm = None, 2 * self.lmax if qmax is None else float(qmax)
+        b, err, qm = None, None, 2 * self.lmax if qmax is None else float(qmax)
         if bispectrum is not None:
-            from .n32 import phi_bispectrum, tabulated
-            o["signal"] = np.prod(r) * float(np.asarray(bispectrum(*(np.array([float(x)]) for x in L)))[0])
+            from .n32 import _check_table, phi_bispectrum, tabulated
+
+            def lens_legs(*x):
+                """bispectrum times the factors of bnorm of the tracers, which phi_bispectrum divides out"""
+                v = np.asarray(bispectrum(*x))
+                if n == 3 or v.shape != x[0].shape:
+                    return v
+                return v * np.prod([_fnorm(y, bnorm, "lens") for y in x[n:]], axis=0)
+            o["signal"] = np.prod(r) * float(phi_bispectrum(lens_legs, bnorm, 0.0)(*(np.array([float(x)]) for x in L))[0]
+                                             * np.prod([_fnorm(x, norm, "lens") for x in L[:n]]))
             o["P32"] = 0.0
             if n == 3 and n_rings and isinstance(bispectrum, LensBispectrum):
-                bispectrum = tabulated(bispectrum, norm, L, qmin, qm, self.shift)
-            b = phi_bispectrum(bispectrum, norm, self.shift)
+                bispectrum = tabulated(bispectrum, bnorm, L, qmin, qm, self.shift)
+            if n == 2 or (n == 3 and not n_rings):                  # (rings warns as well; n == 1 does not loop)
+                _check_table(bispectrum, qm)
+            b = phi_bispectrum(lens_legs, bnorm, self.shift)
         if n == 3:
-            have = min(len(self.Cg), len(self.Cg if self.Ht is None else self.Ht)) - 1
-            need = self.lmax + min(int(np.ceil(qm)), N2M_QMAX_MARGIN)
-            if have < need:
-                raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, needed for "
-                                 "the second-order response (Cresp / gradgrad, or spec_lmax)")
+            self._check_resp(qm)
             o["T0"] = self.T0(*L, norm=norm)
-            o["T1"] = self.T1(*L, clpp, norm=norm, nq=nq_T2, qmin=qmin, qmax=qm)
+            o["T1"] = self.T1(*L, clpp, norm=norm, nq=nq_T1, qmin=qmin, qmax=qm)
             if n_rings:
-                (o["T2"], t), _ = self.rings(*L, clpp, bispectrum, norm=norm, n=n_rings, qmin=qmin, qmax=qm)
+                (o["T2"], t), err = self.rings(*L, clpp, bispectrum, norm=norm, bnorm=bnorm, n=n_rings, qmin=qmin, qmax=qm)
                 if bispectrum is not None:
                     o["T32"] = t
         for i in range(n):
@@ -1588,17 +1603,19 @@ class FlatKernels(PackedEstimators):
             ok = (p >= qmin) & (p <= qm)
             w = np.where(ok, 2 * p ** 4 / (q ** 4 + p ** 4) * wq * K, 0.0)               # (K is symmetric in the two modes)
             if b is not None:
-                o["P32"] += (r[m] if m < n else 1.0) * _fnorm(L[m], norm, "lens") * np.sum(
+                o["P32"] += (r[m] * _fnorm(L[m], norm, "lens") if m < n else 1.0) * np.sum(
                     w * b(q, p, np.full(len(q), L[m] + self.shift)))
             if m < n:
                 lo = k._loops()
                 r2 = np.zeros(len(q), complex)
-                ok &= np.maximum(q, p) <= have - self.lmax
+                ok &= np.maximum(q, p) <= self._resp_end() - self.lmax
                 r2[ok] = lo.R2u(v3, -qv[ok], est=k.z) * lo._mean_norm(2, k.z, L[m], norm)
                 o["P2"] += np.sum(w * r2 * _interp(clpp, q - self.shift) * _interp(clpp, p - self.shift))
         o = {a: _real(v) for a, v in o.items()}
         o["raw"] = sum(o.values())
         o["rd"] = sum(o.get(a, 0.0) for a in ("signal", "M", "P2", "P32", "T2", "T32"))
+        if err is not None:
+            o.update(zip(("T2_err", "T32_err") if bispectrum is not None else ("T2_err",), map(float, err)))
         return o
 
     @staticmethod
@@ -1613,23 +1630,31 @@ class FlatKernels(PackedEstimators):
             return up, mir, probe
         return None
 
-    def _r2u_grid(self, Lv, qv, est, mspec):
-        """Evaluate R2u(Lv, qv, est=est), using reflection symmetry q_y -> -q_y when checked on `probe`."""
+    @staticmethod
+    def _mirrored(kernel, qv, mspec):
+        """kernel(qv), for a kernel of lens modes qv that is +-conj under the reflection q_y -> -q_y for estimators of definite
+        parity: calculated for half of the modes (mspec: _mirror_spec), and for all if the modes `probe` do not confirm this."""
         if mspec is None:
-            return self.R2u(Lv, qv, est=est)
+            return kernel(qv)
         up, mir, probe = mspec
         r = np.empty(len(qv), complex)
-        both = self.R2u(Lv, qv[np.concatenate([up, mir[probe]])], est=est)
+        both = kernel(qv[np.concatenate([up, mir[probe]])])
         r[up] = both[:len(up)]
         a, b = both[len(up):], np.conj(r[up[probe]])
-        tol = 1e-9 * max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
-        if np.all(np.abs(a - b) <= tol):
+        sc = max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+        if sc == 0.0:
+            r[mir] = kernel(qv[mir]) if np.any(r[up]) else 0.0
+        elif np.all(np.abs(a - b) <= 1e-9 * sc):
             r[mir] = np.conj(r[up])
-        elif np.all(np.abs(a + b) <= tol):
+        elif np.all(np.abs(a + b) <= 1e-9 * sc):
             r[mir] = -np.conj(r[up])
         else:
-            r[mir] = self.R2u(Lv, qv[mir], est=est)
+            r[mir] = kernel(qv[mir])
         return r
+
+    def _r2u_grid(self, Lv, qv, est, mspec):
+        """R2u(Lv, qv, est=est), with its reflection symmetry"""
+        return self._mirrored(lambda q: self.R2u(Lv, q, est=est), qv, mspec)
 
     # ---- second-order mean-squared power-spectrum bias N^(2)_M ----------------------------------------------------
     def N2_Mu(self, Ls, clpp, nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
@@ -1661,11 +1686,7 @@ class FlatKernels(PackedEstimators):
                 what = f"the default qmax = max(2 lmax, lmax + {N2M_QMAX_MARGIN}) = {qm}"
             raise ValueError(f"clpp ends at L' = {len(clpp) - 1} < {what}: give C^phiphi to there (or a smaller "
                              "qmax to truncate the lens modes deliberately)")
-        need = self.lmax + min(int(np.ceil(qm)), N2M_QMAX_MARGIN)
-        have = min(len(self.Cg), len(self.Ht) if self.Ht is not None else len(self.Cg)) - 1
-        if have < need:
-            raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, "
-                             "needed for the second-order response of N2_M (Cresp / gradgrad, or spec_lmax)")
+        self._check_resp(qm)
         if not 0 < float(qmin) < float(qm):
             raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qm}")
         if len(Ls) == 0:
@@ -1718,13 +1739,12 @@ class FlatKernels(PackedEstimators):
         if not len(ind):
             return out.real
         self = self._loops()
-        cl = np.asarray(cl, float)
+        qv, wq = self._lens_modes(cl, nq, qmin, qmax, None)
+        mspec = self._mirror_spec(nq, len(qv), True)
+        c = _interp(np.asarray(cl, float), self._t(qv))
         for i, L in zip(ind, Lp):
             v = np.array([L + self.shift, 0.0])
-            with warnings.catch_warnings():                      # (S3u is not used)
-                warnings.filterwarnings("ignore", message="the response spectra end")
-                qv, wq, Ku, _ = self.pair_loops(v, -v, cl, nq=nq, qmin=qmin, qmax=qmax, kinds=(field, field))
-            c = np.interp(np.hypot(*qv.T) - self.shift, np.arange(len(cl)), cl)
+            Ku = self._mirrored(lambda q: self._pair_loops(v, -v, q, (field, field), second=False)[0], qv, mspec)
             out[i] = np.sum(wq * Ku * c) * self._mean_norm(0, self.x, L, norm) * np.conj(self._mean_norm(1, self.y, L, norm))
         return _real_arr(out)
 
@@ -1741,11 +1761,7 @@ class FlatKernels(PackedEstimators):
         qm = max(2 * self.lmax, self.lmax + N2M_QMAX_MARGIN) if qmax is None else float(qmax)
         if not 0 < float(qmin) < float(qm):
             raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qm}")
-        need = self.lmax + min(int(np.ceil(qm)), N2M_QMAX_MARGIN)
-        have = min(len(self.Cg), len(self.Ht) if self.Ht is not None else len(self.Cg)) - 1
-        if have < need:
-            raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, needed for "
-                             "the second-order response (Cresp / gradgrad, or spec_lmax)")
+        self._check_resp(qm)
         if len(Ls) == 0:
             return np.zeros(0, complex)
         qv, wq = self.qgrid(nq, qmin=float(qmin), qmax=float(qm))

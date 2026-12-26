@@ -25,13 +25,14 @@ def _spline_table(lnk, y):
 class LensBispectrum:
     """B(L1, L2, L3): the bispectrum of the convergence for arrays of triangle sides,
 
-        LSS:       int dchi W^3 / chi^4 [2 F2(k1, k2) P(k1) P(k2) + 2 perms],  k = (L + 1/2) / chi,
+        LSS:       int dchi W^3 / r^4 [2 F2(k1, k2) P(k1) P(k2) + 2 perms],  k = (L + 1/2) / r,
         post-Born: the second-order convergence on each side, sum over the sides L3 of
                    -2 L1.L2 / (L1 L2)^2 [(L1.L3) M(L1, L2) + (L2.L3) M(L2, L1)], with L3 = L1 + L2,
-                   M(L, L') = int dchi W^2 / chi^2 P(L / chi) C^kk_L'(chi, chi*).  The products of vectors are functions of the
+                   M(L, L') = int dchi W^2 / r^2 P(L / r) C^kk_L'(chi, chi*).  The products of vectors are functions of the
                    squares of the three sides, with L(L + 1) in place of L^2: this is their value on the full sky.
 
-    P is the matter power spectrum of CAMB and F2 the second-order kernel.  fit selects the model:
+    P is the matter power spectrum of CAMB, r the comoving angular-diameter distance (chi in a flat universe) and F2 the second-order
+    kernel.  fit selects the model:
         "GM"      kernel with the coefficients fitted to simulations by Gil-Marin et al. (2012), and the non-linear spectrum (default)
         "SC"      the same with the coefficients of Scoccimarro & Couchman (2001)
         "tree"    the kernel of perturbation theory with the non-linear spectrum, the "tree-level" result of the two papers above
@@ -40,7 +41,8 @@ class LensBispectrum:
     B.lss(L1, L2, L3, fit=None), B.postborn(...) and B.terms(...) give the terms separately, for any fit, from the
     same instance; B.select(parts, fit) is a copy with another choice that shares the tables, to pass to N32 or N32_cross.
     pars: camb.CAMBparams (default the fiducial model of spectra.camb_spectra, with changes in kw).
-    kmax: of the calculated matter power, in 1/Mpc (above it a power law).  The result is zero if one of the sides is.
+    kmax: of the calculated matter power, in 1/Mpc (above it a power law).  The result is zero if one of the sides is; the triangle
+    inequality is not checked.
     Reconstruction.N32 and FlatKernels.terms and rings interpolate it from a table, which is made at the first call and
     kept (flatsky.n32.tabulated); for many triangles elsewhere use a TabulatedBispectrum."""
 
@@ -85,9 +87,18 @@ class LensBispectrum:
         self.dchi = self.chistar / nchi
         self.chi = chi = (np.arange(nchi) + 0.5) * self.dchi
         self.z = z = np.interp(chi, chig, zg)
-        kern = 1.5 * pars.omegam * (pars.H0 / 299792.458) ** 2 * (1 + z) * chi      # W(chi, chi_s) = kern (1 - chi / chi_s)
-        self.W = kern * (1 - chi / self.chistar)
-        self._Ws = kern[None] * np.clip(1 - chi[None] / chi[:, None], 0, None)      # [source, lens]
+        K = -pars.omk * (pars.H0 / 299792.458) ** 2                                   # curvature
+
+        def fK(x):
+            """Comoving angular-diameter distance for the comoving distance x"""
+            if K == 0:
+                return x
+            y = np.sqrt(abs(K))
+            return (np.sin(y * x) if K > 0 else np.sinh(y * x)) / y
+        self.r = r = fK(chi)
+        kern = 1.5 * pars.omegam * (pars.H0 / 299792.458) ** 2 * (1 + z) * r           # W(chi, chi_s) = kern r(chi_s - chi) / r(chi_s)
+        self.W = kern * fK(self.chistar - chi) / fK(self.chistar)
+        self._Ws = kern[None] * fK(np.clip(chi[:, None] - chi[None], 0, None)) / r[:, None]      # [source, lens]
         self._Pnl, self._Plin = (RectBivariateSpline(zs, self._lnk, np.log(p)) for p in (p_nl, p_lin))
         # Pre-evaluate exact 1D cubic spline tables along uniform ln(k) at the fixed chi slices
         self._tab_nl = _spline_table(self._lnk, self._Pnl(z, self._lnk))
@@ -167,10 +178,10 @@ class LensBispectrum:
             if len(uL) * 2 < n:
                 Pu, fu, Cu = self._leg_data(uL, fit, need_abc, need_C)
                 return Pu[inv], (tuple(x[inv] for x in fu) if fu is not None else None), (Cu[inv] if Cu is not None else None)
-        k = (L[:, None] + 0.5) / self.chi
+        k = (L[:, None] + 0.5) / self.r
         P = self._power(k, fit)
         f = self._abc(k, fit) if need_abc else None
-        C = (P * (self.W / self.chi ** 2 * self.dchi)) @ self._Ws.T if need_C else None
+        C = (P * (self.W / self.r ** 2 * self.dchi)) @ self._Ws.T if need_C else None
         return P, f, C
 
     def _eval_chunk(self, Ls, parts, fit):
@@ -184,7 +195,7 @@ class LensBispectrum:
         res = {}
         if need_lss:
             f = [x[1] for x in legs]
-            w = self.W ** 3 / self.chi ** 4 * self.dchi
+            w = self.W ** 3 / self.r ** 4 * self.dchi
             out = []
             for i, j, m in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
                 mu = np.clip((qs[i] ** 2 - qs[j] ** 2 - qs[m] ** 2) / (2.0 * qs[j] * qs[m]), -1.0, 1.0)
@@ -200,7 +211,7 @@ class LensBispectrum:
             res["lss"] = np.array(out)
         if need_pb:
             C = [x[2] for x in legs]
-            ww = self.W ** 2 / self.chi ** 2 * self.dchi
+            ww = self.W ** 2 / self.r ** 2 * self.dchi
             M = lambda a, b: (P[a] * C[b]) @ ww                                                     # noqa: E731
             out = []
             s = [L * (L + 1) for L in Ls]

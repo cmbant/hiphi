@@ -89,12 +89,13 @@ part is that of Pratten & Lewis (2016), in its full-sky form with L(L + 1) in pl
 `B.lss(...)`, `B.postborn(...)` and `B.terms(...)` give the parts of the bispectrum.
 
 `N32` interpolates a `LensBispectrum` from a table, which is made at the first call (about 2 s) and kept.
-`tabulate=True` makes one for your own slow function, which must then be defined to 2 Lmax; for several calls, pass
-`hiphi.TabulatedBispectrum(B, Lmax)` instead. `parts=True` returns separately the mean term (one estimator at first and
-one at second order in the lenses) and the pair term (a ring of a first- and a second-order link). RDN0 removes
-neither. `rec.N32_cross(Ls, B)` is the bias of the cross-spectrum with an external field a, such as galaxies, with `B`
-the bispectrum of two lens modes and a (`L3`). For lmax 3000 and 12 multipoles N32 takes about 10 s for T and 50 s for
-GMV on two threads.
+`tabulate=True` makes one for your own slow function, which must then be defined to twice the largest lens mode, 2 (lmax
++ 2000) by default; for several calls, pass `hiphi.TabulatedBispectrum(B, rec.lmax + 2001)` instead. `parts=True`
+returns separately the mean term (one estimator at first and one at second order in the lenses) and the pair term (a
+ring of a first- and a second-order link). RDN0 removes neither. `rec.N32_cross(Ls, B)` is the bias of the
+cross-spectrum with an external field a, such as galaxies, with `B` the bispectrum of two lens modes and a (`L3`), which
+is not symmetric in all its arguments and cannot be tabulated. For lmax 3000 and 12 multipoles N32 takes about 10 s for
+T and 50 s for GMV on two threads.
 
 ## Dependence on the spectra
 
@@ -128,6 +129,7 @@ the bare last step with the full C^phiphi: for deep polarization it is up to an 
 reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)). Pass `tracers=hiphi.LensingTracers(...)`
 to include external tracers of the lenses ([iterative.md](iterative.md#other-tracers-of-the-lenses)), and call `it.rho2()`
 for the squared correlation of the combined estimate with the true lenses (with N0 + N1 by default).
+There is no N^(3/2) or bispectrum of the lenses for this model (`N32`, `bispectrum` are of a `Reconstruction`).
 
 ## Lower level
 

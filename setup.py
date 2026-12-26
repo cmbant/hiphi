@@ -17,7 +17,7 @@ class OptionalBuildExt(build_ext):
             print(f"hiphi: building {ext.name} failed ({e}); it will be compiled at first use", file=sys.stderr)
 
 
-omp = [] if sys.platform == "darwin" else ["-fopenmp"]
+omp = [] if sys.platform == "darwin" else ["-fopenmp"]         # (the option for the vectorized loops needs no library)
 if os.environ.get("HIPHI_NATIVE", "1") == "1":
     arch = ["-march=native"]
 elif sysconfig.get_platform().endswith(("x86_64", "amd64")):
@@ -32,7 +32,7 @@ def ext(name, src):
     with open(src, "rb") as f:
         tag = hashlib.sha1(f.read()).hexdigest()
     return Extension(name, [src], define_macros=[("HIPHI_PYMODULE", "1"), ("HIPHI_SRC_HASH", f'"{tag}"')],
-                     depends=["src/hiphi/_module.h"], extra_compile_args=["-O3"] + arch + omp, extra_link_args=omp,
+                     depends=["src/hiphi/_module.h"], extra_compile_args=["-O3"] + arch + (omp or ["-fopenmp-simd"]), extra_link_args=omp,
                      libraries=["m"])
 
 

@@ -574,7 +574,15 @@ def test_resp_normalization_terms_and_n32m(cmb):
     est_none.field = None
     k_ng = hiphi.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen)
     k_nr = hiphi.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen, resp=rec.response())
-    assert np.isclose(k_nr.terms(10, 10, 10, rec.clpp, bispectrum=B, norm="phi", n_rings=0)["signal"], 1e-12, rtol=1e-12)
+    assert np.isclose(k_nr.terms(10, 10, 10, rec.clpp, bispectrum=B, norm="phi", bnorm="phi", n_rings=0)["signal"], 1e-12, rtol=1e-12)
+    with pytest.raises(ValueError, match="norm"):
+        k_nr.terms(10, 10, 10, rec.clpp, bnorm="bad", n_rings=0)
+    with pytest.raises(ValueError, match="norm"):
+        k_nr.rings(10, 10, 10, rec.clpp, bnorm="bad", n=2 ** 6, nrep=2)
+    with pytest.raises(ValueError, match="shape"):
+        k_nr.terms(10, 10, 10, rec.clpp, tracers=[rec.clpp], bispectrum=lambda a, b, c: 1.0, n_rings=0)
+    assert np.isclose(k_nr.terms(10, 10, 10, rec.clpp, bispectrum=lambda a, b, c: [1e-12] * len(a),
+                                 norm="phi", bnorm="phi", n_rings=0)["signal"], 1e-12, rtol=1e-12)
     assert np.allclose(k_nr.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8))
                        / k_ng.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8)), R_loop / R_full, rtol=1e-10)
     # FlatKernels.N1 validates Ls, handles empty Ls and zeros L < lmin_L consistently with N2_M
@@ -585,3 +593,39 @@ def test_resp_normalization_terms_and_n32m(cmb):
         k_grid.N1([-1], rec.clpp)
     with pytest.raises(ValueError):
         k_grid.N1(np.array([[10, 20]]), rec.clpp)
+
+
+def test_grid_options(kern):
+    """Options of the other kind of grid are errors, not ignored."""
+    rec, _ = kern
+    with pytest.raises(ValueError):
+        rec.bispectrum(dl=10)
+    with pytest.raises(ValueError):
+        rec.bispectrum(grid="cart", nr=64)
+
+
+def test_n1_is_pair_loop(kern):
+    """N1 from half of the lens modes against the sum of pair_loops over all of them."""
+    rec, _ = kern
+    for curl in (False, True):
+        r = hiphi.Reconstruction(rec.exp, "TEB", curl=curl, spec=rec.spec)
+        k = r.bispectrum(nr=96, nphi=64)
+        a = k.N1([200], r.clpp, field="curl" if curl else "lens", nq=(12, 12), norm="phi")[0]
+        L = np.array([200 + k.shift, 0.0])
+        qv, wq, Ku, _ = k.pair_loops(L, -L, r.clpp, nq=(12, 12), kinds=(("curl",) * 2 if curl else ("lens",) * 2))
+        c = np.interp(np.hypot(*qv.T) - k.shift, np.arange(len(r.clpp)), r.clpp)
+        assert abs(a) > 0 and np.isclose(a, (np.sum(wq * Ku * c) * abs(k._mean_norm(0, k.x, 200, "phi")) ** 2).real, rtol=1e-9)
+
+
+def test_mirrored_zero_probe():
+    """_mirrored does not assume +conj when the probe modes are all zero."""
+    from hiphi.flatsky.bispectrum import FlatKernels
+    qv = np.array([[r * np.cos(a), r * np.sin(a)] for r in (10.0, 20.0) for a in (np.arange(8) + 0.5) * 2 * np.pi / 8])
+    mspec = FlatKernels._mirror_spec((2, 8), len(qv), True)
+    up, _, probe = mspec
+    probe_angles = {round(np.arctan2(abs(y), x), 6) for x, y in qv[up[probe]]}
+    # odd in qy (r[mir] == -conj(r[up])), zero on every probe angle
+    kernel = lambda q: np.array([0.0 if round(np.arctan2(abs(y), x), 6) in probe_angles else y for x, y in q], complex)  # noqa: E731
+    got = FlatKernels._mirrored(kernel, qv, mspec)
+    assert np.allclose(got, kernel(qv))
+    assert np.all(FlatKernels._mirrored(lambda q: np.zeros(len(q), complex), qv, mspec) == 0)

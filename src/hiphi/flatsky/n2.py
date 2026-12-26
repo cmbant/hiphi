@@ -277,7 +277,8 @@ class FlatN2(PackedEstimators):
     """N2 pair bias of estimators x, y on the flat sky.
 
     Cresp: (lr + 1, 3, 3) TEB response spectra to any lr >= lmax (the intermediate momenta of f2 exceed the CMB
-    multipoles; zero beyond lr); clpp: C^phiphi_L.  dl: lattice spacing (default
+    multipoles; taken as zero beyond lr, so give them to well above lmax: Reconstruction uses all of its spectra);
+    clpp: C^phiphi_L.  dl: lattice spacing (default
     lmax / 100, at most 30); shift: a full-sky multipole l is the
     flat-sky wavenumber |l| = l + shift (as FlatSkyBiases); qmax: largest lens mode (default lmax + 2000;
     clpp must reach it) and qmin: smallest (both applied to both lens modes; N2u can override qmin).

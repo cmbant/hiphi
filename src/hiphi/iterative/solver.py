@@ -27,6 +27,7 @@ of R^F + Cpp^-1. Pixel noise uses the observed-sky Fisher and mean-field respons
 (loose early, tightened to cg_tol as the gradient norm drops); each evaluation is a warm-started Wiener filter
 (wiener.py) and one quadratic gradient (operators.grad_qd).
 """
+import copy
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -307,6 +308,7 @@ class MAPLensing:
         if lu < ld or lu > nspec or Lmax > nspec:
             raise ValueError(f"need lmax <= lmax_unl <= {nspec} and Lmax <= {nspec}")
         self.exp, self.fields, self.sky = exp, fields, sky
+        self._mf_cache = {}
         self.prec, self.chol_max = prec, int(chol_max)
         self.ring_lmax = ring_lmax
         self.curl = bool(curl)
@@ -436,7 +438,7 @@ class MAPLensing:
         H0 = self.RF + self.prior
         self.H0inv = np.where(keep, 1.0 / (np.maximum(H0 + Rh, 0.5 * H0) + ~keep), 0.0)
 
-        # Optional joint curl block (Phase P6 item 2)
+        # Optional joint curl block
         if self.curl:
             if cloo is None:
                 if "oo" in spec and np.any(np.asarray(spec["oo"], float)[1:Lmax + 1] > 0):
@@ -613,7 +615,7 @@ class MAPLensing:
     def band_power(self, a, b=None, edges=None):
         """Band powers of lensing coefficients in the layout of this solver (packed alm to Lmax or n x n Fourier grid:
         estimates res.phi[i], res.normalized(...), the input of simulate): the cross-power of a and b (default the
-        power of a) averaged over the modes with edges[i] <= L < edges[i + 1].  Returns (mean L of the modes of each
+        power of a) averaged over the modes up to Lmax with edges[i] <= L < edges[i + 1].  Returns (mean L of the modes of each
         band, band power), with nan in empty bands (on an even flat grid without its Nyquist row and column); on the
         full sky, edges=None gives (L, spectrum) at every multipole."""
         a = np.asarray(a)
@@ -623,7 +625,8 @@ class MAPLensing:
         if self.sky == "flat":
             if edges is None:
                 raise ValueError("the flat sky needs band edges")
-            return annular_power(a, self.op.box, np.asarray(edges, float), b=b, shift=self.op.shift)
+            return annular_power(a, self.op.box, np.asarray(edges, float), b=b, shift=self.op.shift,
+                                 lmax=self.Lmax)
         cl = alm_power(a, b)
         L = np.arange(self.Lmax + 1.0)
         if edges is None:
@@ -769,6 +772,30 @@ class MAPLensing:
             setattr(self, attr, np.where(keep_m, 1.0 / (R_mode + prior_m + ~keep_m), 0.0))
         return getattr(self, attr)
 
+    @staticmethod
+    def _qe_seed(seed):
+        """The seed of the QE mean-field simulations for `seed`, that of the MAP ones: other random numbers."""
+        if seed is None or isinstance(seed, (np.random.Generator, np.random.BitGenerator)):
+            return seed
+        if isinstance(seed, (int, np.integer)) and seed >= 0:
+            return int(seed) + 1000003
+        s = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
+        return np.random.SeedSequence(s.entropy, spawn_key=(*s.spawn_key, 1000003), pool_size=s.pool_size)
+
+    def _mean_field_at_0(self, kind, wf, n_sims, seed, method, cg_tol, cg_maxiter, cg_method):
+        """mc_mean_field at phi = 0 with the filter wf ("map": self.wf, "qe": self.wf_qe).  It does not depend on the data: the
+        last one of each kind is kept for the next run with the same options (and an integer seed)."""
+        def new():
+            return mc_mean_field(self.op, wf, None, self.Lmax, n_sims=n_sims, seed=seed, method=method, cg_tol=cg_tol,
+                                 cg_maxiter=cg_maxiter, cg_method=cg_method, curl=self.curl)
+        if not isinstance(seed, (int, np.integer)):
+            return new()
+        key = (n_sims, int(seed), method, cg_tol, cg_maxiter, cg_method)
+        old = self._mf_cache.get(kind)
+        if old is None or old[0] != key:
+            old = self._mf_cache[kind] = (key, new())
+        return copy.deepcopy(old[1])                              # (the caller may change the arrays)
+
     @property
     def _qe_method(self):
         return self.cg_method if self.cg_method in ("whitened", "dual_fcg") else "data"
@@ -847,10 +874,8 @@ class MAPLensing:
                 self.wf._cache_phi0_pert(d, u_qe, xbar)
         gqd, gqd_c = self.op.grad_qd(st0, wf_qe.unstack(xbar), wf_qe.unstack(xwf), self.Lmax)
         if mf_qe is None and self.mf != "none":
-            mf_qe, minfo = mc_mean_field(self.op, wf_qe, None, self.Lmax, n_sims=mf_sims, seed=mf_seed + 1000003,
-                                         method=mf_method, cg_tol=self._mf_tol(mf_cg_tol, cg_tol, qe_method),
-                                         cg_maxiter=cg_maxiter, cg_method=qe_method,
-                                         curl=self.curl)
+            mf_qe, minfo = self._mean_field_at_0("qe", wf_qe, mf_sims, self._qe_seed(mf_seed), mf_method,
+                                                  self._mf_tol(mf_cg_tol, cg_tol, qe_method), cg_maxiter, qe_method)
             _warn_cg("qe_start: the Wiener filter of the mean-field simulations", minfo["cg_bad"], minfo["n_sims"])
         if mf_qe is not None:
             self._check_mf_layout(mf_qe, "mf_qe")
@@ -933,7 +958,8 @@ class MAPLensing:
         nside = getattr(self.noise, "nside", None)
         grid = (f" on {self.op.n} x {self.op.n} pixels" if self.sky == "flat" else
                 f" on HEALPix nside {nside}" if nside is not None else "")
-        out = (f"{self.sky}-sky {self.fields}{grid}, data to l = {self.lmax}, unlensed CMB to {self.lmax_unl}, lenses to "
+        sky = "cap of the full" if hasattr(self.op, "_cap") else self.sky
+        out = (f"{sky}-sky {self.fields}{grid}, data to l = {self.lmax}, unlensed CMB to {self.lmax_unl}, lenses to "
                f"{self.Lmax}: cg_method '{self.cg_method}'")
         if self.noise.is_isotropic:
             return out + ", isotropic noise"
@@ -1377,7 +1403,7 @@ class MAPLensing:
         return J, (G, Gc), aux
 
     def run(self, t=None, e=None, b=None, n_iter=None, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
-            grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=20, mf_seed=0,
+            grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=None, mf_seed=0,
             mf_method="sig_cv", mf_cg_tol=None, mf0=None, mf_qe=None, callback=None, cg_tol_adapt=True, cg_tol_max=None,
             ew_gamma=2e-2, tracer_maps=None):
         """MAP estimate from the data (t, e, b) (isotropic harmonic) or (t, q, u) (pixel noise; unused fields may be
@@ -1387,9 +1413,11 @@ class MAPLensing:
         within 0.004 of its final value after 10-12, while phi itself is still 6-20% from the maximum).  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
         quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi (or `(phi, omega)` tuple when
         curl=True), e.g. res.phi[-1] of an earlier run, or that MAPResult itself (with its omega, mf0 and mf_qe), to
-        continue it.  For Monte Carlo mean-field modes ("hybrid",
-        "mc0", "mc", and "linear" with pixel noise), `mf_sims`, `mf_seed` and `mf_method` control the simulation ensemble, and precomputed `mf0` /
-        `mf_qe` may be passed in to reuse across data realizations (20 simulations leave a noise of 10-25% of phi for a masked
+        continue it (with a new mf0 if mf_sims differs).  "newton" saves the filter of "qe" and is often faster for masked maps.
+        For Monte Carlo mean-field modes ("hybrid",
+        "mc0", "mc", and "linear" with pixel noise), `mf_sims` (default 20), `mf_seed` and `mf_method` control the simulation ensemble.
+        Further runs of this solver with the same options use the same mean fields at phi = 0, whatever the data, and precomputed
+        `mf0` / `mf_qe` may be passed in (20 simulations leave a noise of 10-25% of phi for a masked
         temperature map at lmax 1500; use a few hundred for a final result).  mf_cg_tol: Wiener-filter tolerance of the simulations at
         phi = 0; by default the looser of cg_tol and 1e-3 (1e-5 for cg_method "whitened"), which adds an error of at most a few
         per cent of the noise of 10 simulations (lower it for thousands of them; "mc" uses cg_tol).  With `cg_tol_adapt=True` (default), uses an
@@ -1410,7 +1438,7 @@ class MAPLensing:
         mf0_split = mf0_n = None
         if isinstance(init, MAPResult):
             if init.solver is self:
-                if mf0 is None:
+                if mf0 is None and (mf_sims is None or init.mf0_n in (None, int(mf_sims))):
                     mf0, mf0_split, mf0_n = init.mf0, init.mf0_split, init.mf0_n
                 mf_qe = init.mf_qe if mf_qe is None else mf_qe
             # The arrays below can still seed a compatible new solver; its mean fields
@@ -1422,11 +1450,11 @@ class MAPLensing:
             warnings.warn("explicit harmonic noise has no matching Experiment QE, using Newton start", stacklevel=2)
             init = "newton"
         mc_mf = None
+        mf_sims = 20 if mf_sims is None else int(mf_sims)
         if self._mf_const:
             if mf0 is None:
-                mf0, minfo = mc_mean_field(self.op, self.wf, None, self.Lmax, n_sims=mf_sims, seed=mf_seed,
-                                           method=mf_method, cg_tol=self._mf_tol(mf_cg_tol, cg_tol, self.cg_method),
-                                           cg_maxiter=cg_maxiter, cg_method=self.cg_method, curl=self.curl)
+                mf0, minfo = self._mean_field_at_0("map", self.wf, mf_sims, mf_seed, mf_method,
+                                                   self._mf_tol(mf_cg_tol, cg_tol, self.cg_method), cg_maxiter, self.cg_method)
                 _warn_cg("MAPLensing.run: the Wiener filter of the phi = 0 mean-field simulations", minfo["cg_bad"],
                          minfo["n_sims"])
                 mf0_split = minfo.get("split")

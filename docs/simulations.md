@@ -10,7 +10,7 @@ estimator does not use may be `None`. `rec.normalize(xbar)` normalizes it.
 from hiphi import maps
 grid = maps.GLGrid(2 * rec.lmax + rec.Lmax, rec.Lmax, thin=True)     # reuse the geometry over simulations
 k = rec.normalize(maps.qe_alm(rec, *maps.gaussian_alm(rec.Ctot, rng=1), grid=grid), "kappa")
-ratio = maps.alm_power(k) / rec.N0()                     # one Gaussian simulation: 1 within the noise
+ratio = maps.alm_power(k)[1:] / rec.N0()[1:]             # one Gaussian simulation: 1 within the noise (from L = 1)
 ```
 
 `fields2=(tlm2, elm2, blm2)` gives the symmetrized estimator of two skies. A list of estimators (e.g. gradient and curl)
@@ -20,11 +20,12 @@ fraction of the cost.
 ## A periodic flat box
 
 `flatsky` has the same functions on a periodic box: `qe_flat`, `gaussian_teb`, `annular_power`, `annular_average`,
-`normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`, `split_power_flat` and `mean_field_flat`. Pass a `FlatGrid` to `qe_flat`
-to reuse the product grid and weights over an ensemble. The lattice must reach the lmax of the estimator.
-`normalize_flat` uses the spherical response by default, and `response="flat"` the flat-sky response, which differs at L
-of a few; for a unit response at the per-mille level give a calibration from simulations, `response(rec, n, box,
-shift)`.
+`normalize_flat`, `mc_rdn0_flat`, `mc_n1_flat`, `split_power_flat` and `mean_field_flat`. `teb_from_maps` makes their
+Fourier coefficients from maps of T, Q and U (in the convention of HEALPix, as `FlatPixelNoise`), `maps_from_teb` does
+the inverse, and `lgrid` has the wavevectors. Pass a `FlatGrid` to `qe_flat` to reuse the product grid and weights over
+an ensemble. The lattice must reach the lmax of the estimator. `normalize_flat` uses the spherical response by default,
+and `response="flat"` (`flat_response()`) the flat-sky response, which differs at L of a few; for a unit response at the
+per-mille level give a calibration from simulations, `response(rec, n, box, shift)`.
 
 ## Realization-dependent N0
 

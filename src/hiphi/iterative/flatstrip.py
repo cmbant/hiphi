@@ -240,6 +240,12 @@ def _low_rank_tile(B, cut, p):
     return U[:, keep] * np.sqrt(ev / (1.0 - ev))
 
 
+def _tile_edges(n, nc):
+    """First pixels of nc >= 2 cells of similar size on a periodic axis of n pixels, and of the images of the first two"""
+    edge = np.round(np.arange(nc) * n / nc).astype(int)
+    return np.r_[edge, n, n + edge[1]]
+
+
 class _TileSchwarz:
     """Overlapping Schwarz approximation of the inverse of A = I + S^1/2 B^T P^T w P B S^1/2 for any weight map w (see
     the module docstring).
@@ -337,7 +343,7 @@ class _TileSchwarz:
             # exactly 4 tiles also when the cells do not divide n (coverage that varies inside a hole spoils the
             # convergence)
             nc_ax = max(2, int(round(n / core)))
-            edge = np.round(np.arange(nc_ax + 2) * n / nc_ax).astype(int)
+            edge = _tile_edges(n, nc_ax)
             spans = [(edge[i], edge[i + 2] - edge[i]) for i in range(nc_ax)]
             dens = 1.25 * np.count_nonzero(snr[:, g] > cut) / n ** 2         # modes above the truncation per pixel
             for i, wi in spans:
@@ -380,8 +386,7 @@ class _TileSchwarz:
         self._diag = np.zeros(nc * n * n)                    # the identity part of the tile inverses
         for idx, _ in items:
             self._diag += np.bincount(idx.ravel(), minlength=len(self._diag))
-        self.n_tiles, self.n_factors = sum(len(t[0]) for t in items), len(Vs)
-        self.max_rank = max((V.shape[1] for V in Vs), default=0)
+        self.n_tiles = sum(len(t[0]) for t in items)
         self._nbytes = int(sum(V.nbytes for V in Vs))
         self._dtype = dtype
 

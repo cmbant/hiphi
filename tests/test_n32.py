@@ -262,3 +262,18 @@ def test_n1_field(cmb, fields, curl):
         assert np.allclose(k.N1(Ls, cl, f, norm="phi", nq=(12, 8)) * (np.array(Ls) * (np.array(Ls) + 1.0) / 2) ** 2, a, rtol=1e-10)
     with pytest.raises(ValueError, match="kinds"):
         k.N1(Ls, cl, "phi")
+
+
+def test_table_checks(cmb):
+    """A function that is not symmetric cannot be tabulated, and a table that ends below qmax gives a warning."""
+    from hiphi.flatsky.n32 import TabulatedBispectrum
+    with pytest.raises(ValueError, match="not symmetric"):
+        TabulatedBispectrum(lambda a, b, c: 1 / (a * b * (c + 10.0)), 1000.0)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=10, lmax_T=200, lmax_P=200)
+    rec = hiphi.Reconstruction(exp, "T", spec=cmb, Lmax=220)
+    T = TabulatedBispectrum(lambda a, b, c: 1 / (a * b * c), 400.0)
+    with pytest.warns(UserWarning, match="ends at 400"):
+        rec.N32([100], T, dl=25.0, nq=(6, 8), nq_mean=(8, 8), qmax=600.0)
+    k = rec.bispectrum(nr=48, nphi=32)
+    with pytest.warns(UserWarning, match="ends at 400"):
+        k.rings(100, 100, 100, rec.clpp, T, n=2 ** 8, nrep=2, qmax=600.0)

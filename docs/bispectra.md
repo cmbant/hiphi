@@ -31,11 +31,13 @@ The rings are six-dimensional integrals: `k.rings(L1, L2, L3, rec.clpp, B)` retu
 quasi-Monte Carlo integration, to about 1% in a second (`n`, or `n_rings` of `terms`, for more points). They evaluate
 the bispectrum of the lenses at about 10^5 to 10^6 triangles, so they interpolate a `LensBispectrum` from a table, which
 is made at the first call (about 2 s) and kept. Tabulate a slow function of your own with `hiphi.TabulatedBispectrum(B,
-2 * rec.lmax)`. `n_rings=0` leaves the rings out.
+2 * rec.lmax)`. `n_rings=0` leaves the rings out, and `T2_err` and
+`T32_err` are their errors in `terms`.
 
 ## Kernels
 
-All take `norm="kappa"` (default), `"phi"` or `"deflection"`; non-lensing fields are not rescaled.
+All take `norm="kappa"` (default), `"phi"` or `"deflection"`; non-lensing fields are not rescaled. Methods that take a
+bispectrum `B` also take `bnorm="kappa"` for the normalization of its lensing legs (tracer legs are as given).
 
 | method | kernel |
 |---|---|

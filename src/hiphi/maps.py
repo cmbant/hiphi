@@ -196,21 +196,23 @@ class GLGrid:
 
     def __init__(self, band, mmax=0, nthreads=None, thin=False):
         self.band, self.mmax = int(band), int(mmax)
-        self.nring = band // 2 + 1
-        top = max(band, 2 * mmax)
-        self.nphi = ducc0.fft.good_size(top + 1)
-        th = ducc0.misc.GL_thetas(self.nring)
-        nphi = np.full(self.nring, self.nphi)
+        self.nring = self.band // 2 + 1
+        self._set_rings(ducc0.misc.GL_thetas(self.nring), ducc0.misc.GL_weights(self.nring, 1), thin)
+        self.nthreads = nthreads or config.NTHREADS
+
+    def _set_rings(self, th, w, thin):
+        """The geometry and the pixel weights for the rings at colatitudes th of Gauss-Legendre weights w (sum 4 pi for a sphere)"""
+        top = max(self.band, 2 * self.mmax)
+        full = ducc0.fft.good_size(top + 1)
+        nphi = np.full(len(th), full)
         if thin:
             need = np.minimum(top, np.ceil(top * np.sin(th) + 100.0 + top / 50.0)).astype(int) + 1
-            sizes = {k: min(ducc0.fft.good_size(int(k)), self.nphi) for k in np.unique(need)}
+            sizes = {k: min(ducc0.fft.good_size(int(k)), full) for k in np.unique(need)}
             nphi = np.array([sizes[k] for k in need])
-        self.thin = bool(thin)
-        self.geom = dict(theta=th, nphi=_u64(nphi), phi0=np.zeros(self.nring),
+        self.thin, self.nphi = bool(thin), int(nphi.max())
+        self.geom = dict(theta=th, nphi=_u64(nphi), phi0=np.zeros(len(th)),
                          ringstart=_u64(np.concatenate([[0], np.cumsum(nphi)[:-1]])))
-        # pixel weights (sum = 4 pi)
-        self.wpix = np.repeat(ducc0.misc.GL_weights(self.nring, 1) / nphi, nphi)
-        self.nthreads = nthreads or config.NTHREADS
+        self.wpix = np.repeat(w / nphi, nphi)
 
     def mtop(self, lmax):
         """Largest order m of coefficients to lmax that the grid needs (CapGrid: those that reach the cap)"""
@@ -313,23 +315,11 @@ class CapGrid(GLGrid):
         if n == 0:
             raise ValueError("no rings within the radius")
         th = np.ascontiguousarray(th_full[:n], dtype=float)
-        top = max(self.band, 2 * self.mmax)
-        nphi_full = ducc0.fft.good_size(top + 1)
-        if thin:
-            need = np.minimum(top, np.ceil(top * np.sin(th) + 100.0 + top / 50.0)).astype(int) + 1
-            sizes = {k: min(ducc0.fft.good_size(int(k)), nphi_full) for k in np.unique(need)}
-            nphi = np.array([sizes[k] for k in need])
-        else:
-            nphi = np.full(n, nphi_full)
-        self.thin = bool(thin)
-        self.nring, self.nphi = n, int(nphi.max())
-        self.geom = dict(theta=th, nphi=_u64(nphi), phi0=np.zeros(n),
-                         ringstart=_u64(np.concatenate([[0], np.cumsum(nphi)[:-1]])))
-        w_ring = ducc0.misc.GL_weights(nring_full, 1)[:n]
-        self.wpix = np.repeat(w_ring / nphi, nphi)
+        self.nring = n
+        self._set_rings(th, ducc0.misc.GL_weights(nring_full, 1)[:n], thin)
         if self.taper:
             x = np.clip((self.radius - th) / self.taper, 0, 1)
-            self.wpix *= np.repeat(x - np.sin(2 * np.pi * x) / (2 * np.pi), nphi)
+            self.wpix *= np.repeat(x - np.sin(2 * np.pi * x) / (2 * np.pi), self.geom["nphi"].astype(int))
         self.nthreads = nthreads or config.NTHREADS
 
     def mtop(self, lmax):
@@ -630,6 +620,38 @@ def _conj_match(a, b, tol=1e-13):
     return 0
 
 
+def _conj_partners(groups, leg_conj):
+    """The groups of terms whose product map is sigma = +-1 times the complex conjugate of that of an earlier group, leg by leg.
+    groups: {key: (terms, signs)}, with key[0] the spin; leg_conj(key2, leg2, key1, leg1): sigma for the maps of two legs, or 0.
+    Returns {key: (key of the earlier group, sigma)}, and the set of these earlier groups."""
+    def match(k2, k1):
+        (terms2, signs2), (terms1, signs1) = groups[k2], groups[k1]
+        if len(terms2) != len(terms1):
+            return 0
+        sig, used = 0, set()
+        for t2, s2 in zip(terms2, signs2):
+            for j, t1 in enumerate(terms1):
+                sg = 0 if j in used else s2 * signs1[j] * leg_conj(k2, t2.A, k1, t1.A) * leg_conj(k2, t2.B, k1, t1.B)
+                if sg and sig in (0, sg):
+                    sig = sg
+                    used.add(j)
+                    break
+            else:
+                return 0
+        return sig
+    partner, keep = {}, set()
+    if _STRUCTURAL_CONJ:
+        keys = list(groups)
+        for i2, k2 in enumerate(keys):
+            for k1 in keys[:i2]:
+                sig = match(k2, k1) if k1[0] == -k2[0] and k1 not in partner else 0
+                if sig:
+                    partner[k2] = (k1, sig)
+                    keep.add(k1)
+                    break
+    return partner, keep
+
+
 def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None, _legs=None):
     """Unnormalized estimator xbar_LM of `est` (estimators.Estimator, or a Reconstruction) for real sky fields with
     ducc0/healpy-layout coefficients tlm, elm, blm (to lmax >= est.lmax, truncated to est.lmax; fields that the
@@ -782,34 +804,7 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
             conj_cache[k] = sig
         return conj_cache[k]
 
-    def group_conj(group2, group1):
-        """sigma = +-1 if the product map of the (terms, signs) group2 is sigma conj(that of group1), term by term; else 0."""
-        (terms2, signs2), (terms1, signs1) = group2, group1
-        if len(terms2) != len(terms1):
-            return 0
-        sig, used = 0, set()
-        for t2, s2 in zip(terms2, signs2):
-            for j, t1 in enumerate(terms1):
-                sg = 0 if j in used else s2 * signs1[j] * leg_conj(t2.A, t1.A) * leg_conj(t2.B, t1.B)
-                if sg and sig in (0, sg):
-                    sig = sg
-                    used.add(j)
-                    break
-            else:
-                return 0
-        return sig
-
-    partner, keep = {}, set()
-    if _STRUCTURAL_CONJ:
-        keys = list(work)
-        for i2, k2 in enumerate(keys):
-            for k1 in keys[:i2]:
-                if k1[0] == -k2[0] and k1 not in partner:
-                    sig = group_conj(work[k2][0], work[k1][0])
-                    if sig:
-                        partner[k2] = (k1, sig)
-                        keep.add(k1)
-                        break
+    partner, keep = _conj_partners({k: g for k, (g, _) in work.items()}, lambda k2, l2, k1, l1: leg_conj(l2, l1))
     # Count pending opposite-spin work groups so we only retain product maps that can still be reused (by the
     # numerical comparison of the product maps, for conjugate groups the test above does not recognize)
     rem_spin = {}
@@ -997,21 +992,29 @@ def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True,
         data = list(data)
     power, store = _pair_power(rec, grid, norm, nthreads, cache, splits)
 
-    est = []
-    sd = store(data)
-    for pair in sims:
-        if len(pair) != 2:
-            raise ValueError("sims must be pairs (S, S') of simulations, each (tlm, elm, blm)")
-        S1, S2 = pair
-        if splits:
-            S1, S2 = list(S1), list(S2)
-        s1, s2 = store(S1), store(S2)
-        est.append(2 * (power(data, S1, sd, s1) + power(data, S2, sd, s2)) - 2 * power(S1, S2, s1, s2))
+    return _mean_err(_rdn0_samples(power, store, data, sims, splits))
+
+
+def _mean_err(est):
+    """Mean of a list of arrays and its standard error (nan for one)"""
     if not est:
         raise ValueError("need at least one pair of simulations")
     est = np.array(est)
     err = est.std(0, ddof=1) / np.sqrt(len(est)) if len(est) > 1 else np.full(est.shape[1], np.nan)
     return est.mean(0), err
+
+
+def _rdn0_samples(power, store, data, sims, splits):
+    """The estimate of the realization-dependent N0 from each pair of simulations (mc_rdn0, flatsky.maps.mc_rdn0_flat)"""
+    est = []
+    sd = store(data)
+    for pair in sims:
+        if len(pair) != 2:
+            raise ValueError("sims must be pairs (S, S') of simulations, each a sky of T, E and B")
+        S1, S2 = (list(S) for S in pair) if splits else pair
+        s1, s2 = store(S1), store(S2)
+        est.append(2 * (power(data, S1, sd, s1) + power(data, S2, sd, s2)) - 2 * power(S1, S2, s1, s2))
+    return est
 
 
 def rd_bispectrum(qe, bispectrum, data, sims, tracer=None, mean_field=None):
@@ -1129,6 +1132,11 @@ def mc_n1(rec, same, diff, grid=None, norm="kappa", nthreads=None, cache=True, g
     norm; the analytic counterpart is rec.N1(), plus at second order in C^phiphi the pair bias rec.N2 (not N2_M:
     the two skies of a pair do not share the CMB, so the mean response of the estimate vanishes)."""
     power, store = _pair_power(rec, grid, norm, nthreads, cache)
+    return _mean_err(_n1_samples(power, store, same, diff, group))
+
+
+def _n1_samples(power, store, same, diff, group):
+    """The estimate of N1 from each group of pairs of simulations (mc_n1, flatsky.maps.mc_n1_flat)"""
     group = int(group)
     if group < 1:
         raise ValueError("group must be at least 1")
@@ -1152,14 +1160,10 @@ def mc_n1(rec, same, diff, grid=None, norm="kappa", nthreads=None, cache=True, g
             tot = 0.0
             for pair in pairs:
                 if len(pair) != 2:
-                    raise ValueError("same and diff must be pairs (S, S') of simulations, each (tlm, elm, blm)")
+                    raise ValueError("same and diff must be pairs (S, S') of simulations, each a sky of T, E and B")
                 X, Y = pair
                 tot = tot + power(X, Y, legs(X), legs(Y))
             return tot / len(pairs)
 
         est.append(2 * (mean_power(cs) - mean_power(cd)))
-    if not est:
-        raise ValueError("need at least one pair of simulations")
-    est = np.array(est)
-    err = est.std(0, ddof=1) / np.sqrt(len(est)) if len(est) > 1 else np.full(est.shape[1], np.nan)
-    return est.mean(0), err
+    return est

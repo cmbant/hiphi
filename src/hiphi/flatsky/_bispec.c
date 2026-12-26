@@ -1,6 +1,6 @@
 /*
  * Fast OpenMP C kernels for flatsky.bispectrum.FlatKernels (general separable quadratic estimators):
- *   eval_G_grid_c, r2u_single_c, r2u_c, su_c, t0u_c, pair_loops_c, ring110_c, response_c.
+ *   eval_G_grid_c, r2u_c, su_c, t0u_c, pair_loops_c, ring110_c, response_c.
  *
  * Works for arbitrary Estimator objects (any number of terms, spins, complex weights), active spin
  * subsets of size na in {1, 2, 3} (1x1 for T, 2x2 for EB, 3x3 for TEB), first-order responses
@@ -517,50 +517,6 @@ int eval_G_grid_c(int nl, const double *lv, const double *w, double Lx, double L
     return status;
 }
 
-int r2u_single_c(int nl, const double *lv, const double *w, double L1x, double L1y,
-                  double q1x, double q1y, double q3x, double q3y, int k1, int k2,
-                  const EstData *Ex, const SpecData *S,
-                  double *out_re, double *out_im, int nthreads) {
-    int status = 0;
-    int na = S->na, nn = na * na;
-    double v1x = (k1 == FIELD_LENS) ? q1x : -q1y;
-    double v1y = (k1 == FIELD_LENS) ? q1y : q1x;
-    double v2x = (k2 == FIELD_LENS) ? q3x : -q3y;
-    double v2y = (k2 == FIELD_LENS) ? q3y : q3x;
-    double sr = 0.0, si = 0.0;
-    #pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads) if(nl > 256) reduction(+:sr,si) reduction(|:status)
-    for (int a = 0; a < nl; a++) {
-        double lx = lv[2 * a], ly = lv[2 * a + 1];
-        double lpx = L1x - lx, lpy = L1y - ly;
-        double rl, rlp;
-        double complex el, elp, G[9];
-        EVAL_OR_SKIP(eval_G_geom(Ex, S->shift, S->edge, lx, ly, lpx, lpy, G, &rl, &rlp, &el, &elp));
-        double l3x = -lpx, l3y = -lpy;
-        double complex e3 = (rlp > 0.0) ? -elp : 1.0;
-        double complex u1[3], u3[3], acc[9];
-        for (int ia = 0; ia < na; ia++) {
-            u1[ia] = cpow_int(conj(el), S->b_vals[ia]);
-            u3[ia] = cpow_int(conj(e3), S->b_vals[ia]);
-        }
-        for (int k = 0; k < nn; k++) acc[k] = 0.0;
-        accum_f2_geom(S, lx, ly, rl, el, NULL, v1x, v1y, v2x, v2y, 1.0, acc);
-        accum_f2_term(S, lx - q1x, ly - q1y, v1x, v1y, v2x, v2y, -1.0, acc);
-        accum_f2_term(S, lx - q3x, ly - q3y, v1x, v1y, v2x, v2y, -1.0, acc);
-        accum_f2_geom(S, l3x, l3y, rlp, e3, NULL, v1x, v1y, v2x, v2y, 1.0, acc);
-        double complex s_ = 0.0;
-        for (int ia = 0; ia < na; ia++) {
-            double complex u1a = u1[ia];
-            for (int ib = 0; ib < na; ib++)
-                s_ += G[ia * na + ib] * u1a * u3[ib] * acc[ia * na + ib];
-        }
-        s_ *= w[a];
-        sr += creal(s_); si += cimag(s_);
-    }
-    *out_re = sr;
-    *out_im = si;
-    return status;
-}
-
 int r2u_c(int nl, const double *lv, const double complex *Gw, double L1x, double L1y,
            int nq, const double *q1v, const double *q3v, int k1, int k2,
            const SpecData *S, double complex *out, int nthreads) {
@@ -807,13 +763,13 @@ int pair_loops_c(int nl, const double *lv, const double complex *Gw, double L1x,
     int need_cl_0 = (kind0 == FIELD_AMP || kind0 == FIELD_TAU || kind0 == FIELD_ROT);
     int need_cg_1 = (kind1 == FIELD_LENS || kind1 == FIELD_CURL || S->n_ht <= 0);
     int need_cl_1 = (kind1 == FIELD_AMP || kind1 == FIELD_TAU || kind1 == FIELD_ROT);
-    for (int k = 0; k < nq; k++) { K_out[k] = 0.0; S_out[k] = 0.0; }
+    for (int k = 0; k < nq; k++) { K_out[k] = 0.0; if (S_out) S_out[k] = 0.0; }
 
     #pragma omp parallel num_threads(nthreads) reduction(|:status)
     {
         double complex *Kt = (double complex *)calloc((size_t)nq + 1, sizeof(double complex));
-        double complex *St = (double complex *)calloc((size_t)nq + 1, sizeof(double complex));
-        if (!Kt || !St) status = 1;
+        double complex *St = S_out ? (double complex *)calloc((size_t)nq + 1, sizeof(double complex)) : NULL;
+        if (!Kt || (S_out && !St)) status = 1;
 
         #pragma omp for schedule(dynamic, 16)
         for (int a = 0; a < nl; a++) {
@@ -836,12 +792,13 @@ int pair_loops_c(int nl, const double *lv, const double complex *Gw, double L1x,
             if (need_cl_1) interp_mat(S->Cl_pair, S->n_cl, nn, r_la - S->shift, Cl_la);
 
             double complex u3_la[3];
-            double complex e_mla = (r_la > 0.0) ? -e_la : 1.0;
-            for (int ia = 0; ia < na; ia++) u3_la[ia] = cpow_int(conj(e_mla), S->b_vals[ia]);
-
             FixedP P_s0, P_s01;
-            prep_fixed_p(S, -L3x - lax, -L3y - lay, &P_s0);
-            prep_fixed_p(S, -lax, -lay, &P_s01);
+            if (S_out) {
+                double complex e_mla = (r_la > 0.0) ? -e_la : 1.0;
+                for (int ia = 0; ia < na; ia++) u3_la[ia] = cpow_int(conj(e_mla), S->b_vals[ia]);
+                prep_fixed_p(S, -L3x - lax, -L3y - lay, &P_s0);
+                prep_fixed_p(S, -lax, -lay, &P_s01);
+            }
 
             for (int q = 0; q < nq; q++) {
                 double qx = qv[2 * q], qy = qv[2 * q + 1];
@@ -887,6 +844,7 @@ int pair_loops_c(int nl, const double *lv, const double complex *Gw, double L1x,
                 double complex sk = 0.0;
                 for (int k = 0; k < nn; k++) sk += H[k] * F2[k];
                 Kt[q] += sk;
+                if (!S_out) continue;
 
                 double complex *Hs = H;
                 double complex Hs_buf[9];
@@ -935,7 +893,7 @@ int pair_loops_c(int nl, const double *lv, const double complex *Gw, double L1x,
 
         if (!status) {
             #pragma omp critical
-            for (int k = 0; k < nq; k++) { K_out[k] += Kt[k]; S_out[k] += St[k]; }
+            for (int k = 0; k < nq; k++) { K_out[k] += Kt[k]; if (S_out) S_out[k] += St[k]; }
         }
 
         free(Kt);
@@ -1997,7 +1955,7 @@ int r2u_real_c(int nl, const double *lv, const double *Gw, double L1x, double L1
 }
 
 /* pair_loops: the legs l, L1 - l of x are fixed, the batch has the legs l' = q - L1 + l and L2 - l' of y */
-typedef struct { VLeg l, m; vd Gt[9], Mx[6], My[6]; double L2[2], L3[2]; int kind0, kind1; } PairFix;
+typedef struct { VLeg l, m; vd Gt[9], Mx[6], My[6]; double L2[2], L3[2]; int kind0, kind1, second; } PairFix;
 
 AINL void pair_batch(int na, const VBatch *b, const PairFix *P, const EstDataReal *Ey, const SpecDataReal *S, vd *K, vd *St) {
     VLeg n, k, p;
@@ -2012,6 +1970,7 @@ AINL void pair_batch(int na, const VBatch *b, const PairFix *P, const EstDataRea
     v_transpose(na, H, A);
     v_f(na, S, &k, &P->l, P->kind1, F);
     *K = v_dot(na, A, F);
+    if (!P->second) { *St = vset(0.0); return; }
     if (P->kind0 != FIELD_LENS) {
         v_spec(S, FIELD_LENS, &n);
         v_f(na, S, &P->m, &n, FIELD_LENS, F);
@@ -2033,29 +1992,31 @@ int pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, do
     int status = 0;
     const int na = S->na;
     double L3x = -L1x - L2x, L3y = -L1y - L2y;
-    for (int k = 0; k < nq; k++) { K_out[k] = 0.0; S_out[k] = 0.0; }
+    for (int k = 0; k < nq; k++) { K_out[k] = 0.0; if (S_out) S_out[k] = 0.0; }
 
     #pragma omp parallel num_threads(nthreads) reduction(|:status)
     {
         double *Kt = (double *)calloc((size_t)nq + 1, sizeof(double));
-        double *St = (double *)calloc((size_t)nq + 1, sizeof(double));
-        if (!Kt || !St) status = 1;
+        double *St = S_out ? (double *)calloc((size_t)nq + 1, sizeof(double)) : NULL;
+        if (!Kt || (S_out && !St)) status = 1;
 
         #pragma omp for schedule(dynamic, 16)
         for (int a = 0; a < nl; a++) {
             if (status) continue;
             double lx = lv[2 * a], ly = lv[2 * a + 1], mx = L1x - lx, my = L1y - ly;
-            double Mx[6] = {0.0}, My[6] = {0.0};
-            PairFix P = {.L2 = {L2x, L2y}, .L3 = {L3x, L3y}, .kind0 = kind0, .kind1 = kind1};
+            PairFix P = {.L2 = {L2x, L2y}, .L3 = {L3x, L3y}, .kind0 = kind0, .kind1 = kind1, .second = S_out != NULL};
             v_leg(vset(lx), vset(ly), &P.l);
             v_leg(vset(mx), vset(my), &P.m);
             v_spec(S, kind1, &P.l); v_spec(S, kind0, &P.m);
-            if (kind0 != FIELD_LENS) v_spec(S, FIELD_LENS, &P.m);
             for (int k = 0; k < na * na; k++) P.Gt[k] = vset(Gw[(size_t)a * na * na + k]);
-            /* the terms of f2 with the CMB modes -L3 - l and -l, linear in q */
-            accum_fixed_qlinear(S, -L3x - lx, -L3y - ly, L3x, L3y, -1.0, Mx, My);
-            accum_fixed_qlinear(S, -lx, -ly, L3x, L3y, 1.0, Mx, My);
-            for (int k = 0; k < 6; k++) { P.Mx[k] = vset(Mx[k]); P.My[k] = vset(My[k]); }
+            if (S_out) {
+                if (kind0 != FIELD_LENS) v_spec(S, FIELD_LENS, &P.m);
+                double Mx[6] = {0.0}, My[6] = {0.0};
+                /* the terms of f2 with the CMB modes -L3 - l and -l, linear in q */
+                accum_fixed_qlinear(S, -L3x - lx, -L3y - ly, L3x, L3y, -1.0, Mx, My);
+                accum_fixed_qlinear(S, -lx, -ly, L3x, L3y, 1.0, Mx, My);
+                for (int k = 0; k < 6; k++) { P.Mx[k] = vset(Mx[k]); P.My[k] = vset(My[k]); }
+            }
 
             VBatch b = {.n = 0};
             for (int q = 0; q < nq; q++) {
@@ -2066,14 +2027,14 @@ int pair_loops_real_c(int nl, const double *lv, const double *Gw, double L1x, do
                     vb_pad(&b, 2);
                     NA_CASES(na, pair_batch(1, &b, &P, Ey, S, &K, &T), pair_batch(2, &b, &P, Ey, S, &K, &T),
                              pair_batch(3, &b, &P, Ey, S, &K, &T));
-                    for (int k = 0; k < b.n; k++) { Kt[b.id[k]] += K[k]; St[b.id[k]] += T[k]; }
+                    for (int k = 0; k < b.n; k++) { Kt[b.id[k]] += K[k]; if (St) St[b.id[k]] += T[k]; }
                     b.n = 0;
                 }
             }
         }
         if (!status) {
             #pragma omp critical
-            for (int k = 0; k < nq; k++) { K_out[k] += Kt[k]; S_out[k] += St[k]; }
+            for (int k = 0; k < nq; k++) { K_out[k] += Kt[k]; if (S_out) S_out[k] += St[k]; }
         }
         free(Kt);
         free(St);
@@ -2282,7 +2243,7 @@ int ring_lensed_c(long n, const double *l, const double *q, const double *p, con
                 mat_mul_c(na, O, F, T);
                 mat_mul_c(na, T, G[(m + 1) / 2], O);
             }
-            /* f2(x5, x0) with the phases of the legs, as r2u_single_c */
+            /* f2(x5, x0) with the phases of the legs, as r2u_c */
             for (int t = 0; t < nn; t++) F[t] = 0.0;
             accum_f2_term(S, x[5][0], x[5][1], qx, qy, px, py, 1.0, F);
             accum_f2_term(S, x[5][0] + qx, x[5][1] + qy, qx, qy, px, py, -1.0, F);

@@ -184,7 +184,7 @@ def test_terms_tabulate(counted):
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
     rec = hiphi.Reconstruction(exp, "T", spec_lmax=1000)
     k, L, (B, n) = rec.bispectrum(nr=96, nphi=64), (150, 100, 200), counted
-    kw = dict(nq=(24, 16), nq_T2=(16, 16), qmax=600)
+    kw = dict(nq=(24, 16), nq_T1=(16, 16), qmax=600)
     r, _ = k.rings(*L, rec.clpp, B, n=2 ** 10, qmax=600)
     assert n == [TABLE]
     o = k.terms(*L, rec.clpp, bispectrum=B, n_rings=2 ** 10, **kw)
@@ -194,3 +194,35 @@ def test_terms_tabulate(counted):
     n.clear()
     q = k.terms(*L, rec.clpp, bispectrum=B, n_rings=0, **kw)
     assert np.isclose(q["P32"], d["P32"], rtol=1e-10, atol=0) and TABLE not in n
+    # the bispectrum is in the normalization bnorm, whatever that of the result
+    for norm in ("phi", "deflection"):
+        scale = np.prod([hiphi.field_norm(x, norm, "lens") / hiphi.field_norm(x, "kappa", "lens") for x in L])
+        o_n = k.terms(*L, rec.clpp, bispectrum=B, norm=norm, n_rings=2 ** 10, **kw)
+        for key in ("signal", "M", "P1", "T0", "T1", "P2", "P32", "T2", "T32", "raw", "rd"):
+            assert np.isclose(o_n[key], o[key] * scale, rtol=1e-10, atol=0)
+        r_n, _ = k.rings(*L, rec.clpp, B, norm=norm, n=2 ** 10, qmax=600)
+        assert np.allclose(r_n, r * scale, rtol=1e-10, atol=0)
+        f = lambda x: hiphi.field_norm(x, norm, "lens") / hiphi.field_norm(x, "kappa", "lens")          # noqa: E731, B023
+        c = k.terms(*L, rec.clpp, bispectrum=lambda *x: B(*x) * f(x[0]) * f(x[1]) * f(x[2]), norm=norm, bnorm=norm, n_rings=0, **kw)
+        assert np.allclose([c["signal"], c["P32"]], [q["signal"] * scale, q["P32"] * scale], rtol=1e-10, atol=0)
+        # tracers are as given
+        kk = np.asarray(rec.spec["kk"])
+        ell = np.arange(1.0, len(kk))
+        ka = np.r_[0, kk[1:] * f(ell)]
+        for m in (1, 2):
+            t0 = k.terms(*L, rec.clpp, tracers=[kk] * m, bispectrum=B, **kw)
+            t1 = k.terms(*L, rec.clpp, tracers=[ka] * m, bispectrum=B, norm=norm, **kw)
+            for key in t0:
+                assert np.isclose(t1[key], t0[key] * np.prod([f(x) for x in L[:3 - m]]), rtol=1e-10, atol=0), (key, m)
+
+
+@pytest.mark.parametrize("omk", [-0.05, 0.05])
+def test_curved_universe(omk):
+    """C^kappakappa of the model with spatial curvature against CAMB."""
+    p = camb.set_params(H0=67.0, ombh2=0.022, omch2=0.12, mnu=0.0, omk=omk, As=2.1e-9, ns=0.965)
+    p.set_for_lmax(3000, lens_potential_accuracy=2)
+    L = np.array([200, 500, 1000])
+    pp = camb.get_results(p).get_lens_potential_cls(2000, raw_cl=True)[:, 0]
+    m = hiphi.LensBispectrum(p)
+    kk = m._power((L[:, None] + 0.5) / m.r, "GM") @ (m.W ** 2 / m.r ** 2 * m.dchi)
+    assert np.allclose(kk, (L * (L + 1.0)) ** 2 / 4 * pp[L], rtol=0.02)

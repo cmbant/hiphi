@@ -14,26 +14,36 @@ from .. import config
 
 _LIB = None
 _LOCK = threading.Lock()
+# Compiler options in order of preference.  Without the OpenMP library (e.g. Apple clang) the kernels are single-threaded, but
+# still need the vectorized loops
+_FLAGS = ["-march=native", "-fopenmp"], ["-march=native", "-fopenmp-simd"], ["-fopenmp-simd"], []
 
 
-def _compile():
-    here = os.path.dirname(os.path.abspath(__file__))
-    src = os.path.join(here, "_smaps.c")
+def compile_kernels(src, quiet=False):
+    """The shared library compiled from the C source src, in config.cache_dir() (kept for later processes)."""
     cc = os.environ.get("CC", "cc")
     # keyed by the source, the compiler and the CPU (built with -march=native): installs or machines sharing the cache
     # (e.g. on a network file system) never load a library built for another instruction set
     with open(src, "rb") as f:
-        tag = hashlib.sha1(f.read() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
-    so = os.path.join(config.cache_dir(), f"hiphi_smaps_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
+        tag = hashlib.sha1(f.read() + repr(_FLAGS).encode() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
+    name = os.path.splitext(os.path.basename(src))[0]
+    so = os.path.join(config.cache_dir(), f"hiphi{name}_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
     if not os.path.exists(so):
         tmp = f"{so}.{os.getpid()}.{threading.get_ident()}.tmp"
-        cmd = shlex.split(cc)
-        base = cmd + ["-O3", "-shared", "-fPIC", src, "-o", tmp, "-lm"]
+        cmd, out = shlex.split(cc) + ["-O3"], ["-shared", "-fPIC", src, "-o", tmp, "-lm"]
+        kw = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if quiet else {}
         try:
-            subprocess.check_call(cmd + ["-O3", "-march=native", "-fopenmp"] + base[len(cmd) + 1:])
-        except (subprocess.CalledProcessError, OSError):
-            subprocess.check_call(base)            # no OpenMP (e.g. Apple clang): single-threaded kernels
-        os.replace(tmp, so)
+            for flags in _FLAGS:
+                try:
+                    subprocess.check_call(cmd + flags + out, **kw)
+                    break
+                except (subprocess.CalledProcessError, OSError):
+                    if flags is _FLAGS[-1]:
+                        raise
+            os.replace(tmp, so)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
     return so
 
 
@@ -61,7 +71,7 @@ def lib():
     return _LIB
 
 
-def library(module, src, compile):
+def library(module, src, quiet=False):
     """Path of the kernels: the extension module built at install time, unless the C source beside it is not the one
     it was built from (an editable install whose source was edited or updated since) or it was built for instructions
     that this CPU does not have, when the source is compiled at run time instead."""
@@ -69,7 +79,7 @@ def library(module, src, compile):
         path = importlib.import_module(module).__file__
     except ImportError:
         try:
-            return compile()
+            return compile_kernels(src, quiet)
         except (subprocess.CalledProcessError, OSError) as exc:
             raise ImportError(f"{module} was not built at install time and compiling {os.path.basename(src)} failed: a C "
                               "compiler (gcc or clang; set CC) and a writable cache directory (set HIPHI_CACHE) are "
@@ -87,7 +97,7 @@ def library(module, src, compile):
     except (AttributeError, OSError):
         pass                            # built before the hash was recorded
     try:
-        return compile()
+        return compile_kernels(src, quiet)
     except (subprocess.CalledProcessError, OSError) as exc:
         raise ImportError(f"{module} is out of date (or not for this CPU) and rebuilding {os.path.basename(src)} failed. "
                           "Install a matching binary build or rebuild the editable install.") from exc
@@ -95,7 +105,7 @@ def library(module, src, compile):
 
 def _load():
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_smaps.c")
-    dll = ctypes.CDLL(library("hiphi.fullsky._smaps", src, _compile))
+    dll = ctypes.CDLL(library("hiphi.fullsky._smaps", src))
     config.OPENMP_LIBS.append(dll)
     dll.accum_auto_c.restype = None
     dll.accum_lowL_q.restype = None

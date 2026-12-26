@@ -183,12 +183,13 @@ def test_qe_alm_packed_and_conjugate_exact(lmax=30, Lmax=40):
     assert np.allclose(both[1], ref_qe(est_curl, sky1), rtol=0, atol=1e-13 * np.abs(both[1]).max())
 
 
-def test_kernel_library_freshness(tmp_path):
+def test_kernel_library_freshness(tmp_path, monkeypatch):
     """The loader of the C kernels uses the installed extension only when it was built from the present source."""
     import importlib
     from hiphi.fullsky._clib import library
     import hiphi.fullsky._clib as cl
-    assert library("hiphi.fullsky._no_such_module", cl.__file__, lambda: "compiled") == "compiled"
+    monkeypatch.setattr(cl, "compile_kernels", lambda src, quiet=False: "compiled")
+    assert library("hiphi.fullsky._no_such_module", cl.__file__) == "compiled"
     src = os.path.join(os.path.dirname(cl.__file__), "_smaps.c")
     try:
         built = importlib.import_module("hiphi.fullsky._smaps").__file__
@@ -196,15 +197,16 @@ def test_kernel_library_freshness(tmp_path):
         pytest.skip("the extension module is not built")
     edited = tmp_path / "_smaps.c"
     edited.write_bytes(open(src, "rb").read() + b"\n/* edited */\n")
-    assert library("hiphi.fullsky._smaps", str(edited), lambda: "compiled") == "compiled"
-    assert library("hiphi.fullsky._smaps", str(tmp_path / "missing.c"), lambda: "compiled") == built
-    assert library("hiphi.fullsky._smaps", src, lambda: "compiled") in (built, "compiled")
+    assert library("hiphi.fullsky._smaps", str(edited)) == "compiled"
+    assert library("hiphi.fullsky._smaps", str(tmp_path / "missing.c")) == built
+    assert library("hiphi.fullsky._smaps", src) in (built, "compiled")
 
-    def fail():
+    def fail(src, quiet=False):
         raise OSError("no compiler")
+    monkeypatch.setattr(cl, "compile_kernels", fail)
     with pytest.raises(ImportError, match="out of date"):       # (its functions may have other arguments)
-        library("hiphi.fullsky._smaps", str(edited), fail)
-    assert library("hiphi.fullsky._smaps", str(tmp_path / "missing.c"), fail) == built
+        library("hiphi.fullsky._smaps", str(edited))
+    assert library("hiphi.fullsky._smaps", str(tmp_path / "missing.c")) == built
 
 
 def test_kernel_library_cpu(tmp_path, monkeypatch):
@@ -221,11 +223,38 @@ def test_kernel_library_cpu(tmp_path, monkeypatch):
         def __init__(self, ok):
             self.hiphi_src_hash = type("F", (), {"__call__": lambda self: tag})()
             self.hiphi_cpu_ok = lambda: ok
+    monkeypatch.setattr(cl, "compile_kernels", lambda src, quiet=False: "compiled")
     for ok, used in ((1, "built"), (0, "compiled")):
         monkeypatch.setattr(cl, "importlib", types.SimpleNamespace(
             import_module=lambda name: types.SimpleNamespace(__file__="built")))
         monkeypatch.setattr(cl, "ctypes", types.SimpleNamespace(CDLL=lambda path, ok=ok: Build(ok), c_char_p=ctypes.c_char_p))
-        assert cl.library("m", str(src), lambda: "compiled") == used
+        assert cl.library("m", str(src)) == used
+
+
+def test_kernel_compiler_options(tmp_path, monkeypatch):
+    """Without the OpenMP library the kernels are still compiled with the vectorized loops, and a failure is raised."""
+    import subprocess
+    import hiphi.fullsky._clib as cl
+    from hiphi import config
+    src = tmp_path / "_k.c"
+    src.write_text("int k(void) {return 1;}")
+    monkeypatch.setattr(config, "cache_dir", lambda: str(tmp_path))
+    calls = []
+
+    def cc(cmd, **kw):
+        calls.append(cmd)
+        if "-fopenmp" in cmd or broken:
+            raise subprocess.CalledProcessError(1, cmd)
+        open(cmd[cmd.index("-o") + 1], "w").close()
+    monkeypatch.setattr(cl.subprocess, "check_call", cc)
+    broken = True
+    with pytest.raises(subprocess.CalledProcessError):
+        cl.compile_kernels(str(src))
+    assert len(calls) == 4
+    broken = False
+    so = cl.compile_kernels(str(src))
+    assert os.path.exists(so) and len(calls) == 6 and {"-march=native", "-fopenmp-simd"} <= set(calls[-1])
+    assert cl.compile_kernels(str(src)) == so and len(calls) == 6
 
 
 def test_flat_lattice_and_band_checks(cmb):

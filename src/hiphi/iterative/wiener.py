@@ -23,14 +23,17 @@ Supported conjugate-gradient formulations:
     preconditioner M_J = M_|J| D Q_unl D^T M_|J|; for pixel noise, solves the pixel-space dual with the SPD
     Jacobian-weighted delensing Woodbury preconditioner (wrapped in M_low^1/2 on curved skies to remove the low-l
     high-SNR plateau).
-  * "dual_fcg" (pixel noise): truncated Flexible CG (Notay 2000) on the pixel-space dual A_dual(phi) y = W d,
-    preconditioned by a capped inner PCG solve of the cheap phi = 0 lensed-covariance dual operator A0_dual(Clen)
-    (no lensing transforms in the inner loop; ideal for high-SNR T and TEB).
+  * "dual_fcg" (pixel noise): PCG in harmonic space at phi = 0, with the ring-block, strip-block or tile preconditioners, and at a
+    lensed phi restarted flexible GMRES for the perturbation about that solution.  With prec="iso", and where these do not
+    apply: truncated Flexible CG (Notay 2000) on the pixel-space dual A_dual(phi) y = W d, preconditioned by a capped inner PCG
+    solve of the cheap phi = 0 lensed-covariance dual operator A0_dual(Clen) (no lensing transforms in the inner loop; ideal
+    for high-SNR T and TEB).
 
 Spectra are (lmax + 1, 3, 3) TEB matrices (estimators.teb_matrix); harmonic vectors are stacked arrays of the used
 fields ("T", "EB" or "TEB") in the coefficient layout of the operator (packed coefficients, or n x n Fourier grids).
 """
 import contextlib
+import copy
 import ctypes
 import hashlib
 import os
@@ -449,7 +452,7 @@ class _TwoLevelPrecond:
 
 
 class _MultigridPrecond:
-    """Strictly symmetric positive-definite harmonic multigrid preconditioner (Smith, Zahn & Dore 2007 Eq. A.4
+    """Strictly symmetric positive-definite flat-sky harmonic multigrid preconditioner (Smith, Zahn & Dore 2007 Eq. A.4
     block-LDU congruence V-cycle) for the whitened system A_0 = I + S B^T P^T N_pix^-1 P B S.
 
     Recursively splits l <= l_k into coarse (l <= l_k/2 on a degraded pixel grid) and fine (l > l_k/2 with
@@ -461,7 +464,6 @@ class _MultigridPrecond:
         self.noise = noise
         self.fields = fields
         C_arr = np.asarray(C, float)
-        self.curved = np.issubdtype(op.ells("dat").dtype, np.integer)
         lu = int(op.lmax_unl)
         ld = int(op.lmax_dat)
         self.lu, self.ld = lu, ld
@@ -476,69 +478,34 @@ class _MultigridPrecond:
             self.is_coarsest = True
             self.chol = None
             return
-        if self.curved:
-            max_per_f = int(chol_max) // len(active_c)
-            lc_chol = min(ld, 24, int(np.floor(np.sqrt(max_per_f + 4) - 1)))
-            self.is_coarsest = (ld <= max(lc_chol, 24))
-            if self.is_coarsest:
-                self.chol = _TwoLevelPrecond(op, noise, C_arr, fields, M_iso, chol_max=chol_max)
-                return
-            lc = max(ld // 2, lc_chol)
-            noise_c = noise.degrade(lc)
-
-            class _CurvedLightOp:
-                def __init__(self, lmax):
-                    self.lmax_dat = lmax
-                    self.lmax_unl = lmax
-                    self.nthreads = op.nthreads
-
-                def ells(self, space):
-                    return _alm_l(self.lmax_dat)
-
-                def dot(self, a, b):
-                    return op.dot(a, b)
-
-            op_c = _CurvedLightOp(lc)
-            self.coarse = _MultigridPrecond(op_c, noise_c, C_arr[:lc + 1], fields, chol_max=chol_max)
-            self.lc = lc
-            self.keep_c = _alm_l(lu) <= lc
-            self.keep_hi = ~self.keep_c
-        else:
-            dk = 2.0 * np.pi / op.box
-            max_per_f = int(chol_max) // len(active_c)
-            lc_chol = min(ld, max(int(np.floor(np.sqrt(max(max_per_f, 1) / np.pi) * dk - op.shift - 0.5)), 0))
-            lc = max(ld // 2, lc_chol)
-            need_nc = max(8, 2 * int(np.ceil((lc + op.shift + 1.0) / dk)) + 2)
-            nc = op.n
-            while nc % 2 == 0 and nc // 2 >= need_nc:
-                nc //= 2
-            self.is_coarsest = (ld <= lc_chol) or (nc == op.n and lc >= ld) or (lc_chol < 2)
-            if self.is_coarsest:
-                self.chol = _TwoLevelPrecond(op, noise, C_arr, fields, M_iso, chol_max=chol_max)
-                return
-            from .operators import FlatLensingOp
-            noise_c = noise if (nc == op.n and lc == ld) else noise.degrade(nc, lc)
-            op_c = FlatLensingOp(nc, op.box, lc, lc, band=2 * lc, epsilon=1e-5, nthreads=op.nthreads)
-            self.coarse = _MultigridPrecond(op_c, noise_c, C_arr[:lc + 1], fields, chol_max=chol_max)
-            self.lc = lc
-            self.nc, self.pc, self.qc = nc, (nc + 1) // 2, nc // 2
-            self.mask_c = op_c.band_dat
-            m_big = np.zeros((op.n, op.n), bool)
-            FlatLensingOp._copy_quads(m_big, self.mask_c, self.pc, self.qc)
-            self.mask_big = m_big
+        dk = 2.0 * np.pi / op.box
+        max_per_f = int(chol_max) // len(active_c)
+        lc_chol = min(ld, max(int(np.floor(np.sqrt(max(max_per_f, 1) / np.pi) * dk - op.shift - 0.5)), 0))
+        lc = max(ld // 2, lc_chol)
+        need_nc = max(8, 2 * int(np.ceil((lc + op.shift + 1.0) / dk)) + 2)
+        nc = op.n
+        while nc % 2 == 0 and nc // 2 >= need_nc:
+            nc //= 2
+        self.is_coarsest = (ld <= lc_chol) or (nc == op.n and lc >= ld) or (lc_chol < 2)
+        if self.is_coarsest:
+            self.chol = _TwoLevelPrecond(op, noise, C_arr, fields, M_iso, chol_max=chol_max)
+            return
+        from .operators import FlatLensingOp
+        noise_c = noise if (nc == op.n and lc == ld) else noise.degrade(nc, lc)
+        op_c = FlatLensingOp(nc, op.box, lc, lc, band=2 * lc, epsilon=1e-5, nthreads=op.nthreads)
+        self.coarse = _MultigridPrecond(op_c, noise_c, C_arr[:lc + 1], fields, chol_max=chol_max)
+        self.lc = lc
+        self.nc, self.pc, self.qc = nc, (nc + 1) // 2, nc // 2
+        self.mask_c = op_c.band_dat
+        m_big = np.zeros((op.n, op.n), bool)
+        FlatLensingOp._copy_quads(m_big, self.mask_c, self.pc, self.qc)
+        self.mask_big = m_big
 
     def _apply_A0(self, u):
         Su = self.S(u)
-        if self.curved:
-            Sd = Su if self.lu == self.ld else np.stack([_cut(a, self.ld) for a in Su])
-            NSu = self.noise.apply_Ninv(Sd)
-            Nu = NSu if self.lu == self.ld else np.stack([_cut(a, self.lu) for a in NSu])
-            return u + self.S(Nu)
         return u + self.S(self.noise.apply_Ninv(Su * self.op.band_dat))
 
     def _restrict(self, r):
-        if self.curved:
-            return r[:, self.keep_c]
         from .operators import FlatLensingOp
         rc = np.empty((r.shape[0], self.nc, self.nc), complex)
         for i in range(r.shape[0]):
@@ -547,10 +514,6 @@ class _MultigridPrecond:
         return rc
 
     def _prolongate(self, xc):
-        if self.curved:
-            out = np.zeros((xc.shape[0], len(self.keep_c)), complex)
-            out[:, self.keep_c] = xc
-            return out
         from .operators import FlatLensingOp
         n = self.op.n
         out = np.zeros((xc.shape[0], n, n), complex)
@@ -563,7 +526,7 @@ class _MultigridPrecond:
             return self.M_iso(r)
         if self.is_coarsest:
             return self.chol(r)
-        hi = self.keep_hi[None, :] if self.curved else (~self.mask_big)[None, :, :]
+        hi = ~self.mask_big[None, :, :]
         r_hi = np.where(hi, r, 0.0)
         xf1 = np.where(hi, self.M_iso(r_hi), 0.0)
         rc = self._restrict(r - self._apply_A0(xf1))
@@ -928,32 +891,6 @@ def _cap_slepian_modes_z(lmax, R_rad, thresh=0.30):
         for idx in np.flatnonzero(ev > thresh)[::-1]:
             modes.append((int(m), float(ev[idx]), V[:, idx]))
     return modes
-
-
-def _slepian_modes_to_alms(modes, lmax, center_vec, nthreads=1):
-    """Rotate north-pole cap Slepian modes into real orthonormal packed alm vectors centered at `center_vec`."""
-    li, _ = packed_index(int(lmax))
-    nalm = len(li)
-    m_starts = np.zeros(int(lmax) + 2, dtype=int)
-    for m in range(int(lmax) + 1):
-        m_starts[m + 1] = m_starts[m] + (int(lmax) + 1 - m)
-    c = np.asarray(center_vec, float)
-    c = c / np.linalg.norm(c)
-    beta = float(np.arccos(np.clip(c[2], -1.0, 1.0)))
-    alpha = float(np.arctan2(c[1], c[0]))
-    need_rot = beta > 1e-10
-    alms = []
-    for m, _, vl in modes:
-        l_start = max(m, 2)
-        s0 = m_starts[m] + (l_start - m)
-        s1 = s0 + len(vl)
-        for ph in ((1.0,) if m == 0 else (1.0 / np.sqrt(2.0), 1j / np.sqrt(2.0))):
-            a = np.zeros(nalm, dtype=np.complex128)
-            a[s0:s1] = ph * vl
-            if need_rot:
-                a = ducc0.sht.rotate_alm(np.ascontiguousarray(a), int(lmax), 0.0, beta, alpha, nthreads=nthreads)
-            alms.append(a)
-    return alms
 
 
 def _spin0_leg_chunk(lmax, theta, mvals):
@@ -1497,6 +1434,8 @@ def _parse_l_mb_caps(l_mb_max):
     if l_mb_max is None:
         return {"T": None, "E": None, "B": None}
     if isinstance(l_mb_max, dict):
+        if not set(l_mb_max) <= set("TEBP"):
+            raise ValueError(f"the keys of ring_lmax are T, E, B or P (E and B), not {sorted(set(l_mb_max) - set('TEBP'), key=str)}")
         return {
             "T": None if l_mb_max.get("T") is None else int(l_mb_max["T"]),
             "E": None if l_mb_max.get("E", l_mb_max.get("P")) is None else int(l_mb_max.get("E", l_mb_max.get("P"))),
@@ -4149,20 +4088,10 @@ class _CongruenceRingPrecond:
         return out
 
     def apply_dat(self, r_dat, M_iso_dat=None):
-        if hasattr(self.M_unl, "apply_dat_batch"):
-            return self.apply_dat_batch(r_dat[None], M_iso_dat=M_iso_dat)[0]
-        y = self._T(self.M_unl.apply_dat(self._D(r_dat), M_iso_dat=self.M_iso_d))
-        if self._zero_B_unl:
-            y = y.copy()
-            y[-1] = self._m_iso_B * r_dat[-1]
-        return y
+        return self.apply_dat_batch(r_dat[None], M_iso_dat=M_iso_dat)[0]
 
     def apply_dat_batch(self, R_dat, M_iso_dat=None):
-        if hasattr(self.M_unl, "apply_dat_batch"):
-            Dr = self._apply_D_fast(R_dat)
-            Y = self.M_unl.apply_dat_batch(Dr, M_iso_dat=self.M_iso_d)
-            return self._apply_T_fast(Y, R_dat)
-        return np.stack([self.apply_dat(r, M_iso_dat=M_iso_dat) for r in R_dat])
+        return self._apply_T_fast(self.M_unl.apply_dat_batch(self._apply_D_fast(R_dat), M_iso_dat=self.M_iso_d), R_dat)
 
     def apply_batch(self, R_batch):
         nalm_in = R_batch.shape[-1]
@@ -5106,6 +5035,16 @@ class WienerFilter:
         self.op, self.fields, self.noise = op, fields, noise
         lu = int(op.lmax_unl)
         ld = int(op.lmax_dat)
+        if lu < ld:
+            raise ValueError(f"lmax_unl = {lu} of the operator is below lmax_dat = {ld}")
+        ref = noise.op if noise.is_isotropic else noise
+        if hasattr(op, "box") != hasattr(ref, "box"):
+            raise ValueError(f"the noise model ({type(noise).__name__}) and the operator ({type(op).__name__}) are for different skies")
+        for k in ("n", "box", "shift", "lmax_dat"):
+            if k == "lmax_dat" or hasattr(ref, "box"):
+                a, b = getattr(op, k, None), getattr(ref, k, None)
+                if not np.isclose(a, b, rtol=1e-12, atol=0):
+                    raise ValueError(f"the noise model has {k} = {b}, and the operator {a}")
         C_arr = np.asarray(C, float)
         if len(C_arr) < lu + 1:
             raise ValueError(f"C ends at l = {len(C_arr) - 1} < lmax_unl = {op.lmax_unl}")
@@ -5126,7 +5065,7 @@ class WienerFilter:
         self._zero_B = ("E" in fields) and not (np.any(C_arr[:lu + 1, :, 2]) or np.any(C_arr[:lu + 1, 2, :]))
         Ninv_mean = noise.mean_Ninv_spec("full")
         self.M_iso = self.S.one_plus_inv(PerMode(op, Ninv_mean, "unl", fields))
-        self._M_iso_len, self._N_unl_arg = None, N_unl
+        self._M_iso_len, self._M_2l_len, self._N_unl_arg = None, None, N_unl
         if prec not in ("auto", "iso", "twolevel", "multigrid", "ring", "tiles", "cap"):
             raise ValueError("prec must be 'auto', 'iso', 'twolevel', 'multigrid', 'ring', 'tiles' or 'cap'")
         if prec == "cap" and (noise.is_isotropic or not hasattr(op, "_cap")):
@@ -5478,7 +5417,8 @@ class WienerFilter:
         rhs_list: if is_harm_signal=True, list of harmonic dat-space signal arrays Dx (for signal-only
           mean-field simulations d_sim = P B Dx, avoiding pixel-map allocation and full-sky synthesis);
           otherwise, list of pixel data tuples d.
-        Returns list of (xwf, xbar, u, info) tuples matching solve(None, d, ...)."""
+        Returns list of (xwf, xbar, u, info) tuples matching solve(None, d, ...), which is used where there is no batched
+        solution (can_batch_zero)."""
         op, fields, noise = self.op, self.fields, self.noise
         t0 = time.time()
         K = len(rhs_list)
@@ -5487,8 +5427,14 @@ class WienerFilter:
         method = self.default_method if method is None else method
         if method is None:
             method = "whitened"
+        if not is_harm_signal and not noise.is_isotropic:
+            for d in rhs_list:
+                self._check_pixel_data(d)
         if self.prec_mode == "cap" and method == "dual_fcg":
             return self._solve_zero_batch_cap(rhs_list, is_harm_signal, tol, maxiter, t0)
+        if not self.can_batch_zero(method):
+            return [self.solve(None, noise.signal_to_data(x) if is_harm_signal else x, tol=tol, maxiter=maxiter, method=method)
+                    for x in rhs_list]
         nt = max(1, int(noise.nthreads))
         ld = int(op.lmax_dat)
         lu = int(op.lmax_unl)
@@ -6092,14 +6038,21 @@ class WienerFilter:
         info = dict(iters=it, residuals=res, converged=res[-1] <= tol, seconds=time.time() - t0, r_ninv_r=r_ninv_r)
         return xwf, xbar, u, info
 
+    def _check_pixel_data(self, d):
+        nf = len(FIELDS[self.fields])
+        shape = (self.noise.n,) * 2 if hasattr(self.noise, "box") else (self.noise.npix,)
+        if len(d) != nf or any(np.shape(x) != shape for x in d):
+            names = {"T": "T", "EB": "Q, U", "TEB": "T, Q, U"}[self.fields]
+            raise ValueError(f"the data of fields={self.fields!r} are a tuple of {nf} maps ({names}) of shape {shape}")
+
     def solve(self, st, d, u0=None, tol=1e-6, maxiter=100, method=None):
         """X_WF (unl space), Xbar (dat space), u and info for data d at deflection state st (pass st=None for
         phi = 0, skipping the lensing transforms).
 
         tol: relative residual.  Isotropic noise, and pixel-noise "whitened" with polarization alone unless the
-        preconditioner is a ring-block one: |M r| / |M b| (the relative error of Xbar is then up to about 50 tol for
-        the pixel noise).  Other "whitened" solves, isotropic ones at a lensed phi with lmax_unl > lmax_dat included, and
-        "dual_fcg" at phi = 0 on the flat sky: the largest of that, of the M-energy residual
+        preconditioner is a ring-block one: |M r| / |M b| (the relative error of Xbar is then up to about 100 tol for
+        the pixel noise).  Other "whitened" solves, those at a lensed phi with lmax_unl > lmax_dat and an isotropic,
+        (flat) two-level or multigrid preconditioner included, and "dual_fcg" at phi = 0: the largest of that, of the M-energy residual
         sqrt(<r, M r> / <b, M b>) and of 0.2 |r| / |u|, an upper estimate of the error of Xbar.  "data" and "delens"
         with pixel noise: the M-energy residual.  Perturbation solves of "dual_fcg" at a lensed phi: the residual
         relative to the phi = 0 solution.  u0: starting guess (u of a
@@ -6110,6 +6063,8 @@ class WienerFilter:
         that do not reach tol at a lensed phi continue as "dual_fcg" for up to maxiter more iterations."""
         op, fields, noise = self.op, self.fields, self.noise
         t0 = time.time()
+        if not noise.is_isotropic:
+            self._check_pixel_data(d)
         method = self.default_method if method is None else method
         if method is None:
             method = "data" if (noise.is_isotropic and self.P is not None) else "whitened"
@@ -6141,9 +6096,19 @@ class WienerFilter:
         elif method == "whitened":
             S, M = self.S, self.M
             go = self._zero_B
-            extended = M is self.M_iso and int(op.lmax_unl) > int(op.lmax_dat) and not (
+            flat_hi = isinstance(M, (_TwoLevelPrecond, _MultigridPrecond)) and not getattr(M, "curved", False)
+            extended = (M is self.M_iso or flat_hi) and int(op.lmax_unl) > int(op.lmax_dat) and not (
                 st is None or bool(st.get("is_zero", False)))
-            if extended:
+            if extended and flat_hi:
+                if self._M_2l_len is None:
+                    M = copy.copy(M)                                        # (the coarse block does not depend on M_iso)
+                    M.M_iso = self._get_M_iso_len()
+                    if isinstance(M, _MultigridPrecond) and M.is_coarsest and M.chol is not None:
+                        M.chol = copy.copy(M.chol)
+                        M.chol.M_iso = M.M_iso
+                    self._M_2l_len = M
+                M = self._M_2l_len
+            elif extended:
                 M = self._get_M_iso_len()
 
             def A(u):
@@ -6155,9 +6120,9 @@ class WienerFilter:
             raise ValueError("method must be 'data', 'delens', 'whitened' or 'dual_fcg'")
         # Pixel noise: at high C/N, |M r| / |M b| alone can be small while xbar is wrong at the 10% level, so with
         # temperature (C/N of 1e6 and more) and with the ring-block preconditioners stop on the energy norm and the
-        # xbar estimate as well.  Polarization alone with the other preconditioners (two-level, iso, multigrid)
-        # keeps the plain criterion: the error of xbar is then at most about 50 tol, and the stricter one triples
-        # the iterations.  The extended isotropic preconditioner is small on modes above lmax_dat that lensing leaves
+        # xbar estimate as well.  Polarization alone with the other preconditioners (two-level, iso, multigrid; not extended)
+        # keeps the plain criterion: the error of xbar is then at most about 100 tol, and the stricter one triples
+        # the iterations.  The extended preconditioners are small on modes above lmax_dat that lensing leaves
         # uncoupled, where |M r| hides the error of a warm start: it needs |r| / |u| as well
         use_energy = method == "whitened" and (extended or not noise.is_isotropic and (
             "T" in fields

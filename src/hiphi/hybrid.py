@@ -9,7 +9,7 @@ the flat sky is not used for it.  In the plane (L, L') of estimator and lens mul
   lens position:  L' <= Lsplit [100]  whole sphere: the response to the lowest lens multipoles is a cancellation
                                       over the whole kernel (and the flat sky is 2% wrong for L' < 15 at every L);
                   L' >  Lsplit        a cap of radius beta/2 + rk about the midpoint of the pair;
-  separation:     L >  Lswitch [30]   beta <= beta_hi [8 deg], rk = rk_hi [6 deg];
+  separation:     L >  Lswitch [30]   beta <= beta_hi [5 deg], rk = rk_hi [4 deg], wider for lmax < 2000 (n1_angles);
   low L:          L <= Lswitch        N1 is a cancellation in the separation (N1u ~ L^2), so it is not truncated:
                                       exact rows from FullSkyBiases.N1u_lowL (default; cost ~ Lswitch^2 lmax^2), or
                                       (low="wide") a second run with beta <= beta_wide [30 deg], rk = rk_wide [12 deg].

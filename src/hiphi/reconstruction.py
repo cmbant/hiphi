@@ -32,7 +32,7 @@ from .estimators import (Estimator, Profile, Term, _check_field, _data_cov_maps,
                          harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
 from .flatsky import FlatN2, FlatN32, FlatSkyBiases
 from .flatsky.biases import _check_Ls
-from .flatsky.n32 import tabulated
+from .flatsky.n32 import _check_table, tabulated
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
 from .lens_bispectrum import LensBispectrum
@@ -228,10 +228,8 @@ class Reconstruction:
         if est is None:
             if weights == "grad":
                 Cw = self.Cresp
-            elif weights == "unl":
-                Cw = _spectra.matrices(spec, lmax, response="unl")[1]
             else:
-                Cw = _spectra.matrices(spec, lmax, response="len")[1]
+                Cw = _spectra.matrices(spec, lmax, response="unl")[1] if weights == "unl" else self.Clen
             joint = (fields == "TEB" and pairs is None) if joint is None else joint
             Fs = []
             for e, C in zip(self.exps, Cmaps):
@@ -387,18 +385,23 @@ class Reconstruction:
                            Cperp=self.Cperp, Clen=self.Clen, Lmax=self.Lmax)
         return fb.response(Ls, field=self.field)
 
+    def _grad_matrix(self):
+        """TEB matrices of the lensed gradient spectra, to the end of the shortest"""
+        g = {n: np.asarray(self.spec[f"grad_{n}"]) for n in ("TT", "EE", "BB", "TE") if f"grad_{n}" in self.spec}
+        lr = min(map(len, g.values())) - 1
+        return teb_matrix(lr, *(g[n][:lr + 1] if n in g else None for n in ("TT", "EE", "BB", "TE")))
+
     def _n2_resp(self, qmax=None):
         """Response spectra for N2, to the end of the gradient spectra, which must reach lmax + margin."""
         if "grad_TT" not in self.spec:
             raise KeyError("the spectra have no grad_TT (needed for N2)")
-        gkeys = [f"grad_{n}" for n in ("TT", "EE", "BB", "TE") if f"grad_{n}" in self.spec]
-        lr = min(len(np.asarray(self.spec[k])) - 1 for k in gkeys)
+        Cg = self._grad_matrix()
+        lr = len(Cg) - 1
         margin = N2_RESP_MARGIN if qmax is None else min(N2_RESP_MARGIN, int(np.ceil(float(qmax))))
         if lr < self.lmax + margin:
             raise ValueError(f"the response spectra end at {lr} < lmax + {margin} = {self.lmax + margin}, "
                              "needed for N2 (spec_lmax)")
-        r = lambda n: np.asarray(self.spec[f"grad_{n}"])[:lr + 1] if f"grad_{n}" in self.spec else None  # noqa: E731
-        return teb_matrix(lr, r("TT"), r("EE"), r("BB"), r("TE"))
+        return Cg
 
     def _n2_gradgrad(self, f2, lr):
         """Gradient-gradient spectra for FlatN2 to lr (f2 "exact"), or None for the gradient-spectrum form ("grad");
@@ -631,13 +634,14 @@ class Reconstruction:
         """N^(3/2) bias of the cross-spectrum of this reconstruction with an external field a, e.g. galaxies, at the multipoles
         Ls (flat sky, FlatKernels.N32_cross).  bispectrum: B(L1, L2, L3) of two lens modes (L1 and L2, in the normalization bnorm) and a
         (L3), a function of arrays of multipoles; it is evaluated at only about 600 triangles for each L, so there is no table here
-        (for many L, pass a TabulatedBispectrum).  kw: FlatKernels grid options or mirror."""
+        (a TabulatedBispectrum is for functions symmetric in all three arguments alone).  kw: FlatKernels grid options or mirror."""
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
         field_norm(Ls, norm, self.field)
         field_norm(1.0, bnorm, "lens")
         qmax = self.lmax + 2000.0 if qmax is None else float(qmax)
+        _check_table(bispectrum, qmax)
         self._n2_resp(qmax)
         mkw = {k: kw.pop(k) for k in ("mirror",) if k in kw}
         if len(Ls) == 0:
@@ -685,11 +689,10 @@ class Reconstruction:
                 padded[id(r)] = e
             ests.append(padded[id(r)])
         rec = max((self, y, z), key=lambda r: r.lmax)
-        lr = min(len(np.asarray(self.spec[k])) - 1 for k in self.spec if k.startswith("grad_"))
+        Cresp = self._grad_matrix()
+        lr = len(Cresp) - 1
         if lr < lmax:
             raise ValueError(f"the response spectra end at {lr} < lmax = {lmax}")
-        g = lambda n: np.asarray(self.spec[f"grad_{n}"])[:lr + 1] if f"grad_{n}" in self.spec else None  # noqa: E731
-        Cresp = teb_matrix(lr, g("TT"), g("EE"), g("BB"), g("TE"))
         gg = self._n2_gradgrad(f2, lr)
         return FlatKernels(*ests, Ctot=rec.Ctot if _noise else rec.Clen, Cresp=Cresp, Cperp=rec.Cperp, Clen=rec.Clen, gradgrad=gg,
                            resp=resp, **kw)
@@ -697,15 +700,17 @@ class Reconstruction:
 
 def _count_pairs(est, pairs, L, odd):
     """The number of different pairs of CMB modes (field, l1), (field, l2) that contribute at L to a quadratic estimator of these pairs
-    of fields.  odd: for a field of odd parity (curl, rot).  For L near the end of its range."""
-    use = [[set(np.flatnonzero(est.filter(d)[:, i, i])) for i in range(3)] for d in (0, est.nmaps - 1)]
+    of fields.  odd: for a field of odd parity (curl, rot).  For L near the end of its range, where there are few."""
+    use = [[np.flatnonzero(est.filter(d)[:, i, i]) for i in range(3)] for d in (0, est.nmaps - 1)]
     out = set()
     for i, j in pairs:
         p = int(odd) ^ int((i == 2) != (j == 2))                 # the parity of l1 + l2 + L
-        for l1 in use[0][i]:
-            for l2 in use[1][j]:
-                if abs(l1 - l2) <= L <= l1 + l2 and (l1 + l2 + L) % 2 == p and not (p and (i, l1) == (j, l2)):
-                    out.add(tuple(sorted([(i, l1), (j, l2)])))
+        l1s, l2s = use[0][i], use[1][j]
+        if len(l1s) == 0 or len(l2s) == 0:
+            continue
+        for l1 in l1s[l1s >= L - l2s[-1]].tolist():
+            l2 = l2s[(l1 + l2s >= L) & (np.abs(l1 - l2s) <= L) & ((l1 + l2s + L) % 2 == p)]
+            out.update(tuple(sorted([(i, l1), (j, x)])) for x in l2.tolist() if not (p and (i, l1) == (j, x)))
     return len(out)
 
 
@@ -822,6 +827,7 @@ def _n32(a, b, m, ea, eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, 
     if len(Ls) == 0:
         z = np.zeros(0, float)
         return (z, z.copy()) if parts else z
+    _check_table(bispectrum, qmax)
     if isinstance(bispectrum, LensBispectrum) if tabulate is None else tabulate:
         bispectrum = tabulated(bispectrum, bnorm, Ls, qmin, qmax, shift)
     bkw = dict(shift=shift)

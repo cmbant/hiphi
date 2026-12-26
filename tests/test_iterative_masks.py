@@ -425,14 +425,14 @@ def test_mc_mean_field_matches_analytic_isotropic(sky):
         assert np.max(np.abs(g0)) < 1e-10
         phi = np.where(op.band_phi(Lmax), np.fft.fft2(rng.standard_normal((n, n))) * 5e-10, 0)
         st = op.deflection(phi)
-        g_mc, info = mc_mean_field(op, wf, st, Lmax, n_sims=60, seed=2, method="sig_cv", cg_tol=1e-9, cg_method="whitened")
+        g_mc, info = mc_mean_field(op, wf, st, Lmax, n_sims=400, seed=2, method="sig_cv", cg_tol=1e-9, cg_method="whitened")
         Rmf = mf_response_flat(op, C, np.zeros_like(Ninv), fields, Ninv=Ninv)[0]
         g_an = np.where(op.band_phi(Lmax), Rmf * phi, 0)
         diff_norm = np.sqrt(flat_dot(g_mc - g_an, g_mc - g_an, box))
         an_norm2 = flat_dot(g_an, g_an, box)
         proj = flat_dot(g_mc, g_an, box) / an_norm2
         assert diff_norm < 3.5 * info["se_norm"]
-        assert abs(proj - 1.0) < 0.15
+        assert abs(proj - 1.0) < 0.15                                                           # 0.05 rms over seeds
 
 
 def test_mc_mean_field_masked_dense_slogdet():
@@ -2050,7 +2050,7 @@ def test_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_path):
     - PerMode.__call__ C path matches Python path without holding a per-instance _call_cache.
     - Inactive _RingBlockPrecond.factor_nbytes() returns 0.
     - _call_apply_2x2 validates shapes/lengths and handles float32 / non-contiguous inputs.
-    - _clib._compile() removes its temporary .so.tmp file when compilation fails."""
+    - the run-time compilation of the kernels removes its temporary .so.tmp file when compilation fails."""
     import os
     from hiphi.iterative import _clib as _hc
     from hiphi.iterative.wiener import (
@@ -2141,8 +2141,7 @@ def test_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_path):
     assert np.max(np.abs(y0 - exp0)) / np.max(np.abs(exp0)) < 1e-14
     assert np.max(np.abs(y1 - exp1)) / np.max(np.abs(exp1)) < 1e-14
 
-    # 5. _clib._compile() cleans up .tmp on compiler failure
-    import subprocess
+    # 5. the run-time compilation cleans up .tmp on compiler failure
     fake_cc = tmp_path / "fail_cc.sh"
     fake_cc.write_text(
         "#!/bin/sh\n"
@@ -2157,8 +2156,8 @@ def test_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_path):
     cache_sub.mkdir()
     monkeypatch.setenv("CC", str(fake_cc))
     monkeypatch.setattr(_hc.config, "cache_dir", lambda: str(cache_sub))
-    with pytest.raises((OSError, subprocess.CalledProcessError)):
-        _hc._compile("hodlr")
+    with pytest.raises(ImportError):
+        _hc.library("hiphi.no_such_module", os.path.join(os.path.dirname(_hc.__file__), "_hodlr.c"), quiet=True)
     monkeypatch.undo()
     assert list(cache_sub.glob("*.tmp")) == []
     assert list(cache_sub.glob("*.so")) == []

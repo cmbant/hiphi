@@ -76,6 +76,8 @@ def _parse_ninv_P(ninv_P, shape):
             if not (np.all(np.isfinite(q)) and np.all(np.isfinite(u))) or np.any(q < 0) or np.any(u < 0):
                 raise ValueError("ninv_P entries must be finite and non-negative")
             return q, None, u
+        if len(ninv_P) == 3 and ninv_P[1] is None:
+            return _parse_ninv_P(ninv_P[0] if ninv_P[2] is ninv_P[0] else (ninv_P[0], ninv_P[2]), shape)
         if len(ninv_P) == 3:
             qq, qu, uu = (np.ascontiguousarray(x, dtype=np.float64) for x in ninv_P)
             if qq.shape != shape or qu.shape != shape or uu.shape != shape:
@@ -93,6 +95,13 @@ def _parse_ninv_P(ninv_P, shape):
     if not np.all(np.isfinite(a)) or np.any(a < 0):
         raise ValueError("ninv_P must be finite and non-negative")
     return a, None, a
+
+
+def _map_P(nP, f):
+    """f of each distinct map of nP = (qq, qu, uu): None if qu is, and the same array twice if uu is qq"""
+    qq, qu, uu = nP
+    a = f(qq)
+    return a, None if qu is None else f(qu), a if uu is qq else f(uu)
 
 
 def _apply_ninv_P(nP, q, u):
@@ -224,6 +233,16 @@ class IsotropicNoise:
         self.fields = fields
         self.lmax_dat = int(op.lmax_dat)
         self.Ninv = np.asarray(Ninv, dtype=np.float64)
+        if self.Ninv.ndim != 3 or self.Ninv.shape[1:] != (3, 3) or len(self.Ninv) < self.lmax_dat + 1:
+            raise ValueError(f"Ninv has shape {self.Ninv.shape}, expected (lmax_dat + 1 = {self.lmax_dat + 1}, 3, 3)")
+        if not np.all(np.isfinite(self.Ninv)):
+            raise ValueError("Ninv must be finite (zero for data that are not used)")
+        asym = np.max(np.abs(self.Ninv - self.Ninv.swapaxes(-1, -2)), axis=(1, 2))
+        if np.any(asym > 1e-10 * np.max(np.abs(self.Ninv), axis=(1, 2))):
+            raise ValueError("Ninv must be symmetric at every multipole")
+        ev = np.linalg.eigvalsh(self.Ninv)
+        if np.any(ev[:, 0] < -1e-10 * ev[:, 2]):
+            raise ValueError("Ninv must be positive semi-definite at every multipole")
         self.Ninv_pm = PerMode(op, self.Ninv, "dat", fields)
         self.N_pm = self.Ninv_pm.pinv()
         keep = (np.abs(np.einsum("kii->ki", self.Ninv_pm.table)) > 0).astype(float)
@@ -349,6 +368,8 @@ class CurvedPixelNoise:
                 raise ValueError(f"wpix has shape {self.wpix.shape}, expected ({self.npix},)")
         if not np.all(np.isfinite(self.wpix)) or np.any(self.wpix <= 0):
             raise ValueError("wpix must be positive")
+        if self.wpix.sum() > 4 * np.pi * (1 + 1e-6):
+            raise ValueError(f"the solid angles wpix add up to {self.wpix.sum():.4g}, more than the 4 pi of the sphere")
         self._lidx = _alm_l(self.lmax_dat)
         self.ninv_T = _validate_ninv_T(ninv_T, (self.npix,)) if "T" in fields else None
         self.ninv_P = _parse_ninv_P(ninv_P, (self.npix,)) if "E" in fields else None
@@ -462,16 +483,20 @@ class CurvedPixelNoise:
             if t is None:
                 raise ValueError(f"fields={self.fields!r} needs the T pixel map")
             ta = np.ascontiguousarray(t, dtype=np.float64)
-            if ta.shape != (self.npix,) or not np.all(np.isfinite(ta)):
-                raise ValueError(f"T map must be finite with shape ({self.npix},), got {ta.shape}")
+            if ta.shape != (self.npix,):
+                raise ValueError(f"T map must have shape ({self.npix},), got {ta.shape}")
+            if not np.all(np.isfinite(ta)):
+                raise ValueError("T map must be finite (set pixels of zero weight to 0)")
             out.append(ta)
         if "E" in self.fields:
             if q is None or u is None:
                 raise ValueError(f"fields={self.fields!r} needs Q and U pixel maps")
             qa = np.ascontiguousarray(q, dtype=np.float64)
             ua = np.ascontiguousarray(u, dtype=np.float64)
-            if qa.shape != (self.npix,) or ua.shape != (self.npix,) or not (np.all(np.isfinite(qa)) and np.all(np.isfinite(ua))):
-                raise ValueError(f"Q and U maps must be finite with shape ({self.npix},)")
+            if qa.shape != (self.npix,) or ua.shape != (self.npix,):
+                raise ValueError(f"Q and U maps must have shape ({self.npix},), got {qa.shape} and {ua.shape}")
+            if not (np.all(np.isfinite(qa)) and np.all(np.isfinite(ua))):
+                raise ValueError("Q and U maps must be finite (set pixels of zero weight to 0)")
             out.extend([qa, ua])
         return tuple(out)
 
@@ -614,33 +639,31 @@ class CurvedPixelNoise:
             Ninv[:, 1, 1] = Ninv[:, 2, 2] = bP ** 2 * self._wmax_P
         return Ninv
 
-    def unbeamed_synth(self, x_dat, single_prec=False):
+    def unbeamed_synth(self, x_dat):
         """Unbeamed synthesis P x_dat (harmonic dat space -> tuple of real pixel maps)."""
-        cdtype = np.complex64 if single_prec else np.complex128
         out = []
         k = 0
         if "T" in self.fields:
-            a = np.ascontiguousarray(x_dat[k], dtype=cdtype)[None]
+            a = np.ascontiguousarray(x_dat[k], dtype=np.complex128)[None]
             m = self._synth(a, 0, self.nthreads)[0]
             out.append(np.asarray(m, dtype=np.float64))
             k += 1
         if "E" in self.fields:
-            eb = np.ascontiguousarray(np.stack([x_dat[k], x_dat[k + 1]]), dtype=cdtype)
+            eb = np.ascontiguousarray(np.stack([x_dat[k], x_dat[k + 1]]), dtype=np.complex128)
             qu = self._synth(eb, 2, self.nthreads)
             out.extend([np.asarray(qu[0], dtype=np.float64), np.asarray(qu[1], dtype=np.float64)])
         return tuple(out)
 
-    def unbeamed_adj(self, pix, single_prec=False):
+    def unbeamed_adj(self, pix):
         """Unbeamed adjoint P^T pix (tuple of real pixel maps -> stacked harmonic coefficients)."""
-        rdtype = np.float32 if single_prec else np.float64
         parts = []
         k = 0
         if "T" in self.fields:
-            t = self._adjoint(np.ascontiguousarray(pix[k], dtype=rdtype)[None], 0, self.nthreads)[0]
+            t = self._adjoint(np.ascontiguousarray(pix[k], dtype=np.float64)[None], 0, self.nthreads)[0]
             parts.append(np.asarray(t, dtype=np.complex128))
             k += 1
         if "E" in self.fields:
-            qu = np.ascontiguousarray(np.stack([pix[k], pix[k + 1]]), dtype=rdtype)
+            qu = np.ascontiguousarray(np.stack([pix[k], pix[k + 1]]), dtype=np.float64)
             eb = self._adjoint(qu, 2, self.nthreads)
             parts.extend([np.asarray(eb[0], dtype=np.complex128), np.asarray(eb[1], dtype=np.complex128)])
         return np.stack(parts)
@@ -672,9 +695,7 @@ class CurvedPixelNoise:
             if self.ninv_T is not None:
                 new.ninv_T = np.ascontiguousarray(self.ninv_T[sel])
             if self.ninv_P is not None:
-                q, x, u = self.ninv_P
-                a = np.ascontiguousarray(q[sel])
-                new.ninv_P = (a, None if x is None else np.ascontiguousarray(x[sel]), a if u is q else np.ascontiguousarray(u[sel]))
+                new.ninv_P = _map_P(self.ninv_P, lambda x: np.ascontiguousarray(x[sel]))
             self._observed = new, sel
         return self._observed
 
@@ -724,16 +745,8 @@ class CurvedPixelNoise:
                 self._obs_ninv_P = None
             elif idxP is None:
                 self._obs_ninv_P = self.ninv_P
-            elif qu is None and qq is uu:
-                a = np.ascontiguousarray(qq[idxP], np.float64)
-                self._obs_ninv_P = (a, None, a)
-            elif qu is None:
-                self._obs_ninv_P = (np.ascontiguousarray(qq[idxP], np.float64), None,
-                                    np.ascontiguousarray(uu[idxP], np.float64))
             else:
-                self._obs_ninv_P = (np.ascontiguousarray(qq[idxP], np.float64),
-                                    np.ascontiguousarray(qu[idxP], np.float64),
-                                    np.ascontiguousarray(uu[idxP], np.float64))
+                self._obs_ninv_P = _map_P(self.ninv_P, lambda x: np.ascontiguousarray(x[idxP], np.float64))
         self._obs_rings_ready = True
 
     def _ensure_obs_P32(self):
@@ -744,17 +757,7 @@ class CurvedPixelNoise:
         if self._obs_ninv_P is None:
             self._obs_ninv_P32 = None
         else:
-            qq, qu, uu = self._obs_ninv_P
-            if qu is None and qq is uu:
-                a = np.ascontiguousarray(qq, dtype=np.float32)
-                self._obs_ninv_P32 = (a, None, a)
-            elif qu is None:
-                self._obs_ninv_P32 = (np.ascontiguousarray(qq, dtype=np.float32), None,
-                                      np.ascontiguousarray(uu, dtype=np.float32))
-            else:
-                self._obs_ninv_P32 = (np.ascontiguousarray(qq, dtype=np.float32),
-                                      np.ascontiguousarray(qu, dtype=np.float32),
-                                      np.ascontiguousarray(uu, dtype=np.float32))
+            self._obs_ninv_P32 = _map_P(self._obs_ninv_P, lambda x: np.ascontiguousarray(x, dtype=np.float32))
 
     def apply_Ninv(self, x, single_prec_P=False, nthreads=None):
         """B^T P^T N_pix^-1 P B x on stacked harmonic coefficients (to lmax_dat), skipping completely masked rings."""
@@ -947,16 +950,7 @@ class CurvedPixelNoise:
                 return np.bincount(pix_c, weights=a, minlength=npix_c)
 
         nT = None if self.ninv_T is None else deg(self.ninv_T)
-        if self.ninv_P is None:
-            nP = None
-        else:
-            qq, qu, uu = self.ninv_P
-            if qu is None and qq is uu:
-                nP = deg(qq)
-            elif qu is None:
-                nP = (deg(qq), deg(uu))
-            else:
-                nP = (deg(qq), deg(qu), deg(uu))
+        nP = None if self.ninv_P is None else _map_P(self.ninv_P, deg)
         bT = _coarse_beam(self.beam_T, lc) if "T" in self.fields else None
         bP = _coarse_beam(self.beam_P, lc) if "E" in self.fields else None
         return CurvedPixelNoise.healpix(nside_c, lc, ninv_T=nT, ninv_P=nP, beam_T=bT, beam_P=bP,
@@ -1246,16 +1240,20 @@ class FlatPixelNoise:
             if t is None:
                 raise ValueError(f"fields={self.fields!r} needs the T pixel map")
             ta = np.ascontiguousarray(t, dtype=np.float64)
-            if ta.shape != shape or not np.all(np.isfinite(ta)):
-                raise ValueError(f"T map must be finite with shape {shape}, got {ta.shape}")
+            if ta.shape != shape:
+                raise ValueError(f"T map must have shape {shape}, got {ta.shape}")
+            if not np.all(np.isfinite(ta)):
+                raise ValueError("T map must be finite (set pixels of zero weight to 0)")
             out.append(ta)
         if "E" in self.fields:
             if q is None or u is None:
                 raise ValueError(f"fields={self.fields!r} needs Q and U pixel maps")
             qa = np.ascontiguousarray(q, dtype=np.float64)
             ua = np.ascontiguousarray(u, dtype=np.float64)
-            if qa.shape != shape or ua.shape != shape or not (np.all(np.isfinite(qa)) and np.all(np.isfinite(ua))):
-                raise ValueError(f"Q and U maps must be finite with shape {shape}")
+            if qa.shape != shape or ua.shape != shape:
+                raise ValueError(f"Q and U maps must have shape {shape}, got {qa.shape} and {ua.shape}")
+            if not (np.all(np.isfinite(qa)) and np.all(np.isfinite(ua))):
+                raise ValueError("Q and U maps must be finite (set pixels of zero weight to 0)")
             out.extend([qa, ua])
         return tuple(out)
 
@@ -1356,11 +1354,11 @@ class FlatPixelNoise:
             Ninv[:, 1, 1] = Ninv[:, 2, 2] = bP ** 2 * self._wmax_P
         return Ninv
 
-    def unbeamed_synth(self, x_dat, single_prec=False):
+    def unbeamed_synth(self, x_dat):
         """Unbeamed synthesis P x_dat (harmonic dat space -> tuple of real (n, n) pixel maps)."""
         return self._synth(x_dat, None, None, None)
 
-    def unbeamed_adj(self, pix, single_prec=False):
+    def unbeamed_adj(self, pix):
         """Unbeamed adjoint P^T pix (tuple of real (n, n) pixel maps -> stacked (n, n) Fourier coefficients)."""
         return self._adj_synth(pix, None, None, None)
 
@@ -1431,16 +1429,7 @@ class FlatPixelNoise:
             return a.reshape(nc, f, nc, f).sum(axis=(1, 3))
 
         nT = None if self.ninv_T is None else deg(self.ninv_T)
-        if self.ninv_P is None:
-            nP = None
-        else:
-            qq, qu, uu = self.ninv_P
-            if qu is None and qq is uu:
-                nP = deg(qq)
-            elif qu is None:
-                nP = (deg(qq), deg(uu))
-            else:
-                nP = (deg(qq), deg(qu), deg(uu))
+        nP = None if self.ninv_P is None else _map_P(self.ninv_P, deg)
         bT = _coarse_beam(self.beam_T, lc) if "T" in self.fields else None
         bP = _coarse_beam(self.beam_P, lc) if "E" in self.fields else None
         return FlatPixelNoise(nc, self.box, lc, ninv_T=nT, ninv_P=nP, beam_T=bT, beam_P=bP,

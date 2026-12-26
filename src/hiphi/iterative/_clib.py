@@ -2,47 +2,15 @@
 compiled at run time with $CC (default cc) into config.cache_dir(). Where neither is possible the loaders return None
 (with one warning) and the callers use slower Python code."""
 import ctypes
-import hashlib
 import os
-import shlex
-import subprocess
-import sysconfig
 import threading
 import warnings
 
 from .. import config
-from ..fullsky._clib import _cpu_id, library
+from ..fullsky._clib import library
 
 _LIBS = {}
 _LOCK = threading.Lock()
-
-
-def _compile(name):
-    here = os.path.dirname(os.path.abspath(__file__))
-    src = os.path.join(here, f"_{name}.c")
-    cc = os.environ.get("CC", "cc")
-    with open(src, "rb") as f:
-        tag = hashlib.sha1(f.read() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
-    so = os.path.join(config.cache_dir(), f"hiphi_{name}_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
-    if not os.path.exists(so):
-        tmp = f"{so}.{os.getpid()}.{threading.get_ident()}.tmp"
-        cmd = shlex.split(cc)
-        base = cmd + ["-O3", "-shared", "-fPIC", src, "-o", tmp, "-lm"]
-        try:
-            try:
-                subprocess.check_call(cmd + ["-O3", "-march=native", "-fopenmp"] + base[len(cmd) + 1:],
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except (subprocess.CalledProcessError, OSError):
-                subprocess.check_call(base, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            os.replace(tmp, so)
-        except Exception:
-            if os.path.exists(tmp):
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-            raise
-    return so
 
 
 def _get(name, setup):
@@ -51,7 +19,7 @@ def _get(name, setup):
             if name not in _LIBS:
                 src = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"_{name}.c")
                 try:
-                    dll = ctypes.CDLL(library(f"hiphi.iterative._{name}", src, lambda: _compile(name)))
+                    dll = ctypes.CDLL(library(f"hiphi.iterative._{name}", src, quiet=True))
                     setup(dll)
                     config.OPENMP_LIBS.append(dll)
                 except Exception as e:      # noqa: BLE001

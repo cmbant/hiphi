@@ -356,7 +356,7 @@ def test_unequal_qu_weights_and_shared_preconditioner():
     x = np.arange(n) / n - 0.5
     C = _spec(ld, cbb=0.0)
     disc = np.hypot(x[:, None], x[None, :]) < 0.35
-    d = tuple(rng.standard_normal((n, n)) for _ in range(3))
+    d = tuple(rng.standard_normal((n, n)) for _ in range(2))
     op, _, _, _ = _setup(n, "EB", disc * 1.0, ld=ld)
     dx2 = (op.box / n) ** 2
     top = 300.0 * dx2 / C[ld, 1, 1]

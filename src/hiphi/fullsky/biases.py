@@ -23,7 +23,8 @@ import ducc0
 
 from .. import config
 from .. import wigner
-from ..estimators import COMPS, MODULATIONS, _check_field, _cov_blocks, _is_source, _output_lmax, _source_profile, _up_to_sign, conj_leg, cov_to_spin, lens_lmax
+from ..estimators import (COMPS, MODULATIONS, _check_field, _cov_blocks, _is_source, _output_lmax, _source_profile, _up_to_sign,
+                          conj_leg, cov_to_spin, lens_lmax, n1_angles)
 from ._clib import check_alloc, lib as _clib
 
 _U = lambda a: np.asarray(a, dtype=np.uint64)  # noqa: E731
@@ -61,10 +62,10 @@ class LegKernels:
             dn = np.sqrt(np.maximum((l + c) * (l - c + 1), 0))
             self.items.append((c, w, -ed * dn, eu * up))
 
-    def maps(self, beta, phase_c, phase_y, prof=None):
+    def maps(self, beta, phase_c, phase_y):
         """Kernels at points at angle beta from the centre; phase_c = exp(i psi_c), phase_y = exp(i psi_y).
         Returns dict b -> (W, eth eta, ethbar eta)."""
-        prof = prof or wigner.wig
+        prof = wigner.wig
         s = self.s
         pc = phase_c ** s
         out = {}
@@ -120,23 +121,6 @@ class LegS:
             self.items.append((c, [(c, w), (c, -(ed * dn ** 2 + eu * up ** 2)), (c - 1, -w * dn), (c + 1, w * up),
                                    (c - 1, -ed * dn), (c + 1, eu * up)]))
 
-    def maps(self, beta, phase_c, phase_y, prof=None):
-        """dict b -> array (6, ...) of the kernels at points at angle beta from the centre."""
-        prof = prof or wigner.wig
-        pc = phase_c ** self.s
-        return {c: np.array([pc * phase_y ** (-sy) * prof(spec, beta, self.s, sy) for sy, spec in lst])
-                for c, lst in self.items}
-
-
-def S_map(mA, mC, shape=None):
-    """Scalar response kernel S(y) = delta <A(n) conj(C(n'))> / delta phi(y) = -(1/2)(ethbar J_+ + eth J_-)."""
-    S = np.zeros(_shape(mA, mC, shape), complex)
-    for b in mA.keys() & mC.keys():
-        a, c = mA[b], mC[b]
-        S = S + (a[0] * np.conj(c[1]) + np.conj(c[0]) * a[1] + a[3] * np.conj(c[5]) + a[2] * np.conj(c[4])
-                 + np.conj(c[2]) * a[4] + np.conj(c[3]) * a[5])
-    return -0.5 * S
-
 
 class Grid:
     """Gauss-Legendre rings (optionally only those within theta_max of the pole) with uniform azimuth."""
@@ -158,16 +142,6 @@ class Grid:
         m = np.stack([(f.real * self.pixw).ravel(), (f.imag * self.pixw).ravel()])
         return ducc0.sht.adjoint_synthesis(map=m, spin=1, lmax=lmax, mmax=lmax if mmax is None else mmax,
                                            nthreads=config.NTHREADS, **self.geom)
-
-    def analysis(self, f, lmax, mmax=None):
-        """Coefficients int conj(Y_lm) f of a real scalar map (zero outside the grid)."""
-        return ducc0.sht.adjoint_synthesis(map=(f * self.pixw).reshape(1, -1), spin=0, lmax=lmax,
-                                           mmax=lmax if mmax is None else mmax, nthreads=config.NTHREADS,
-                                           **self.geom)[0]
-
-    def analysis_c(self, f, lmax, mmax=None):
-        """(coefficients of Re f, coefficients of Im f) for a complex scalar map."""
-        return self.analysis(f.real, lmax, mmax), self.analysis(f.imag, lmax, mmax)
 
 
 def j_alm(grid, Jp, Jm, lmax, mmax=None):
@@ -258,17 +232,11 @@ class FullSkyBiases:
         if field not in ("lens", "curl"):
             return self._response_linear(est, field)
         curl = field == "curl"
-        th, w = self._beta_nodes()
-        one = np.ones_like(th)
         L = np.arange(self.Lmax + 1.0)
         aL = np.sqrt(L * (L + 1))
         R = np.zeros(self.Lmax + 1, complex)
-        for t in est.terms:
-            kA = LegKernels(t.A.s, est.cW(t.A), self.Cg).maps(th, one, one)
-            kB = LegKernels(*conj_leg(t.B.s, est.cW(t.B)), self.Cg).maps(th, one, one)
-            Jp, Jm = J_maps(kA, kB, th.shape)
-            rm, rp = wigner.wigc(w * Jm, th, t.S, 1, self.Lmax), wigner.wigc(w * Jp, th, t.S, -1, self.Lmax)
-            R += _h(t, self.Lmax + 1) * aL / 2 * 2 * np.pi * (1j * (rm + rp) if curl else rm - rp)
+        for h, rm, rp in self._response_J(est):
+            R += h * aL / 2 * 2 * np.pi * (1j * (rm + rp) if curl else rm - rp)
         if self.Lmax >= 1:
             # L = 1 by the exact harmonic sum: the quadrature leaves roundoff of ~1e-7 of the L = 2 response there,
             # which matters where the dipole response is small or zero (lensing TB; curl T, E-E, B-B, for which a
@@ -284,6 +252,35 @@ class FullSkyBiases:
             R[1] = R1
         R[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
         return R
+
+    def _response_J(self, est):
+        """For the terms of est of each spin and weight h_L: h and the transforms to L of the sums of their J_- and J_+.  Every distinct
+        kernel profile is calculated once."""
+        th, w = self._beta_nodes()
+        jobs, index, groups = [], {}, {}
+
+        def leg(s, cW):
+            out = {}
+            for c, W, ep, em in LegKernels(s, cW, self.Cg).items:
+                ids = []
+                for spec, sy in ((W, c), (ep, c - 1), (em, c + 1)):
+                    key = (s, sy, spec.dtype.char, spec.tobytes())
+                    if key not in index:
+                        index[key] = len(jobs)
+                        jobs.append((spec, s, sy))
+                    ids.append(index[key])
+                out[c] = ids
+            return out
+        legs = [(leg(t.A.s, est.cW(t.A)), leg(*conj_leg(t.B.s, est.cW(t.B)))) for t in est.terms]
+        prof = wigner.wig_many(jobs, th)
+        for t, (kA, kC) in zip(est.terms, legs):
+            Jp, Jm = J_maps(*({c: [prof[i] for i in ids] for c, ids in k.items()} for k in (kA, kC)), th.shape)
+            h = _h(t, self.Lmax + 1)
+            g = groups.setdefault((t.S, h.tobytes()), [h, 0.0, 0.0])
+            g[1] = g[1] + Jm
+            g[2] = g[2] + Jp
+        r = wigner.wigc_many([(w * J, S, s) for (S, _), (_, Jm, Jp) in groups.items() for J, s in ((Jm, 1), (Jp, -1))], th, self.Lmax)
+        return [(g[0], r[2 * i], r[2 * i + 1]) for i, g in enumerate(groups.values())]
 
     def _response_L1(self, est, curl):
         """Lensing (or curl) response at L = 1 by the direct harmonic Wigner-3j sum over l1 and l2 = l1 - 1, l1,
@@ -437,21 +434,19 @@ class FullSkyBiases:
         R[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
         return R
 
-    def _xi_spec(self, estA, A, estC, C):
-        cA, cC, Ct = estA.cW(A), estC.cW(C), self.Ct[A.data][C.data]
+    def _xi_spec(self, A, cA, C, cC):
+        """Spectrum of the correlation of the legs A of x and C of y, with kernel spectra (Estimator.cW) cA and cC"""
+        Ct = self.Ct[A.data][C.data]
         return sum((va * Ct[:, COMPS.index(b), COMPS.index(c)] * np.conj(vc)
                    for b, va in cA.items() for c, vc in cC.items()), np.zeros(self.lmax + 1, complex))
 
-    def _xi(self, estA, A, estC, C, th):
-        return wigner.wig(self._xi_spec(estA, A, estC, C), th, A.s, C.s)
-
-    def _n0_L1(self, t, u):
+    def _n0_L1(self, t, u, spec):
         """The integral over cos(beta) of N0u at L = 1 for the terms t of x and u of y, by the exact sum over l1 and
-        l2 = l1 - 1, l1, l1 + 1: int d^l1_{s1 s1'} d^l2_{s2 s2'} d^L_{S S'} is a product of two 3j symbols."""
+        l2 = l1 - 1, l1, l1 + 1 (spec(A, C): _xi_spec of two legs): int d^l1_{s1 s1'} d^l2_{s2 s2'} d^L_{S S'} is a product of two 3j symbols."""
         lmax, out = self.lmax, 0.0j
         l = np.arange(lmax + 1)
         for C, D in ((u.A, u.B), (u.B, u.A)):
-            a, b = self._xi_spec(self.x, t.A, self.y, C), self._xi_spec(self.x, t.B, self.y, D)
+            a, b = spec(t.A, C), spec(t.B, D)
             for d in (-1, 0, 1):
                 l1 = l[max(0, -d):lmax + 1 - max(0, d)]
                 w3 = _w3j_1(-t.S, t.A.s, d, lmax)[l1] * _w3j_1(-u.S, C.s, d, lmax)[l1]
@@ -471,10 +466,14 @@ class FullSkyBiases:
         hx = [_h(t, n) for t in x.terms]
         hy = hx if same else [_h(u, n) for u in y.terms]
         jobs, index, groups = [], {}, {}
+        cx, cy = ({id(leg): e.cW(leg) for t in e.terms for leg in (t.A, t.B)} for e in (x, y))
+
+        def xi_spec(A, C):
+            return self._xi_spec(A, cx[id(A)], C, cy[id(C)])
 
         def xi(A, C):
             """The number in jobs of the correlation function of the legs A and C"""
-            spec = self._xi_spec(x, A, y, C)
+            spec = xi_spec(A, C)
             key = (A.s, C.s, spec.tobytes())
             if key not in index:
                 index[key] = len(jobs)
@@ -501,7 +500,7 @@ class FullSkyBiases:
             (S1, S2, twice, _), (hh, pairs) = k, groups[k]
             I = I.astype(complex)
             if S1 == S2 == 1 and n > 1:
-                I[1:] += sum(s * self._n0_L1(t, u) for s, t, u, *_ in pairs) - I[1]    # roundoff at small separations, as in `response`
+                I[1:] += sum(s * self._n0_L1(t, u, xi_spec) for s, t, u, *_ in pairs) - I[1]    # roundoff at small separations, as in `response`
             I = hh * 2 * np.pi * I
             out += 2 * I.real if twice else I
         out[min(getattr(e, "sky_top", 2 * e.lmax) for e in (x, y)) + 1:] = 0
@@ -552,45 +551,6 @@ class FullSkyBiases:
                     out[:, k] += hh * wigner.wigc(bw * Xi[ip, :, k], bth, t.S, u.S, Lmax)
             else:
                 out += hh * wigner.wigc(bw * Xi[ip], bth, t.S, u.S, Lmax)
-        return out
-
-    def N1u_exact_S(self, clpp, Lpmax=None, nbeta=None):
-        """As N1u_exact, with the scalar kernels S and the pole at the midpoint of n and n' (n at (beta/2, pi),
-        n' at (beta/2, 0)); an independent arrangement of the same calculation."""
-        lmax, Lmax = self.lmax, self.Lmax
-        Lp = lens_lmax(clpp, Lpmax, lmax)
-        nphi = ducc0.fft.good_size(2 * lmax + Lp + 3)
-        nphi += nphi % 2
-        grid = Grid((2 * lmax + Lp) // 2 + 3, nphi)
-        bth, bw = wigner.gl_nodes(nbeta or (2 * lmax + Lmax) // 2 + 3)
-        x, y = self.x, self.y
-        cl = np.asarray(clpp)[:Lp + 1]
-        legsx = {id(l): l for t in x.terms for l in (t.A, t.B)}
-        legsy = {id(l): l for t in y.terms for l in (t.A, t.B)}
-        kx = {k: LegS(l.s, x.cW(l), self.Cg) for k, l in legsx.items()}
-        ky = {k: LegS(l.s, y.cW(l), self.Cg) for k, l in legsy.items()}
-        pairs = [(t, u) for t in x.terms for u in y.terms]
-        Xi = np.zeros((len(pairs), len(bth)), complex)
-        for ib, beta in enumerate(bth):
-            b, psc, psy = wigner.geometry(beta / 2, 0.0, grid.TH, grid.PH)
-            epc, epy = np.exp(1j * psc), np.exp(1j * psy)
-            my = {k: v.maps(b, epc, epy) for k, v in ky.items()}
-            roll = lambda d: {c: np.roll(a, nphi // 2, axis=-1) for c, a in d.items()}  # noqa: E731
-            mx = {k: roll(v.maps(b, epc, epy)) for k, v in kx.items()}
-            cache = {}
-
-            def S(a, c):
-                if (a, c) not in cache:
-                    cache[a, c] = grid.analysis_c(S_map(mx[a], my[c], grid.TH.shape), Lp)
-                return cache[a, c]
-
-            for ip, (t, u) in enumerate(pairs):
-                A, B, C, D = id(t.A), id(t.B), id(u.A), id(u.B)
-                Xi[ip, ib] = (-1) ** t.S * np.sum(cl * (jj(S(A, C), S(B, D), Lp) + jj(S(A, D), S(B, C), Lp)))
-        out = np.zeros(Lmax + 1, complex)
-        for ip, (t, u) in enumerate(pairs):
-            out += (_h(t, Lmax + 1) * np.conj(_h(u, Lmax + 1)) * 2 * np.pi
-                    * wigner.wigc(bw * Xi[ip], bth, t.S, u.S, Lmax))
         return out
 
     def N1u_lowL(self, clpp, Lmax_low, Lpmax=None, matrix=False, Lmin=1, nth=None, ngam=None, msym=None):
@@ -905,13 +865,15 @@ class FullSkyBiases:
         rows[min(getattr(e, "sky_top", 2 * e.lmax) for e in (x, y)) + 1:] = 0
         return (rows @ cl, rows) if matrix else rows @ cl
 
-    def N1u(self, clpp, beta_max=np.radians(8.0), Lsplit=None, rk=np.radians(6.0), Lpmax=None, os_=32, taper=0.2,
+    def N1u(self, clpp, beta_max=None, Lsplit=None, rk="auto", Lpmax=None, os_=32, taper=0.2,
             margin=40, cap_taper=0.5, beta_hi=None, Lmax=None, matrix=False, verbose=False, ring_fac=3.0,
             per_beta=False, beta_extra=2.0):
-        """Unnormalized N1 by the two-centre method.
+        """Unnormalized N1 by the two-centre method, for L above about 30: at lower L it is a cancellation in the separation,
+        so use N1u_lowL (exact), or LensingBiases.N1u, which combines the two.
 
-        For each separation beta of the two estimator points (Gauss-Legendre nodes up to beta_max, weights tapered
-        to zero over the last `taper` fraction) the response kernels S(y) of the leg pairs are analysed in the
+        For each separation beta of the two estimator points (Gauss-Legendre nodes up to beta_max, by default
+        that of estimators.n1_angles, as rk; weights tapered to zero over the last `taper` fraction) the response kernels S(y) of
+        the leg pairs are analysed in the
         lens position y.  Lens multipoles L' <= Lsplit use the whole sphere; those above use only the polar cap
         of radius beta/2 + rk about the midpoint, tapered to zero over its outer cap_taper * rk
         (Lsplit=None: whole sphere for all L').  The low multipoles
@@ -936,6 +898,12 @@ class FullSkyBiases:
         Lp = lens_lmax(clpp, Lpmax, lmax)
         if matrix and per_beta:
             raise ValueError("per_beta cannot be combined with matrix=True")
+        if beta_max is None:
+            beta_max = n1_angles(lmax)[0]
+        if isinstance(rk, str):
+            if rk != "auto":
+                raise ValueError(f"rk must be an angle, None or 'auto', not {rk!r}")
+            rk = n1_angles(lmax)[1]
         if beta_max <= 0:
             raise ValueError(f"beta_max must be positive, not {beta_max}")
         if beta_hi is not None and beta_hi <= 0:
@@ -1190,23 +1158,30 @@ _W3J1 = {}
 
 
 def _w3j_1(m, m1, d, lmax):
-    """Wigner 3j symbols (1, l, l + d; m, m1, -m - m1) for l = 0..lmax (zero where they do not exist), cached."""
+    """Wigner 3j symbols (1, l, l + d; m, m1, -m - m1), m and d in (-1, 0, 1), for l = 0..lmax (zero where they do not exist), cached."""
     key = (m, m1, d, lmax)
-    if key not in _W3J1:
-        if len(_W3J1) >= 512:               # (a few tens of entries per lmax: keep the cache bounded)
-            _W3J1.clear()
-        out = np.zeros(lmax + 1)
-        for ll in range(max(abs(m1), abs(m + m1) - d, 0), lmax + 1):
-            l2 = ll + d
-            if l2 < abs(m + m1) or l2 < 0:
-                continue
-            lo, v = ducc0.misc.wigner3j_int(1, ll, m, m1)     # (j 1 ll; -m-m1, m, m1) for j = lo, ...
-            i = l2 - lo
-            if 0 <= i < len(v):
-                out[ll] = v[i]                                 # cyclic: (1 ll j; m m1 -m-m1)
-        out.setflags(write=False)           # (shared: read-only)
-        _W3J1[key] = out
-    return _W3J1[key]
+    out = _W3J1.get(key)
+    if out is not None:
+        return out
+    l, M = np.arange(lmax + 1.0), m + m1
+    # Clebsch-Gordan coefficients <l m1; 1 m | l + d, M>
+    if d == 1:
+        num, den = ((l - M) * (l - M + 1), 2 * (l - M + 1) * (l + M + 1), (l + M) * (l + M + 1))[m + 1], (2 * l + 1) * (2 * l + 2)
+        sign = 1.0
+    elif d == 0:
+        num, den = ((l - M) * (l + M + 1), 2.0 * M ** 2 + 0 * l, (l + M) * (l - M + 1))[m + 1], 2 * l * (l + 1)
+        sign = (1.0, np.sign(M), -1.0)[m + 1]
+    else:
+        num, den = ((l + M + 1) * (l + M), 2 * (l - M) * (l + M), (l - M) * (l - M + 1))[m + 1], 2 * l * (2 * l + 1)
+        sign = (1.0, -1.0, 1.0)[m + 1]
+    ok = (l >= abs(m1)) & (l + d >= abs(M)) & (2 * l + d >= 1)
+    out = np.zeros(lmax + 1)
+    out[ok] = (-1.0) ** (l[ok] + M + d) * sign * np.sqrt(num[ok] / den[ok] / (2 * (l[ok] + d) + 1))
+    out.setflags(write=False)               # (shared: read-only)
+    if len(_W3J1) >= 512:                   # (a few tens of entries per lmax: keep the cache bounded)
+        _W3J1.clear()
+    _W3J1[key] = out
+    return out
 
 
 def _h(t, n):

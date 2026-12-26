@@ -34,10 +34,11 @@ from ..estimators import (COMPS, MODULATIONS, _check_field, _cov_blocks, _data_c
                           _source_profile, cov_to_spin, lens_lmax)
 from ..fullsky._clib import lib as _clib
 from ..fullsky.biases import _spin_blocks
+from ..wigner import gl_unit
 
 NEG = [0, 2, 1]          # index of the component -b
 
-_leggauss = functools.lru_cache(maxsize=None)(np.polynomial.legendre.leggauss)
+_leggauss = functools.lru_cache(maxsize=None)(gl_unit)
 
 
 def _check_Ls(Ls):
@@ -461,10 +462,11 @@ class FlatSkyBiases:
             # G_x C C G_y^* pairs a leg of x with a leg of y at each point: the band-edge coverage is that of the
             # intersection of their bands, applied to the spectra (the weights are continued past the edges); terms
             # are grouped by the bands of their legs (one group per estimator for the usual filters)
-            for tx, Ax, Bx, iA, iB in gx:
-                Gx = self._G(self.x, L, p1, p2, cut="cont", terms=tx) * wt
-                for ty, Ay, By, jA, jB in gy:
-                    Gy = self._G(self.y, L, p1, p2, cut="cont", terms=ty)
+            G_x = [self._G(self.x, L, p1, p2, cut="cont", terms=g[0]) for g in gx]
+            G_y = G_x if self.y is self.x else [self._G(self.y, L, p1, p2, cut="cont", terms=g[0]) for g in gy]
+            for (_, Ax, Bx, iA, iB), Gx in zip(gx, G_x):
+                Gx = Gx * wt
+                for (_, Ay, By, jA, jB), Gy in zip(gy, G_y):
                     Gys = np.roll(Gy, len(wt) // 2, axis=-1)                  # G_y with l1 <-> l2
                     # sum G_x^{bb'} conj(G_y^{cc'}(q)) C^{bc}_1 C^{b'c'}_2: A_x meets A_y at l1, B_x meets B_y at l2
                     A = np.einsum("bcn,bdn->cdn", cov(1, iA, jA) * cover(p1, Ax, Ay), Gx)       # -> (c, b')
@@ -911,8 +913,8 @@ class FlatSkyBiases:
                 valid_perm = bool(np.all(perm >= 0))
 
             Gx = self._G(self.x, L, p1, p2)
-            Gxs = Gx[:, :, perm] if valid_perm else self._G(self.x, L, p2, p1)
-            Gx = 0.5 * (Gx + np.swapaxes(Gxs, 0, 1))
+            G_x = Gx[:, :, perm] if valid_perm else self._G(self.x, L, p2, p1)
+            Gx = 0.5 * (Gx + np.swapaxes(G_x, 0, 1))
             if not np.any(Gx):
                 continue
             if same:
@@ -952,7 +954,7 @@ class FlatSkyBiases:
                 need = self_pairs + canon_pairs
                 fx_all = self._n1_fields(Gx, A1, A2, u1, u2, need)
                 fy_all = fx_all if same else self._n1_fields(Gy, A1, A2, u1, u2, need)
-                Gx = Gy = Gxs = Gys = A1 = A2 = C1 = u1 = u2 = p1 = p2 = None      # large arrays, not used again
+                Gx = Gy = G_x = Gys = A1 = A2 = C1 = u1 = u2 = p1 = p2 = None      # large arrays, not used again
 
                 # 1. Canonical conjugate pairs (half of the off-zero pairs); symmetrize T once at the end
                 for kind, grp in canon_groups:

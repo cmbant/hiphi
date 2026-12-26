@@ -25,6 +25,7 @@ integrated in polar coordinates, with the others on a lattice:
 """
 import ctypes
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 
 import ducc0
@@ -111,7 +112,8 @@ class TabulatedBispectrum:
     smooth triangle domain Lmin <= a <= b <= c in ln b, ln(a / Lmin) / ln(b / Lmin) and (c - b) / (a + shift), with n points
     in each from Lmin to Lmax, times (a b c)^slope to reduce the variation, and interpolated with not-a-knot tricubic
     B-splines (evaluated in C).  shift (default 0.5, matching flat-sky L = q - shift) lets the table cover collinear flat-sky
-    wavevector triangles without clamping at c = a + b.  Zero outside [Lmin, Lmax] and off the triangle inequality."""
+    wavevector triangles without clamping at c = a + b.  Zero outside [Lmin, Lmax] and off the triangle inequality.  B must be
+    symmetric in all three arguments (checked at a few triangles), so not that of the lenses with a tracer."""
 
     def __init__(self, B, Lmax, Lmin=1.5, n=(48, 40, 17), slope=1.0, shift=0.5):
         if not 0 < Lmin < Lmax or len(n) != 3 or min(n) < 4 or float(shift) < 0:
@@ -129,8 +131,19 @@ class TabulatedBispectrum:
         v = np.asarray(B(a.ravel(), b.ravel(), c.ravel()), float).reshape(a.shape) * (a * b * c) ** self.slope
         if not np.all(np.isfinite(v)):
             raise ValueError("the bispectrum is not finite on the table")
+        if not isinstance(B, LensBispectrum):
+            self._check_symmetry(B, v, a, b, c)
         c3 = _bspline3_nak_1d(_bspline3_nak_1d(_bspline3_nak_1d(v, 0), 1), 2)
         self._c = np.ascontiguousarray(c3, dtype=np.float64)
+
+    def _check_symmetry(self, B, v, a, b, c):
+        """Compare the table v at a few scalene triangles (a, b, c) with B for other orders of the sides"""
+        i = np.ravel_multi_index(np.meshgrid(*(np.arange(1, m, max(m // 3, 1)) for m in self.n), indexing="ij"), self.n).ravel()
+        x, v = [t.ravel()[i] for t in (a, b, c)], v.ravel()[i]
+        sc = np.prod(x, axis=0) ** self.slope
+        for o in ((2, 0, 1), (1, 0, 2)):
+            if np.any(np.abs(np.asarray(B(*(x[j] for j in o)), float) * sc - v) > 1e-6 * np.max(np.abs(v))):
+                raise ValueError("the bispectrum is not symmetric in its three arguments: it cannot be tabulated")
 
     def __call__(self, L1, L2, L3):
         a1, a2, a3 = np.broadcast_arrays(*(np.asarray(x, float) for x in (L1, L2, L3)))
@@ -145,6 +158,13 @@ class TabulatedBispectrum:
                  ctypes.c_double(self.Lmin), ctypes.c_double(self.Lmax), ctypes.c_double(self.slope),
                  ctypes.c_double(self.shift), _ptr(self._c), _ptr(out), ctypes.c_int(nt))
         return out.reshape(shape)
+
+
+def _check_table(bispectrum, qmax):
+    """Warn if a table of the bispectrum, which is zero beyond its end, does not reach the largest lens mode."""
+    if isinstance(bispectrum, TabulatedBispectrum) and bispectrum.Lmax < qmax - 1:
+        warnings.warn(f"the table of the bispectrum ends at {bispectrum.Lmax:g} < qmax = {qmax:g}: the lens modes beyond are left out",
+                      stacklevel=3)
 
 
 def tabulated(bispectrum, bnorm, Ls, qmin, qmax, shift=0.5):
@@ -173,7 +193,8 @@ class FlatN32(FlatN2):
     """The pair term of N^(3/2) of the power spectrum of estimators x, y.  bispectrum: B(L1, L2, L3) of the lenses, symmetric, a
     function of arrays of multipoles, in the normalization bnorm (phi_bispectrum); it is evaluated at about 10^5 triangles
     for each lens mode: tabulate a slow one with TabulatedBispectrum.  Cperp: perpendicular gradient spectra of the first-order
-    response.  The others are the arguments of FlatN2: lens modes outside [qmin, qmax] are dropped.  The defaults (dl = lmax / 70,
+    response.  The others are the arguments of FlatN2 (Cresp has to reach well beyond lmax here too: with spectra that end at
+    lmax = 500 the result is 70% too large at L = 200): lens modes outside [qmin, qmax] are dropped.  The defaults (dl = lmax / 70,
     at most 40, and nq = (24, 12) of N32u) are within 1% of finer grids (T and EB, lmax 1500, L = 100 to 1200)."""
 
     def __init__(self, x, y, Cresp, bispectrum, bnorm="kappa", Cperp=None, dl=None, shift=0.5, qmax=None, qmin=2.0,

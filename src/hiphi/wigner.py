@@ -147,15 +147,18 @@ def wigc(xi, theta, s1, s2, lmax):
 
 def _jobs(jobs, n_of):
     """Split (vector, m, s) jobs into real parts grouped by (|s|, n) -> m >= 0 -> {+1: [...], -1: [...]}
-    using d^l_{m s} = (-1)^(m-s) d^l_{-m,-s}: entries are (job index, factor, real vector, its size) by the sign of s."""
+    using d^l_{m s} = (-1)^(m-s) d^l_{s m} = (-1)^(m-s) d^l_{-m,-s} (keeping |m| >= |s|, as wig: more accurate):
+    entries are (job index, factor, real vector, its size) by the sign of s."""
     groups = {}
     for k, (v, m, s) in enumerate(jobs):
         v = np.asarray(v)
         if v.size == 0:
             continue
         f = 1.0
+        if abs(m) < abs(s):
+            m, s, f = s, m, (-1.0) ** (m - s)
         if m < 0:
-            m, s, f = -m, -s, (-1.0) ** (m - s)
+            m, s, f = -m, -s, f * (-1.0) ** (m - s)
         parts = ((v.real, f), (v.imag, 1j * f)) if np.iscomplexobj(v) else ((v, f),)
         for x, fx in parts:
             sc = float(np.abs(x).max())
