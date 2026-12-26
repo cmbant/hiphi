@@ -44,6 +44,16 @@ def test_threads_and_symmetry(cmb):
         assert a[0] != 0 and a[1] != 0 and a[2] == 0
         assert np.allclose(a, b, rtol=1e-12)
         assert np.allclose(m[0].N32u([30, 90], nq=(6, 8), half=False), a[:2], rtol=1e-10)
+    # An empty-lattice L (L = 400) does not disable half-circle reflection symmetry for the batch
+    m1 = qb.FlatN32(est("EB"), est("EB"), C, local(cl), bnorm="phi", dl=20.0, qmax=500.0, nthreads=1)
+    cnt = []
+    orig_lp = m1.loop_P
+    m1.loop_P = lambda P: (cnt.append(1), orig_lp(P))[1]
+    m1.N32u([30, 90], nq=(4, 8))
+    k_half = len(cnt)
+    cnt.clear()
+    m1.N32u([30, 90, 400], nq=(4, 8))
+    assert len(cnt) == k_half
 
 
 def test_table(cmb):

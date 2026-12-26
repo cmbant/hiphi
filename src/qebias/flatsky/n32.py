@@ -217,6 +217,8 @@ class FlatN32(FlatN2):
     def ring32(self, L, q, P=None, Wh=None):
         """Lattice sum over l1 and l3 at the lens mode q (without the measure)."""
         P = P or self._prep(L)
+        if len(P["idx"]) == 0:
+            return 0j
         Wh = self.kernels32(q) if Wh is None else Wh
         FB, HB = self._sides(P, q, -1)
         gx, gy, u1, u2, idx = P["gx"], P["gy"], P["u1"], P["u2"], P["idx"]
@@ -349,7 +351,7 @@ class FlatN32(FlatN2):
         preps = {L: self._prep(L) for L in Ls}
         self._H_lattice()
         if half is None:
-            half = all(self._reflects(lambda q: self.ring32(L, q, P), rq) for L, P in preps.items())
+            half = all(len(P["idx"]) == 0 or self._reflects(lambda q: self.ring32(L, q, P), rq) for L, P in preps.items())
         for L in Ls:                                            # (filled before the threads share it)
             if preps[L]["X3h"] is None:
                 self.ring32(L, np.array([rq[0], 0.0]), preps[L])

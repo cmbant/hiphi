@@ -521,7 +521,7 @@ class FlatN2:
         """Whether f(q) is the same at q and its reflection q_y -> -q_y, checked at the first of a few of the radii where it does
         not vanish."""
         n = len(radii) - 1
-        for r in [radii[int(t * n)] for t in (0.5, 0.25, 0.75, 0, 1)] if n >= 0 else []:
+        for r in dict.fromkeys(radii[int(t * n)] for t in (0.5, 0.25, 0.75, 0, 1)) if n >= 0 else ():
             v = [f(r * np.array([np.cos(p), np.sin(p)])) for p in (0.37, -0.37)]
             if any(v):
                 return bool(abs(v[1] - v[0]) <= 1e-8 * max(np.abs(v)))
@@ -574,7 +574,9 @@ class FlatN2:
             for r in rows:
                 ducc0.fft.r2c(b[r], axes=(1,), out=h[r], **kw)
             ducc0.fft.c2c(h, axes=(0,), out=h, **kw)
-        return np.conj(half, out=half) if inverse else half
+            if inverse:
+                np.conj(h, out=h)
+        return half
 
     def kernels(self, q):
         """Real-to-complex FFTs of W_xx, W_xy, W_yy; returns (full (3, n, n), half (3, n, nh))."""
@@ -801,8 +803,8 @@ class FlatN2:
         phis = (np.arange(nphi) + 0.5) * 2 * np.pi / nphi
         preps = {L: self._prep(L) for L in Ls}
         active = [r for r in rq if self._pp(r) != 0]
-        quad = {L: self._reflects(lambda q: self.ring(L, q, P), active) if quadrant is None else bool(quadrant)
-                for L, P in preps.items()}
+        quad = {L: (len(P["idx"]) == 0 or self._reflects(lambda q: self.ring(L, q, P), active))
+                if quadrant is None else bool(quadrant) for L, P in preps.items()}
         modes = [(r, w * self._pp(r), ph) for r, w in zip(rq, wr) for ph in phis[phis < np.pi]
                  if self._pp(r) != 0 and (ph < np.pi / 2 or not all(quad.values()))]
         if verbose:

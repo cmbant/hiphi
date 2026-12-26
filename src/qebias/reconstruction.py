@@ -27,6 +27,7 @@ from copy import copy
 import numpy as np
 
 from . import spectra as _spectra
+from .spectra import _multipole
 from .estimators import (Estimator, Profile, Term, _check_field, _data_cov_maps, _is_source, _used_fields, field_pairs,
                          harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
 from .flatsky import FlatN2, FlatN32, FlatSkyBiases, TabulatedBispectrum
@@ -87,8 +88,9 @@ def _check_input_spectra(spec, lmax):
     """Errors for spectra that are not finite, or auto-spectra that are negative, at 2 <= l <= lmax, and warnings for
     those that look like D_l = l(l+1)C_l/2pi, or a lensing spectrum that is not raw C^phiphi."""
     for k, C in spec.items():
-        if k.startswith(("len_", "grad_", "perp_", "unl_")) and np.ndim(C) == 1:
-            C = np.asarray(C)[2:lmax + 1]
+        if (k.startswith(("len_", "grad_", "perp_", "unl_")) or k == "pp") and np.ndim(C) == 1:
+            top = 2 * lmax + 1 if k == "pp" else lmax + 1
+            C = np.asarray(C)[2:top]
             if not np.all(np.isfinite(C)):
                 raise ValueError(f"spec[{k!r}] is not finite at l = {2 + np.flatnonzero(~np.isfinite(C))[0]}")
             if k in ("len_TT", "len_EE", "len_BB") and np.any(C < 0):
@@ -207,10 +209,7 @@ class Reconstruction:
             lmax = max(max(e.lmax_T if "T" in used else 0, e.lmax_P if ("E" in used or "B" in used) else 0)
                        for e in self.exps)
         self.lmax, self.used = lmax, used
-        self.Lmax = 2 * lmax if Lmax is None else Lmax
-        if self.Lmax != int(self.Lmax) or self.Lmax < 0:
-            raise ValueError(f"Lmax must be a non-negative integer, not {Lmax!r}")
-        self.Lmax = int(self.Lmax)
+        self.Lmax = 2 * lmax if Lmax is None else _multipole(Lmax, "Lmax")
         if spec is None:
             ls = spec_lmax or max(self.Lmax, 2 * lmax, lmax + 2500)   # lmax + 2500: N2 and N2_M for every field
             spec = _spectra.camb_spectra(ls, pars=_camb_pars_for(camb_pars, ls), **camb_kw)

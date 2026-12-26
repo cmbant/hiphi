@@ -54,16 +54,21 @@ def test_unwritable_cache(cmb, monkeypatch, tmp_path):
 
 
 def test_input_checks(cmb):
-    for kw in (dict(lmin=2.5), dict(lmax_T=300.5), dict(lmax_P=-3), dict(lmin_P=-1)):
+    for kw in (dict(lmin=2.5), dict(lmax_T=300.5), dict(lmax_P=-3), dict(lmin_P=-1),
+               dict(lmax_T=np.inf), dict(lmax_T=np.nan), dict(lmin=True)):
         with pytest.raises(ValueError, match="must be an integer"):
             qb.Experiment(1.0, 1.0, **kw)
     e = qb.Experiment(1.0, 1.0, lmax_T=300.0, lmax_P=300)
     assert e.lmax_T == 300 and isinstance(e.lmax_T, int)
-    for Lmax in (100.5, -5):
-        with pytest.raises(ValueError, match="Lmax must be"):
+    for Lmax in (100.5, -5, np.inf, np.nan, True):
+        with pytest.raises(ValueError, match="Lmax must be an integer"):
             qb.Reconstruction(e, "T", spec=cmb, Lmax=Lmax)
     for x, match in ((np.nan, "not finite at l = 40"), (-1.0, "negative at l = 40")):
         C = np.array(cmb["len_TT"])
         C[40] = x
         with pytest.raises(ValueError, match=match):
             qb.Reconstruction(e, "T", spec=dict(cmb) | {"len_TT": C}, Lmax=100)
+    pp_bad = np.array(cmb["pp"])
+    pp_bad[50] = np.nan
+    with pytest.raises(ValueError, match="not finite at l = 50"):
+        qb.Reconstruction(e, "T", spec=dict(cmb) | {"pp": pp_bad}, Lmax=100)

@@ -224,6 +224,16 @@ def test_quadrant_bandlimited_and_single_scaling(ests):
     ms_l = FlatN2(e_short, e_short, Cg_ext, clpp, dl=40.0, qmax=900.0)
     with pytest.raises(ValueError, match="L = 80"):
         ms_l.N2u([100], nq=(4, 8))
+    # 4. An empty-lattice L (L = 0 for lensing) does not disable quadrant symmetry for other Ls in the batch
+    m_t = FlatN2(E["T"], E["T"], Cg_ext, clpp, dl=40.0, qmax=900.0, nthreads=1)
+    n_q = []
+    orig_k = m_t.kernels
+    m_t.kernels = lambda q: (n_q.append(1), orig_k(q))[1]
+    m_t.N2u([60], nq=(4, 8))
+    k1 = len(n_q)
+    n_q.clear()
+    v0 = m_t.N2u([0, 60], nq=(4, 8))
+    assert v0[0] == 0 and len(n_q) == k1
 
 
 def test_gradgrad_derivative_of_lensed_spectra():

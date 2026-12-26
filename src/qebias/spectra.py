@@ -37,6 +37,16 @@ def white_noise(delta, fwhm, lmax):
     return (delta * ARCMIN) ** 2 * np.exp(l * (l + 1) * (fwhm * ARCMIN) ** 2 / (8 * np.log(2)))
 
 
+def _multipole(v, name):
+    """v as an int >= 0, or a ValueError."""
+    try:
+        if not isinstance(v, (bool, np.bool_)) and v == int(v) >= 0:
+            return int(v)
+    except (TypeError, ValueError, OverflowError):      # (nan and inf among others)
+        pass
+    raise ValueError(f"{name} must be an integer >= 0, not {v!r}")
+
+
 @dataclass(frozen=True)
 class Experiment:
     """Experiment: white noise of temperature depth delta_T (muK-arcmin, or the units of the spectra times arcmin) and
@@ -61,9 +71,7 @@ class Experiment:
         for k in ("lmin", "lmax_T", "lmax_P", "lmin_P"):
             v = getattr(self, k)
             if not (k == "lmin_P" and v is None):
-                if v != int(v) or v < 0:
-                    raise ValueError(f"{k} must be an integer >= 0, not {v!r}")
-                object.__setattr__(self, k, int(v))
+                object.__setattr__(self, k, _multipole(v, k))
         if 0 < self.fwhm < 0.01:
             warnings.warn(f"fwhm = {self.fwhm:g} arcmin is a very small beam: fwhm is in arcmin, not radians", stacklevel=3)
         if self.lmin > self.lmax_T and self.lmin_pol > self.lmax_P:
