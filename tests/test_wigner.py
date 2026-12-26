@@ -1,8 +1,8 @@
-"""Checks of qebias.wigner against brute-force sums with ducc0 harmonics."""
+"""Checks of hiphi.wigner against brute-force sums with ducc0 harmonics."""
 import numpy as np
 import ducc0
 
-from qebias import wigner as corr
+from hiphi import wigner as corr
 
 U = lambda *a: np.array(a, dtype=np.uint64)  # noqa: E731
 

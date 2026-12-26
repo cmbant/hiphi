@@ -13,10 +13,10 @@ import weakref
 import numpy as np
 import pytest
 
-from qebias import estimators as es
-from qebias.iterative import FlatLensingOp, FlatPixelNoise, WienerFilter, gaussian_beam
-from qebias.iterative.flatstrip import _StripBlockPrecond, _StripSweepPrecond, make_flat_strip_precond, strip_axes
-from qebias.iterative.wiener import FIELDS, PerMode, _dot, _solve_harm_pcg_energy, _solve_harm_pcg_energy_batch
+from hiphi import estimators as es
+from hiphi.iterative import FlatLensingOp, FlatPixelNoise, WienerFilter, gaussian_beam
+from hiphi.iterative.flatstrip import _StripBlockPrecond, _StripSweepPrecond, make_flat_strip_precond, strip_axes
+from hiphi.iterative.wiener import FIELDS, PerMode, _dot, _solve_harm_pcg_energy, _solve_harm_pcg_energy_batch
 
 
 def _spec(lmax, snr=1.0, cbb=0.2):
@@ -130,7 +130,7 @@ def test_flat_dual_fcg_matches_data(fields, shape):
 
 
 def test_strip_footprint_guard():
-    from qebias.iterative.flatstrip import strip_footprint_ok
+    from hiphi.iterative.flatstrip import strip_footprint_ok
     n = 32
     x = np.arange(n) / n
     rect = np.outer(np.abs(x - 0.5) < 0.3, np.abs(x - 0.5) < 0.4).astype(float)
@@ -158,7 +158,7 @@ def test_diagonal_strip_and_diamond():
     i, j = np.indices((n, n))
     w = ((np.abs((i + j) % n - 24) < 12) & (np.abs((i - j) % n - 24) < 14)).astype(float)
     op, noise, S, _ = _setup(n, "T", w, snr=3e3, ld=400)
-    from qebias.iterative.flatstrip import strip_footprint_ok
+    from hiphi.iterative.flatstrip import strip_footprint_ok
     assert [a[0] for a in strip_axes(noise)] == [2, 3] and strip_footprint_ok(noise)
     M = make_flat_strip_precond(op, noise, S, "T")
     rhs = S(noise.data_to_harm((rng.standard_normal((n, n)),)))
@@ -263,7 +263,7 @@ def test_tiles_spectrum(fields, case):
 def test_tile_over_the_box_is_exact():
     """Tiles as large as the box (cells of half the box: four copies, damped by 1/4), without
     truncation or depth threshold, give the exact inverse for any weight."""
-    from qebias.iterative.flatstrip import _TileSchwarz
+    from hiphi.iterative.flatstrip import _TileSchwarz
     n = 20
     rng = np.random.default_rng(3)
     op, noise, S, _ = _setup(n, "EB", rng.uniform(0.0, 1.0, (n, n)) * (rng.uniform(size=(n, n)) > 0.4), snr=30.0)
@@ -289,7 +289,7 @@ def test_large_hole_gets_tiles():
 def test_whitened_extended_preconditioner():
     """Isotropic "whitened" with lmax_unl > lmax_dat: exact at phi = 0, and at a lensed phi converged to the "delens"
     solution from a cold and from a warm start, in many fewer iterations than with the phi = 0 preconditioner."""
-    from qebias.iterative import IsotropicNoise
+    from hiphi.iterative import IsotropicNoise
     rng = np.random.default_rng(5)
     n, box, ld, lu = 64, np.radians(15.0), 400, 600
     op = FlatLensingOp(n, box, ld, lu, epsilon=1e-10, nthreads=1)
@@ -315,7 +315,7 @@ def test_whitened_extended_preconditioner():
 
 def test_describe():
     """MAPLensing.describe names the method and the preconditioner in use, and keeps the one it sets up."""
-    from qebias.iterative import MAPLensing
+    from hiphi.iterative import MAPLensing
     n, box, lm = 32, np.radians(10.0), 250
     x = np.abs(np.arange(n) / n - 0.5)
     C = _spec(800, cbb=0.0)
@@ -410,7 +410,7 @@ def test_tiles_hole_position_and_deep_pixel():
 def test_auto_method_depth_variation():
     """cg_method="auto" for EB: "whitened" when the depth varies without a cut, also with one much deeper pixel, and a
     dual method with unobserved pixels; the solutions agree at a lensed phi."""
-    from qebias.iterative import MAPLensing
+    from hiphi.iterative import MAPLensing
     n, box, ld = 64, np.radians(12.0), 700
     l = np.arange(2601.0)
     EE = np.where(l < 2, 0, 30.0 / (l + 10.0) ** 2)

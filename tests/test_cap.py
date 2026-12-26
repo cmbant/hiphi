@@ -3,9 +3,9 @@ import ducc0
 import numpy as np
 import pytest
 
-import qebias as qb
-from qebias import maps
-from qebias.iterative import CapLensingOp, CurvedLensingOp, CurvedPixelNoise, MAPLensing, alm_dot, gaussian_beam
+import hiphi
+from hiphi import maps
+from hiphi.iterative import CapLensingOp, CurvedLensingOp, CurvedPixelNoise, MAPLensing, alm_dot, gaussian_beam
 
 DEG = np.pi / 180
 
@@ -84,8 +84,8 @@ def test_cap_lensing_op():
 def test_qe_on_cap():
     """The estimate from an apodized patch, inside the patch"""
     rng, lmax, Lmax = np.random.default_rng(5), 400, 200
-    sp = qb.spectra.camb_spectra(1000)
-    rec = qb.Reconstruction(qb.Experiment(delta_T=5, fwhm=10, lmin=20, lmax_T=lmax, lmax_P=lmax), "TEB", spec=sp, Lmax=Lmax)
+    sp = hiphi.spectra.camb_spectra(1000)
+    rec = hiphi.Reconstruction(hiphi.Experiment(delta_T=5, fwhm=10, lmin=20, lmax_T=lmax, lmax_P=lmax), "TEB", spec=sp, Lmax=Lmax)
     g = maps.GLGrid(2 * lmax + Lmax, lmax, nthreads=1, thin=True)
     th = np.repeat(g.geom["theta"], g.geom["nphi"].astype(int))
     x = np.clip((12 * DEG - th) / (6 * DEG), 0, 1)
@@ -114,7 +114,7 @@ def _patch(nside=64, lmax=100, radius=20):
 
 def test_map_on_cap_and_errors():
     N, th = _patch()
-    kw = dict(spec=qb.spectra.camb_spectra(1000), Lmax=80, lmax_unl=160, mf="none", nthreads=1)
+    kw = dict(spec=hiphi.spectra.camb_spectra(1000), Lmax=80, lmax_unl=160, mf="none", nthreads=1)
     F, C = MAPLensing(noise=N, **kw), MAPLensing(noise=N, cap=55 * DEG, **kw)
     assert isinstance(C.op, CapLensingOp) and C.op.radius == 55 * DEG
     d, _ = F.simulate(np.random.default_rng(6))
@@ -126,7 +126,7 @@ def test_map_on_cap_and_errors():
     with pytest.raises(ValueError, match="turn the patch"):
         MAPLensing(noise=N, cap=10 * DEG, **kw)
     with pytest.raises(ValueError, match="pixel noise"):
-        MAPLensing(qb.Experiment(delta_T=5, fwhm=10, lmax_T=100, lmax_P=100), "EB", cap=True, **kw)
+        MAPLensing(hiphi.Experiment(delta_T=5, fwhm=10, lmax_T=100, lmax_P=100), "EB", cap=True, **kw)
     # simulate() with lmax_sim / Lmax_sim keeps CapLensingOp (not full-sky CurvedLensingOp)
     sim_op = C._sim_op(200, 140)
     assert isinstance(sim_op, CapLensingOp) and sim_op.radius == C.op.radius and sim_op.taper == C.op.taper

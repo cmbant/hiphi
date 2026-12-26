@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from qebias import maps
-from qebias.iterative import CurvedLensingOp, FlatLensingOp, alm_dot, flat_dot
+from hiphi import maps
+from hiphi.iterative import CurvedLensingOp, FlatLensingOp, alm_dot, flat_dot
 
 rng = np.random.default_rng(1)
 
@@ -154,7 +154,7 @@ def test_thinned_grid():
 
 def test_inner_products():
     """rdot (the BLAS-free inner product of the solvers) and the alm / flat inner products built on it."""
-    from qebias.iterative.operators import rdot
+    from hiphi.iterative.operators import rdot
     r = np.random.default_rng(3)
     a, b = (r.standard_normal((3, 40, 50)) + 1j * r.standard_normal((3, 40, 50)) for _ in range(2))
     ref = np.vdot(a, b).real

@@ -1,15 +1,15 @@
 # Iterative (MAP) reconstruction from maps
 
-`qebias.iterative.MAPLensing` finds the maximum a posteriori lensing potential of T, E, B data on the full sky (packed
+`hiphi.iterative.MAPLensing` finds the maximum a posteriori lensing potential of T, E, B data on the full sky (packed
 `alm`, the default) or a periodic flat box (`sky="flat"`, n x n Fourier grids in the conventions of `flatsky.maps`), as
 in Hirata & Seljak (2003) and Carron & Lewis (2017). It starts from the Wiener-filtered quadratic estimate (`init="qe"`;
 or `"newton"`, `"zero"`) and minimizes with L-BFGS.
 
 ```python
-import numpy as np, qebias as qb
-from qebias.iterative import MAPLensing
+import numpy as np, hiphi
+from hiphi.iterative import MAPLensing
 
-exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=3000, lmax_P=3000)
+exp = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=3000, lmax_P=3000)
 mp = MAPLensing(exp, "TEB", sky="flat", n=512, box=np.radians(15.0))  # lmax_unl = lmax + 500, Lmax = lmax
 (t, e, b), phi_in = mp.simulate(rng=1)    # lensed CMB + noise for this solver
 
@@ -53,18 +53,18 @@ geometries, or `FlatPixelNoise`. It has inverse-variance maps (diagonal or 2x2 i
 pixels, and beams per multipole. `run()` then takes the maps `t=T, q=Q, u=U`.
 
 ```python
-import ducc0, numpy as np, qebias as qb
-from qebias.iterative import CurvedPixelNoise, MAPLensing, gaussian_beam
+import ducc0, numpy as np, hiphi
+from hiphi.iterative import CurvedPixelNoise, MAPLensing, gaussian_beam
 
 nside, lmax = 64, 128
 hb = ducc0.healpix.Healpix_Base(nside, "RING")
 th, ph = hb.pix2ang(np.arange(hb.npix())).T
 mask = (np.abs(np.cos(th)) > np.sin(np.radians(20.0))).astype(float)      # |b| > 20 deg Galactic cut
 aniso = 0.6 + 0.8 * (0.5 * (1.0 + np.sin(th) * np.cos(ph)))               # anisotropic scan depth
-ninv_T = mask * aniso * (4.0 * np.pi / hb.npix()) / (10.0 * qb.spectra.ARCMIN) ** 2
+ninv_T = mask * aniso * (4.0 * np.pi / hb.npix()) / (10.0 * hiphi.spectra.ARCMIN) ** 2
 noise = CurvedPixelNoise.healpix(nside, lmax, ninv_T=ninv_T, beam_T=gaussian_beam(30.0, lmax), fields="T")
 
-mp = MAPLensing(spec=qb.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl=lmax + 30, noise=noise)  # +30: T at low lmax
+mp = MAPLensing(spec=hiphi.spectra.camb_spectra(lmax + 100), Lmax=lmax, lmax_unl=lmax + 30, noise=noise)  # +30: T at low lmax
 (T_obs, _, _), phi_in = mp.simulate(rng=1)
 res = mp.run(t=T_obs, n_iter=6, mf_sims=12, mf_seed=7)
 ```
@@ -154,7 +154,7 @@ cl_kk_hat = cal.debiased_spectrum(res)                 # calibrated total noise 
 [IterativeLensing](biases.md#model-of-iterative-reconstruction) gives the response, N0 and N1:
 
 ```python
-from qebias.iterative import bin_spectrum
+from hiphi.iterative import bin_spectrum
 it = mp.forecast()
 rdn0, _ = res.rdn0(data=(t, e, b), it=it, edges=edges)
 n1 = bin_spectrum(mp, it.N1(flat=True), edges)

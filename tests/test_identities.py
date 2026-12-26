@@ -4,7 +4,7 @@ full-sky ones at high L."""
 import numpy as np
 
 from conftest import setup
-from qebias import FlatSkyBiases, FullSkyBiases
+from hiphi import FlatSkyBiases, FullSkyBiases
 
 
 def test_n0_equals_response(cmb, lmax=300):
@@ -28,7 +28,7 @@ def test_n0_equals_response(cmb, lmax=300):
 def test_n0_equals_response_perp(cmb, lmax=300):
     """With the perpendicular spectra in both the weights (lensing(..., Cperp)) and the response, N0u = R still
     holds: the weights and the response kernels treat C_perp consistently.  (Cperp exaggerated by 100.)"""
-    from qebias import inverse_filter, lensing, spectra
+    from hiphi import inverse_filter, lensing, spectra
     Ctot, Cg, clpp, est = setup(cmb, lmax, lmin=2)
     Cp = 100 * spectra.matrices(cmb, lmax, perp=True)[2]
     for fields, curl in (("EB", False), ("TEB", True)):

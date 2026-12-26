@@ -13,7 +13,7 @@ potential of the simulation:
 
 Conventions: LensIt maps are [y, x] and its coefficients rfft2 * box / n^2, so map_L = map_q.T and a_q = box * a_L;
 Q + iU = (E + iB) e^{2 i phi_l} there and minus that here, so (Q, U) change sign.  LensIt takes spectra at the multipole
-round(|l| - 1/2), qebias interpolates them linearly at |l| - 1/2: `Rounded` gives the operator of qebias the multipoles of
+round(|l| - 1/2), hiphi interpolates them linearly at |l| - 1/2: `Rounded` gives the operator of hiphi the multipoles of
 LensIt.  LensIt lenses with finufft and, for masked maps, takes the adjoint from the inverse deflection by bicubic
 splines (Fortran); `NufftFilter` uses its exact NUFFT adjoint instead, as its iterator for unmasked data does."""
 import contextlib
@@ -33,9 +33,9 @@ n, box, ld, lu, nt = opt["n"], np.radians(opt["box"]), opt["lmax"], opt["lunl"],
 os.environ["OMP_NUM_THREADS"] = str(nt)
 warnings.simplefilter("ignore")
 
-import qebias.iterative.solver as solver_mod                                                       # noqa: E402
-from qebias.iterative import FlatPixelNoise, MAPLensing, gaussian_beam                              # noqa: E402
-from qebias.iterative.operators import FlatLensingOp                                               # noqa: E402
+import hiphi.iterative.solver as solver_mod                                                        # noqa: E402
+from hiphi.iterative import FlatPixelNoise, MAPLensing, gaussian_beam                               # noqa: E402
+from hiphi.iterative.operators import FlatLensingOp                                                # noqa: E402
 
 
 
@@ -100,7 +100,7 @@ class NufftFilter(ffs_ninv_filt.ffs_ninv_filt_wl):
         return NufftFilter(lo.lib_datalm, lo.lib_skyalm, self.cls, self.cl_transf, lo.ninv_rad, fl, fl)
 
 
-# ---- the problem, in qebias ----------------------------------------------------------------------------------------
+# ---- the problem, in hiphi ----------------------------------------------------------------------------------------
 x = (np.arange(n) + 0.5) / n - 0.5
 X, Y = np.meshgrid(x, x, indexing="ij")
 W = {"full": np.ones((n, n)), "disc": 1.0 * (np.hypot(X, Y) < 0.37),
@@ -127,7 +127,7 @@ assert mpf.op.m == 2 * n
 data, phi = mp.simulate(rng=opt["seed"])
 d = mp.data(**dict(zip("tqu", data)))
 print(f"{FIELDS} {CASE}: n = {n}, box {opt['box']:g} deg, lmax {ld}, lmax_unl {lu}, {opt['depth']:g} muK-arcmin, "
-      f"beam {opt['fwhm']:g}', {nt} threads; lensing grids: qebias {mp.op.m}, LensIt {2 * n}", flush=True)
+      f"beam {opt['fwhm']:g}', {nt} threads; lensing grids: hiphi {mp.op.m}, LensIt {2 * n}", flush=True)
 
 # ---- the same, in LensIt -------------------------------------------------------------------------------------------
 tmp = os.path.join(os.environ["LENSIT"], f"cmp_{os.getpid()}")
@@ -140,7 +140,7 @@ with quiet():
 
 
 def to_L(a, lib):
-    """n x n coefficients of qebias -> LensIt alm array of lib (modes beyond the n grid do not occur)."""
+    """n x n coefficients of hiphi -> LensIt alm array of lib (modes beyond the n grid do not occur)."""
     N = lib.shape[0]
     i = np.fft.fftfreq(n, 1 / n).astype(int) % N
     g = np.zeros((N, N), complex)
@@ -198,7 +198,7 @@ with quiet():
     a2 = to_q(f.lens_alm_adjoint(skyd, to_L(v, skyd), lib_alm_out=sky), sky)
 for op, name in ((mp.op, f"grid {mp.op.m}"), (mpf.op, f"grid {2 * n}")):
     s1 = op.deflection(phi)
-    print("1. lensing operator, qebias %s: |D_L - D_q| / |D_q| = %.1e, adjoint %.1e" % (
+    print("1. lensing operator, hiphi %s: |D_L - D_q| / |D_q| = %.1e, adjoint %.1e" % (
         name, rel(nz * a1, nz * op.forward(s1, u)[0]), rel(nz * a2, nz * op.adjoint(s1, v)[0])), flush=True)
 
 
@@ -276,9 +276,9 @@ with quiet():
     t = time.time()
     r1, r2 = rel(A(ref), b), rel(A(refd), b)
     tL = (time.time() - t) / 2
-print(f"2. Wiener filter at the true phi.  Residual in LensIt's equation of the qebias solution ({mp.cg_method}, "
+print(f"2. Wiener filter at the true phi.  Residual in LensIt's equation of the hiphi solution ({mp.cg_method}, "
       f"{iq['iters']} iterations), LensIt's lensing grid: {r1:.1e}; default grid: {r2:.1e}\n"
-      f"   qebias, default grid against LensIt's: difference of x {rel(refd, ref):.1e} (observed pixels "
+      f"   hiphi, default grid against LensIt's: difference of x {rel(refd, ref):.1e} (observed pixels "
       f"{rel(in_mask(refd), refm):.1e}), of the filtered residual {rel(xbd, xbq):.1e}", flush=True)
 runs = [("multigrid", dict(exact_dot=False)), ("multigrid, exact inner product", {}),
         ("multigrid, lensed coarse levels", dict(lens_coarse=True)), ("diagonal", dict(chain="iso"))]
@@ -352,7 +352,7 @@ for tol in (1e-2, 1e-3, 1e-4, 1e-5):
     t = time.time() - t
     y = q_solution(y)
     out.append(f"{rel(y, refd):.0e} ({rel(in_mask(y), in_mask(refd)):.0e}) in {t:.1f} s ({i['iters']})")
-print(f"   qebias: set-up {tset:.1f} s; error (observed pixels) " + ", ".join(out), flush=True)
+print(f"   hiphi: set-up {tset:.1f} s; error (observed pixels) " + ", ".join(out), flush=True)
 st = mp.op.deflection(phi)
 un = mp.wf.unstack(xq)
 lens = lambda: mp.op.adjoint(st, *mp.op.forward(st, *un))                                           # noqa: E731
@@ -360,7 +360,7 @@ lens()
 t = time.time()
 for _ in range(5):
     lens()
-print(f"   one application of the lensed operator: LensIt {1e3 * tL:.0f} ms; the lensing and its adjoint in qebias "
+print(f"   one application of the lensed operator: LensIt {1e3 * tL:.0f} ms; the lensing and its adjoint in hiphi "
       f"{200 * (time.time() - t):.0f} ms", flush=True)
 
 # ---- 3. gradient ---------------------------------------------------------------------------------------------------
@@ -378,15 +378,15 @@ with quiet():
     restq = ffs_specmat.TEB2TQUlms(TYP, sky, np.array(
         [to_L(c * mp.op.band_dat, sky) for c in mp.wf.unstack(xbq) if c is not None]))
 gq = grad(mpf.op, xbq, xq)
-print(f"3. filtered residual B^T N^-1 (d - B D x), LensIt against qebias: {rel(rest, restq):.1e}; likelihood gradient "
-      f"{rel(gL, gq):.1e}; qebias, default grid against LensIt's: gradient {rel(grad(mp.op, xbd, xd), gq):.1e}", flush=True)
+print(f"3. filtered residual B^T N^-1 (d - B D x), LensIt against hiphi: {rel(rest, restq):.1e}; likelihood gradient "
+      f"{rel(gL, gq):.1e}; hiphi, default grid against LensIt's: gradient {rel(grad(mp.op, xbd, xd), gq):.1e}", flush=True)
 
 # ---- 4. MAP --------------------------------------------------------------------------------------------------------
 if opt["map"]:
     kw = dict(zip("tqu", data))
     t = time.time()
     rq = mp.run(n_iter=60, cg_tol=1e-6, init="qe", **kw)
-    print(f"4. MAP without mean field: qebias {len(rq.info)} evaluations, {time.time() - t:.0f} s, converged {rq.converged}, "
+    print(f"4. MAP without mean field: hiphi {len(rq.info)} evaluations, {time.time() - t:.0f} s, converged {rq.converged}, "
           f"J = {rq.info[-1]['J']:.4f}", flush=True)
     clpp = np.asarray(mp.spec["pp"], float)[: ld + 1].copy()
     k = mp.op.t.astype(int)[mp.keep]
@@ -411,5 +411,5 @@ if opt["map"]:
               flush=True)
     J, G, _ = mp.evaluate(pq, d, cg_tol=1e-7, cg_maxiter=600)
     J0, G0, _ = mp.evaluate(rq.phi[-1], d, cg_tol=1e-7, cg_maxiter=600)
-    print(f"   J(LensIt) - J(qebias) = {J - J0:.4f}; |G| {np.linalg.norm(G):.2e}, {np.linalg.norm(G0):.2e}", flush=True)
+    print(f"   J(LensIt) - J(hiphi) = {J - J0:.4f}; |G| {np.linalg.norm(G):.2e}, {np.linalg.norm(G0):.2e}", flush=True)
 shutil.rmtree(tmp)

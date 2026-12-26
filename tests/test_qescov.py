@@ -29,8 +29,8 @@ for env in ("LENSPYX", "QESCOV"):
     if os.environ.get(env):
         sys.path.insert(0, os.environ[env])
 
-from qebias import LensingBiases, inverse_filter, lensing, spectra, teb_matrix  # noqa: E402
-from qebias.flatsky import FlatKernels  # noqa: E402
+from hiphi import LensingBiases, inverse_filter, lensing, spectra, teb_matrix   # noqa: E402
+from hiphi.flatsky import FlatKernels   # noqa: E402
 
 CONFIGS = {
     "litebird13": dict(lmin=2, lmax=2000, nlev=2.5 / np.sqrt(2), fwhm=13.0, tol=1e-4,

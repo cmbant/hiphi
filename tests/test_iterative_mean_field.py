@@ -2,10 +2,10 @@
 import numpy as np
 import pytest
 
-import qebias as qb
-from qebias import maps, spectra
-from qebias.iterative import MAPLensing, MeanFieldFunctional, mf_response_curved
-from qebias.iterative.meanfield import MCMeanField, _ScatterEB
+import hiphi
+from hiphi import maps, spectra
+from hiphi.iterative import MAPLensing, MeanFieldFunctional, mf_response_curved
+from hiphi.iterative.meanfield import MCMeanField, _ScatterEB
 
 
 @pytest.fixture(scope="module")
@@ -77,8 +77,8 @@ def test_masked_response_bounded():
     kw = dict(spec=cmb, Lmax=ld, lmax_unl=lu, mf="hybrid", curl=True)
     out = []
     for w in (np.ones((n, n)), (r < 5) * 1.0):
-        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=w * (box / n) ** 2 / (2 * spectra.ARCMIN) ** 2,
-                                            beam_P=qb.iterative.gaussian_beam(2.0, ld), fields="EB")
+        noise = hiphi.iterative.FlatPixelNoise(n, box, ld, ninv_P=w * (box / n) ** 2 / (2 * spectra.ARCMIN) ** 2,
+                                               beam_P=hiphi.iterative.gaussian_beam(2.0, ld), fields="EB")
         mp = MAPLensing(noise=noise, **kw)
         phi = np.where(mp.keep, mp.simulate(3)[1], 0)
         phi = 10 * np.where(mp.keep, np.fft.fft2(np.fft.ifft2(np.where(mp.op.t < 100, phi, 0)) * (r > 6)), 0)
@@ -99,7 +99,7 @@ def test_solver_gradient(cmb, sky, curl):
     """The gradient of MAPLensing(mf="analytic") is that of its objective, with lenses strong enough that the
     finite-phi correction matters."""
     ld, lu = 60, 80
-    exp = qb.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=ld, lmax_P=ld)
+    exp = hiphi.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=ld, lmax_P=ld)
     spec = dict(cmb)
     spec["pp"] = 100 * np.asarray(cmb["pp"])
     kw = dict(sky="flat", n=48, box=2 * np.pi / 6) if sky == "flat" else {}
@@ -126,7 +126,7 @@ def test_against_simulated_mean_field(cmb):
     """Response <g_MF phi> / <phi phi> of simulated mean fields at the true phi: the phi = 0 response is far too large,
     the finite-phi one good to a few per cent."""
     ld, lu = 300, 500
-    exp = qb.Experiment(delta_T=0.5, fwhm=1.0, lmin=2, lmax_T=ld, lmax_P=ld)
+    exp = hiphi.Experiment(delta_T=0.5, fwhm=1.0, lmin=2, lmax_T=ld, lmax_P=ld)
     mp = MAPLensing(exp, "EB", spec=cmb, Lmax=ld, lmax_unl=lu, nthreads=4)
     _, phi = mp.simulate(np.random.default_rng(4))
     phi = np.where(mp.keep, phi, 0)
@@ -177,11 +177,11 @@ def test_deterministic_equivalent_random_matrix():
 
 def test_modes_linear_option_and_different_priors(cmb):
     ld, lu = 40, 50
-    exp = qb.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=ld, lmax_P=ld)
+    exp = hiphi.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=ld, lmax_P=ld)
     kw = dict(spec=cmb, Lmax=ld, lmax_unl=lu, nthreads=2)
     lin = MAPLensing(exp, "EB", mf="linear", **kw)
     assert lin._mf_fun is None and np.any(lin.Rmf)
-    noise = qb.iterative.CurvedPixelNoise.gl(2 * ld, ld, ninv_P=np.ones(maps.GLGrid(2 * ld, ld).wpix.size), fields="EB")
+    noise = hiphi.iterative.CurvedPixelNoise.gl(2 * ld, ld, ninv_P=np.ones(maps.GLGrid(2 * ld, ld).wpix.size), fields="EB")
     with pytest.raises(ValueError, match="isotropic"):
         MAPLensing(noise=noise, mf="analytic", **kw)
     # curl modes where the prior of phi vanishes still have a mean field, on both skies
@@ -203,14 +203,14 @@ def test_masked_hybrid_response(cmb):
     dx = box / n
     x = (np.arange(n) + 0.5) / n
     prof = 0.5 - 0.5 * np.cos(np.pi * np.clip(np.minimum(x - 0.12, 0.88 - x) / 0.05, 0, 1))
-    beam = qb.iterative.gaussian_beam(1.0, ld, lmin=2)
+    beam = hiphi.iterative.gaussian_beam(1.0, ld, lmin=2)
     kw = dict(spec=cmb, Lmax=ld, lmax_unl=lu, nthreads=4)
     for mask in (np.outer(prof, prof), np.ones((n, n))):
         ninv = mask * dx ** 2 / (1.0 * spectra.ARCMIN) ** 2
-        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=ninv, beam_P=beam, fields="EB")
+        noise = hiphi.iterative.FlatPixelNoise(n, box, ld, ninv_P=ninv, beam_P=beam, fields="EB")
         mp = MAPLensing(noise=noise, mf="hybrid", **kw)
         if mask.min() == 1:
-            exp = qb.Experiment(delta_T=1 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=ld, lmax_P=ld)
+            exp = hiphi.Experiment(delta_T=1 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=ld, lmax_P=ld)
             iso = MAPLensing(exp, "EB", sky="flat", n=n, box=box, **kw)
             assert np.allclose(mp.Rmf, iso.Rmf, rtol=1e-6)
             assert np.allclose(mp._mf_finite(phi)[1], iso._mf_finite(phi)[1], rtol=1e-6)
@@ -235,16 +235,16 @@ def test_masked_solver_gradient(cmb, sky, curl):
     """The objective that run() minimizes under a mask (with the phi = 0 mean field) contains the finite-phi term, and
     its gradient is that of the objective."""
     ld, lu = 40, 60
-    beam = qb.iterative.gaussian_beam(10.0, ld, lmin=2)
+    beam = hiphi.iterative.gaussian_beam(10.0, ld, lmin=2)
     nv = (1.0 * spectra.ARCMIN) ** 2
     if sky == "flat":
         n, box = 40, 2 * np.pi / 6
         mask = np.where(np.arange(n) < 25, 1.0, 0.0)[:, None] * np.ones(n)
-        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=mask * (box / n) ** 2 / nv, beam_P=beam, fields="EB")
+        noise = hiphi.iterative.FlatPixelNoise(n, box, ld, ninv_P=mask * (box / n) ** 2 / nv, beam_P=beam, fields="EB")
     else:
         gl = maps.GLGrid(2 * ld, ld, nthreads=1)
         mask = np.arange(gl.wpix.size) < 0.6 * gl.wpix.size
-        noise = qb.iterative.CurvedPixelNoise.gl(2 * ld, ld, ninv_P=mask * gl.wpix / nv, beam_P=beam, fields="EB")
+        noise = hiphi.iterative.CurvedPixelNoise.gl(2 * ld, ld, ninv_P=mask * gl.wpix / nv, beam_P=beam, fields="EB")
     spec = dict(cmb)
     spec["pp"] = 100 * np.asarray(cmb["pp"])
     mp = MAPLensing(noise=noise, spec=spec, Lmax=ld, lmax_unl=lu, epsilon=1e-11, nthreads=2, curl=curl)
@@ -273,7 +273,7 @@ def test_masked_solver_gradient(cmb, sky, curl):
 def test_run_deep_polarization_steps(cmb):
     """Deep polarization: the scaled initial inverse Hessian gives accepted full steps and a steadily decreasing
     objective (unscaled it is about twice too large, and steps are rejected)."""
-    exp = qb.Experiment(delta_T=1.5 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=500, lmax_P=500)
+    exp = hiphi.Experiment(delta_T=1.5 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=500, lmax_P=500)
     n = 64
     mp = MAPLensing(exp, "EB", spec=cmb, Lmax=500, lmax_unl=800, sky="flat", n=n, box=2 * np.pi * n / 1700, nthreads=2)
     data, _ = mp.simulate(np.random.default_rng(1))
@@ -289,16 +289,16 @@ def test_masked_analytic_above_lmax_dat(cmb, sky):
     """_observed_part keeps modes with lmax_dat < L <= Lmax (not truncated to lmax_dat) and matches the finite-difference
     gradient of the objective on both curved and flat skies."""
     ld, Lmax, lu = 40, 70, 60
-    beam = qb.iterative.gaussian_beam(10.0, ld, lmin=2)
+    beam = hiphi.iterative.gaussian_beam(10.0, ld, lmin=2)
     nv = (1.0 * spectra.ARCMIN) ** 2
     if sky == "flat":
         n, box = 48, 2 * np.pi / 4.5
         mask = np.where(np.arange(n) < 30, 1.0, 0.0)[:, None] * np.ones(n)
-        noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=mask * (box / n) ** 2 / nv, beam_P=beam, fields="EB")
+        noise = hiphi.iterative.FlatPixelNoise(n, box, ld, ninv_P=mask * (box / n) ** 2 / nv, beam_P=beam, fields="EB")
     else:
         gl = maps.GLGrid(2 * Lmax, ld, nthreads=1)
         mask = np.arange(gl.wpix.size) < 0.6 * gl.wpix.size
-        noise = qb.iterative.CurvedPixelNoise.gl(2 * Lmax, ld, ninv_P=mask * gl.wpix / nv, beam_P=beam, fields="EB")
+        noise = hiphi.iterative.CurvedPixelNoise.gl(2 * Lmax, ld, ninv_P=mask * gl.wpix / nv, beam_P=beam, fields="EB")
     mp = MAPLensing(noise=noise, spec=cmb, Lmax=Lmax, lmax_unl=lu, epsilon=1e-11, nthreads=2)
     rng = np.random.default_rng(7)
     _, phi = mp.simulate(rng)
@@ -319,17 +319,17 @@ def test_masked_analytic_above_lmax_dat(cmb, sky):
 def test_observed_part_unresolved_lens_modes(cmb, pixels):
     """For Lmax > lmax_dat, on pixels that only resolve lmax_dat, _observed_part is that of a grid that resolves Lmax"""
     ld, Lmax, r = 100, 200, 0.35 if pixels == "patch" else 2.0
-    beam, nv = qb.iterative.gaussian_beam(30.0, ld), spectra.ARCMIN ** 2
+    beam, nv = hiphi.iterative.gaussian_beam(30.0, ld), spectra.ARCMIN ** 2
 
     def solver(fine):
         g = maps.GLGrid(4 * Lmax if fine else 2 * ld, ld, nthreads=1)
         geom, wpix = g.geom, g.wpix
         if pixels == "healpix" and not fine:
-            one = qb.iterative.CurvedPixelNoise.healpix(64, ld, ninv_P=np.ones(12 * 64 ** 2), beam_P=beam, fields="EB")
+            one = hiphi.iterative.CurvedPixelNoise.healpix(64, ld, ninv_P=np.ones(12 * 64 ** 2), beam_P=beam, fields="EB")
             geom, wpix = one.geom, one.wpix
-        th, _ = qb.iterative.operators._pixel_angles(geom)
+        th, _ = hiphi.iterative.operators._pixel_angles(geom)
         w = 1 / (1 + np.exp((th - r) / 0.03)) * (th < r + 0.05)                 # an edge that the data resolve
-        noise = qb.iterative.CurvedPixelNoise(geom, ld, ninv_P=w ** 2 * wpix / nv, beam_P=beam, fields="EB", wpix=wpix)
+        noise = hiphi.iterative.CurvedPixelNoise(geom, ld, ninv_P=w ** 2 * wpix / nv, beam_P=beam, fields="EB", wpix=wpix)
         if pixels == "patch":
             noise = noise.at_pole((0.0, np.pi / 2))
         return MAPLensing(noise=noise, spec=cmb, Lmax=Lmax, lmax_unl=150, nthreads=2, prec="cap" if pixels == "patch" else "auto")
@@ -348,21 +348,21 @@ def test_observed_part_unresolved_lens_modes(cmb, pixels):
 
 def test_observed_weight_area_and_empty_pol(cmb):
     """_observed_weight uses area weighting (wpix) on non-equal-area grids and falls back to T when ninv_P is all zeros."""
-    from qebias.iterative.solver import _observed_weight
+    from hiphi.iterative.solver import _observed_weight
     gl = maps.GLGrid(64, 30, nthreads=1)
-    th, _ = qb.iterative.operators._pixel_angles(gl.geom)
+    th, _ = hiphi.iterative.operators._pixel_angles(gl.geom)
     mask = (np.abs(np.cos(th)) > np.sin(np.radians(10.0))).astype(float)
     dens = mask * (0.2 + 0.8 * np.sin(th) ** 2)
-    noise_gl = qb.iterative.CurvedPixelNoise.gl(64, 30, ninv_P=dens * gl.wpix / (5.0 * spectra.ARCMIN) ** 2,
-                                                beam_P=qb.iterative.gaussian_beam(30.0, 30), fields="EB")
+    noise_gl = hiphi.iterative.CurvedPixelNoise.gl(64, 30, ninv_P=dens * gl.wpix / (5.0 * spectra.ARCMIN) ** 2,
+                                                   beam_P=hiphi.iterative.gaussian_beam(30.0, 30), fields="EB")
     w_eff = np.sum(dens * dens * gl.wpix) / np.sum(dens * gl.wpix)
     assert np.allclose(_observed_weight(noise_gl), np.sqrt(dens / w_eff), rtol=1e-12)
     # TEB with zero polarization weight must not produce NaN
     n, box, ld = 32, np.radians(15.0), 150
     wT = (np.arange(n)[:, None] < 20) * (box / n) ** 2 / (6.0 * spectra.ARCMIN) ** 2 * np.ones(n)
-    noise_t = qb.iterative.FlatPixelNoise(n, box, ld, ninv_T=wT, ninv_P=np.zeros((n, n)),
-                                          beam_T=qb.iterative.gaussian_beam(5.0, ld), beam_P=qb.iterative.gaussian_beam(5.0, ld),
-                                          fields="TEB")
+    noise_t = hiphi.iterative.FlatPixelNoise(n, box, ld, ninv_T=wT, ninv_P=np.zeros((n, n)),
+                                             beam_T=hiphi.iterative.gaussian_beam(5.0, ld), beam_P=hiphi.iterative.gaussian_beam(5.0, ld),
+                                             fields="TEB")
     M = _observed_weight(noise_t)
     assert np.all(np.isfinite(M)) and np.isclose(M.max(), 1.0) and np.any(M == 0.0)
 
@@ -377,8 +377,8 @@ def test_deep_in_shallow_bounded():
     X, Y = np.meshgrid(x, x, indexing="ij")
     r = np.hypot(X, Y)
     w_map = np.where(r < 2.5, 1.0, 0.0025)
-    noise = qb.iterative.FlatPixelNoise(n, box, ld, ninv_P=w_map * (box / n) ** 2 / (1.0 * spectra.ARCMIN) ** 2,
-                                        beam_P=qb.iterative.gaussian_beam(2.0, ld), fields="EB")
+    noise = hiphi.iterative.FlatPixelNoise(n, box, ld, ninv_P=w_map * (box / n) ** 2 / (1.0 * spectra.ARCMIN) ** 2,
+                                           beam_P=hiphi.iterative.gaussian_beam(2.0, ld), fields="EB")
     mp = MAPLensing(noise=noise, sky="flat", spec=cmb, Lmax=ld, lmax_unl=lu, mf="hybrid")
     assert noise.fsky == 1.0 and mp._mf_fsky < 0.2 and mp._mf_mask is not None
     low = mp.keep & (mp.op.t < 60)
@@ -392,8 +392,8 @@ def test_deep_in_shallow_bounded():
 def test_line_search_after_mean_field_error(cmb, monkeypatch):
     """A step to lenses where the finite-phi mean field does not converge is shortened without running the Wiener
     filter on the rejected step, and does not end the run."""
-    from qebias.iterative.meanfield import MeanFieldError
-    exp = qb.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=60, lmax_P=60)
+    from hiphi.iterative.meanfield import MeanFieldError
+    exp = hiphi.Experiment(delta_T=1.0, fwhm=10.0, lmin=2, lmax_T=60, lmax_P=60)
     mp = MAPLensing(exp, "EB", spec=cmb, Lmax=60, lmax_unl=80, nthreads=2, sky="flat", n=48, box=2 * np.pi / 6)
     data, _ = mp.simulate(3)
     f, calls = mp._mf_finite, []
@@ -421,11 +421,11 @@ def test_teb_unmasked_pol_and_curved_cap_mf_grid(cmb):
     mf='linear'; and CurvedPixelNoise with cap=True uses CapGrid in _mf_weight_grid for Lmax > lmax_dat."""
     n, box, ld, lu = 48, np.radians(10.0), 180, 220
     maskT = (np.arange(n)[:, None] < int(0.3 * n)) * np.ones(n)
-    noise_t = qb.iterative.FlatPixelNoise(
+    noise_t = hiphi.iterative.FlatPixelNoise(
         n, box, ld,
         ninv_T=maskT * (box / n) ** 2 / (20.0 * spectra.ARCMIN) ** 2,
         ninv_P=np.ones((n, n)) * (box / n) ** 2 / (40.0 * spectra.ARCMIN) ** 2,
-        beam_T=qb.iterative.gaussian_beam(10.0, ld), beam_P=qb.iterative.gaussian_beam(10.0, ld),
+        beam_T=hiphi.iterative.gaussian_beam(10.0, ld), beam_P=hiphi.iterative.gaussian_beam(10.0, ld),
         fields="TEB", nthreads=2,
     )
     mp_h = MAPLensing(noise=noise_t, spec=cmb, Lmax=ld, lmax_unl=lu, mf="hybrid", nthreads=2)
@@ -434,12 +434,12 @@ def test_teb_unmasked_pol_and_curved_cap_mf_grid(cmb):
 
     # CurvedPixelNoise with cap=True and Lmax > lmax_dat uses CapGrid (not full-sky GLGrid)
     ld_c, Lmax_c = 100, 200
-    beam_c = qb.iterative.gaussian_beam(30.0, ld_c)
-    one = qb.iterative.CurvedPixelNoise.healpix(64, ld_c, ninv_P=np.ones(12 * 64 ** 2), beam_P=beam_c, fields="EB")
-    th, _ = qb.iterative.operators._pixel_angles(one.geom)
+    beam_c = hiphi.iterative.gaussian_beam(30.0, ld_c)
+    one = hiphi.iterative.CurvedPixelNoise.healpix(64, ld_c, ninv_P=np.ones(12 * 64 ** 2), beam_P=beam_c, fields="EB")
+    th, _ = hiphi.iterative.operators._pixel_angles(one.geom)
     w = (th < 0.25).astype(float)
-    noise_c = qb.iterative.CurvedPixelNoise.healpix(64, ld_c, ninv_P=w * one.wpix / spectra.ARCMIN ** 2,
-                                                    beam_P=beam_c, fields="EB", nthreads=2)
+    noise_c = hiphi.iterative.CurvedPixelNoise.healpix(64, ld_c, ninv_P=w * one.wpix / spectra.ARCMIN ** 2,
+                                                       beam_P=beam_c, fields="EB", nthreads=2)
     mp_cap = MAPLensing(noise=noise_c, spec=cmb, Lmax=Lmax_c, lmax_unl=150, cap=True, nthreads=2)
     mp_full = MAPLensing(noise=noise_c, spec=cmb, Lmax=Lmax_c, lmax_unl=150, cap=False, nthreads=2)
     _, w_cap = mp_cap._mf_weight_grid()

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from conftest import setup
-from qebias import FullSkyBiases
+from hiphi import FullSkyBiases
 
 
 def test_lowL(cmb, lmax=12, Lmax_low=6, tol=1e-10):
@@ -23,7 +23,7 @@ def test_lowL(cmb, lmax=12, Lmax_low=6, tol=1e-10):
 def test_lowL_general_vanishing_rows(cmb, lmax=8):
     """A complex estimator with no -M symmetry whose low rows vanish (h_L = 0 for L <= 2): the automatic symmetry
     check must not be fooled by the vanishing rows; also a short h array."""
-    from qebias import Estimator, Leg, Term
+    from hiphi import Estimator, Leg, Term
     Ctot, Cg, clpp, est = setup(cmb, lmax)
     rng = np.random.default_rng(3)
     w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)  # noqa: E731
@@ -39,7 +39,7 @@ def test_lowL_general_vanishing_rows(cmb, lmax=8):
 def test_inverse_filter_zero_spectra():
     """Vanishing spectra (BB = 0) give zero filter entries, not overflow; l < 2 is never used (CAMB's monopole and
     dipole of T vanish, so the noise alone would otherwise weight them enormously)."""
-    from qebias import inverse_filter, teb_matrix
+    from hiphi import inverse_filter, teb_matrix
     l = np.arange(11.0)
     C = teb_matrix(10, TT=1 + l, EE=0.5 + l, BB=0 * l, TE=0.1 + 0 * l)
     F = inverse_filter(C, 0, 10, 10)
@@ -48,8 +48,8 @@ def test_inverse_filter_zero_spectra():
 
 def test_lowL_L0_and_edge_cases(cmb, lmax=8):
     """N1u_lowL at L=0 for a spin-0 estimator, FullSkyBiases.N1u / LensingBiases / maps.qe_alm edge cases."""
-    import qebias as qb
-    from qebias import Estimator, Leg, LensingBiases, Term, lensing, teb_matrix
+    import hiphi
+    from hiphi import Estimator, Leg, LensingBiases, Term, lensing, teb_matrix
     Ctot, Cg, clpp, est = setup(cmb, lmax)
     # 1. Spin-0 estimator at L = 0
     F = est("T").F
@@ -80,11 +80,11 @@ def test_lowL_L0_and_edge_cases(cmb, lmax=8):
     assert np.allclose(n1_ls0, n1_ref, rtol=1e-12, atol=1e-14 * np.abs(n1_ref).max())
     _, rows_wide = fbT.N1u_lowL(cmb["pp"], 4, Lpmax=2 * lmax + 6, matrix=True)
     assert rows_wide.shape == (5, 2 * lmax + 7) and np.all(rows_wide[:, 2 * lmax + 1:] == 0)
-    # 4. qb.maps export & qe_alm on zero-weight leg
+  # 4. hiphi.maps export & qe_alm on zero-weight leg
     e_zw = lensing(lmax, teb_matrix(lmax, TT=np.zeros(lmax + 1)), F, "T")
     z = np.zeros((lmax + 1) * (lmax + 2) // 2, complex)
     z[2] = 1.0
-    assert np.all(qb.maps.qe_alm(e_zw, z, 0 * z, 0 * z) == 0)
+    assert np.all(hiphi.maps.qe_alm(e_zw, z, 0 * z, 0 * z) == 0)
 
 
 @pytest.mark.slow
@@ -102,7 +102,7 @@ def test_n1_matrix(cmb, lmax=40):
 
 def test_hybrid_switch_row_independent_of_Lmax(cmb, lmax=12):
     """The row L = Lswitch comes from the exact low-L tier whether or not Lmax exceeds Lswitch (full and flat)."""
-    from qebias import LensingBiases
+    from hiphi import LensingBiases
     Ctot, Cg, clpp, est = setup(cmb, lmax)
     eT = est("T")
     lb = LensingBiases(eT, eT, Ctot, Cg)

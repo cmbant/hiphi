@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 
-from qebias import lensing
-from qebias.flatsky import FlatN2
+from hiphi import lensing
+from hiphi.flatsky import FlatN2
 
 from conftest import setup
 
@@ -12,7 +12,7 @@ from conftest import setup
 def models(cmb):
     lmax = 300
     Ctot, Cg, clpp, est = setup(cmb, lmax)
-    from qebias import spectra
+    from hiphi import spectra
     _, Cg_ext = spectra.matrices(cmb, 1500)
 
     def make(fields, curl, **kw):
@@ -44,7 +44,7 @@ def test_f2_symmetric(models):
 def ests(cmb):
     lmax = 200
     Ctot, Cg, clpp, est = setup(cmb, lmax)
-    from qebias import Estimator, Leg, Term, spectra
+    from hiphi import Estimator, Leg, Term, spectra
     _, Cg_ext = spectra.matrices(cmb, 1500)
     rng = np.random.default_rng(5)
     w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)  # noqa: E731
@@ -78,7 +78,7 @@ def test_quadrant(ests, pair):
 def test_n2_edge_cases(ests, cmb):
     """qmin does not change the instance, kernels tuples in ring_ref, a vanishing estimator, empty Ls, a
     non-Hermitian response matrix (auto reduction off)."""
-    from qebias import Estimator
+    from hiphi import Estimator
     E, Cg_ext, clpp = ests
     m = FlatN2(E["T"], E["T"], Cg_ext, clpp, dl=40.0, qmax=900.0)
     q = np.array([120.0, 70.0])
@@ -115,7 +115,7 @@ def _gg_from(C):
 def exact_models(cmb):
     lmax = 300
     Ctot, Cg, clpp, est = setup(cmb, lmax)
-    from qebias import spectra
+    from hiphi import spectra
     _, Cg_ext = spectra.matrices(cmb, 1500)
 
     def make(fields, curl, gg, **kw):
@@ -127,7 +127,7 @@ def exact_models(cmb):
 def test_gradgrad_reduces_to_grad(exact_models):
     """With gradient-gradient columns equal to the gradient spectra the exact f2 is the gradient-spectrum form."""
     make, Cg_ext = exact_models
-    from qebias.flatsky.n2 import gradgrad_frame
+    from hiphi.flatsky.n2 import gradgrad_frame
     T = gradgrad_frame(_gg_from(Cg_ext))
     ref = np.zeros_like(T)
     ref[:, 0, 0] = Cg_ext
@@ -239,12 +239,12 @@ def test_quadrant_bandlimited_and_single_scaling(ests):
 def test_gradgrad_derivative_of_lensed_spectra():
     """The second-order response to a pair of opposite lens modes, from the full-sky gradient-gradient spectra, gives the derivative of
     CAMB's lensed spectra with respect to the lensing spectrum."""
-    import qebias as qb
-    from qebias.spectra import camb_full_sky_available
-    from qebias.flatsky.n2 import _rot, gradgrad_frame
+    import hiphi
+    from hiphi.spectra import camb_full_sky_available
+    from hiphi.flatsky.n2 import _rot, gradgrad_frame
     if not camb_full_sky_available():
         pytest.skip("needs CAMB >= 2.0.6")
-    cam = qb.CambLensing(4000)
+    cam = hiphi.CambLensing(4000)
     s = cam.spectra()
     pp = cam.results.get_lens_potential_cls(raw_cl=True)[:, 0]
     L = np.arange(len(pp), dtype=float)

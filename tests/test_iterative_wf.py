@@ -3,11 +3,11 @@ import ducc0
 import numpy as np
 import pytest
 
-from qebias import maps, estimators as es
-from qebias.flatsky import maps as fm
-from qebias.iterative import CurvedLensingOp, FlatLensingOp, alm_dot, flat_dot
-from qebias.iterative.wiener import WienerFilter, PerMode, FIELDS, _apply_D
-from qebias.iterative.meanfield import mf_response_curved, mf_response_flat
+from hiphi import maps, estimators as es
+from hiphi.flatsky import maps as fm
+from hiphi.iterative import CurvedLensingOp, FlatLensingOp, alm_dot, flat_dot
+from hiphi.iterative.wiener import WienerFilter, PerMode, FIELDS, _apply_D
+from hiphi.iterative.meanfield import mf_response_curved, mf_response_flat
 
 rng = np.random.default_rng(11)
 
@@ -293,7 +293,7 @@ def test_mean_field_flat_asymmetric_boundary_dense():
 
 def test_legendre_functions_near_pole():
     # sin(theta)^m underflows, but the functions at l sin(theta) > m do not
-    from qebias.iterative.wiener import _spin0_leg_chunk, _spin2_leg_chunk
+    from hiphi.iterative.wiener import _spin0_leg_chunk, _spin2_leg_chunk
     lmax, m, theta = 1500, 520, np.array([0.1, 0.3, 0.37, 0.4])
     ls = np.arange(m, lmax + 1, 49)
     kw = dict(lmax=lmax, mval=np.array([m], np.uint64), mstart=np.array([-m], np.int64).astype(np.uint64), theta=theta)

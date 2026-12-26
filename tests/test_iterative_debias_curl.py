@@ -3,18 +3,18 @@ import numpy as np
 import pytest
 import ducc0
 
-import qebias as qb
-from qebias import maps, spectra
-from qebias.flatsky import maps as fm
-from qebias.iterative import (
+import hiphi
+from hiphi import maps, spectra
+from hiphi.flatsky import maps as fm
+from hiphi.iterative import (
     CurvedLensingOp, CurvedPixelNoise, FlatLensingOp, FlatPixelNoise,
     MAPLensing, MAPDebiasCalibration, band_centers, gaussian_beam, map_power, mf_response_curved, mf_response_flat,
 )
-from qebias.iterative.wiener import FIELDS
+from hiphi.iterative.wiener import FIELDS
 
 
 def _exp(ld, delta=2.0, fwhm=2.0, lmin=2):
-    return qb.Experiment(delta_T=delta, fwhm=fwhm, lmin=lmin, lmax_T=ld, lmax_P=ld)
+    return hiphi.Experiment(delta_T=delta, fwhm=fwhm, lmin=lmin, lmax_T=ld, lmax_P=ld)
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +77,7 @@ def _dense_curl_d2(op, C, Ninv, fields, omega_dir, h=1e-4):
             M = D @ C_sub @ D.T + np.diag(N_diag)
             return 0.5 * np.linalg.slogdet(M)[1]
     else:
-        from qebias.iterative.wiener import PerMode
+        from hiphi.iterative.wiener import PerMode
         n = op.n
         box = op.box
         C_pm = PerMode(op, C, "unl", fields)
@@ -163,7 +163,7 @@ def test_curl_mf_response_curved_vs_dense(cmb, fields):
     for l in range(2, ld + 1):
         Ninv[l, 0, 0] = 1.0 / NT[l]
         Ninv[l, 1, 1] = Ninv[l, 2, 2] = 1.0 / NP[l]
-    from qebias.iterative.solver import _iso_inv_cov
+    from hiphi.iterative.solver import _iso_inv_cov
     F = _iso_inv_cov(C, Ninv, fields)
     Rmf, _, _ = mf_response_curved(C, F, Lmax, fields, curl=True)
 
@@ -191,7 +191,7 @@ def test_curl_mf_response_flat_vs_dense(cmb, fields):
     for l in range(2, ld + 1):
         Ninv[l, 0, 0] = 1.0 / NT[l]
         Ninv[l, 1, 1] = Ninv[l, 2, 2] = 1.0 / NP[l]
-    from qebias.iterative.solver import _iso_inv_cov
+    from hiphi.iterative.solver import _iso_inv_cov
     F = _iso_inv_cov(C, Ninv, fields)
     Rmf, _, _ = mf_response_flat(op, C, F, fields, Ninv=Ninv, curl=True)
 
@@ -295,8 +295,8 @@ def test_joint_curl_injection_and_delensed_curl(cmb, sky):
         lidx = maps.packed_index(ld)[0]
         sc = (lidx >= 15) & (lidx <= 100)
         def rho(a, b_):
-            return qb.iterative.alm_dot(a * sc, b_ * sc) / np.sqrt(
-                qb.iterative.alm_dot(a * sc, a * sc) * qb.iterative.alm_dot(b_ * sc, b_ * sc))
+            return hiphi.iterative.alm_dot(a * sc, b_ * sc) / np.sqrt(
+                hiphi.iterative.alm_dot(a * sc, a * sc) * hiphi.iterative.alm_dot(b_ * sc, b_ * sc))
 
     assert res_b.omega is not None and len(res_b.omega) == len(res_b.phi)
     assert res_g.omega is None
@@ -322,7 +322,7 @@ def test_analytic_map_response_wiener_includes_internal_delensing(cmb):
     exp = _exp(ld, 1.0, 3.0, lmin=30)
     camb = spectra.CambLensing(2000)
     spec = camb.spectra(gradgrad=False)
-    it = qb.IterativeLensing(exp, "EB", n_iter=5, camb=camb, Lmax=ld, Lmax_delens=ld)
+    it = hiphi.IterativeLensing(exp, "EB", n_iter=5, camb=camb, Lmax=ld, Lmax_delens=ld)
     mp = MAPLensing(exp, "EB", spec=spec, Lmax=ld, lmax_unl=lu, sky="flat", n=48, box=np.radians(6.0), nthreads=2)
 
     R_it = np.real(it.response())[:ld + 1]
@@ -478,7 +478,7 @@ def test_debias_masked_pixel_paired_cal_and_split_mf_bias(cmb):
     W = mp.map_wiener()
 
     # Zero-cost linear MF bias uses effective masked inverse Hessian (fsky_eff * R_eff + prior)^-1
-    from qebias.iterative.debias import _eff_hessian_inv
+    from hiphi.iterative.debias import _eff_hessian_inv
     mb = res.mf_noise_bias(W=W, norm="kappa", edges=edges)
     assert mb.shape == (2,) and np.all(np.isfinite(mb)) and np.all(mb >= 0)
     a, b = res.mf0_split
@@ -610,13 +610,13 @@ def test_slow_flat_map_debias_unbiased():
     debiasing: verifies on an independent paired test ensemble BOTH that the measured noise power of phi_hat_norm
     matches the subtracted calibrated RD-N0 (within 10%) AND that the debiased spectrum recovers C_in
     within 3.5 sigma across all bands including N0 >> C^phiphi."""
-    qb.set_nthreads(2)
+    hiphi.set_nthreads(2)
     n, box = 96, np.radians(9.0)
     ld, lu, Lmax = 1200, 1500, 1200
-    exp = qb.Experiment(delta_T=1.0, fwhm=3.0, lmin=30, lmax_T=ld, lmax_P=ld)
+    exp = hiphi.Experiment(delta_T=1.0, fwhm=3.0, lmin=30, lmax_T=ld, lmax_P=ld)
     camb = spectra.CambLensing(2600)
     spec = camb.spectra(gradgrad=False)
-    it = qb.IterativeLensing(exp, "EB", n_iter=6, camb=camb, Lmax=Lmax, Lmax_delens=Lmax)
+    it = hiphi.IterativeLensing(exp, "EB", n_iter=6, camb=camb, Lmax=Lmax, Lmax_delens=Lmax)
     mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, sky="flat", n=n, box=box, epsilon=1e-6, nthreads=2)
 
     edges = np.array([60.0, 200.0, 450.0, 700.0, 950.0, 1200.0])
@@ -678,9 +678,9 @@ def test_slow_flat_map_debias_unbiased():
 def test_slow_joint_curl_null_test(cmb):
     """Ensemble null test: joint MAP curl estimate has zero mean and zero cross-correlation with phi_in
     on lensing-only simulations."""
-    qb.set_nthreads(2)
+    hiphi.set_nthreads(2)
     n, box, ld, lu, Lmax = 64, np.radians(6.0), 900, 1100, 900
-    exp = qb.Experiment(delta_T=2.0, fwhm=3.0, lmin=30, lmax_T=ld, lmax_P=ld)
+    exp = hiphi.Experiment(delta_T=2.0, fwhm=3.0, lmin=30, lmax_T=ld, lmax_P=ld)
     mp = MAPLensing(exp, "EB", spec=cmb, Lmax=Lmax, lmax_unl=lu, sky="flat", n=n, box=box,
                     epsilon=1e-6, nthreads=2, curl=True)
     edges = np.array([80.0, 300.0, 650.0])
@@ -732,7 +732,7 @@ def test_delta_rdn0_feedback_and_quadratic_scaling(cmb):
     camb = spectra.CambLensing(1500)
     spec = camb.spectra(gradgrad=False)
     exp_eb = _exp(ld, delta=1.0, fwhm=3.0, lmin=30)
-    it_eb = qb.IterativeLensing(exp_eb, "EB", n_iter=4, camb=camb, Lmax=ld, Lmax_delens=ld)
+    it_eb = hiphi.IterativeLensing(exp_eb, "EB", n_iter=4, camb=camb, Lmax=ld, Lmax_delens=ld)
     mp_eb = MAPLensing(exp_eb, "EB", spec=spec, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box,
                        epsilon=1e-6, nthreads=2)
     sims, pins = [], []
@@ -759,7 +759,7 @@ def test_delta_rdn0_feedback_and_quadratic_scaling(cmb):
 
     # Temperature has negligible delensing feedback (gain ~ 1.0)
     exp_t = _exp(ld, delta=5.0, fwhm=3.0, lmin=30)
-    it_t = qb.IterativeLensing(exp_t, "T", n_iter=2, camb=camb, Lmax=ld, Lmax_delens=ld)
+    it_t = hiphi.IterativeLensing(exp_t, "T", n_iter=2, camb=camb, Lmax=ld, Lmax_delens=ld)
     mp_t = MAPLensing(exp_t, "T", spec=spec, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box,
                       epsilon=1e-6, nthreads=2)
     dt, pt = mp_t.simulate(rng=80)
@@ -861,7 +861,7 @@ def test_calibration_jackknife_covariance_matches_refit(cmb):
 def test_slow_masked_flat_paired_debias_unbiased():
     """Masked varying-depth FlatPixelNoise EB ensemble: verifies paired-mode calibration (`R_pow_pair`,
     `mean_power`, `calibration_covariance`) recovers C_in unbiasedly on independent paired test maps."""
-    qb.set_nthreads(2)
+    hiphi.set_nthreads(2)
     n, box, ld, lu = 64, np.radians(10.0), 600, 750
     spec = spectra.camb_spectra(1500)
     yy, xx = np.mgrid[0:n, 0:n] / n
@@ -915,7 +915,7 @@ def test_slow_masked_flat_paired_debias_unbiased():
 def test_debias_guards():
     """Data outside the cuts do not enter the semi-analytic RD-N0; simulations and MC N1 with lenses beyond Lmax; the
     mean-field noise of matched calibrations is subtracted once."""
-    from qebias.iterative.solver import MAPResult
+    from hiphi.iterative.solver import MAPResult
     cam = spectra.CambLensing(2700)
     s = cam.spectra(gradgrad=False)
     exp = _exp(200, 5.0, 10.0, lmin=65)
@@ -935,7 +935,7 @@ def test_debias_guards():
         with pytest.raises(ValueError, match=m):
             mp.simulate(rng=1, **kw)
     with pytest.raises(ValueError, match="spec_lmax"):
-        qb.IterativeLensing(exp, "EB", camb=cam, spec_lmax=3000)
+        hiphi.IterativeLensing(exp, "EB", camb=cam, spec_lmax=3000)
     # mean-field noise with a calibration of the same kind, and one known to have none
     rng = np.random.default_rng(2)
     mk = lambda split: MAPResult(phi=[0.5 * p, 0.5 * p + 1e-3 * rng.standard_normal(p.shape) * p], xwf=None, xbar=None,

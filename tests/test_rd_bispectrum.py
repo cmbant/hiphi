@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-import qebias as qb
+import hiphi
 
 
 def test_rd_bispectrum_wick():
@@ -32,15 +32,15 @@ def test_rd_bispectrum_wick():
         return np.einsum("aij,in,jn->an", G, u, v)
 
     mf = np.einsum("aij,ij->a", G, F)[:, None]
-    rd, raw = qb.maps.rd_bispectrum(qe, lambda u, v, z: u[0] * v[1] * z[2], d, s, mean_field=mf)
+    rd, raw = hiphi.maps.rd_bispectrum(qe, lambda u, v, z: u[0] * v[1] * z[2], d, s, mean_field=mf)
     assert np.isclose(W @ rd, moment(C - F), rtol=1e-9) and np.isclose(W @ raw, moment(C), rtol=1e-9)
-    rd, raw = qb.maps.rd_bispectrum(qe, lambda u, v, z: u[0] * v[1] * z, d, s, tracer=1.0, mean_field=[mf] * 3)
+    rd, raw = hiphi.maps.rd_bispectrum(qe, lambda u, v, z: u[0] * v[1] * z, d, s, tracer=1.0, mean_field=[mf] * 3)
     assert np.isclose(W @ rd, moment(C - F, 2), rtol=1e-9) and np.isclose(W @ raw, moment(C, 2), rtol=1e-9)
 
 
 def test_terms():
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=500, lmax_P=500)
-    rec = qb.Reconstruction(exp, "T", spec_lmax=1700)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=500, lmax_P=500)
+    rec = hiphi.Reconstruction(exp, "T", spec_lmax=1700)
     k = rec.bispectrum(nr=128, nphi=96)
     L = 300, 200, 400
     kk = np.asarray(rec.spec["kk"])
@@ -65,4 +65,4 @@ def test_terms():
     u = k.terms(*L, rec.clpp, tracers=[kk, kk], bispectrum=B, **kw)
     assert np.isclose(u["M"], k.R(*L) * C[1] * C[2], rtol=1e-3) and u["raw"] == u["rd"]
     with pytest.raises(ValueError):
-        qb.Reconstruction(exp, "T", spec_lmax=1200).bispectrum().terms(*L, rec.clpp, nq=(8, 8))
+        hiphi.Reconstruction(exp, "T", spec_lmax=1200).bispectrum().terms(*L, rec.clpp, nq=(8, 8))

@@ -5,8 +5,8 @@ multipoles.  falafel's lensing weights omit C^BB, as done here; all agree to rou
 import numpy as np
 import pytest
 
-from qebias import estimators as es
-from qebias import maps
+from hiphi import estimators as es
+from hiphi import maps
 
 pytest.importorskip("pixell")
 qe = pytest.importorskip("falafel.qe")

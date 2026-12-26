@@ -6,9 +6,9 @@ weights by default, as done here."""
 import numpy as np
 import pytest
 
-from qebias import FullSkyBiases
-from qebias import estimators as E
-from qebias import spectra
+from hiphi import FullSkyBiases
+from hiphi import estimators as E
+from hiphi import spectra
 
 tg = pytest.importorskip("pytempura.norm_general")
 

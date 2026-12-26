@@ -9,9 +9,9 @@
  * to floating-point rounding.
  * The *_real_c versions, for real TEB weights and spectra (all the usual estimators), work on several points at a time.
  */
-#ifdef QEBIAS_PYMODULE
+#ifdef HIPHI_PYMODULE
 #include "../_module.h"
-QEBIAS_MODULE(_bispec)
+HIPHI_MODULE(_bispec)
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__)

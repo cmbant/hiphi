@@ -7,8 +7,8 @@ from scipy.interpolate import CubicSpline
 import ducc0
 
 from conftest import setup
-from qebias import Estimator, FlatSkyBiases, Leg, Term, inverse_filter, lensing, spectra
-from qebias.estimators import COMPS
+from hiphi import Estimator, FlatSkyBiases, Leg, Term, inverse_filter, lensing, spectra
+from hiphi.estimators import COMPS
 
 
 def _n1u_unreduced(fb, Ls, clpp, dl=5.0, Lpmax=None, matrix=False, Lp_dense=40, Lp_step=4, eps=1e-7, sym_G=False):

@@ -112,7 +112,7 @@ def _compile():
     cc = os.environ.get("CC", "cc")
     with open(src, "rb") as f:
         tag = hashlib.sha1(f.read() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
-    so = os.path.join(config.cache_dir(), f"qebias_bispec_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
+    so = os.path.join(config.cache_dir(), f"hiphi_bispec_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
     if not os.path.exists(so):
         tmp = f"{so}.{os.getpid()}.{threading.get_ident()}.tmp"
         cmd = shlex.split(cc)
@@ -137,7 +137,7 @@ def lib():
 
 def _load():
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bispec.c")
-    dll = ctypes.CDLL(library("qebias.flatsky._bispec", src, _compile))
+    dll = ctypes.CDLL(library("hiphi.flatsky._bispec", src, _compile))
     config.OPENMP_LIBS.append(dll)
     for name in (
         "eval_G_grid_c", "r2u_single_c", "r2u_c", "su_c", "t0u_c", "pair_loops_c", "ring110_c", "response_c",

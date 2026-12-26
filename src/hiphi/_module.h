@@ -1,15 +1,15 @@
 /* The parts of a kernel source that are only needed when setup.py builds it as an extension module: the (empty) Python module, whose C
    functions are called through ctypes, and what the loader (fullsky/_clib.py, library) checks before it uses the build. */
 #include <Python.h>
-#define QEBIAS_MODULE(name)                                                                       \
+#define HIPHI_MODULE(name)                                                                       \
     static struct PyModuleDef module_def = {PyModuleDef_HEAD_INIT, #name, NULL, -1, NULL};        \
     PyMODINIT_FUNC PyInit_##name(void) { return PyModule_Create(&module_def); }
 
 /* hash of the source at build time: the loader recompiles when the source has changed since */
-const char *qebias_src_hash(void) { return QEBIAS_SRC_HASH; }
+const char *hiphi_src_hash(void) { return HIPHI_SRC_HASH; }
 
 /* whether this CPU has the vector instructions that the module was built for */
-int qebias_cpu_ok(void) {
+int hiphi_cpu_ok(void) {
     int ok = 1;
 #if defined(__x86_64__) && defined(__GNUC__)
     __builtin_cpu_init();

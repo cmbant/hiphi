@@ -14,13 +14,13 @@ installed from GitHub, NextGenCMB/delensalot and carronj/plancklens). Default ca
 
 ## 2. Starting points (QE) differ by about 1%: weights only
 
-qebias weights with the CAMB gradient-lensed spectra plus the perp_EB term; delensalot's pipeline with the lensed
-spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 3e-9 (L < 10) and 3e-13
+hiphi weights with the CAMB gradient-lensed spectra plus the perp_EB term; delensalot's pipeline with the lensed
+spectra. With lensed weights and perp_EB = 0 in hiphi the two QE maps agree to 3e-9 (L < 10) and 3e-13
 (L >= 300): the QE, response and Wiener factor are the same.
 
 ## 3. Analytic mean-field response
 
-- qebias `mf_response_curved` (R^MF = T2 - R^F, unlensed-CMB filter at phi = 0) equals plancklens
+- hiphi `mf_response_curved` (R^MF = T2 - R^F, unlensed-CMB filter at phi = 0) equals plancklens
   `qresp.get_mf_resp` given the same unlensed filters, to all digits printed.
 - delensalot's pipeline (`handler.get_response_meanfield`) passes lensed-CMB filters (lensed BB in the B filter):
   about 10x smaller at L > 100 for deep EB, so its `iterator_pertmf` is then close to zero mean field.
@@ -37,7 +37,7 @@ spectra. With lensed weights and perp_EB = 0 in qebias the two QE maps agree to 
   (errors below 0.5% of each value). So the unlensed-filter response is the right derivative at phi = 0, and the
   code is confirmed there, but at the true phi it is 4-5 times too large. The lensed-filter response is 1.8-2.9
   times too small at the true phi, so it is the closer of the two. The unlensed-filter
-  response was the qebias default and is now `mf="linear"`.
+  response was the hiphi default and is now `mf="linear"`.
 - **Both the size and the phi dependence come from the unobserved modes lmax < l <= lmax_unl** (flat-sky simulations,
   same method, EB, 1.5 muK-arcmin, 1 arcmin; binned ratios from low to high L >= 200). CMB lensed into the data band
   from above the cut is extra variance that phi does not let the filter remove. It enters as phi^2, so the response
@@ -128,14 +128,14 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   the data term's curvature is 0.4-0.8 R^F for L > 100, so at L = 400-500 the total is 9.7e17, against 4.3e17 for the
   old H0 and 1.06e18 for the new one. At the QE start the data term is strongly concave above L = 300, so the first
   step can still overshoot.
-- **lmax 2000, 10 iterations** (4 threads, one job at a time, same mean field): qebias 542 s, delensalot 562 s, with the
-  same correlation with the input to 0.002 below L = 1500 and 0.270 against 0.266 at L = 1500-2000. The qebias run had
+- **lmax 2000, 10 iterations** (4 threads, one job at a time, same mean field): hiphi 542 s, delensalot 562 s, with the
+  same correlation with the input to 0.002 below L = 1500 and 0.270 against 0.266 at L = 1500-2000. The hiphi run had
   no rejected steps. Earlier versions took 1381 s against 513 s (2.7x slower): they had rejected steps and a fixed
   Wiener-filter tolerance.
 - **Fixed iteration counts:** at lmax 3000 on the flat sky (1 muK-arcmin, two simulations each of EB and TEB), rho^2
   after eight iterations rises by up to 0.005 (band mean) with the step scaling below, and by up to 0.003 more by 30.
-- **Missing piece in qebias "whitened":** delensalot runs the same diagonal-preconditioned CG, but its preconditioner
-  (`MAP_opfilt_iso_p.pre_op_diag`) extrapolates the inverse noise from lmax to lmax_unl. In qebias `M_iso` it is zero
+- **Missing piece in hiphi "whitened":** delensalot runs the same diagonal-preconditioned CG, but its preconditioner
+  (`MAP_opfilt_iso_p.pre_op_diag`) extrapolates the inverse noise from lmax to lmax_unl. In hiphi `M_iso` it is zero
   there, so the modes lmax < l <= lmax_unl, which lensing couples to the data, are not preconditioned. Test at fixed
   phi (lmax 500, lmax_unl 800; error of E_WF at l = 250-500 against a "delens" solution at tolerance 1e-8):
 
@@ -151,7 +151,7 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
 
   Now in the package (`WienerFilter._get_M_iso_len`; the table is of the prototype), with a stopping rule that also
   bounds |r| / |u|, for warm starts. An earlier version of this note blamed delensalot's stopping rule; that was wrong.
-- **qebias methods at lmax 2000 (same phi, tolerance 1e-5):**
+- **hiphi methods at lmax 2000 (same phi, tolerance 1e-5):**
 
   | Method | Iterations | Time |
   |---|---|---|
@@ -164,46 +164,46 @@ xfail note on `test_slow_flat_map_debias_unbiased` and with simulation calibrati
   was rejected and halved, and later ones overshot. `run` now scales H0^-1 by 1/2 for the first step and then by
   s.y / (y.H0^-1.y) of the last L-BFGS pair, clipped to [0.1, 1]. Full sky, EB, 1.5 muK-arcmin, lmax 1000, 4 threads,
   one job at a time, same mean field ("linear"); the last column is |phi - phi_ref| / |phi_ref| for L = 400-700, with
-  phi_ref from 40 qebias iterations (which still changed by 0.014 there over the last 10):
+  phi_ref from 40 hiphi iterations (which still changed by 0.014 there over the last 10):
 
   | After 10 iterations | CG iterations | Time | Distance |
   |---|---|---|---|
   | delensalot | 371 | 361 s | 0.093 |
-  | qebias, unscaled H0^-1 | 167 | 277 s | 0.099 |
-  | qebias, scaled | 94 | 174 s | 0.103 |
+  | hiphi, unscaled H0^-1 | 167 | 277 s | 0.099 |
+  | hiphi, scaled | 94 | 174 s | 0.103 |
 
   ("delens" CG iterations take two operator pairs each.) A cg_tol of 1e-4 instead of 1e-5 changed neither the distance
   nor the time. On flat-sky T, EB and TEB cases (lmax 500-2000) the scaling is clearly faster for deep polarization and
   about equal otherwise; for T it can cost one more iteration. Neither code has converged at high L after 10 iterations.
 
 - **Repeated with the package after these changes** (delensalot fd870bb, December 2026; 1.5 muK-arcmin, 1 arcmin, lmax 1000,
-  10 iterations, same linear mean field, 4 threads): qebias 131 s with the evaluation at the start (99 CG iterations in the
+  10 iterations, same linear mean field, 4 threads): hiphi 131 s with the evaluation at the start (99 CG iterations in the
   run), delensalot 197 s (371). The correlations with the input agree to 0.002 for L >= 30.
 
 ## 6. Masked Wiener filter at a lensed phi
 
 `EB`, HEALPix, cut |b| < 20 deg (fsky 0.66), white noise, unlensed CMB to lmax + 300, lenses to lmax, zero starting guess, 2 threads (another
 job was running). delensalot: `MAP_opfilt_aniso_p` with the one-stage `diag_cl` chain of its masked example; its multigrid
-chain was not tried. qebias: the default (`"dual_fcg"`, ring blocks), tolerance 1e-3. Both solve the same system: delensalot's operator has a relative residual
-of 6e-5 and 3e-4 on tight qebias solutions. Error: rms of E_WF relative to that solution.
+chain was not tried. hiphi: the default (`"dual_fcg"`, ring blocks), tolerance 1e-3. Both solve the same system: delensalot's operator has a relative residual
+of 6e-5 and 3e-4 on tight hiphi solutions. Error: rms of E_WF relative to that solution.
 
 | case | solver | iterations | time | error, l = 2-30 | l > 30 |
 |---|---|---|---|---|---|
-| nside 128, lmax 250, 1.5 muK-arcmin, 1' | qebias | 25 | 18 s | 7e-3 | 6e-5 to 8e-5 |
+| nside 128, lmax 250, 1.5 muK-arcmin, 1' | hiphi | 25 | 18 s | 7e-3 | 6e-5 to 8e-5 |
 | | delensalot | 160 | 37 s | 1e-2 | 1e-3 to 2e-3 |
-| nside 512, lmax 1000, 3 muK-arcmin, 3' | qebias | 13 | 90 s | 2e-2 | 2e-4 to 3e-4 |
+| nside 512, lmax 1000, 3 muK-arcmin, 3' | hiphi | 13 | 90 s | 2e-2 | 2e-4 to 3e-4 |
 | | delensalot | 80 | 111 s | 4e-2 | 1e-3 to 4e-3 |
 | | delensalot | 160 | 235 s | 2e-2 | 3e-4 to 9e-4 |
 
-The qebias times include the set-up of the preconditioner, needed once per `MAPLensing`.
+The hiphi times include the set-up of the preconditioner, needed once per `MAPLensing`.
 
 ## 7. lenspyx
 
-qebias does not import lenspyx (optional `sims` extra). `CurvedLensingOp` calls the ducc0 routines that lenspyx's
+hiphi does not import lenspyx (optional `sims` extra). `CurvedLensingOp` calls the ducc0 routines that lenspyx's
 `deflection.lensgclm` wraps:
 
 - the two agree to about 1e-11 (`test_curved_vs_lenspyx`) at the same speed;
-- qebias also keeps the deflected angles across CG applications, folds in pixel weights, has a single-precision
+- hiphi also keeps the deflected angles across CG applications, folds in pixel weights, has a single-precision
   preconditioner path, `grad_qd`, and a flat-sky operator.
 
 Recommendation: keep ducc0 direct and lenspyx as test oracle and simulation tool. lenspyx 2.0.52 `wigners` passes

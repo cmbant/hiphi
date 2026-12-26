@@ -7,7 +7,7 @@ layout: the unfiltered fields, with the beam and pixel window divided out, in th
 estimator does not use may be `None`. `rec.normalize(xbar)` normalizes it.
 
 ```python
-from qebias import maps
+from hiphi import maps
 grid = maps.GLGrid(2 * rec.lmax + rec.Lmax, rec.Lmax, thin=True)     # reuse the geometry over simulations
 k = rec.normalize(maps.qe_alm(rec, *maps.gaussian_alm(rec.Ctot, rng=1), grid=grid), "kappa")
 ratio = maps.alm_power(k) / rec.N0()                     # one Gaussian simulation: 1 within the noise

@@ -4,9 +4,9 @@
    Profiles are evaluated for the centre n'; those of the legs at n are taken at the pixel rotated by pi.
    The flat-sky versions (s_maps_r_flat, s_maps_cart, contract_cart; flatsky/twocentre.py) do the same in the plane.
    nthreads: OpenMP threads (ignored when compiled without OpenMP). */
-#ifdef QEBIAS_PYMODULE
+#ifdef HIPHI_PYMODULE
 #include "../_module.h"
-QEBIAS_MODULE(_smaps)
+HIPHI_MODULE(_smaps)
 #endif
 #include <math.h>
 #include <complex.h>

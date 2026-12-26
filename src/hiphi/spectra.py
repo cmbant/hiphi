@@ -341,7 +341,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full
         try:
             fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         except OSError as e:
-            warnings.warn(f"the spectra are not cached: {e} (set QEBIAS_CACHE to a writable directory)", stacklevel=2)
+            warnings.warn(f"the spectra are not cached: {e} (set HIPHI_CACHE to a writable directory)", stacklevel=2)
         if fn and os.path.exists(fn):
             try:
                 with np.load(fn) as d:
@@ -356,7 +356,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full
             np.savez(tmp, **out)
             os.replace(tmp, fn)
         except OSError as e:
-            warnings.warn(f"the spectra are not cached: {e} (set QEBIAS_CACHE to a writable directory)", stacklevel=2)
+            warnings.warn(f"the spectra are not cached: {e} (set HIPHI_CACHE to a writable directory)", stacklevel=2)
             if os.path.exists(tmp):
                 os.unlink(tmp)
     return out

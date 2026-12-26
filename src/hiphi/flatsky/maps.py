@@ -1,6 +1,6 @@
 """
 Map-level evaluation of separable quadratic estimators (estimators.Estimator) on a periodic flat-sky box, with FFTs:
-the flat-sky counterpart of qebias.maps.qe_alm, in the conventions of FlatSkyBiases (flatsky.biases).
+the flat-sky counterpart of hiphi.maps.qe_alm, in the conventions of FlatSkyBiases (flatsky.biases).
 
 Box of side `box` (radians) with n x n pixels of side dx = box / n; Fourier modes l = 2 pi k / box (numpy FFT
 ordering, axes (x, y)); coefficients X(l) = dx^2 sum_n X(n) exp(-i l.n), so that <X(l) conj(X(l'))> = box^2

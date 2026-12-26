@@ -7,7 +7,7 @@ estimators: `rec.bispectrum(y, z)` for three different ones, at the multipoles L
 
 ```python
 k = rec.bispectrum()
-B = qb.LensBispectrum()                              # or your own function B(L1, L2, L3)
+B = hiphi.LensBispectrum()                           # or your own function B(L1, L2, L3)
 t = k.terms(500, 500, 500, rec.clpp, bispectrum=B)   # three reconstructions
 ```
 
@@ -24,13 +24,13 @@ result is a dictionary:
 | `T2`, `T32` | rings of three lens-induced covariances: the same two |
 | `raw`, `rd` | the sums before and after realization-dependent subtraction |
 
-`qb.maps.rd_bispectrum(qe, bispectrum, data, sims, tracer=None)` is that subtraction, for any function `qe(X, Y)` of two
+`hiphi.maps.rd_bispectrum(qe, bispectrum, data, sims, tracer=None)` is that subtraction, for any function `qe(X, Y)` of two
 skies and any trilinear (binned) bispectrum estimate, on the flat or the full sky.
 
 The rings are six-dimensional integrals: `k.rings(L1, L2, L3, rec.clpp, B)` returns them with their errors from adaptive
 quasi-Monte Carlo integration, to about 1% in a second (`n`, or `n_rings` of `terms`, for more points). They evaluate
 the bispectrum of the lenses at about 10^5 to 10^6 triangles, so they interpolate a `LensBispectrum` from a table, which
-is made at the first call (about 2 s) and kept. Tabulate a slow function of your own with `qb.TabulatedBispectrum(B,
+is made at the first call (about 2 s) and kept. Tabulate a slow function of your own with `hiphi.TabulatedBispectrum(B,
 2 * rec.lmax)`. `n_rings=0` leaves the rings out.
 
 ## Kernels
@@ -56,4 +56,4 @@ All take `norm="kappa"` (default), `"phi"` or `"deflection"`; non-lensing fields
 - The default polar grids are accurate to about 1% (`nr`, `nphi` to refine), and less as a multipole approaches 2 lmax;
   `grid="cart", dl=...` converges as `dl^2`.
 - `pair_loops`, `T2loop` and `N2_Mu` are the unnormalized versions for wavevectors: divide by the responses and apply
-  `qb.field_norm` for each leg.
+  `hiphi.field_norm` for each leg.

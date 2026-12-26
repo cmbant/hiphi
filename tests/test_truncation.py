@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from conftest import setup
-from qebias import LensingBiases
+from hiphi import LensingBiases
 
 
 @pytest.mark.slow
@@ -48,5 +48,5 @@ def main(cmb, lmin=20, lmax=160):
 
 
 if __name__ == "__main__":
-    from qebias import spectra
+    from hiphi import spectra
     main(spectra.camb_spectra(3000))

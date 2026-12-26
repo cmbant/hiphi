@@ -884,7 +884,7 @@ class MAPLensing:
                              "pixel noise measure W on simulations (empirical_response, calibrate_debias), or see map_wiener")
         if not self._noise_from_exp:
             raise ValueError("forecast uses the noise of exp, but the solver was given a separate noise= model: "
-                             "call qebias.IterativeLensing with the Experiment that describes that noise")
+                             "call hiphi.IterativeLensing with the Experiment that describes that noise")
         from ..reconstruction import IterativeLensing
         it = IterativeLensing(self.exp, self.fields, n_iter=n_iter, Lmax=self.Lmax, Lmax_delens=self.Lmax, **kw)
         ref = {**it.spec, "pp": it.clpp}

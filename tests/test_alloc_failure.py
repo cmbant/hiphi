@@ -10,11 +10,11 @@ import textwrap
 
 import pytest
 
-from qebias.fullsky._clib import check_alloc
+from hiphi.fullsky._clib import check_alloc
 
 _SCRIPT = textwrap.dedent("""
     import ctypes, resource, sys
-    from qebias.fullsky._clib import lib, check_alloc
+    from hiphi.fullsky._clib import lib, check_alloc
     dll = lib()                                       # compile and load before limiting the address space
     resource.setrlimit(resource.RLIMIT_AS, (16 << 30, 16 << 30))
     null = ctypes.c_void_p(0)
@@ -32,7 +32,7 @@ _SCRIPT = textwrap.dedent("""
 
 _SCRIPT_BISPEC = textwrap.dedent("""
     import ctypes, resource
-    from qebias.flatsky import _clib
+    from hiphi.flatsky import _clib
     _clib.lib()
     resource.setrlimit(resource.RLIMIT_AS, (16 << 30, 16 << 30))
     S, null, i, d = _clib.SpecDataRealC(na=1), ctypes.c_void_p(0), ctypes.c_int, ctypes.c_double
@@ -59,7 +59,7 @@ def test_check_alloc():
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="relies on RLIMIT_AS limiting malloc (Linux)")
 def test_kernel_reports_failed_allocation():
-    from qebias.fullsky._clib import lib
+    from hiphi.fullsky._clib import lib
     assert lib().s_maps_cart.restype is ctypes.c_int
     out = _run(_SCRIPT)
     assert "rc 1" in out and "MemoryError C kernel allocation failed in s_maps_cart" in out

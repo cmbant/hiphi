@@ -1,9 +1,10 @@
 """
-qebias: biases of CMB quadratic estimators, and quadratic and iterative (MAP) lensing reconstruction from maps, on the full
-sky and the flat sky.  The Gaussian (N0), first-order (N1) and second-order (N2) biases, the N^(3/2) of the lens bispectrum
-and the biases of reconstruction bispectra are for any estimator with separable weights (lensing and curl, temperature,
-polarization and GMV, Hu-Okamoto pairs, other fields: amplitude modulation or patchy tau, polarization rotation, point
-sources) and for cross-spectra of two estimators.  Guides are in docs/ and example notebooks in examples/.
+hiphi (high-fidelity phi): biases of CMB quadratic estimators, and quadratic and iterative (MAP) lensing reconstruction
+from maps, on the full sky and the flat sky.  The Gaussian (N0), first-order (N1) and second-order (N2) biases, the
+N^(3/2) of the lens bispectrum and the biases of reconstruction bispectra are for any estimator with separable weights
+(lensing and curl, temperature, polarization and GMV, Hu-Okamoto pairs, other fields: amplitude modulation or patchy
+tau, polarization rotation, point sources) and for cross-spectra of two estimators.  Guides are in docs/ and example
+notebooks in examples/.
 
   estimators   Leg, Term, Estimator (general separable estimators); lensing(), quadratic() (any FIELDS),
                inverse_filter(), teb_matrix(); squeezed(): shear and dilation weights of the flat-sky limit L << l

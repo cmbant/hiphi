@@ -21,9 +21,9 @@ import warnings
 
 import numpy as np
 
-import qebias as qb
-from qebias import maps
-from qebias.iterative import MAPLensing
+import hiphi
+from hiphi import maps
+from hiphi.iterative import MAPLensing
 
 BANDS = [1, 2, 3, 4, 6, 10, 20, 30, 60, 100, 200, 400, 600, 800]
 
@@ -44,11 +44,11 @@ def main():
     p.add_argument("--nthreads", type=int, default=None)
     a = p.parse_args()
     if a.nthreads:
-        qb.set_nthreads(a.nthreads)
+        hiphi.set_nthreads(a.nthreads)
     lmax, lu, Lphi, curl = a.lmax, a.lmax + 1000, 2 * a.lmax, a.kind == "curl"
-    spec = qb.spectra.camb_spectra(max(6000, lmax + 2500))
-    exp = qb.Experiment(delta_T=a.dT, fwhm=a.fwhm, lmin=a.lmin, lmax_T=lmax, lmax_P=lmax)
-    recs = {f: qb.Reconstruction(exp, f, curl=curl, spec=spec, Lmax=lmax) for f in a.ests.split(",")}
+    spec = hiphi.spectra.camb_spectra(max(6000, lmax + 2500))
+    exp = hiphi.Experiment(delta_T=a.dT, fwhm=a.fwhm, lmin=a.lmin, lmax_T=lmax, lmax_P=lmax)
+    recs = {f: hiphi.Reconstruction(exp, f, curl=curl, spec=spec, Lmax=lmax) for f in a.ests.split(",")}
     mp = MAPLensing(exp, "TEB", sky="full", spec=spec, Lmax=Lphi, lmax_unl=lu)
     op, grid = mp.op, maps.GLGrid(3 * lmax, lmax, thin=True)
     pp = np.zeros(Lphi + 1)

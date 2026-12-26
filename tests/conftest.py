@@ -1,12 +1,12 @@
 import numpy as np
 import pytest
 
-from qebias import inverse_filter, lensing, spectra
+from hiphi import inverse_filter, lensing, spectra
 
 
 @pytest.fixture(scope="session")
 def cmb():
-    """CAMB spectra to lmax 3000 (cached in the qebias cache directory after the first run)."""
+    """CAMB spectra to lmax 3000 (cached in the hiphi cache directory after the first run)."""
     pytest.importorskip("camb")
     return spectra.camb_spectra(3000)
 

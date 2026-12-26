@@ -1,16 +1,16 @@
-"""Tile preconditioner of the curved-sky Wiener filter (qebias.iterative.curvedtiles)."""
+"""Tile preconditioner of the curved-sky Wiener filter (hiphi.iterative.curvedtiles)."""
 import warnings
 
 import ducc0
 import numpy as np
 import pytest
 
-from qebias import spectra
-from qebias.maps import GLGrid
-from qebias.iterative import CurvedLensingOp, CurvedPixelNoise, WienerFilter
-from qebias.iterative import _clib, curvedtiles
-from qebias.iterative.operators import _pixel_angles
-from qebias.iterative.wiener import _hole_pixels, _make_curved_ring_precond
+from hiphi import spectra
+from hiphi.maps import GLGrid
+from hiphi.iterative import CurvedLensingOp, CurvedPixelNoise, WienerFilter
+from hiphi.iterative import _clib, curvedtiles
+from hiphi.iterative.operators import _pixel_angles
+from hiphi.iterative.wiener import _hole_pixels, _make_curved_ring_precond
 
 
 @pytest.fixture(scope="module")

@@ -3,7 +3,7 @@ import ducc0
 import numpy as np
 import pytest
 
-from qebias import FullSkyBiases, inverse_filter, lensing, teb_matrix
+from hiphi import FullSkyBiases, inverse_filter, lensing, teb_matrix
 
 
 @pytest.mark.parametrize("fields", ["T", "TEB"])

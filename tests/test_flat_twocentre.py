@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 from scipy.special import jv
 
-from qebias import FlatSkyBiases, FullSkyBiases, inverse_filter, spectra
-from qebias.estimators import quadratic
-from qebias.flatsky.twocentre import _bessel_tabs
+from hiphi import FlatSkyBiases, FullSkyBiases, inverse_filter, spectra
+from hiphi.estimators import quadratic
+from hiphi.flatsky.twocentre import _bessel_tabs
 
 LMAX = 500
 LS = [0, 1, 2, 3, 5, 9, 16, 30, 31, 60, 150, 400, 700, 950]
@@ -82,7 +82,7 @@ def test_flat_matrix_columns(cmb):
 def test_flat_twocentre_guards(cmb):
     """Parameter validation, Lmax < Lswitch, and kernel cache reuse across
     nthreads changes."""
-    from qebias import config
+    from hiphi import config
     Ctot, Cg, _, ests = _setup(cmb, "lens", ("T",), False)
     clpp = np.asarray(cmb["pp"])[:2 * LMAX + 1]
     fb = FlatSkyBiases(ests[0], ests[0], Ctot, Cg, Lmax=50)

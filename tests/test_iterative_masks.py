@@ -10,13 +10,13 @@ import numpy as np
 import pytest
 import ducc0
 
-import qebias as qb
-from qebias import maps, spectra, estimators as es
-from qebias.flatsky import maps as fm
-from qebias.iterative import (CurvedLensingOp, FlatLensingOp, IsotropicNoise, CurvedPixelNoise, FlatPixelNoise,
-                              WienerFilter, MAPLensing, alm_dot, flat_dot, gaussian_beam, mc_mean_field,
-                              mf_response_curved, mf_response_flat)
-from qebias.iterative.wiener import FIELDS, _apply_D, _dot
+import hiphi
+from hiphi import maps, spectra, estimators as es
+from hiphi.flatsky import maps as fm
+from hiphi.iterative import (CurvedLensingOp, FlatLensingOp, IsotropicNoise, CurvedPixelNoise, FlatPixelNoise,
+                             WienerFilter, MAPLensing, alm_dot, flat_dot, gaussian_beam, mc_mean_field,
+                             mf_response_curved, mf_response_flat)
+from hiphi.iterative.wiener import FIELDS, _apply_D, _dot
 
 
 def _ralm(rng, lmax, scale=1.0, lmin=2):
@@ -159,7 +159,7 @@ def test_exact_isotropic_regression(cmb, sky, fields):
     rng = np.random.default_rng(201)
     if sky == "full":
         ld, lu, Lmax = 24, 30, 24
-        exp = qb.Experiment(delta_T=50.0, fwhm=60.0, lmin=2, lmax_T=ld, lmax_P=ld)
+        exp = hiphi.Experiment(delta_T=50.0, fwhm=60.0, lmin=2, lmax_T=ld, lmax_P=ld)
         mp_iso = MAPLensing(exp, fields, spec=cmb, Lmax=Lmax, lmax_unl=lu, sky="full",
                             mf="analytic", epsilon=1e-10, cg_method="whitened", nthreads=1)
         beam = gaussian_beam(exp.fwhm, ld, lmin=2)
@@ -194,7 +194,7 @@ def test_exact_isotropic_regression(cmb, sky, fields):
         assert abs(res_pix.info[-1]["J"] - res_iso.info[-1]["J"]) < 1e-6 * abs(res_iso.info[-1]["J"])
     else:
         n, box, ld, lu, Lmax = 32, np.radians(15.0), 300, 360, 300
-        exp = qb.Experiment(delta_T=30.0, fwhm=15.0, lmin=2, lmax_T=ld, lmax_P=ld)
+        exp = hiphi.Experiment(delta_T=30.0, fwhm=15.0, lmin=2, lmax_T=ld, lmax_P=ld)
         dx2 = (box / n) ** 2
         NT0 = (exp.delta_T * spectra.ARCMIN) ** 2
         NP0 = (exp.delta_P * spectra.ARCMIN) ** 2
@@ -760,7 +760,7 @@ def test_delens_breakdown_falls_back_to_static(cmb, monkeypatch):
     """If the delensing Woodbury preconditioner loses positivity (possible for very large deflections, where the
     Jacobian-weighted remap norm exceeds 1), method="delens" continues with the static preconditioner and converges;
     forced here with an indefinite preconditioner."""
-    from qebias.iterative import wiener as W
+    from hiphi.iterative import wiener as W
     nside, ld, lu = 8, 16, 20
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
     npix = hb.npix()
@@ -953,7 +953,7 @@ def test_curved_auto_method_selection_and_special_masks(cmb):
 
     # 4. Verify matrix-free hole Woodbury (per-m dsyrk) matches dense cached hole Woodbury and is symmetric
     #    for both T and TEB (including grouped hole pixels)
-    from qebias.iterative.wiener import _RingBlockPrecond
+    from hiphi.iterative.wiener import _RingBlockPrecond
     mask_h = mask.copy()
     for hth, hph in [(0.7, 0.5), (2.3, 1.5), (0.9, 3.5)]:
         hv = np.array([np.sin(hth) * np.cos(hph), np.sin(hth) * np.sin(hph), np.cos(hth)])
@@ -1025,7 +1025,7 @@ def test_curved_multiaxis_mask_detection_and_solver(cmb):
     automatic axis/corner detection, strict SPD symmetry of _MultiAxisRingPrecond, fast convergence at phi = 0
     and lensed phi != 0 (cold and warm) for T, EB and TEB, and clean zero-warning MAPLensing.run()."""
     import warnings
-    from qebias.iterative.wiener import (
+    from hiphi.iterative.wiener import (
         _RingBlockPrecond, _MultiAxisRingPrecond, _detect_mask_axes, _detect_mask_corners, _detect_disjoint_caps,
     )
     rng = np.random.default_rng(711)
@@ -1135,7 +1135,7 @@ def test_curved_multiaxis_mask_detection_and_solver(cmb):
 def test_curved_disjoint_caps_dual_bj(cmb):
     """Disconnected non-coaxial axisymmetric survey caps select _DisjointCapPrecond and converge in ~10-20
     outer iterations at phi = 0 and lensed phi != 0 (cold and warm) with anisotropic depth."""
-    from qebias.iterative.wiener import _DisjointCapPrecond
+    from hiphi.iterative.wiener import _DisjointCapPrecond
     rng = np.random.default_rng(712)
     nside, ld, lu, Lmax = 32, 64, 80, 64
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -1183,7 +1183,7 @@ def test_curved_disjoint_caps_dual_bj(cmb):
 def test_curved_congruence_sharing_and_ultra_high_cn(cmb):
     """Congruence wrapper shares unlensed ring-block Cholesky across wf.M, CG-Woodbury Clen, and wf_qe.M
     (strictly symmetric and accurate for TEB with C_unl^BB = 0), and ultra-high C/N_max > 1e10 converges cleanly."""
-    from qebias.iterative.wiener import _CongruenceRingPrecond
+    from hiphi.iterative.wiener import _CongruenceRingPrecond
     rng = np.random.default_rng(713)
     nside, ld, lu, Lmax = 32, 64, 80, 64
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -1211,7 +1211,7 @@ def test_curved_congruence_sharing_and_ultra_high_cn(cmb):
     Cu = spectra.matrices(cmb, lu, response="unl")[1]
     T0, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
     x0 = np.stack([T0, E0, B0])
-    from qebias.iterative.wiener import _cut
+    from hiphi.iterative.wiener import _cut
     d = tuple(a + b for a, b in zip(noise.signal_to_data(np.stack([_cut(a, ld) for a in x0])),
                                     noise.simulate_noise(rng)))
     _, _, _, info_qe = mp.wf_qe.solve(None, d, tol=1e-6, maxiter=50, method=mp.cg_method)
@@ -1234,7 +1234,7 @@ def test_curved_mask_classification_guards(cmb):
     """Disjoint-patch detection rejects masks with small observed islands (they would get no block, leaving M
     singular) and Galactic cuts whose centroids are shifted by a large hole; wf_qe only shares a congruence-wrapped
     preconditioner (the op_d-based fallback cannot act on lmax_unl > lmax_dat vectors)."""
-    from qebias.iterative.wiener import _detect_disjoint_caps, _make_curved_ring_precond, _RingBlockPrecond
+    from hiphi.iterative.wiener import _detect_disjoint_caps, _make_curved_ring_precond, _RingBlockPrecond
     nside, ld, lu = 32, 64, 80
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
     npix = hb.npix()
@@ -1321,7 +1321,7 @@ def test_pixel_noise_robustness(cmb):
 def test_dual_fallback_and_cap_classification(cmb):
     """A 'delens' solve that stalls at a lensed phi under a sharp mask continues with the flexible CG and converges;
     two caps are classified as disjoint patches at every resolution."""
-    from qebias.iterative.wiener import _detect_disjoint_caps
+    from hiphi.iterative.wiener import _detect_disjoint_caps
     A = spectra.ARCMIN
     n, box, ld = 32, np.radians(10.0), 500
     x = (np.arange(n) + 0.5) / n
@@ -1349,15 +1349,15 @@ def test_dual_fallback_and_cap_classification(cmb):
 
 def test_masked_edge_cases(cmb):
     """degrade with a coarse nside that does not divide the map's; forecast refuses a separate noise model."""
-    import qebias as qb
-    from qebias.iterative import CurvedPixelNoise, IsotropicNoise, MAPLensing, gaussian_beam
+    import hiphi
+    from hiphi.iterative import CurvedPixelNoise, IsotropicNoise, MAPLensing, gaussian_beam
     for nside, mn, lc, nc in ((16, 6, 20, 12), (16, 4, 10, 8), (24, 4, 10, 8), (12, 4, 20, 12)):
         npix = 12 * nside ** 2
         ninv = np.random.default_rng(0).uniform(0.5, 1.5, npix)
         nz = CurvedPixelNoise.healpix(nside, 24, ninv_T=ninv, beam_T=gaussian_beam(60.0, 24), fields="T")
         c = nz.degrade(lc, min_nside=mn)
         assert c.nside == nc and np.isclose(c.ninv_T.sum(), ninv.sum(), rtol=1e-12)
-    exp = qb.Experiment(delta_T=5.0, fwhm=5.0, lmin=2, lmax_T=60, lmax_P=60)
+    exp = hiphi.Experiment(delta_T=5.0, fwhm=5.0, lmin=2, lmax_T=60, lmax_P=60)
     mp = MAPLensing(exp, "T", sky="full", spec=cmb, Lmax=60)
     assert mp.forecast(n_iter=1).Lmax == 60
     mp2 = MAPLensing(exp, "T", sky="full", spec=cmb, Lmax=60, noise=IsotropicNoise(mp.op, 2.0 * mp.noise.Ninv, "T"))
@@ -1368,7 +1368,7 @@ def test_masked_edge_cases(cmb):
 def test_curved_hodlr_ring_block_and_holes(cmb):
     """HODLR _RingBlockPrecond is SPD, matches exact dense blocks across T/TEB
     and N-S symmetric/asymmetric masks, and works identically with both dense and matrix-free hole Woodbury."""
-    from qebias.iterative.wiener import _RingBlockPrecond
+    from hiphi.iterative.wiener import _RingBlockPrecond
     rng = np.random.default_rng(901)
     nside, ld, lu = 32, 64, 64
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -1423,7 +1423,7 @@ def test_curved_phi0_pert_fgmres_and_variational_J(cmb):
     """Zero-cancellation phi = 0 perturbation FGMRES matches tight reference in X_WF, Xbar and variational J_data
     (including TEB with C_unl^BB = 0), caches (u_0, Xbar_0) across phi, warm-starts via _pert_eta (returning 0 iters
     at the same phi), preserves _pert_eta in compact_warm_start, and falls back cleanly when Clen is omitted."""
-    from qebias.iterative.wiener import WienerFilter, compact_warm_start
+    from hiphi.iterative.wiener import WienerFilter, compact_warm_start
     rng = np.random.default_rng(902)
     nside, ld, lu, Lmax = 32, 64, 80, 64
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -1496,7 +1496,7 @@ def test_curved_phi0_pert_fgmres_and_variational_J(cmb):
 def test_curved_corner_galerkin_matfree_and_gl_proj(cmb):
     """Matrix-free corner Galerkin operator in _MultiAxisRingPrecond is strictly symmetric positive semi-definite
     and exercises exact GL(4*l_c, 2*l_c) projection when noise.npix > (2*l_c + 1)*(4*l_c + 1)."""
-    from qebias.iterative.wiener import _MultiAxisRingPrecond
+    from hiphi.iterative.wiener import _MultiAxisRingPrecond
     rng = np.random.default_rng(903)
     # nside=32 -> npix=12288 > (2*32+1)*(4*32+1)=8385, exercising the exact GL projection branch cleanly
     nside, ld = 32, 32
@@ -1591,7 +1591,7 @@ def test_curved_deep_pol_delens_pert_and_eb_auto(cmb):
 def test_curved_spin2_hole_woodbury(cmb):
     """Spin-2 hole Woodbury K_P matches direct I - U_P^T M_ring U_P to < 1e-11 for EB and TEB (both C_BB=0 and
     C_BB>0), keeps the combined T+P preconditioner strictly SPD symmetric, and accelerates resolved pol holes."""
-    from qebias.iterative.wiener import _RingBlockPrecond, WienerFilter
+    from hiphi.iterative.wiener import _RingBlockPrecond, WienerFilter
     rng = np.random.default_rng(905)
     # 1. Exactness and strict SPD symmetry at nside=32, ld=48
     nside, ld = 32, 48
@@ -1670,7 +1670,7 @@ def test_curved_spin2_hole_woodbury(cmb):
 def test_curved_separate_l_mb_caps(cmb):
     """Separate per-field l_mb_T and l_mb_E caps automatically choose l_mb_E < l_mb_T when E reaches C/N = 2
     below T, accept tuple and dict ring_lmax overrides, stay strictly SPD symmetric, and converge cleanly."""
-    from qebias.iterative.wiener import _RingBlockPrecond, _auto_l_mb_fields, WienerFilter
+    from hiphi.iterative.wiener import _RingBlockPrecond, _auto_l_mb_fields, WienerFilter
     rng = np.random.default_rng(906)
     # 1. Verify realistic 3 uK' T / 4.24 uK' P cap split at lmax=3000 (E drops below C/N=2 near l~2300)
     sp3 = spectra.camb_spectra(3050)
@@ -1735,7 +1735,7 @@ def test_curved_holes_non_power_of_two_nside_and_disjoint_caps(cmb):
     """Grouped T and spin-2 hole corrections work at a non-power-of-two nside (NEST ordering is unavailable there, so
     holes are grouped on the NEST pixels of the next power of two), and disjoint-cap patches share the parent's
     per-field multipole caps."""
-    from qebias.iterative.wiener import _RingBlockPrecond, _DisjointCapPrecond, _hole_nest_keys
+    from hiphi.iterative.wiener import _RingBlockPrecond, _DisjointCapPrecond, _hole_nest_keys
     nside, ld = 24, 48
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
     npix = hb.npix()
@@ -1775,8 +1775,8 @@ def test_curved_holes_non_power_of_two_nside_and_disjoint_caps(cmb):
 def test_packed_c_hodlr_forest_equivalence_and_batch(cmb, monkeypatch):
     """Packed lower-triangular C/OpenMP HODLR forest matches Python HODLR to < 1e-13 for K=1 (planar)
     and K=4 (interleaved), both N-S symmetric and asymmetric TEB, while reducing factor memory."""
-    from qebias.iterative import _clib as _hc
-    from qebias.iterative.wiener import _RingBlockPrecond, _CongruenceRingPrecond, _CurvedDatOp
+    from hiphi.iterative import _clib as _hc
+    from hiphi.iterative.wiener import _RingBlockPrecond, _CongruenceRingPrecond, _CurvedDatOp
     if _hc.lib() is None:
         pytest.skip("C HODLR compiler unavailable")
     rng = np.random.default_rng(911)
@@ -1870,8 +1870,8 @@ def test_curved_zero_ring_pruning_exact():
 def test_batched_zero_solve_and_hybrid_mf_equivalence(cmb, monkeypatch):
     """WienerFilter.solve_zero_batch (both pixel and is_harm_signal=True) and batched MCMeanField at phi=0
     match sequential solves to < 1e-8 for TEB and EB with lmax_unl > lmax_dat."""
-    from qebias.iterative.meanfield import MCMeanField
-    from qebias.iterative.wiener import _cut
+    from hiphi.iterative.meanfield import MCMeanField
+    from hiphi.iterative.wiener import _cut
     rng = np.random.default_rng(913)
     nside, ld, lu, Lmax = 32, 48, 60, 48
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -1919,7 +1919,7 @@ def test_per_hole_kl_lowrank_woodbury_T_and_P(cmb):
     """Large HEALPix hole masks (> max_hole_modes) use the per-hole Karhunen-Loeve low-rank Woodbury basis
     with colatitude-overlap coupled SPD capacitance K_C for T and pure-E spin-2 P (including C_BB > 0), cutting
     iterations sharply over no-holes."""
-    from qebias.iterative.wiener import _RingBlockPrecond
+    from hiphi.iterative.wiener import _RingBlockPrecond
     rng = np.random.default_rng(914)
     nside, ld = 64, 128
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -1975,7 +1975,7 @@ def test_curved_holes_common_colatitude_and_cbb(cmb):
     1. Many holes at a common colatitude (strong ring coupling) stay coupled and converge fast for T, TEB and EB
        (both exact per-pixel <= max_hole_modes and colatitude-clustered KL > max_hole_modes_P).
     2. Pure-E spin-2 hole Woodbury stays strictly SPD with no overshoot when C_BB > 0 (beating no-holes)."""
-    from qebias.iterative.wiener import _RingBlockPrecond
+    from hiphi.iterative.wiener import _RingBlockPrecond
     rng = np.random.default_rng(61)
     nside, ld = 64, 128
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -2052,8 +2052,8 @@ def test_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_path):
     - _call_apply_2x2 validates shapes/lengths and handles float32 / non-contiguous inputs.
     - _clib._compile() removes its temporary .so.tmp file when compilation fails."""
     import os
-    from qebias.iterative import _clib as _hc
-    from qebias.iterative.wiener import (
+    from hiphi.iterative import _clib as _hc
+    from hiphi.iterative.wiener import (
         _RingBlockPrecond, _CongruenceRingPrecond, _CurvedDatOp, PerMode, _call_apply_2x2,
     )
     if _hc.lib() is None:
@@ -2208,7 +2208,7 @@ def test_deep_pol_adaptive_inner_tol(cmb):
 def test_curved_deep_eb_multiaxis_auto(cmb):
     """Deep curved pure EB on two intersecting cuts (survey mask) automatically selects dual_fcg +
     _MultiAxisRingPrecond, is strictly SPD symmetric, and converges cleanly at phi=0 and lensed phi != 0."""
-    from qebias.iterative.wiener import _MultiAxisRingPrecond
+    from hiphi.iterative.wiener import _MultiAxisRingPrecond
     rng = np.random.default_rng(915)
     nside, ld, lu, Lmax = 32, 64, 80, 64
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -2252,8 +2252,8 @@ def test_curved_deep_eb_multiaxis_auto(cmb):
 
 
 def test_noise_model_checks():
-    from qebias.iterative import CurvedPixelNoise, FlatPixelNoise
-    from qebias.iterative.noise import _sim_noise_P
+    from hiphi.iterative import CurvedPixelNoise, FlatPixelNoise
+    from hiphi.iterative.noise import _sim_noise_P
     ns, ld = 16, 24
     npix = 12 * ns ** 2
     th = np.linspace(0, np.pi, npix)

@@ -5,10 +5,10 @@ import os
 import numpy as np
 import pytest
 
-import qebias as qb
-from qebias import estimators as es
-from qebias import maps
-from qebias.flatsky.maps import qe_flat
+import hiphi
+from hiphi import estimators as es
+from hiphi import maps
+from hiphi.flatsky.maps import qe_flat
 
 
 def _toy(lmax, field="lens", fields="TEB"):
@@ -83,24 +83,24 @@ def test_alm_helpers(lmax=200):
 
 
 def test_experiment_options():
-    exp = qb.Experiment(delta_T=6, fwhm=1.4, lmax_T=500, lmax_P=500)
+    exp = hiphi.Experiment(delta_T=6, fwhm=1.4, lmax_T=500, lmax_P=500)
     NT, NP = exp.noise()
-    same = qb.Experiment(delta_T=99, fwhm=1.4, lmax_T=500, lmax_P=500, N_T=NT, N_P=NP)
+    same = hiphi.Experiment(delta_T=99, fwhm=1.4, lmax_T=500, lmax_P=500, N_T=NT, N_P=NP)
     assert np.array_equal(same.noise()[0], NT) and np.array_equal(same.noise()[1], NP)
-    assert hash(same) == hash(qb.Experiment(delta_T=99, fwhm=1.4, lmax_T=500, lmax_P=500, N_T=NT, N_P=NP))
+    assert hash(same) == hash(hiphi.Experiment(delta_T=99, fwhm=1.4, lmax_T=500, lmax_P=500, N_T=NT, N_P=NP))
     with pytest.raises(ValueError, match="ends at"):
         same.noise(600)
     C = np.ones((501, 3, 3)) * np.eye(3)
-    F = qb.inverse_filter(C, 30, 500, 500, joint=False, lmin_P=10)
+    F = hiphi.inverse_filter(C, 30, 500, 500, joint=False, lmin_P=10)
     assert F[29, 0, 0] == 0 and F[29, 1, 1] == 1 and F[9, 1, 1] == 0 and F[30, 0, 0] == 1
-    F0 = qb.inverse_filter(C, 0, 500, 500)
+    F0 = hiphi.inverse_filter(C, 0, 500, 500)
     assert np.all(F0[:2] == 0)          # the monopole and dipole are never used
 
 
 def test_reconstruction_normalize_and_wrappers():
     pytest.importorskip("camb")
-    exp = qb.Experiment(delta_T=6, fwhm=1.4, lmin=2, lmax_T=300, lmax_P=300)
-    rec = qb.Reconstruction(exp, "T")
+    exp = hiphi.Experiment(delta_T=6, fwhm=1.4, lmin=2, lmax_T=300, lmax_P=300)
+    rec = hiphi.Reconstruction(exp, "T")
     xbar = np.ones((rec.Lmax + 1, 3))
     k = rec.normalize(xbar, "kappa")
     L = np.arange(rec.Lmax + 1)
@@ -118,8 +118,8 @@ def test_reconstruction_normalize_and_wrappers():
 
 
 def test_noise_fields_and_alm_power_slices():
-    NT = qb.spectra.white_noise(6.0, 1.4, 300)
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmax_T=300, lmax_P=200, N_T=NT, N_P=NT[:201])
+    NT = hiphi.spectra.white_noise(6.0, 1.4, 300)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmax_T=300, lmax_P=200, N_T=NT, N_P=NT[:201])
     nT, nP = exp.noise(300, fields="T")
     assert np.array_equal(nT, NT) and len(nP) == 301
     with pytest.raises(ValueError, match="noise"):
@@ -132,7 +132,7 @@ def test_noise_fields_and_alm_power_slices():
 def test_parity_forbidden_low_L_responses(field, pairs, zero, lmax=30):
     """Responses that vanish by parity at L = 0, 1 are exactly zero (not quadrature roundoff, which made the
     normalized N0 huge)."""
-    from qebias.fullsky import FullSkyBiases
+    from hiphi.fullsky import FullSkyBiases
     Cw, _ = _toy(lmax)
     F = np.linalg.inv(Cw[2:] + 0.1 * np.eye(3) * Cw[2:, :1, :1])
     F = np.concatenate([np.zeros((2, 3, 3)), F])
@@ -186,25 +186,25 @@ def test_qe_alm_packed_and_conjugate_exact(lmax=30, Lmax=40):
 def test_kernel_library_freshness(tmp_path):
     """The loader of the C kernels uses the installed extension only when it was built from the present source."""
     import importlib
-    from qebias.fullsky._clib import library
-    import qebias.fullsky._clib as cl
-    assert library("qebias.fullsky._no_such_module", cl.__file__, lambda: "compiled") == "compiled"
+    from hiphi.fullsky._clib import library
+    import hiphi.fullsky._clib as cl
+    assert library("hiphi.fullsky._no_such_module", cl.__file__, lambda: "compiled") == "compiled"
     src = os.path.join(os.path.dirname(cl.__file__), "_smaps.c")
     try:
-        built = importlib.import_module("qebias.fullsky._smaps").__file__
+        built = importlib.import_module("hiphi.fullsky._smaps").__file__
     except ImportError:
         pytest.skip("the extension module is not built")
     edited = tmp_path / "_smaps.c"
     edited.write_bytes(open(src, "rb").read() + b"\n/* edited */\n")
-    assert library("qebias.fullsky._smaps", str(edited), lambda: "compiled") == "compiled"
-    assert library("qebias.fullsky._smaps", str(tmp_path / "missing.c"), lambda: "compiled") == built
-    assert library("qebias.fullsky._smaps", src, lambda: "compiled") in (built, "compiled")
+    assert library("hiphi.fullsky._smaps", str(edited), lambda: "compiled") == "compiled"
+    assert library("hiphi.fullsky._smaps", str(tmp_path / "missing.c"), lambda: "compiled") == built
+    assert library("hiphi.fullsky._smaps", src, lambda: "compiled") in (built, "compiled")
 
     def fail():
         raise OSError("no compiler")
     with pytest.raises(ImportError, match="out of date"):       # (its functions may have other arguments)
-        library("qebias.fullsky._smaps", str(edited), fail)
-    assert library("qebias.fullsky._smaps", str(tmp_path / "missing.c"), fail) == built
+        library("hiphi.fullsky._smaps", str(edited), fail)
+    assert library("hiphi.fullsky._smaps", str(tmp_path / "missing.c"), fail) == built
 
 
 def test_kernel_library_cpu(tmp_path, monkeypatch):
@@ -212,15 +212,15 @@ def test_kernel_library_cpu(tmp_path, monkeypatch):
     import ctypes
     import hashlib
     import types
-    import qebias.fullsky._clib as cl
+    import hiphi.fullsky._clib as cl
     src = tmp_path / "_smaps.c"
     src.write_bytes(b"x")
     tag = hashlib.sha1(b"x").hexdigest().encode()
 
     class Build:
         def __init__(self, ok):
-            self.qebias_src_hash = type("F", (), {"__call__": lambda self: tag})()
-            self.qebias_cpu_ok = lambda: ok
+            self.hiphi_src_hash = type("F", (), {"__call__": lambda self: tag})()
+            self.hiphi_cpu_ok = lambda: ok
     for ok, used in ((1, "built"), (0, "compiled")):
         monkeypatch.setattr(cl, "importlib", types.SimpleNamespace(
             import_module=lambda name: types.SimpleNamespace(__file__="built")))
@@ -232,8 +232,8 @@ def test_flat_lattice_and_band_checks(cmb):
     """normalize_flat warns when the lattice stops below the filter's lmax (unless given a response of the lattice), and
     the Monte Carlo helpers refuse annuli beyond the reconstruction's Lmax."""
     import warnings
-    from qebias import Experiment, Reconstruction
-    from qebias.flatsky import maps as fm
+    from hiphi import Experiment, Reconstruction
+    from hiphi.flatsky import maps as fm
     r = Reconstruction(Experiment(delta_T=5.0, fwhm=1.4, lmin=2, lmax_T=300, lmax_P=300), "T", spec=cmb, Lmax=200)
     box = np.radians(20.0)
     X = fm.gaussian_teb(r.Ctot, 24, box, rng=1)

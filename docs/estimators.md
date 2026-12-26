@@ -4,7 +4,7 @@ Everything in [biases](biases.md) and [simulations](simulations.md) works in the
 
 ## Other fields
 
-`Reconstruction(exp, fields, field=...)` takes one of `qb.FIELDS`:
+`Reconstruction(exp, fields, field=...)` takes one of `hiphi.FIELDS`:
 
 | `field` | distortion |
 |---|---|
@@ -15,9 +15,9 @@ Everything in [biases](biases.md) and [simulations](simulations.md) works in the
 | `"src"` | unresolved point sources, delta <T(n) T(n')> = S(n) delta(n, n'), temperature only, S in muK^2 sr |
 
 ```python
-tau = qb.Reconstruction(exp, "TEB", field="tau", spec=rec.spec)
+tau = hiphi.Reconstruction(exp, "TEB", field="tau", spec=rec.spec)
 N0_tau, N1_tau = tau.N0(), tau.N1()        # norm applies only to lensing and curl: tau is not rescaled
-rot = qb.Reconstruction(exp, field="rot", pairs="EB", spec=rec.spec)
+rot = hiphi.Reconstruction(exp, field="rot", pairs="EB", spec=rec.spec)
 R_src = rec.response("src")                # point-source response of the lensing estimator
 ```
 
@@ -45,18 +45,18 @@ minimum-variance (GMV) one of the `fields`, with the joint inverse-covariance fi
 filter, weighted per L so that the response to each of them vanishes (Namikawa, Hanson & Takahashi 2013). It is a
 `Reconstruction` like any other.
 
-Sources with a common shape are hardened against with a profile, `rec.hardened(qb.Profile(u_l))`: the source field adds
+Sources with a common shape are hardened against with a profile, `rec.hardened(hiphi.Profile(u_l))`: the source field adds
 `u_l1 u_l2` times itself to the covariance of the temperature multipoles `l1`, `l2` (Sailer, Schaan & Ferraro 2020). A
 beam-deconvolved point source has `u_l = 1`; for clusters `u_l` is, for example, the square root of their power
-spectrum. `Reconstruction(exp, "T", field=qb.Profile(u_l))` is the estimator of the source field itself.
+spectrum. `Reconstruction(exp, "T", field=hiphi.Profile(u_l))` is the estimator of the source field itself.
 
 `rec.cross(other)` accepts estimators of any fields and with different lmax.
 
 ## Different maps for the two legs
 
 ```python
-cut = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=2000, lmax_P=3000)
-rec2 = qb.Reconstruction(exp, "T", spec=rec.spec, exp_grad=cut, symmetrize="optimal")   # gradient leg to l = 2000
+cut = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=2000, lmax_P=3000)
+rec2 = hiphi.Reconstruction(exp, "T", spec=rec.spec, exp_grad=cut, symmetrize="optimal")  # gradient leg to l = 2000
 splits = rec.cross(rec, noise_cross=0)                                       # two maps with independent noise
 ```
 
@@ -89,16 +89,16 @@ are two kinds.
 
 ## Your own estimator
 
-Any other separable estimator is a sum of products of two filtered maps ("legs", see `qebias/estimators.py`), and is
+Any other separable estimator is a sum of products of two filtered maps ("legs", see `hiphi/estimators.py`), and is
 used through `est=` of `Reconstruction` or the [lower-level classes](biases.md#lower-level). For example, continuing
 from the code there, an estimator of sources with a Gaussian profile from temperature, and its response to lensing:
 
 ```python
 l = np.arange(lmax + 1)
 u = np.exp(-l * (l + 1) * np.radians(2 / 60) ** 2 / (16 * np.log(2)))   # profile of FWHM 2 arcmin
-F_T = qb.inverse_filter(Ctot, exp.lmin, exp.lmax_T, 0)                  # temperature only
-leg = qb.Leg(0, {0: u})                                                 # spin 0, u_l times the filtered T
-prof = qb.Estimator([qb.Term(leg, leg, 0.5 * np.ones(2 * lmax + 1))], F_T)
-pb = qb.FullSkyBiases(prof, prof, Ctot, Cg, Cperp=Cp)
+F_T = hiphi.inverse_filter(Ctot, exp.lmin, exp.lmax_T, 0)               # temperature only
+leg = hiphi.Leg(0, {0: u})                                              # spin 0, u_l times the filtered T
+prof = hiphi.Estimator([hiphi.Term(leg, leg, 0.5 * np.ones(2 * lmax + 1))], F_T)
+pb = hiphi.FullSkyBiases(prof, prof, Ctot, Cg, Cperp=Cp)
 N0u, R_lens = pb.N0u().real, pb.response(field="lens").real
 ```

@@ -1,9 +1,9 @@
-# Notes: masks, anisotropic pixel noise and fast masked Wiener filtering in `qebias.iterative`
+# Notes: masks, anisotropic pixel noise and fast masked Wiener filtering in `hiphi.iterative`
 
 Status: implemented and verified (P6.1 pixel noise & MC mean field; P6.2 pixel-space dual, delensing dual,
 flexible-CG, and SPD multigrid masked Wiener solvers).
 
-This document specifies the extension of `qebias.iterative` (`operators.py`, `wiener.py`, `meanfield.py`, `solver.py`)
+This document specifies the extension of `hiphi.iterative` (`operators.py`, `wiener.py`, `meanfield.py`, `solver.py`)
 from isotropic harmonic noise on the full sky or periodic flat box to **sky masks, beams/transfer functions, and
 anisotropic pixel noise** on both the curved sky (any `ducc0` ring geometry, with first-class constructors for
 HEALPix RING and Gauss-Legendre) and the periodic flat box, while keeping the existing isotropic API and numerical
@@ -66,7 +66,7 @@ existing real-field harmonic inner products `alm_dot` (curved) and `flat_dot` (f
 
 ---
 
-## 2. Noise-Model Interface (`qebias/src/qebias/iterative/noise.py`)
+## 2. Noise-Model Interface (`hiphi/src/hiphi/iterative/noise.py`)
 
 We introduce a small `NoiseModel` interface with three concrete implementations:
 
@@ -429,7 +429,7 @@ and exact per-$m$ ring-block Cholesky:
   Evaluating a fresh Monte Carlo mean field at every MAP iteration multiplies the cost by $(1 + N_{\rm mf})$. In
   practice `delensalot` computes the dominant $\phi = 0$ mask/anisotropy mean field $g^{\rm MF}(0)$ once from an
   ensemble of simulations (reusable across data realizations) and subtracts it as a constant across iterations.
-  However, as established in `qebias`'s isotropic validation (the method note, Sec. "Iterative reconstruction from
+  However, as established in `hiphi`'s isotropic validation (the method note, Sec. "Iterative reconstruction from
   maps"), omitting the $\phi$-dependent mean-field response $g^{\rm MF}(\phi) - g^{\rm MF}(0) \approx R^{\rm MF}\phi$
   biases the MAP amplitude low by ~15–20% for $T$ and ~1–5% for $EB$.
 

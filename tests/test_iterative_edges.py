@@ -7,22 +7,22 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-import qebias as qb
-from qebias.flatsky import maps as fm
-from qebias.iterative import FlatPixelNoise, MAPLensing
-from qebias.iterative.flatstrip import _depth_range
-from qebias.iterative.noise import _sim_noise_P
+import hiphi
+from hiphi.flatsky import maps as fm
+from hiphi.iterative import FlatPixelNoise, MAPLensing
+from hiphi.iterative.flatstrip import _depth_range
+from hiphi.iterative.noise import _sim_noise_P
 
 pytestmark = pytest.mark.filterwarnings("ignore")
 
 
 @pytest.fixture(scope="module")
 def spec():
-    return qb.spectra.camb_spectra(3000)
+    return hiphi.spectra.camb_spectra(3000)
 
 
 def test_rdn0_ignores_modes_outside_cuts(spec):
-    exp = qb.Experiment(10, 1.4, lmax_T=5, lmax_P=10)
+    exp = hiphi.Experiment(10, 1.4, lmax_T=5, lmax_P=10)
     mp = MAPLensing(exp, "TEB", spec=spec, Lmax=7, lmax_unl=12, sky="flat", n=49, box=4 * np.pi, nthreads=1)
     (t, e, b), _ = mp.simulate(6)
     out = (mp.op.t >= 5.5) & (mp.op.t < 6) & mp.op.band_dat
@@ -32,14 +32,14 @@ def test_rdn0_ignores_modes_outside_cuts(spec):
     kw = dict(spec_res=spec, edges=[2, 8])
     np.testing.assert_allclose(mp.rdn0(data=(t2, e, b), **kw)[0], mp.rdn0(data=(t, e, b), **kw)[0], rtol=1e-12)
     # a field without any measured mode
-    exp = qb.Experiment(10, 1.4, lmax_T=12, lmax_P=12, N_T=np.full(13, np.inf))
+    exp = hiphi.Experiment(10, 1.4, lmax_T=12, lmax_P=12, N_T=np.full(13, np.inf))
     mp = MAPLensing(exp, "TEB", spec=spec, Lmax=7, lmax_unl=14, nthreads=1, mf="linear")
     assert np.all(np.isfinite(mp.rdn0(data=mp.simulate(5)[0], **kw)[0]))
 
 
 def test_rdn0_mean_is_n0(spec):
     """The realization-dependent bias averages to the fiducial one, on both skies and with different cuts."""
-    exp = qb.Experiment(10, 1.4, lmin=2, lmax_T=30, lmax_P=40)
+    exp = hiphi.Experiment(10, 1.4, lmin=2, lmax_T=30, lmax_P=40)
     for kw in (dict(), dict(sky="flat", n=95, box=2 * np.pi)):
         mp = MAPLensing(exp, "TEB", spec=spec, Lmax=20, lmax_unl=45, nthreads=1, mf="linear", **kw)
         r = []
@@ -75,7 +75,7 @@ def test_continuation_and_pickle(spec):
 
 
 def test_converged_needs_inner_solve(spec):
-    mp = MAPLensing(qb.Experiment(10, 1.4, lmax_T=12, lmax_P=12), "T", spec=spec, Lmax=8, lmax_unl=14, nthreads=1)
+    mp = MAPLensing(hiphi.Experiment(10, 1.4, lmax_T=12, lmax_P=12), "T", spec=spec, Lmax=8, lmax_unl=14, nthreads=1)
     d, _ = mp.simulate(47)
     for ok in (True, False):
         fake = lambda phi, d, **kw: (0.0, np.zeros_like(phi), dict(xwf=None, xbar=None, u=None,  # noqa: E731
@@ -99,7 +99,7 @@ def test_one_sided_polarization_weights(spec):
 
 def test_flat_curl_response_at_end_of_support(spec):
     """TT curl has no spherical response at L = 2 lmax, where the flat-sky integral is still nonzero."""
-    rec = qb.Reconstruction(qb.Experiment(10, 1.4, lmax_T=12, lmax_P=12), "T", field="curl", spec=spec, Lmax=24)
+    rec = hiphi.Reconstruction(hiphi.Experiment(10, 1.4, lmax_T=12, lmax_P=12), "T", field="curl", spec=spec, Lmax=24)
     n, box = 53, 2 * np.pi / (24.5 / 24)             # |l| - 1/2 = 24 for the mode (24, 0)
     want = rec.flat.response([24])[0]
     assert rec.response()[24] == 0 and want > 0
@@ -111,4 +111,4 @@ def test_covariance_validation():
     C[:, 0, 0] = C[:, 1, 1] = 1
     C[:, 0, 1] = 50
     with pytest.raises(ValueError, match="symmetric"):
-        qb.maps.gaussian_alm(C, rng=0)
+        hiphi.maps.gaussian_alm(C, rng=0)

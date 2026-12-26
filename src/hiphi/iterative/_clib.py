@@ -23,7 +23,7 @@ def _compile(name):
     cc = os.environ.get("CC", "cc")
     with open(src, "rb") as f:
         tag = hashlib.sha1(f.read() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
-    so = os.path.join(config.cache_dir(), f"qebias_{name}_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
+    so = os.path.join(config.cache_dir(), f"hiphi_{name}_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
     if not os.path.exists(so):
         tmp = f"{so}.{os.getpid()}.{threading.get_ident()}.tmp"
         cmd = shlex.split(cc)
@@ -51,7 +51,7 @@ def _get(name, setup):
             if name not in _LIBS:
                 src = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"_{name}.c")
                 try:
-                    dll = ctypes.CDLL(library(f"qebias.iterative._{name}", src, lambda: _compile(name)))
+                    dll = ctypes.CDLL(library(f"hiphi.iterative._{name}", src, lambda: _compile(name)))
                     setup(dll)
                     config.OPENMP_LIBS.append(dll)
                 except Exception as e:      # noqa: BLE001

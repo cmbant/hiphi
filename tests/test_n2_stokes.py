@@ -6,10 +6,10 @@ by finite differences.  (A Gaussian-phi Monte Carlo of the same box confirmed th
 normalization to 3%.)"""
 import numpy as np
 
-from qebias import Estimator, FlatN2, Leg, Term, spectra
+from hiphi import Estimator, FlatN2, Leg, Term, spectra
 
 def make_flatsky_lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False):
-    """Exact flat-sky limit of qebias.lensing(): d_+- = +-l (instead of +-sqrt((l-+s)(l+-s+1))),
+    """Exact flat-sky limit of hiphi.lensing(): d_+- = +-l (instead of +-sqrt((l-+s)(l+-s+1))),
     h_L = +-L/2 (instead of +-sqrt(L(L+1))/2), matching real-space -div(Xbar grad X^w) identically."""
     Lmax = 2 * lmax if Lmax is None else Lmax
     l = np.arange(lmax + 1.0)

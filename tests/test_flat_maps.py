@@ -6,8 +6,8 @@ with Gaussian and first-order lensed simulations (1-3 per cent per band, consist
 import numpy as np
 import pytest
 
-from qebias import estimators as es
-from qebias.flatsky.maps import qe_flat, lgrid, _interp, spin_components
+from hiphi import estimators as es
+from hiphi.flatsky.maps import qe_flat, lgrid, _interp, spin_components
 
 
 def _direct(est, T, E, B, box, Ls, shift=0.5):
@@ -88,7 +88,7 @@ def test_qe_flat_list(n=32, lmax=50):
 def test_flatgrid_conjugate_and_gaussian_teb(n=32, lmax=50):
     """FlatGrid reuse and Hermitian conjugate-leg/product shortcuts match the direct sum and no-grid call to
     rounding; gaussian_teb with ducc0 r2c matches np.fft.fft2 with the same RNG seed."""
-    from qebias.flatsky.maps import FlatGrid, gaussian_teb
+    from hiphi.flatsky.maps import FlatGrid, gaussian_teb
     box = 2 * np.pi * n / (2.2 * lmax)
     l = np.arange(lmax + 1.0)
     TT, EE, BB = 1e3 / (l + 10) ** 1.5, 30 / (l + 20) ** 1.2, 3 / (l + 20)
@@ -142,13 +142,13 @@ def test_flat_no_reference_cycles():
     """FlatSkyBiases.N0u and response leave no reference cycles, which would keep their large work arrays alive
     until a garbage-collection pass (a recursive closure once grew the memory by ~200 MB per multipole)."""
     import gc
-    import qebias as qb
+    import hiphi
     lmax = 200
     l = np.arange(lmax + 1.0)
     Cw = es.teb_matrix(lmax, TT=1e3 / (l + 10) ** 1.5, EE=30 / (l + 20) ** 1.2, BB=1 / (l + 20))
     F = np.broadcast_to(np.eye(3), (lmax + 1, 3, 3)).copy()
     est = es.quadratic(lmax, Cw, F, fields="TEB")
-    fb = qb.FlatSkyBiases(est, est, Cw, Cw, Clen=Cw)
+    fb = hiphi.FlatSkyBiases(est, est, Cw, Cw, Clen=Cw)
     fb.N0u([50])
     gc.collect()
     gc.disable()
@@ -165,11 +165,11 @@ def test_mc_rdn0_flat(cmb):
     """Flat-sky Monte Carlo RDN0 (mc_rdn0_flat, normalize_flat) agrees with the semi-analytic RDN0 of the measured
     spectra for data with 1.3 times the model spectra (RDN0 = 1.6 N0), for an auto- and a cross-spectrum, within the
     simulation noise; the normalized quadratic estimate of a model simulation has the band powers of N0."""
-    import qebias as qb
-    from qebias.flatsky import annular_average, annular_power, gaussian_teb, mc_rdn0_flat, normalize_flat
-    exp = qb.Experiment(delta_T=40.0, fwhm=5.0, lmin=2, lmax_T=120, lmax_P=120)
-    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
-    rP = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=100)
+    import hiphi
+    from hiphi.flatsky import annular_average, annular_power, gaussian_teb, mc_rdn0_flat, normalize_flat
+    exp = hiphi.Experiment(delta_T=40.0, fwhm=5.0, lmin=2, lmax_T=120, lmax_P=120)
+    rT = hiphi.Reconstruction(exp, "T", spec=cmb, Lmax=100)
+    rP = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=100)
     n, box = 288, 2 * np.pi
     d = gaussian_teb(1.3 * rT.Ctot, n, box, rng=5)
     cl = {}
@@ -188,8 +188,8 @@ def test_mc_rdn0_flat(cmb):
         if r is not x:
             assert np.all(e < 0.03 * an) and np.all(an > 1.4 * annular_average(r.N0(), n, box, edges))
     # keeping the leg maps over the three products of a pair (the default) changes nothing
-    rG = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=100)
-    for r in (rT, x, rP.cross(qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=100)), rG):
+    rG = hiphi.Reconstruction(exp, "TEB", spec=cmb, Lmax=100)
+    for r in (rT, x, rP.cross(hiphi.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=100)), rG):
         _, m1, e1 = mc_rdn0_flat(r, d, sims[:2], box, edges)
         _, m0, e0 = mc_rdn0_flat(r, d, sims[:2], box, edges, cache=False)
         assert np.allclose(m1, m0, rtol=1e-10, atol=1e-13 * np.abs(m0).max())
@@ -207,11 +207,11 @@ def test_mc_rdn0_flat(cmb):
 def test_qe_flat_conjugate_groups(cmb):
     """qe_flat takes the conjugate halves of an estimator from their partners (Hermitian skies) with the result of
     the full evaluation, for one and two skies, even and odd grids, and leaves non-Hermitian skies to the full one."""
-    import qebias as qb
-    import qebias.flatsky.maps as fm
-    from qebias.flatsky import gaussian_teb
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=100)
-    R = qb.Reconstruction
+    import hiphi
+    import hiphi.flatsky.maps as fm
+    from hiphi.flatsky import gaussian_teb
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=120, lmax_P=100)
+    R = hiphi.Reconstruction
     recs = [R(exp, "T", spec=cmb, Lmax=140), R(exp, "EB", spec=cmb, Lmax=140), R(exp, "TEB", spec=cmb, Lmax=140),
             R(exp, "TEB", curl=True, spec=cmb, Lmax=140), R(exp, "TEB", field="tau", spec=cmb, Lmax=140),
             R(exp, field="rot", pairs="EB", spec=cmb, Lmax=140), R(exp, "T", spec=cmb, Lmax=140).hardened("src")]
@@ -243,12 +243,12 @@ def test_qe_flat_conjugate_groups(cmb):
 def test_mc_n1_flat(cmb):
     """Monte Carlo N1 (mc_n1_flat) of deep polarization, where N1 is 10-20% of N0, agrees with the analytic N1
     within the simulation noise and detects it; lenses to 2 lmax, the modes that source N1."""
-    import qebias as qb
-    from qebias.flatsky import annular_average, mc_n1_flat
-    from qebias.iterative import MAPLensing
+    import hiphi
+    from hiphi.flatsky import annular_average, mc_n1_flat
+    from hiphi.iterative import MAPLensing
     lmax, n, box = 500, 128, np.radians(12.0)
-    exp = qb.Experiment(delta_T=0.3, fwhm=1.4, lmin=30, lmax_T=lmax, lmax_P=lmax)
-    rec = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=lmax)
+    exp = hiphi.Experiment(delta_T=0.3, fwhm=1.4, lmin=30, lmax_T=lmax, lmax_P=lmax)
+    rec = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=lmax)
     mp = MAPLensing(exp, "EB", sky="flat", n=n, box=box, spec=cmb, Lmax=2 * lmax, lmax_unl=lmax + 300)
     same, diff = [], []
     for q in range(6):
@@ -284,11 +284,11 @@ def test_flat_response_lattice(cmb):
     coarse lattice (temperature; the lowest modes, also at non-integer |L| - 1/2, where the steep low-L response
     must not be interpolated linearly), against the response at every multipole up to 2 lmax for lensing and curl,
     the L = 0 mode of a modulation estimator for shift = 0, and response="flat" in normalize_flat."""
-    import qebias as qb
-    from qebias.flatsky import flat_response, normalize_flat
-    from qebias.flatsky.biases import FlatSkyBiases
-    exp = qb.Experiment(delta_T=10.0, fwhm=3.0, lmin=2, lmax_T=120, lmax_P=120)
-    a = qb.Reconstruction(exp, "T", spec=cmb, Lmax=100)
+    import hiphi
+    from hiphi.flatsky import flat_response, normalize_flat
+    from hiphi.flatsky.biases import FlatSkyBiases
+    exp = hiphi.Experiment(delta_T=10.0, fwhm=3.0, lmin=2, lmax_T=120, lmax_P=120)
+    a = hiphi.Reconstruction(exp, "T", spec=cmb, Lmax=100)
 
     def lattice(dk, kx, ky, a=a):
         box = 2 * np.pi / dk
@@ -322,9 +322,9 @@ def test_flat_response_lattice(cmb):
         R_lat, R_fl, R_sph = lattice(dk, kx, ky, a=ah)
         assert abs(R_fl / R_lat - 1) < 5e-3
     # lensing and curl towards 2 lmax on a lattice of spacing 1 (the interpolant against the direct response)
-    exp1 = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=150, lmax_P=150)
+    exp1 = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=150, lmax_P=150)
     for fields, curl in (("T", False), ("EB", True)):
-        r = qb.Reconstruction(exp1, fields, curl=curl, spec=cmb, Lmax=300)
+        r = hiphi.Reconstruction(exp1, fields, curl=curl, spec=cmb, Lmax=300)
         fb = FlatSkyBiases(r.est, r.est, r.Ctot, r.Cresp, shift=0.5, Lmax=300)
         n2, box2 = 605, 2 * np.pi
         tab = flat_response(dense=20)(r, n2, box2, 0.5)
@@ -338,7 +338,7 @@ def test_flat_response_lattice(cmb):
         ref = np.interp(Lax - 0.5, Ld, Rd)                    # (linear between integers is accurate here)
         assert np.max(np.abs(np.real(tab[on]) / ref - 1)) < 5e-3, (fields, curl)
     # shift = 0 keeps the mode L = 0, which a modulation estimator responds to: its response is R(0)
-    am = qb.Reconstruction(exp, "T", field="amp", spec=cmb, Lmax=100)
+    am = hiphi.Reconstruction(exp, "T", field="amp", spec=cmb, Lmax=100)
     fb0 = FlatSkyBiases(am.est, am.est, am.Ctot, am.Cresp, shift=0.0, Clen=am.Clen, Lmax=100)
     R0 = np.real(fb0.response([0], field="amp", dl=2.0))[0]
     box3 = 2 * np.pi / 18.0
@@ -360,10 +360,10 @@ def test_flat_response_shared(cmb, monkeypatch):
     reconstruction."""
     import gc
     import weakref
-    import qebias as qb
-    from qebias.flatsky import biases, flat_response, normalize_flat
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
-    r = qb.Reconstruction(exp, "T", Lmax=300, spec=cmb)
+    import hiphi
+    from hiphi.flatsky import biases, flat_response, normalize_flat
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    r = hiphi.Reconstruction(exp, "T", Lmax=300, spec=cmb)
     calls, old = [], biases.FlatSkyBiases.response
     monkeypatch.setattr(biases.FlatSkyBiases, "response", lambda self, *a, **k: calls.append(1) or old(self, *a, **k))
     n, box = 64, np.radians(20.0)

@@ -45,7 +45,7 @@ def nthreads():
 
 
 def cache_dir():
-    """Directory for run-time build products: $QEBIAS_CACHE, else ~/.cache/qebias."""
-    d = os.environ.get("QEBIAS_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "qebias")
+    """Directory for run-time build products: $HIPHI_CACHE, else ~/.cache/hiphi."""
+    d = os.environ.get("HIPHI_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "hiphi")
     os.makedirs(d, exist_ok=True)
     return d

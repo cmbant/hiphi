@@ -1,6 +1,6 @@
 # References and related codes
 
-Please cite the papers behind the parts you use, as well as `qebias`.
+Please cite the papers behind the parts you use, as well as `hiphi`.
 
 ## Quadratic estimators and their biases
 
@@ -40,7 +40,7 @@ Please cite the papers behind the parts you use, as well as `qebias`.
 
 - C. M. Hirata & U. Seljak, PRD 68, 083002 (2003), [astro-ph/0306354](https://arxiv.org/abs/astro-ph/0306354), and J.
   Carron & A. Lewis, PRD 96, 063510 (2017), [1704.08230](https://arxiv.org/abs/1704.08230): the likelihood, its gradient
-  and mean field, and the maximization that `qebias.iterative` follows.
+  and mean field, and the maximization that `hiphi.iterative` follows.
 - L. Legrand & J. Carron, PRD 105, 123519 (2022), [2112.05764](https://arxiv.org/abs/2112.05764), and PRD 108, 103516
   (2023), [2304.02584](https://arxiv.org/abs/2304.02584): the power spectrum of the MAP estimate, its N0 and N1, and its
   debiasing.

@@ -2,15 +2,15 @@
 import numpy as np
 import pytest
 
-import qebias as qb
-from qebias import maps
-from qebias.flatsky import maps as fm
-from qebias.iterative import CurvedPixelNoise, FlatPixelNoise
-from qebias.iterative.solver import MAPLensing
+import hiphi
+from hiphi import maps
+from hiphi.flatsky import maps as fm
+from hiphi.iterative import CurvedPixelNoise, FlatPixelNoise
+from hiphi.iterative.solver import MAPLensing
 
 
 def _exp(ld, delta=1.0):
-    return qb.Experiment(delta_T=delta, fwhm=1.0, lmin=30, lmax_T=ld, lmax_P=ld)
+    return hiphi.Experiment(delta_T=delta, fwhm=1.0, lmin=30, lmax_T=ld, lmax_P=ld)
 
 
 def _fd_check(mp, phi, d, rng, h=1e-3):
@@ -61,13 +61,13 @@ def test_flat_run_improves_on_qe(cmb):
     QE start on the intermediate scales where iteration helps."""
     rng = np.random.default_rng(1)
     ld, lu, n, box = 1500, 2000, 96, np.radians(8.0)
-    qb.set_nthreads(2)
-    Cu = qb.spectra.matrices(cmb, 3000, response="unl")[1]
+    hiphi.set_nthreads(2)
+    Cu = hiphi.spectra.matrices(cmb, 3000, response="unl")[1]
     T, E, B = fm.gaussian_teb(Cu, n, box, rng=rng)
     Cp = np.zeros((3001, 3, 3))
     Cp[:, 0, 0] = np.asarray(cmb["pp"])[:3001]
     phi = fm.gaussian_teb(Cp, n, box, rng=rng)[0]
-    from qebias.iterative import FlatLensingOp
+    from hiphi.iterative import FlatLensingOp
     opsim = FlatLensingOp(n, box, ld, 2900, band=ld + 2900 + 3000, epsilon=1e-9, nthreads=2)
     lensed = opsim.forward(opsim.deflection(phi), T, E, B)
     exp = _exp(ld)
@@ -123,14 +123,14 @@ def test_wiener_methods_agree(cmb, sky):
     if sky == "flat":
         ld, lu, n, box = 1500, 1800, 64, np.radians(4.0)
         mp = MAPLensing(_exp(ld, 5.0), "TEB", spec=cmb, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box, nthreads=2)
-        d = mp.data(*fm.gaussian_teb(qb.spectra.matrices(cmb, ld)[0], n, box, rng=rng))
+        d = mp.data(*fm.gaussian_teb(hiphi.spectra.matrices(cmb, ld)[0], n, box, rng=rng))
         Cp = np.zeros((ld + 1, 3, 3))
         Cp[:, 0, 0] = np.asarray(cmb["pp"])[:ld + 1]
         phi = np.where(mp.keep, fm.gaussian_teb(Cp, n, box, rng=rng)[0], 0)
     else:
         ld, lu = 60, 90
         mp = MAPLensing(_exp(ld, 300.0), "TEB", spec=cmb, Lmax=ld, lmax_unl=lu, sky="full", nthreads=2)
-        d = mp.data(*maps.gaussian_alm(qb.spectra.matrices(cmb, ld)[0], rng=rng))
+        d = mp.data(*maps.gaussian_alm(hiphi.spectra.matrices(cmb, ld)[0], rng=rng))
         l = maps.packed_index(ld)[0]
         phi = np.sqrt(np.asarray(cmb["pp"])[l]) * (rng.standard_normal(len(l)) + 0j)
     assert mp.cg_method == "delens"
@@ -150,14 +150,14 @@ def test_solver_edge_cases_and_helpers(cmb):
     import warnings
     # 1. Flat-sky interpolation at 1.5 <= t < 2.0 and Lmax < t < Lmax + 0.5
     box, n = 2 * np.pi / 2.1, 128
-    exp = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=10, lmax_T=100, lmax_P=100)
+    exp = hiphi.Experiment(delta_T=5.0, fwhm=1.0, lmin=10, lmax_T=100, lmax_P=100)
     mp = MAPLensing(exp, "T", spec=cmb, Lmax=100, lmax_unl=120, sky="flat", n=n, box=box, nthreads=2)
     assert np.isclose(mp.prior[1, 0], 1.0 / cmb["pp"][2], rtol=1e-12)
     top = (mp.op.t > 100.0) & (mp.op.t < 100.5) & ~mp.op.nyq
     assert np.any(top) and np.all(mp.keep[top])
     W = np.zeros(101)
     W[2:] = 0.5
-    from qebias.iterative.solver import MAPResult
+    from hiphi.iterative.solver import MAPResult
     res_mock = MAPResult(phi=[np.ones((n, n), complex) * mp.keep], xwf=None, xbar=None, solver=mp)
     norm_phi = res_mock.normalized(W, norm="phi")
     assert np.isclose(norm_phi[1, 0], 2.0) and np.allclose(norm_phi[top], 2.0)
@@ -166,9 +166,9 @@ def test_solver_edge_cases_and_helpers(cmb):
 
     # 2. Minimal spec without grad_* works with init='qe', and already-converged QE / zero data emit no warning
     spec_min = {k: v for k, v in cmb.items() if not k.startswith("grad") and not k.startswith("perp")}
-    exp_s = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=10, lmax_T=40, lmax_P=40)
+    exp_s = hiphi.Experiment(delta_T=5.0, fwhm=1.0, lmin=10, lmax_T=40, lmax_P=40)
     mp_s = MAPLensing(exp_s, "EB", spec=spec_min, Lmax=40, lmax_unl=50, sky="full", nthreads=1)
-    t, e, b = maps.gaussian_alm(qb.spectra.matrices(cmb, 40)[0], rng=7)
+    t, e, b = maps.gaussian_alm(hiphi.spectra.matrices(cmb, 40)[0], rng=7)
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         res = mp_s.run(e=e, b=b, n_iter=2, init="qe")
@@ -189,26 +189,26 @@ def test_solver_edge_cases_and_helpers(cmb):
     assert np.any(mp_f.keep[(mp_f.op.t >= 0.5) & (mp_f.op.t < 1.5)])
 
     # 4. Custom N_T with inf at lmax_T still picks 'data' when interior S/N is high
-    NT = qb.spectra.white_noise(1.0, 1.0, 500)
+    NT = hiphi.spectra.white_noise(1.0, 1.0, 500)
     NT[500] = np.inf
-    exp_inf = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=500, lmax_P=500, N_T=NT)
+    exp_inf = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=500, lmax_P=500, N_T=NT)
     mp_inf = MAPLensing(exp_inf, "T", spec=cmb, Lmax=500, lmax_unl=600, sky="flat", n=32, box=np.radians(6.0), nthreads=2)
     assert mp_inf.cg_method == "data"
 
     # 5. Unused fields with smaller lmax are ignored by data() / qe_start() / run()
-    exp_u = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=2, lmax_T=10, lmax_P=20)
+    exp_u = hiphi.Experiment(delta_T=5.0, fwhm=1.0, lmin=2, lmax_T=10, lmax_P=20)
     mp_u = MAPLensing(exp_u, "EB", spec=cmb, Lmax=20, lmax_unl=28, sky="full", nthreads=1)
-    t_small = maps.gaussian_alm(qb.spectra.matrices(cmb, 10)[0], rng=8)[0]
-    _, e20, b20 = maps.gaussian_alm(qb.spectra.matrices(cmb, 20)[0], rng=9)
+    t_small = maps.gaussian_alm(hiphi.spectra.matrices(cmb, 10)[0], rng=8)[0]
+    _, e20, b20 = maps.gaussian_alm(hiphi.spectra.matrices(cmb, 20)[0], rng=9)
     res_u = mp_u.run(t_small, e20, b20, n_iter=1, cg_maxiter=150)
     assert np.all(np.isfinite(res_u.phi[-1]))
 
     # 6. Zero-padded custom N_T / N_P falls back to smooth positive extrapolation for delens Q_unl
     NTz = np.zeros(51)
-    NTz[10:21] = qb.spectra.white_noise(1.0, 1.0, 20)[10:21]
+    NTz[10:21] = hiphi.spectra.white_noise(1.0, 1.0, 20)[10:21]
     NPz = np.zeros(51)
-    NPz[10:21] = qb.spectra.white_noise(1.4, 1.0, 20)[10:21]
-    exp_z = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=10, lmax_T=20, lmax_P=20, N_T=NTz, N_P=NPz)
+    NPz[10:21] = hiphi.spectra.white_noise(1.4, 1.0, 20)[10:21]
+    exp_z = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=10, lmax_T=20, lmax_P=20, N_T=NTz, N_P=NPz)
     mp_z = MAPLensing(exp_z, "TEB", spec=cmb, Lmax=20, lmax_unl=30, sky="full", cg_method="delens", nthreads=1)
     assert mp_z.wf.Q_unl.table[2, 2, 2] > 0 and mp_z.wf.Q_unl.table[25, 2, 2] > 0
 
@@ -219,7 +219,7 @@ def test_solver_edge_cases_and_helpers(cmb):
     assert mp_sh.lmax_unl == 30
 
     # 8. run() accepts cg_maxiter and emits RuntimeWarning mentioning cg_maxiter when CG misses cg_tol
-    exp_w = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=2, lmax_T=20, lmax_P=20)
+    exp_w = hiphi.Experiment(delta_T=5.0, fwhm=1.0, lmin=2, lmax_T=20, lmax_P=20)
     mp_w = MAPLensing(exp_w, "EB", spec=cmb, Lmax=20, lmax_unl=28, sky="full", cg_method="delens", nthreads=1)
     with warnings.catch_warnings(record=True) as w2:
         warnings.simplefilter("always")
@@ -227,9 +227,9 @@ def test_solver_edge_cases_and_helpers(cmb):
     assert any("cg_maxiter" in str(x.message) for x in w2)
 
     # 9. Curved-sky delens single_prec preconditioner (tol=1e-6) agrees with float64 data-space solve
-    mp_sp = MAPLensing(qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=4, lmin_P=8, lmax_T=20, lmax_P=24), "TEB",
+    mp_sp = MAPLensing(hiphi.Experiment(delta_T=5.0, fwhm=1.0, lmin=4, lmin_P=8, lmax_T=20, lmax_P=24), "TEB",
                        spec=cmb, Lmax=20, lmax_unl=32, sky="full", nthreads=1)
-    t24, e24, b24 = maps.gaussian_alm(qb.spectra.matrices(cmb, 24)[0], rng=10)
+    t24, e24, b24 = maps.gaussian_alm(hiphi.spectra.matrices(cmb, 24)[0], rng=10)
     d24 = mp_sp.data(t24, e24, b24)
     l20, m20 = maps.packed_index(20)
     phi20 = np.sqrt(np.asarray(cmb["pp"])[l20]) * (np.random.default_rng(10).standard_normal(len(l20)) + 0j)
@@ -243,7 +243,7 @@ def test_solver_edge_cases_and_helpers(cmb):
 def test_simulate(cmb):
     """MAPLensing.simulate: data in the layout run() takes for isotropic and pixel noise, reproducible, lensed on a
     grid fine enough for the remapping; the default fields are TEB (as Reconstruction); evaluate's cg_maxiter."""
-    exp = qb.Experiment(delta_T=3.0, fwhm=2.0, lmin=30, lmax_T=1000, lmax_P=1000)
+    exp = hiphi.Experiment(delta_T=3.0, fwhm=2.0, lmin=30, lmax_T=1000, lmax_P=1000)
     n, box = 96, np.radians(8.0)
     mp = MAPLensing(exp, spec=cmb, sky="flat", n=n, box=box, nthreads=2)
     assert mp.fields == "TEB"
@@ -300,7 +300,7 @@ def test_simulate(cmb):
     with pytest.raises(ValueError, match="omega must be"):
         mp.simulate(phi=phi, omega=omega[:10])
     # full sky, polarization only: unused T is None; a solver with a coarse operator grid still simulates on a fine one
-    exp = qb.Experiment(delta_T=5.0, fwhm=5.0, lmin=2, lmax_T=60, lmax_P=60)
+    exp = hiphi.Experiment(delta_T=5.0, fwhm=5.0, lmin=2, lmax_T=60, lmax_P=60)
     mc = MAPLensing(exp, "EB", spec=cmb, Lmax=60, lmax_unl=80, nthreads=2, epsilon=1e-10)
     coarse = MAPLensing(exp, "EB", spec=cmb, Lmax=60, lmax_unl=80, nthreads=2, epsilon=1e-10, band=140)
     (t, e, b), plm = mc.simulate(rng=6)
@@ -326,10 +326,10 @@ def test_simulate(cmb):
     assert np.isclose(Lb[0], np.sum((w * L)[2:10]) / w[2:10].sum()) and np.isnan(pb[2])
     assert np.allclose(mc.correlation(plm, -3.0 * plm, [2, 30, 61])[1], -1.0)
     # pixel noise: real maps (t, q, u) with None for the unused ones
-    from qebias.iterative import CurvedPixelNoise
+    from hiphi.iterative import CurvedPixelNoise
     nside = 16
     npix = 12 * nside ** 2
-    ninv = np.full(npix, (4 * np.pi / npix) / (10.0 * qb.spectra.ARCMIN) ** 2)
+    ninv = np.full(npix, (4 * np.pi / npix) / (10.0 * hiphi.spectra.ARCMIN) ** 2)
     ninv[:npix // 8] = 0.0
     noise = CurvedPixelNoise.healpix(nside, 32, ninv_T=ninv, fields="T")
     mpix = MAPLensing(spec=cmb, Lmax=32, lmax_unl=40, noise=noise, mf="none", nthreads=1)
@@ -342,7 +342,7 @@ def test_line_search_low_information(cmb):
     """A warm-started Wiener filter that already meets cg_tol takes no CG iterations; J must still change along the
     line search (variational value of the quadratic form), or every step is rejected at the QE start."""
     import warnings
-    exp = qb.Experiment(delta_T=30.0, fwhm=60.0, lmin=2, lmax_T=24, lmax_P=24)
+    exp = hiphi.Experiment(delta_T=30.0, fwhm=60.0, lmin=2, lmax_T=24, lmax_P=24)
     for fields in ("EB", "TEB"):
         mp = MAPLensing(exp, fields, spec=cmb, Lmax=24, lmax_unl=32, nthreads=2)
         data, _ = mp.simulate(rng=2)
@@ -360,7 +360,7 @@ def test_line_search_low_information(cmb):
 def test_run_convergence_and_input_checks(cmb):
     """converged and the warning of the default n_iter, init=MAPResult, and the checks of the data and of the grid."""
     import warnings
-    exp = qb.Experiment(delta_T=5.0, fwhm=1.0, lmin=2, lmax_T=300, lmax_P=300)
+    exp = hiphi.Experiment(delta_T=5.0, fwhm=1.0, lmin=2, lmax_T=300, lmax_P=300)
     n, kw = 48, dict(spec=cmb, Lmax=300, lmax_unl=400, sky="flat", nthreads=2)
     box = 2 * np.pi * n / 1000
     mp = MAPLensing(exp, "EB", n=n, box=box, curl=True, **kw)
@@ -390,12 +390,12 @@ def test_run_convergence_and_input_checks(cmb):
 
 def test_linear_mode_masked_mean_field(cmb):
     """mf="linear" with pixel noise contains the mean field of the mask at phi = 0."""
-    from qebias.iterative import FlatPixelNoise
+    from hiphi.iterative import FlatPixelNoise
     n, ld = 32, 200
     box = 2 * np.pi * n / 700
     mask = np.zeros((n, n))
     mask[6:26, 6:26] = 1
-    noise = FlatPixelNoise(n, box, ld, ninv_T=mask * (box / n) ** 2 / (10 * qb.spectra.ARCMIN) ** 2, fields="T")
+    noise = FlatPixelNoise(n, box, ld, ninv_T=mask * (box / n) ** 2 / (10 * hiphi.spectra.ARCMIN) ** 2, fields="T")
     mp = MAPLensing(spec=cmb, noise=noise, Lmax=ld, lmax_unl=ld + 50, mf="linear", nthreads=2)
     data, _ = mp.simulate(np.random.default_rng(1))
     res = mp.run(*data, n_iter=2, mf_sims=4)

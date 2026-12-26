@@ -4,15 +4,15 @@ import numpy as np
 import pytest
 from scipy.stats import qmc
 
-import qebias as qb
-from qebias.estimators import Estimator
-from qebias.flatsky import FlatKernels
+import hiphi
+from hiphi.estimators import Estimator
+from hiphi.flatsky import FlatKernels
 
 
 @pytest.fixture(scope="module")
 def kern(cmb):
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=500, lmax_P=500)
-    rec = qb.Reconstruction(exp, "T", spec=cmb, perp=False)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=500, lmax_P=500)
+    rec = hiphi.Reconstruction(exp, "T", spec=cmb, perp=False)
     return rec, rec.bispectrum()
 
 
@@ -89,18 +89,18 @@ def test_validation(kern):
 def test_three_estimators_and_curl(cmb):
     """T0 of three different estimators is symmetric under joint permutations of estimators and multipoles;
     reconstructions with different noise are refused; a curl estimator has a (lens, curl) second-order response."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
-    a = qb.Reconstruction(exp, "T", spec=cmb, perp=False)
-    b = qb.Reconstruction(exp, "EB", spec=cmb, perp=False)
-    c = qb.Reconstruction(exp, "TEB", spec=cmb, perp=False)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    a = hiphi.Reconstruction(exp, "T", spec=cmb, perp=False)
+    b = hiphi.Reconstruction(exp, "EB", spec=cmb, perp=False)
+    c = hiphi.Reconstruction(exp, "TEB", spec=cmb, perp=False)
     t1 = a.bispectrum(b, c, nr=256, nphi=192).T0(200, 150, 250)
     t2 = b.bispectrum(a, c, nr=256, nphi=192).T0(150, 200, 250)
     t3 = c.bispectrum(b, a, nr=256, nphi=192).T0(250, 150, 200)
     assert np.ptp([t1, t2, t3]) < 3e-2 * abs(t1)
     with pytest.raises(ValueError, match="spectra|covariance"):
-        a.bispectrum(qb.Reconstruction(qb.Experiment(delta_T=9.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300), "T",
-                                       spec=cmb))
-    w = qb.Reconstruction(exp, "EB", spec=cmb, perp=False, curl=True).bispectrum(nr=256, nphi=192)
+        a.bispectrum(hiphi.Reconstruction(hiphi.Experiment(delta_T=9.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300), "T",
+                                          spec=cmb))
+    w = hiphi.Reconstruction(exp, "EB", spec=cmb, perp=False, curl=True).bispectrum(nr=256, nphi=192)
     assert abs(w.R(200, 150, 250, kinds=("lens", "curl"))) > 0
 
 
@@ -116,11 +116,11 @@ def test_T2loop_symmetry(kern):
 def test_bugfixes_and_c_rounding(cmb):
     """Regression tests for resp= parsing, _check_L with resp, zero response handling, pair_loops S3 with
     non-lensing kinds, y-z compatibility check, R_of sharing, and C-kernel rounding identity vs NumPy."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
-    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=300, perp=True)
-    rEB = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=400, perp=True)
-    rTEB = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=500, perp=True)
-    rCurl = qb.Reconstruction(exp, "EB", field="curl", spec=cmb, Lmax=300, perp=True)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    rT = hiphi.Reconstruction(exp, "T", spec=cmb, Lmax=300, perp=True)
+    rEB = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=400, perp=True)
+    rTEB = hiphi.Reconstruction(exp, "TEB", spec=cmb, Lmax=500, perp=True)
+    rCurl = hiphi.Reconstruction(exp, "EB", field="curl", spec=cmb, Lmax=300, perp=True)
 
     # 1. resp=(Rx, None, None), unequal-length (Rx, Ry, Rz), and length-3 1D array
     k1 = rT.bispectrum(rEB, rTEB, nr=32, nphi=24, f2="grad", resp=(rT.response(), None, None))
@@ -132,7 +132,7 @@ def test_bugfixes_and_c_rounding(cmb):
     assert all(isinstance(r, np.ndarray) and len(r) == 3 for r in k3.resp)
 
     # 2. _check_L enforces estimator Lmax even when resp is longer
-    r_short = qb.Reconstruction(exp, "T", spec=cmb, Lmax=150, perp=True)
+    r_short = hiphi.Reconstruction(exp, "T", spec=cmb, Lmax=150, perp=True)
     ks = r_short.bispectrum(nr=32, nphi=24, f2="grad", resp=rT.response())
     with pytest.raises(ValueError, match="Lmax"):
         ks.T0(151, 100, 100)
@@ -147,21 +147,21 @@ def test_bugfixes_and_c_rounding(cmb):
 
     # 4. Zero normalizing response (temperature curl at L=1 with full-sky resp) returns 0 cleanly (the polarization
     # curl dipole response is not zero: a curl dipole also rotates the polarization)
-    rCurlT = qb.Reconstruction(exp, "T", field="curl", spec=cmb, Lmax=300)
+    rCurlT = hiphi.Reconstruction(exp, "T", field="curl", spec=cmb, Lmax=300)
     assert rCurlT.response()[1] == 0 and rCurl.response()[1] != 0
     kc = rCurlT.bispectrum(nr=32, nphi=24, f2="grad", resp=rCurlT.response())
     assert kc.R(1, 200, 200) == 0.0 and kc.S(1, 200, 200, field="curl") == 0.0 and kc.T0(1, 200, 200) == 0.0
 
     # 5. y-z compatibility checked when self.lmax < min(y.lmax, z.lmax)
-    NT_a = qb.spectra.white_noise(6.0, 1.4, 200)
+    NT_a = hiphi.spectra.white_noise(6.0, 1.4, 200)
     NT_b = NT_a.copy()
     NT_b[101:] *= 5.0
-    r_lo = qb.Reconstruction(qb.Experiment(6.0, 1.4, lmin=30, lmax_T=100, lmax_P=100, N_T=NT_a[:101]),
-                             "T", spec=cmb, perp=False)
-    r_ya = qb.Reconstruction(qb.Experiment(6.0, 1.4, lmin=30, lmax_T=200, lmax_P=200, N_T=NT_a),
-                             "T", spec=cmb, perp=False)
-    r_zb = qb.Reconstruction(qb.Experiment(6.0, 1.4, lmin=30, lmax_T=200, lmax_P=200, N_T=NT_b),
-                             "T", spec=cmb, perp=False)
+    r_lo = hiphi.Reconstruction(hiphi.Experiment(6.0, 1.4, lmin=30, lmax_T=100, lmax_P=100, N_T=NT_a[:101]),
+                                "T", spec=cmb, perp=False)
+    r_ya = hiphi.Reconstruction(hiphi.Experiment(6.0, 1.4, lmin=30, lmax_T=200, lmax_P=200, N_T=NT_a),
+                                "T", spec=cmb, perp=False)
+    r_zb = hiphi.Reconstruction(hiphi.Experiment(6.0, 1.4, lmin=30, lmax_T=200, lmax_P=200, N_T=NT_b),
+                                "T", spec=cmb, perp=False)
     with pytest.raises(ValueError, match="covariance"):
         r_lo.bispectrum(r_ya, r_zb, nr=32, nphi=24, f2="grad")
 
@@ -190,10 +190,10 @@ def test_bugfixes_and_c_rounding(cmb):
 
 def test_R_batched(cmb):
     """Vectorized FlatKernels.R(L1, L2s, L3s) matches scalar R to round-off for lensing, curl, exact and grad f2."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=400, lmax_P=400)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=400, lmax_P=400)
     f2_mode = "exact" if "gradgrad" in cmb else "grad"
-    rk = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=600, perp=False)
-    ro = qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=600, perp=False)
+    rk = hiphi.Reconstruction(exp, "TEB", spec=cmb, Lmax=600, perp=False)
+    ro = hiphi.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=600, perp=False)
     L1 = 250.0
     L2s = np.array([150.0, 200.0, 250.0, 350.0])
     L3s = np.array([200.0, 300.0, 250.0, 200.0])
@@ -208,7 +208,7 @@ def test_R_batched(cmb):
             assert np.allclose(k.R(L1, L2s[:1], L3s[:1], kinds=kinds), scalar[:1], rtol=1e-12)
             assert len(k.R(L1, [], [], kinds=kinds)) == 0
     # zero response returns zeros
-    rCurlT = qb.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=400)
+    rCurlT = hiphi.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=400)
     kc = rCurlT.bispectrum(f2="grad", nr=32, nphi=24, resp=rCurlT.response())
     z = kc.R(1.0, np.array([200.0, 250.0]), np.array([200.0, 250.0]))
     assert z.shape == (2,) and np.all(z == 0.0)
@@ -221,18 +221,18 @@ def test_R_batched(cmb):
 
 
 def test_pair_kernels_and_T2(cmb):
-    """Normalized triangle wrappers pair_kernels and T2 match manual normalization via qb.field_norm, handle zero
+    """Normalized triangle wrappers pair_kernels and T2 match manual normalization via hiphi.field_norm, handle zero
     responses, and obey curl parity."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
-    rk = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=500, perp=False)
-    ro = qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=500, perp=False)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    rk = hiphi.Reconstruction(exp, "TEB", spec=cmb, Lmax=500, perp=False)
+    ro = hiphi.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=500, perp=False)
     k = ro.bispectrum(rk, rk, f2="grad", nr=48, nphi=32)
     L1, L2, L3 = 200, 150, 250
     v1, v2, v3 = k.vectors(L1, L2, L3)
     qv, wq, K, Q = k.pair_kernels(L1, L2, L3, cmb["pp"], nq=(12, 8))
     _, _, Ku, S3u = k.pair_loops(v1, v2, cmb["pp"], nq=(12, 8))
     R1, R2, R3 = k.R_of(k.x, L1), k.R_of(k.y, L2), k.R_of(k.z, L3)
-    n1, n2, n3 = (qb.field_norm(L, "kappa", f) for L, f in ((L1, "curl"), (L2, "lens"), (L3, "lens")))
+    n1, n2, n3 = (hiphi.field_norm(L, "kappa", f) for L, f in ((L1, "curl"), (L2, "lens"), (L3, "lens")))
     assert np.allclose(K, (n1 * n2 * Ku / (R1 * R2)).real, rtol=1e-13)
     assert np.isclose(Q, (n1 * n2 / n3 * S3u / (R1 * R2)).real, rtol=1e-13)
     t2 = k.T1(L1, L2, L3, cmb["pp"], nq=(10, 8))
@@ -250,8 +250,8 @@ def test_pair_kernels_and_T2(cmb):
     with pytest.raises(ValueError, match="qmin < qmax"):
         k.T1(L1, L2, L3, cmb["pp"], nq=(8, 6), qmax=1.0)
     # zero response (T curl at L=1) returns zeros
-    rCurlT = qb.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=400)
-    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=400)
+    rCurlT = hiphi.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=400)
+    rT = hiphi.Reconstruction(exp, "T", spec=cmb, Lmax=400)
     kc = rCurlT.bispectrum(rT, rT, f2="grad", nr=32, nphi=24, resp=(rCurlT.response(), rT.response(), rT.response()))
     _, _, Kz, Qz = kc.pair_kernels(1, 200, 200, cmb["pp"], nq=(8, 6))
     assert np.all(Kz == 0.0) and Qz == 0.0
@@ -261,12 +261,12 @@ def test_pair_kernels_and_T2(cmb):
 def test_N2_M(cmb):
     """Second-order mean-squared power bias N2_M: positivity, Cauchy-Schwarz, lens x curl parity, zero-response
     handling, and Reconstruction / CrossReconstruction wrappers."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
     f2_mode = "exact" if "gradgrad" in cmb else "grad"
-    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=500, perp=False)
-    rEB = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=500, perp=False)
-    rCurl = qb.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=500, perp=False)
-    rCurlT = qb.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=500, perp=False)
+    rT = hiphi.Reconstruction(exp, "T", spec=cmb, Lmax=500, perp=False)
+    rEB = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=500, perp=False)
+    rCurl = hiphi.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=500, perp=False)
+    rCurlT = hiphi.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=500, perp=False)
     Ls = [0, 150, 300]
     mT = rT.N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
     mEB = rEB.N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
@@ -281,9 +281,9 @@ def test_N2_M(cmb):
     # the reflection symmetry of the kernels (half of the lens modes) changes nothing, for lensing-like and curl-like
     # estimators, the general complex kernels and an estimator of mixed parity (where the other half is computed)
     kE, kO = (r.bispectrum(f2="grad", nr=48, nphi=32) for r in (rEB, rCurl))
-    kmix = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=500, perp=False,
-                             est=Estimator(rEB.est.terms + rCurl.est.terms, rEB.est.F)).bispectrum(f2="grad", nr=48,
-                                                                                                   nphi=32)
+    kmix = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=500, perp=False,
+                                est=Estimator(rEB.est.terms + rCurl.est.terms, rEB.est.F)).bispectrum(f2="grad", nr=48,
+                                                                                                      nphi=32)
     kcplx = rEB.bispectrum(f2="grad", nr=48, nphi=32)
     kcplx.real_fast = False
     for kk in (kE, kO, kmix, kcplx, rT.bispectrum(rEB, f2="grad", nr=48, nphi=32)):
@@ -326,27 +326,27 @@ def test_N2_M(cmb):
 def test_custom_estimator_field(cmb):
     """A custom estimator (est=, no field of its own) is normalized by the reconstruction's field in the bispectrum
     kernels and N2_M, as in N0, N1 and N2; CrossReconstruction.bispectrum."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
     for curl in (False, True):
-        r = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=300, curl=curl, perp=False)
-        r0 = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=300, est=Estimator(r.est.terms, r.est.F), curl=curl,
-                               perp=False)
+        r = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=300, curl=curl, perp=False)
+        r0 = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=300, est=Estimator(r.est.terms, r.est.F), curl=curl,
+                                  perp=False)
         kw = dict(f2="grad", nr=32, nphi=24)
         assert np.allclose(r0.N2_M([120], nq=(8, 6), **kw), r.N2_M([120], nq=(8, 6), **kw), rtol=1e-12)
         assert np.isclose(r0.bispectrum(**kw).R(200, 150, 180), r.bispectrum(**kw).R(200, 150, 180), rtol=1e-12)
-    rT = qb.Reconstruction(exp, "T", spec=cmb, Lmax=300, perp=False)
+    rT = hiphi.Reconstruction(exp, "T", spec=cmb, Lmax=300, perp=False)
     kx = rT.cross(r).bispectrum(f2="grad", nr=32, nphi=24)
     assert kx.x is rT.est and kx.y is r.est and kx.z is r.est
 
 
 def test_N2_M_brute(cmb):
     """N2_Mu (partition of unity on the log-polar grid) against a plain Cartesian sum of (1/2)|R2u|^2 C C."""
-    from qebias.flatsky.bispectrum import _interp
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
+    from hiphi.flatsky.bispectrum import _interp
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
     pp = cmb["pp"]
     for fields, curl in (("T", False), ("EB", True)):
-        k = qb.Reconstruction(exp, fields, curl=curl, spec=cmb, Lmax=400, perp=False).bispectrum(f2="grad", nr=32,
-                                                                                                  nphi=24)
+        k = hiphi.Reconstruction(exp, fields, curl=curl, spec=cmb, Lmax=400, perp=False).bispectrum(f2="grad", nr=32,
+                                                                                                     nphi=24)
         L = 120.0
         Lv = np.array([L + k.shift, 0.0])
         h, qm = 2.0, 400.0
@@ -365,9 +365,9 @@ def test_N2_M_brute(cmb):
 @pytest.mark.parametrize("case", ["T", "EB_curl_perp", "TEB_three", "amp_rot"])
 def test_real_fast_path_matches_complex(cmb, case):
     """The real TEB-basis kernels agree with the general complex spin-basis kernels (FlatKernels.real_fast = False)."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=350)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=350)
     f2 = "exact" if "gradgrad" in cmb else "grad"
-    mk = lambda f, **kw: qb.Reconstruction(exp, f, spec=cmb, Lmax=600, **kw)  # noqa: E731
+    mk = lambda f, **kw: hiphi.Reconstruction(exp, f, spec=cmb, Lmax=600, **kw)  # noqa: E731
     if case == "T":
         recs = (mk("T", perp=False),)
     elif case == "EB_curl_perp":
@@ -406,14 +406,14 @@ def test_real_fast_path_matches_complex(cmb, case):
 def test_real_fast_edge_cases(cmb):
     """Regression tests for real_fast equivalence: different E/B multipole cuts with edge != 1, block-decoupled
     parity check (TT scale does not hide EB), decoupled T vs B leg tolerance, and non-lensing pair_loops kinds."""
-    from qebias.estimators import Estimator, Leg, Term, inverse_filter
-    from qebias.flatsky.bispectrum import FlatKernels
+    from hiphi.estimators import Estimator, Leg, Term, inverse_filter
+    from hiphi.flatsky.bispectrum import FlatKernels
     lmax = 200
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=lmax, lmax_P=lmax)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=lmax, lmax_P=lmax)
     NT, NP = exp.noise(lmax)
-    Ctot, Cresp, Cperp = qb.spectra.matrices(cmb, lmax, NT, NP, perp=True)
-    Clen = qb.spectra.matrices(cmb, lmax, response="len")[1]
-    Cresp_long = qb.spectra.matrices(cmb, 1000)[1]
+    Ctot, Cresp, Cperp = hiphi.spectra.matrices(cmb, lmax, NT, NP, perp=True)
+    Clen = hiphi.spectra.matrices(cmb, lmax, response="len")[1]
+    Cresp_long = hiphi.spectra.matrices(cmb, 1000)[1]
     gg = cmb["gradgrad"][:1001] if "gradgrad" in cmb else None
 
     def check_match(k, expect_fast):
@@ -440,7 +440,7 @@ def test_real_fast_edge_cases(cmb):
     F_eb = inverse_filter(Ctot, 30, lmax, lmax, joint=False)
     F_eb[:80, 2, 2] = 0.0
     F_eb[151:, 2, 2] = 0.0
-    est_eb = qb.lensing(lmax, Cresp, F_eb, "EB", Lmax=400)
+    est_eb = hiphi.lensing(lmax, Cresp, F_eb, "EB", Lmax=400)
     check_match(FlatKernels(est_eb, Ctot=Ctot, Cresp=Cresp_long, Cperp=Cperp, gradgrad=gg, nr=24, nphi=16, edge=2.0),
                 expect_fast=True)
     check_match(FlatKernels(est_eb, Ctot=Ctot, Cresp=Cresp_long, Cperp=Cperp, gradgrad=gg, grid="cart", dl=6.0),
@@ -450,7 +450,7 @@ def test_real_fast_edge_cases(cmb):
     Ctot_eb = Ctot.copy()
     Ctot_eb[:, 0, 0] *= 1e6
     Ctot_eb[:, 1, 2] = Ctot_eb[:, 2, 1] = 1e-16 * Ctot_eb[:, 0, 0]
-    rEB = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=400)
+    rEB = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=400)
     check_match(FlatKernels(rEB.est, Ctot=Ctot_eb, Cresp=Cresp_long, Cperp=Cperp, gradgrad=gg, nr=24, nphi=16),
                 expect_fast=False)
 
@@ -465,7 +465,7 @@ def test_real_fast_edge_cases(cmb):
     check_match(FlatKernels(est_dyn, Ctot=Ctot_bigB, Cresp=Cresp_long, gradgrad=gg, nr=24, nphi=16), expect_fast=True)
 
     # 4. Non-lensing pair_loops kinds in real_fast vs complex
-    rTEB = qb.Reconstruction(exp, "TEB", spec=cmb, Lmax=400)
+    rTEB = hiphi.Reconstruction(exp, "TEB", spec=cmb, Lmax=400)
     k = rTEB.bispectrum(rEB, f2="exact" if gg is not None else "grad", nr=24, nphi=16)
     v1, v2, _ = k.vectors(120.0, 100.0, 140.0)
     for kinds in (("amp", "rot"), ("tau", "src")):
@@ -484,8 +484,8 @@ def test_real_fast_edge_cases(cmb):
 def test_rings(cmb, fields):
     """Rings of three lens-induced covariances against a plain quasi-Monte Carlo integral of the building blocks G, f and f2, written out for
     each placement of the second-order link, and another order of the triangle."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
-    rec = qb.Reconstruction(exp, fields, spec=cmb, Lmax=400)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    rec = hiphi.Reconstruction(exp, fields, spec=cmb, Lmax=400)
     k, pp, tri = rec.bispectrum(), np.asarray(cmb["pp"]), (200, 150, 250)
     q0, qmax = 40.0, 500.0
     B = lambda a, b, c: 1e-3 * (1 + (a + b + c) / 300.0) ** -3  # noqa: E731
@@ -526,8 +526,8 @@ def test_rings(cmb, fields):
 def test_loop_grid_and_short_spectra(cmb):
     """The normalized loop kernels use the coarser loop grid by default (explicit nr, nphi: that grid throughout), and
     S3u warns when the response spectra stop short."""
-    exp = qb.Experiment(delta_T=5.0, fwhm=1.4, lmin=2, lmax_T=300, lmax_P=300)
-    r = qb.Reconstruction(exp, "T", spec=cmb)
+    exp = hiphi.Experiment(delta_T=5.0, fwhm=1.4, lmin=2, lmax_T=300, lmax_P=300)
+    r = hiphi.Reconstruction(exp, "T", spec=cmb)
     k, f, c = r.bispectrum(), r.bispectrum(nr=384, nphi=256), r.bispectrum(nr=128, nphi=96)
     tri, nq = (100, 150, 200), (16, 12)
     q = [kk.pair_kernels(*tri, r.clpp, nq=nq)[3] for kk in (k, f, c)]
@@ -541,7 +541,7 @@ def test_loop_grid_and_short_spectra(cmb):
     k.real_fast = False
     assert k.pair_kernels(*tri, r.clpp, nq=nq)[3] == pytest.approx(q[0], rel=1e-10)
     ls = slice(0, 451)
-    short = qb.flatsky.bispectrum.FlatKernels(r.est, Ctot=r.Ctot, Cresp=qb.spectra.matrices(cmb, 1500)[1][ls])
+    short = hiphi.flatsky.bispectrum.FlatKernels(r.est, Ctot=r.Ctot, Cresp=hiphi.spectra.matrices(cmb, 1500)[1][ls])
     with pytest.warns(UserWarning, match="response spectra end at 450 < 5"):
         short.pair_kernels(250, 200, 300, r.clpp, nq=(4, 4))
     import warnings
@@ -555,8 +555,8 @@ def test_loop_grid_and_short_spectra(cmb):
 def test_resp_normalization_terms_and_n32m(cmb):
     """Passing resp=rec.response() keeps unit lensing normalization in terms() and does not mix loop-grid response with
     resp in N32_M()."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=400, lmax_P=400)
-    rec = qb.Reconstruction(exp, "EB", Lmax=450, spec=cmb)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=400, lmax_P=400)
+    rec = hiphi.Reconstruction(exp, "EB", Lmax=450, spec=cmb)
     B = lambda a, b, c: np.full(np.shape(a), 1e-12)  # noqa: E731
     k_grid = rec.bispectrum()
     k_resp = rec.bispectrum(resp=rec.response())
@@ -572,8 +572,8 @@ def test_resp_normalization_terms_and_n32m(cmb):
     import copy
     est_none = copy.copy(rec.est)
     est_none.field = None
-    k_ng = qb.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen)
-    k_nr = qb.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen, resp=rec.response())
+    k_ng = hiphi.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen)
+    k_nr = hiphi.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen, resp=rec.response())
     assert np.isclose(k_nr.terms(10, 10, 10, rec.clpp, bispectrum=B, norm="phi", n_rings=0)["signal"], 1e-12, rtol=1e-12)
     assert np.allclose(k_nr.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8))
                        / k_ng.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8)), R_loop / R_full, rtol=1e-10)

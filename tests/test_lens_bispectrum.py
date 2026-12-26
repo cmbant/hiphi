@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-import qebias as qb
+import hiphi
 
 camb = pytest.importorskip("camb")
 pytest.importorskip("scipy")
@@ -24,7 +24,7 @@ def pars():
 
 @pytest.fixture(scope="module")
 def model(pars):
-    return qb.LensBispectrum(pars)
+    return hiphi.LensBispectrum(pars)
 
 
 @pytest.fixture(scope="module")
@@ -40,9 +40,9 @@ def test_symmetry_and_sum(parts, pars):
         assert np.isclose(B(100.0, 250.0, 300.0), v[0], rtol=1e-12, atol=0)
     assert np.all(lss > 0)
     with pytest.raises(ValueError):
-        qb.LensBispectrum(pars, parts="tree")
+        hiphi.LensBispectrum(pars, parts="tree")
     with pytest.raises(ValueError):
-        qb.LensBispectrum(pars, H0=70)
+        hiphi.LensBispectrum(pars, H0=70)
 
 
 def test_terms_and_fits(model):
@@ -90,13 +90,13 @@ def test_edge_cases_and_continuity(model, pars):
         for f in model._abc(k, "GM"):
             assert np.all(f[:, model._lin_z] == 1.0)
     # P(k) continues smoothly above kmax: no steps as L crosses kmax chi
-    B, x = qb.LensBispectrum(pars, kmax=5.0), (10.0, np.linspace(800.0, 2600.0, 37), np.linspace(800.0, 2600.0, 37))
+    B, x = hiphi.LensBispectrum(pars, kmax=5.0), (10.0, np.linspace(800.0, 2600.0, 37), np.linspace(800.0, 2600.0, 37))
     for part in ("lss", "postborn"):
         v = getattr(B, part)(*x)
         assert np.max(np.abs(np.diff(np.log(np.abs(v)), 2))) < 0.006 and np.allclose(v, getattr(model, part)(*x), rtol=0.01, atol=0)
     for bad in (dict(nchi=0), dict(kmax=0.0)):
         with pytest.raises(ValueError):
-            qb.LensBispectrum(pars, **bad)
+            hiphi.LensBispectrum(pars, **bad)
 
 
 def test_postborn_full_sky(model):
@@ -118,8 +118,8 @@ def test_postborn_full_sky(model):
 
 @pytest.mark.parametrize("pair", ["TT", "EB"])
 def test_published_n32(parts, pars, pair):
-    exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=2, lmax_T=4000, lmax_P=4000)
-    rec = qb.Reconstruction(exp, pairs=pair, camb_pars=pars, weights="len", Lmax=1100, spec_lmax=6500)
+    exp = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=2, lmax_T=4000, lmax_P=4000)
+    rec = hiphi.Reconstruction(exp, pairs=pair, camb_pars=pars, weights="len", Lmax=1100, spec_lmax=6500)
     if "gradgrad" not in rec.spec:
         pytest.skip("needs the gradient-gradient spectra of CAMB 2.0.6")
     kk = rec.spec["kk"][LS]
@@ -131,9 +131,9 @@ def test_published_n32(parts, pars, pair):
 @pytest.fixture
 def counted(model, monkeypatch):
     """The model without tables, and the number of triangles of each call of it."""
-    B, n, call = model.select(), [], qb.LensBispectrum.__call__
+    B, n, call = model.select(), [], hiphi.LensBispectrum.__call__
     B._tables = {}
-    monkeypatch.setattr(qb.LensBispectrum, "__call__", lambda self, *L: (n.append(np.size(L[0])), call(self, *L))[1])
+    monkeypatch.setattr(hiphi.LensBispectrum, "__call__", lambda self, *L: (n.append(np.size(L[0])), call(self, *L))[1])
     return B, n
 
 
@@ -142,8 +142,8 @@ TABLE = 48 * 40 * 17                                       # triangles of a tabl
 
 def test_n32_tabulates_by_default(counted, cmb):
     """N32 interpolates a LensBispectrum from a table unless tabulate=False, and other functions only on request."""
-    exp = qb.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=200, lmax_P=200)
-    rec = qb.Reconstruction(exp, "EB", spec=cmb, Lmax=220)
+    exp = hiphi.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=200, lmax_P=200)
+    rec = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=220)
     (B, n), Ls, kw = counted, [60, 140], dict(dl=20.0, nq=(8, 8), nq_mean=(16, 12), qmax=600.0)
     default = rec.N32(Ls, B, **kw)
     assert n == [TABLE]                                  # one evaluation, of the table, which is kept
@@ -161,7 +161,7 @@ def test_n32_tabulates_by_default(counted, cmb):
 
 def test_kept_tables(counted):
     """Tables are kept for each range, normalization, part and fit, but not for a subclass."""
-    from qebias.flatsky.n32 import tabulated
+    from hiphi.flatsky.n32 import tabulated
     B, n = counted
     a = tabulated(B, "kappa", [60], 2.0, 600.0)
     assert tabulated(B, "kappa", [100], 2.0, 600.0) is a and tabulated(B.select(), "kappa", [60], 2.0, 600.0) is a
@@ -169,7 +169,7 @@ def test_kept_tables(counted):
               tabulated(B.select("lss"), "kappa", [60], 2.0, 600.0), tabulated(B.select(fit="SC"), "kappa", [60], 2.0, 600.0)]
     assert n == [TABLE] * 6 and len({id(t) for t in [a, *others]}) == 6
 
-    class Scaled(qb.LensBispectrum):
+    class Scaled(hiphi.LensBispectrum):
         def __call__(self, *L):
             return self.amp * super().__call__(*L)
 
@@ -181,8 +181,8 @@ def test_kept_tables(counted):
 
 def test_terms_tabulate(counted):
     """rings and terms interpolate a LensBispectrum from the same table, and terms without rings evaluates it directly."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
-    rec = qb.Reconstruction(exp, "T", spec_lmax=1000)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    rec = hiphi.Reconstruction(exp, "T", spec_lmax=1000)
     k, L, (B, n) = rec.bispectrum(nr=96, nphi=64), (150, 100, 200), counted
     kw = dict(nq=(24, 16), nq_T2=(16, 16), qmax=600)
     r, _ = k.rings(*L, rec.clpp, B, n=2 ** 10, qmax=600)

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from qebias import spectra
+from hiphi import spectra
 
 camb = pytest.importorskip("camb")
 

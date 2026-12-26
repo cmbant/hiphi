@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 
 import test_dense as td
-import qebias as qb
-from qebias import FullSkyBiases, Reconstruction, Experiment
-from qebias import estimators as E
-from qebias import maps as qm
+import hiphi
+from hiphi import FullSkyBiases, Reconstruction, Experiment
+from hiphi import estimators as E
+from hiphi import maps as qm
 
 
 def field_matrices(dofs, Lp, field):
@@ -164,14 +164,14 @@ def test_n2_default_spectra_and_L0_for_non_lensing_fields():
 def test_profile(cmb):
     """Sources with a profile: u_l = 1 is "src"; flat against full sky; hardening against point sources and a profile at
     once nulls both responses."""
-    exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=600, lmax_P=600)
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=600, lmax_P=600)
     l = np.arange(601.0)
-    one, prof = qb.Profile(np.ones(601)), qb.Profile(1 / (1 + (l / 300) ** 2), "clusters")
-    assert prof == qb.Profile(np.array(prof.u)) and prof != one and "clusters" in repr(prof)
+    one, prof = hiphi.Profile(np.ones(601)), hiphi.Profile(1 / (1 + (l / 300) ** 2), "clusters")
+    assert prof == hiphi.Profile(np.array(prof.u)) and prof != one and "clusters" in repr(prof)
     kw = dict(spec=cmb, Lmax=1000)
-    src, p1 = (qb.Reconstruction(exp, "T", field=f, **kw) for f in ("src", one))
+    src, p1 = (hiphi.Reconstruction(exp, "T", field=f, **kw) for f in ("src", one))
     assert np.allclose(src.N0(), p1.N0(), rtol=1e-13) and np.allclose(src.response(), p1.response(), rtol=1e-13)
-    p, r = qb.Reconstruction(exp, "T", field=prof, **kw), qb.Reconstruction(exp, "T", **kw)
+    p, r = hiphi.Reconstruction(exp, "T", field=prof, **kw), hiphi.Reconstruction(exp, "T", **kw)
     assert np.allclose(p.N0()[2:990], 1 / p.response()[2:990], rtol=1e-10)      # optimal weights: N0 = 1 / R
     # the cross-response is symmetric for optimal weights: here with the lens response at the same (lensed) weights
     Ls = [60, 400, 900]
@@ -181,10 +181,10 @@ def test_profile(cmb):
     for f in ("src", prof):
         assert np.abs(h.response(field=f)[2:900] / r.response(field=f)[2:900]).max() < 1e-7
     assert np.all(h.N0()[2:900] > r.N0()[2:900])
-    assert np.allclose(r.hardened(prof).N0(), r.hardened(qb.Profile(3 * prof.u)).N0(), rtol=1e-9)
+    assert np.allclose(r.hardened(prof).N0(), r.hardened(hiphi.Profile(3 * prof.u)).N0(), rtol=1e-9)
     with pytest.raises(ValueError, match="own field"):
-        p.hardened(qb.Profile(prof.u))
+        p.hardened(hiphi.Profile(prof.u))
     with pytest.raises(ValueError, match="ends at"):
-        r.hardened(qb.Profile(np.ones(100)))
+        r.hardened(hiphi.Profile(np.ones(100)))
     with pytest.raises(ValueError, match="or a Profile"):
-        qb.Reconstruction(exp, "T", field="sources", **kw)
+        hiphi.Reconstruction(exp, "T", field="sources", **kw)

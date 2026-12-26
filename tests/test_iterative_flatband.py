@@ -5,10 +5,10 @@ import copy
 import numpy as np
 import pytest
 
-from qebias import estimators as es
-from qebias.iterative import FlatLensingOp, FlatPixelNoise, WienerFilter, _clib, flatband, gaussian_beam
-from qebias.iterative.flatstrip import make_flat_strip_precond
-from qebias.iterative.wiener import FIELDS, PerMode
+from hiphi import estimators as es
+from hiphi.iterative import FlatLensingOp, FlatPixelNoise, WienerFilter, _clib, flatband, gaussian_beam
+from hiphi.iterative.flatstrip import make_flat_strip_precond
+from hiphi.iterative.wiener import FIELDS, PerMode
 
 pytestmark = pytest.mark.skipif(_clib.flat() is None, reason="needs a C compiler")
 

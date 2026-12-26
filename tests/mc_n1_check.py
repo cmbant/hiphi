@@ -36,11 +36,11 @@ import warnings
 
 import numpy as np
 
-import qebias as qb
-from qebias import config, maps
-from qebias.flatsky import annular_average, mc_n1_flat
-from qebias.hybrid import LensingBiases
-from qebias.iterative import MAPLensing
+import hiphi
+from hiphi import config, maps
+from hiphi.flatsky import annular_average, mc_n1_flat
+from hiphi.hybrid import LensingBiases
+from hiphi.iterative import MAPLensing
 
 FULL_EDGES = [2, 30, 100, 200, 300, 400, 500, 600, 700, 800, 900]
 FLAT_EDGES = [30, 100, 200, 400, 600, 900, 1200, 1600]
@@ -82,11 +82,11 @@ def estimator(e, exp, spec, Lmax):
         return estimator(base, exp, spec, Lmax).hardened(tuple(against.split("+")))
     if "=" in e:
         field, f = e.split("=")
-        return qb.Reconstruction(exp, pairs=f.replace("+", ","), field=field, spec=spec, Lmax=Lmax)
+        return hiphi.Reconstruction(exp, pairs=f.replace("+", ","), field=field, spec=spec, Lmax=Lmax)
     field, _, f = e.rpartition(":")
     if field:
-        return qb.Reconstruction(exp, f, field=field, spec=spec, Lmax=Lmax)
-    return qb.Reconstruction(exp, f.rstrip("c"), curl=f.endswith("c"), spec=spec, Lmax=Lmax)
+        return hiphi.Reconstruction(exp, f, field=field, spec=spec, Lmax=Lmax)
+    return hiphi.Reconstruction(exp, f.rstrip("c"), curl=f.endswith("c"), spec=spec, Lmax=Lmax)
 
 
 def label(e):
@@ -96,8 +96,8 @@ def label(e):
 
 def setup(a):
     lu = a.lmax_unl or a.lmax + 1000
-    spec = qb.spectra.camb_spectra(max(6000, a.lmax + 2500))
-    exp = qb.Experiment(delta_T=a.dT, fwhm=a.fwhm, lmin=a.lmin, lmax_T=a.lmax, lmax_P=a.lmax)
+    spec = hiphi.spectra.camb_spectra(max(6000, a.lmax + 2500))
+    exp = hiphi.Experiment(delta_T=a.dT, fwhm=a.fwhm, lmin=a.lmin, lmax_T=a.lmax, lmax_P=a.lmax)
     recs = {e: estimator(e, exp, spec, a.lmax) for e in a.ests.split(",")}
     tag = f"{a.sky}_l{a.lmin}-{a.lmax}_u{lu}_dT{a.dT:g}_b{a.fwhm:g}_s{a.scale:g}"
     if a.sky == "flat":
@@ -138,7 +138,7 @@ def _prediction(r, scale):
             return np.real(r.N1()), np.sqrt(np.abs(np.real(r.a.N0()) * np.real(r.b.N0())))
         if scale == 1:
             return np.real(r.N1()), np.real(r.N0())
-        Cunl = qb.spectra.matrices(r.spec, r.lmax, response="unl")[1]
+        Cunl = hiphi.spectra.matrices(r.spec, r.lmax, response="unl")[1]
         h = LensingBiases(r.est, r.est, r.Ctot, Cunl, r.Lmax, Clen=r.Clen)
         n1 = r._normalize(h.N1u(r.clpp), np.arange(r.Lmax + 1), "kappa")
         return scale ** 2 * np.real(n1), np.real(r.N0())
@@ -155,7 +155,7 @@ def bands(a, x, edges):
 def run(a):
     spec, exp, recs, lu, tag, edges = setup(a)
     if a.nthreads:
-        qb.set_nthreads(a.nthreads)
+        hiphi.set_nthreads(a.nthreads)
     kw = dict(sky="flat", n=a.n, box=np.radians(a.box)) if a.sky == "flat" else dict(sky="full")
     mp = MAPLensing(exp, "TEB", spec=spec, Lmax=2 * a.lmax, lmax_unl=lu, **kw)
     grid = maps.GLGrid(3 * a.lmax, a.lmax, thin=True) if a.sky == "full" else None

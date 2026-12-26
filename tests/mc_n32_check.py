@@ -21,10 +21,10 @@ import os
 
 import numpy as np
 
-import qebias as qb
-from qebias import config
-from qebias.flatsky import annular_average, annular_power, gaussian_teb, normalize_flat, qe_flat
-from qebias.iterative.operators import FlatLensingOp
+import hiphi
+from hiphi import config
+from hiphi.flatsky import annular_average, annular_power, gaussian_teb, normalize_flat, qe_flat
+from hiphi.iterative.operators import FlatLensingOp
 
 EDGES = [30, 100, 200, 350, 500, 700, 850, 1000]
 
@@ -32,7 +32,7 @@ EDGES = [30, 100, 200, 350, 500, 700, 850, 1000]
 class Setup:
     def __init__(self, a):
         self.a, self.box = a, np.radians(a.box)
-        lens = qb.CambLensing(a.lmax + 2500)
+        lens = hiphi.CambLensing(a.lmax + 2500)
         kk = np.array(lens.spectra(gradgrad=False)["kk"])
         L = np.arange(len(kk))
         self.kk = np.where((L <= a.lmax_g) & (L >= 1), kk, 0.0)
@@ -42,10 +42,10 @@ class Setup:
         res = lens.results.get_lens_potential_cls(raw_cl=True)
         spec = lens.spectra(np.concatenate([pp, np.zeros(len(res) - len(pp))]))
         spec["pp"] = pp
-        exp = qb.Experiment(delta_T=a.dT, fwhm=1.4, lmin=30, lmax_T=a.lmax, lmax_P=a.lmax)
-        self.recs = {f: qb.Reconstruction(exp, f, spec=spec, Lmax=EDGES[-1] + 20) for f in a.ests.split(",")}
+        exp = hiphi.Experiment(delta_T=a.dT, fwhm=1.4, lmin=30, lmax_T=a.lmax, lmax_P=a.lmax)
+        self.recs = {f: hiphi.Reconstruction(exp, f, spec=spec, Lmax=EDGES[-1] + 20) for f in a.ests.split(",")}
         lu = a.lmax_unl
-        self.C = qb.teb_matrix(lu, *(spec[f"unl_{k}"][:lu + 1] if k != "BB" else np.zeros(lu + 1) for k in ("TT", "EE", "BB", "TE")))
+        self.C = hiphi.teb_matrix(lu, *(spec[f"unl_{k}"][:lu + 1] if k != "BB" else np.zeros(lu + 1) for k in ("TT", "EE", "BB", "TE")))
         self.op = FlatLensingOp(a.n, self.box, a.lmax, lu, band=min(a.lmax + lu + 2 * a.lmax_g, 6000))
 
     def B(self, L1, L2, L3):

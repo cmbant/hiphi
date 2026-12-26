@@ -1,7 +1,7 @@
 """
-Full-sky isotropic-noise polarization (EB) MAP lensing reconstruction: qebias MAPLensing against delensalot.
+Full-sky isotropic-noise polarization (EB) MAP lensing reconstruction: hiphi MAPLensing against delensalot.
 
-Both codes get the same lensed simulation (lenspyx, double precision), the same spectra (qebias.spectra.camb_spectra)
+Both codes get the same lensed simulation (lenspyx, double precision), the same spectra (hiphi.spectra.camb_spectra)
 and the same multipole ranges, and run from their own quadratic-estimate starting points.  Prints, per iteration,
 the wall time, the number of conjugate-gradient iterations, the cross-correlation coefficient of the estimate with
 the input phi in L bins, and the agreement of the two codes' estimates.
@@ -11,7 +11,7 @@ Not a pytest test (minutes of run time and delensalot + plancklens, installed fr
   python tests/delensalot_compare.py --lmax 1500 --nlev 1.5 --n-iter 8 --mf none
 
 mf "none" compares the posteriors with zero mean field (delensalot iterator_cstmf, mf0 = 0); "pert" uses the
-isotropic linear mean-field response in both (delensalot iterator_pertmf with plancklens get_mf_resp, qebias
+isotropic linear mean-field response in both (delensalot iterator_pertmf with plancklens get_mf_resp, hiphi
 mf="linear"; with the same unlensed-CMB filters the two responses agree to round-off, while delensalot's own
 pipeline uses lensed-CMB filters, --dl-mf-len, which make it about ten times smaller at L > 100 for deep EB).
 """
@@ -22,9 +22,9 @@ import time
 
 import numpy as np
 
-import qebias as qb
-from qebias import maps
-from qebias.iterative import MAPLensing
+import hiphi
+from hiphi import maps
+from hiphi.iterative import MAPLensing
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--lmax", type=int, default=1500, help="lmax of the data")
@@ -33,25 +33,25 @@ parser.add_argument("--Lmax", type=int, default=None, help="phi lmax (default lm
 parser.add_argument("--nlev", type=float, default=1.5, help="polarization noise, muK-arcmin")
 parser.add_argument("--beam", type=float, default=1.0, help="FWHM, arcmin")
 parser.add_argument("--n-iter", type=int, default=8)
-parser.add_argument("--cg-tol", type=float, default=1e-5, help="qebias Wiener-filter tolerance (|M r| / |M b|)")
+parser.add_argument("--cg-tol", type=float, default=1e-5, help="hiphi Wiener-filter tolerance (|M r| / |M b|)")
 parser.add_argument("--dl-cg-tol", type=float, default=1e-5,
                     help="delensalot tolerance (unpreconditioned |r| / |r_0|; x0.1 after it 1)")
 parser.add_argument("--mf", choices=["none", "pert", "finite", "mc"], default="none",
-                    help="finite: qebias finite-phi mean field; mc: qebias exact phi-dependent Monte Carlo mean field (delensalot then uses pert)")
+                    help="finite: hiphi finite-phi mean field; mc: hiphi exact phi-dependent Monte Carlo mean field (delensalot then uses pert)")
 parser.add_argument("--mf-sims", type=int, default=10)
 parser.add_argument("--seed", type=int, default=1)
 parser.add_argument("--nthreads", type=int, default=os.cpu_count())
-parser.add_argument("--skip", default="", help="'q' to skip qebias, 'd' to skip delensalot")
-parser.add_argument("--h0-nomf", action="store_true", help="qebias: leave R^MF out of the initial inverse Hessian")
-parser.add_argument("--h0-damp", type=float, default=1.0, help="qebias: factor on the initial inverse Hessian")
+parser.add_argument("--skip", default="", help="'q' to skip hiphi, 'd' to skip delensalot")
+parser.add_argument("--h0-nomf", action="store_true", help="hiphi: leave R^MF out of the initial inverse Hessian")
+parser.add_argument("--h0-damp", type=float, default=1.0, help="hiphi: factor on the initial inverse Hessian")
 parser.add_argument("--dl-mf-len", action="store_true",
                     help="delensalot mean-field response from lensed-CMB filters, as its pipeline (default: unlensed, "
-                         "the phi = 0 covariance of its posterior, as qebias)")
+                         "the phi = 0 covariance of its posterior, as hiphi)")
 parser.add_argument("--q-mf-len", action="store_true",
-                    help="qebias analytic mean field with the response of lensed-CMB filters (delensalot pipeline)")
+                    help="hiphi analytic mean field with the response of lensed-CMB filters (delensalot pipeline)")
 parser.add_argument("--save-last", action="store_true", help="save only the start and the last iterate")
 parser.add_argument("--ckpt", default=None,
-                    help="checkpoint directory: each iteration is saved there and a rerun resumes from it (qebias "
+                    help="checkpoint directory: each iteration is saved there and a rerun resumes from it (hiphi "
                          "restarts L-BFGS from the last iterate; delensalot resumes from its own on-disk cache)")
 parser.add_argument("--save", default=None, help="npz file for the estimates")
 args = parser.parse_args()
@@ -61,9 +61,9 @@ lu = args.lmax_unl or ld + 300
 Lmax = args.Lmax or ld
 nth = args.nthreads
 lsim = lu + 200                      # unlensed CMB and phi of the simulation
-qb.set_nthreads(nth)
+hiphi.set_nthreads(nth)
 
-spec = qb.spectra.camb_spectra(max(lsim, ld + 2500))
+spec = hiphi.spectra.camb_spectra(max(lsim, ld + 2500))
 z = np.zeros(lsim + 1)
 cls_unl = {"tt": spec["unl_TT"][:lsim + 1], "ee": spec["unl_EE"][:lsim + 1], "bb": z,
            "te": spec["unl_TE"][:lsim + 1], "pp": spec["pp"][:lsim + 1]}
@@ -163,16 +163,16 @@ d_mf = ("zero (iterator_cstmf)" if args.mf == "none" else
         f"linear response, {'lensed' if args.dl_mf_len else 'unlensed'}-CMB filters (iterator_pertmf)")
 q_cg = (f"CG tolerance {args.cg_tol:g}" if args.mf == "mc" else
         f"CG tolerance adaptive (Eisenstat-Walker), tightened to {args.cg_tol:g}")
-print(f"  qebias:     mean field {q_mf}; {q_cg}; "
+print(f"  hiphi:     mean field {q_mf}; {q_cg}; "
       f"L-BFGS with line search; remapping grid band lmax + lmax_unl + Lmax")
 print(f"  delensalot: mean field {d_mf}; CG tolerance {args.dl_cg_tol:g} at iteration 1, then {0.1 * args.dl_cg_tol:g} "
       f"(of the unpreconditioned residual relative to the initial one); "
       f"harmonic-bump step; remapping grid lmax_unl + 300")
 results = {}
 
-# ---- qebias --------------------------------------------------------------------------------------------------
+# ---- hiphi --------------------------------------------------------------------------------------------------
 if "q" not in args.skip:
-    exp = qb.Experiment(delta_T=args.nlev / np.sqrt(2), fwhm=args.beam, lmin=2, lmax_T=ld, lmax_P=ld)
+    exp = hiphi.Experiment(delta_T=args.nlev / np.sqrt(2), fwhm=args.beam, lmin=2, lmax_T=ld, lmax_P=ld)
     t0 = time.time()
     mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, mf={"none": "none", "pert": "linear", "mc": "mc", "finite": "analytic"}[args.mf],
                     nthreads=nth)
@@ -202,11 +202,11 @@ if "q" not in args.skip:
         return out
 
     mp.evaluate = evaluate
-    ck = os.path.join(args.ckpt, "qebias.npz") if args.ckpt else None
+    ck = os.path.join(args.ckpt, "hiphi.npz") if args.ckpt else None
     if ck and os.path.exists(ck):
         z = np.load(ck)
         phis, rows, J_qe = list(z["phis"]), [list(r) for r in z["rows"]], float(z["J_qe"])
-        print(f"qebias: resuming from {ck} after {len(phis) - 1} iterations")
+        print(f"hiphi: resuming from {ck} after {len(phis) - 1} iterations")
     else:
         phis, rows, J_qe = [], [], None
     mark = [2]
@@ -231,12 +231,12 @@ if "q" not in args.skip:
             phis = [np.array(mp.qe_start(e=e_d, b=b_d))]
         init = "qe" if len(phis) == 1 else phis[-1]
         res = mp.run(e=e_d, b=b_d, n_iter=n_rem, cg_tol=args.cg_tol, mf_sims=args.mf_sims, init=init, callback=cb)
-        print(f"qebias: evaluations at phi = 0 and at the starting point: {evals[0][0]} + {evals[1][0]} cg, "
+        print(f"hiphi: evaluations at phi = 0 and at the starting point: {evals[0][0]} + {evals[1][0]} cg, "
               f"{evals[0][1] + evals[1][1]:.1f}s")
     t_run = time.time() - t0
     q_phis = [from_packed_phi(p) for p in phis]
-    results["qebias"] = q_phis
-    print(f"\nqebias: setup {t_setup:.1f}s, run {t_run:.1f}s this session (iteration seconds below include resumed "
+    results["hiphi"] = q_phis
+    print(f"\nhiphi: setup {t_setup:.1f}s, run {t_run:.1f}s this session (iteration seconds below include resumed "
           f"runs; a resumed run restarts L-BFGS)")
     print(f"  it evals   cg  step   sec      J - J_qe    |g|/|g_1|  rho(phi, input) in L bins {bins}")
     for i, p in enumerate(q_phis):
@@ -323,18 +323,18 @@ if "d" not in args.skip:
         print(f"  {i:2d} {cg:>4} {sec:6.1f}  " + " ".join(f"{r:6.3f}" for r in binned_rho(p, plm_in)))
 
 if len(results) == 2:
-    print(f"\nqebias vs delensalot at the same iteration index (neither run is converged to a common tolerance),"
+    print(f"\nhiphi vs delensalot at the same iteration index (neither run is converged to a common tolerance),"
           f" binned |dphi| / |phi_delensalot| in L bins {bins}")
-    n = min(len(results["qebias"]), len(results["delensalot"]))
+    n = min(len(results["hiphi"]), len(results["delensalot"]))
     for i in range(n):
-        print(f"  {i:2d}  " + " ".join(f"{r:6.3f}" for r in frac_diff(results["qebias"][i], results["delensalot"][i])))
-    print(f"  qebias last vs delensalot last, rho: "
-          + " ".join(f"{r:6.3f}" for r in binned_rho(results["qebias"][-1], results["delensalot"][-1])))
+        print(f"  {i:2d}  " + " ".join(f"{r:6.3f}" for r in frac_diff(results["hiphi"][i], results["delensalot"][i])))
+    print(f"  hiphi last vs delensalot last, rho: "
+          + " ".join(f"{r:6.3f}" for r in binned_rho(results["hiphi"][-1], results["delensalot"][-1])))
 if args.save:
     sel = (lambda v: [v[0], v[-1]]) if args.save_last else (lambda v: v)
     sec = {}
-    if "qebias" in results:
-        sec.update(qebias_rows=np.array(rows))                        # evals, cg, step, seconds, J, |g|
+    if "hiphi" in results:
+        sec.update(hiphi_rows=np.array(rows))                         # evals, cg, step, seconds, J, |g|
     if "delensalot" in results:
         sec.update(delensalot_rows=np.array(d_rows))                  # cg, seconds
     np.savez(args.save, plm_in=plm_in, **sec, **{k: np.array(sel(v)) for k, v in results.items()})

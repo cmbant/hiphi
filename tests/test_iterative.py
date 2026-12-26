@@ -4,8 +4,8 @@
 import numpy as np
 import pytest
 
-import qebias as qb
-from qebias import spectra
+import hiphi
+from hiphi import spectra
 
 pytest.importorskip("camb")
 
@@ -19,9 +19,9 @@ def test_iterative_N0():
         assert np.abs(s1[k][2:3000] / s0[k][2:3000] - 1).max() < 1e-10
     s2 = c.spectra(clpp_res=np.zeros(4001), gradgrad=False)   # delensed to L = 4000: B modes nearly gone
     assert s2["len_BB"][100] < 0.02 * s0["len_BB"][100]
-    exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=1000, lmax_P=1000)
-    N0s, rec = qb.iterative_N0(exp, "EB", n_iter=2, camb=c)
-    plain = qb.Reconstruction(exp, "EB", spec=s0).N0()
+    exp = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=1000, lmax_P=1000)
+    N0s, rec = hiphi.iterative_N0(exp, "EB", n_iter=2, camb=c)
+    plain = hiphi.Reconstruction(exp, "EB", spec=s0).N0()
     L = np.arange(2, 2001)
     assert np.abs(N0s[0][L] / plain[L] - 1).max() < 1e-12
     Li = np.arange(2, 1801)                                      # (not the band edge L -> 2 lmax)
@@ -29,7 +29,7 @@ def test_iterative_N0():
     assert np.all(r[1] < 1) and np.all(r[2] <= r[1] + 1e-12) and r[2][:100].max() < 0.7
     assert "pp_res" in rec.spec and np.all(rec.spec["pp_res"][2:2001] < s0["pp"][2:2001])
     # MAPLensing.forecast: the IterativeLensing model with the solver's Lmax for the outputs and the delensing
-    from qebias.iterative import CurvedPixelNoise, MAPLensing
+    from hiphi.iterative import CurvedPixelNoise, MAPLensing
     mp = MAPLensing(exp, "EB", spec=s0, Lmax=600, sky="flat", n=64, box=np.radians(5.0))
     it = mp.forecast(n_iter=1, camb=c)
     assert it.Lmax == it.Lmax_delens == 600 and len(it.W) == 601 and np.all((it.W[2:] > 0) & (it.W[2:] < 1))
@@ -37,16 +37,16 @@ def test_iterative_N0():
     W = mp.expected_response(n_iter=2, camb=c)
     W0 = mp.forecast(n_iter=2, camb=c).W
     assert len(W) == 601 and np.all(W[2:] > W0[2:]) and np.all(W[2:] < 1) and W[600] > 1.05 * W0[600]
-    assert np.array_equal(W, qb.IterativeLensing(exp, "EB", n_iter=2, camb=c, Lmax=600, Lmax_delens=600,
-                                                 solver_lmax_unl=mp.lmax_unl).W)
+    assert np.array_equal(W, hiphi.IterativeLensing(exp, "EB", n_iter=2, camb=c, Lmax=600, Lmax_delens=600,
+                                                    solver_lmax_unl=mp.lmax_unl).W)
     assert np.all(it.spec["pp_res"][601:] > 0)                   # (forecast: with the lenses above Lmax)
     # with a band that leaves nothing out it is the forecast
-    a, b = (qb.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=3500, solver_lmax_unl=lu).W
+    a, b = (hiphi.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=3500, solver_lmax_unl=lu).W
             for lu in (None, 3500))
     assert np.allclose(a, b, rtol=0.01, atol=1e-6)               # (B modes from CAMB and to first order)
     # the residual B modes: E to solver_lmax_unl by the residual lenses, unmeasured E by the reconstructed ones
-    from qebias.iterative.meanfield import _ScatterEB
-    it = qb.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=600, solver_lmax_unl=1500)
+    from hiphi.iterative.meanfield import _ScatterEB
+    it = hiphi.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=600, solver_lmax_unl=1500)
     assert not np.any(it.spec["pp_res"][601:])
     K, EE, pp = _ScatterEB(1000, 1500, 600), s0["unl_EE"][:1501].copy(), s0["pp"][:601].copy()
     EE[:2] = pp[:2] = 0
@@ -58,7 +58,7 @@ def test_iterative_N0():
         BB = K.forward(EE, K.lenses(pp * (1 - it.W))) + K.forward(EE / (1 + EE * (1 / N + s)), a)
     assert (EE * s)[1050] > 0.1 > (EE * s)[1400]
     # their response adds to that of the data
-    plain = qb.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=600)
+    plain = hiphi.IterativeLensing(exp, "EB", n_iter=1, camb=c, Lmax=600, Lmax_delens=600)
     spec, R = it._unres.solver_band(it.spec, pp * it.W, pp * (1 - it.W))
     assert np.allclose(spec["len_BB"][2:1001], BB[2:1001], rtol=1e-6, atol=0)
     r = R[2:601] * plain.N0(norm="phi")[2:601].real
@@ -66,9 +66,9 @@ def test_iterative_N0():
     assert np.allclose(it.spec["len_BB"][2:1001], BB[2:1001], rtol=1e-6, atol=0)
     short = spectra.CambLensing(1400)
     with pytest.raises(ValueError, match="solver_lmax_unl"):
-        qb.IterativeLensing(exp, "EB", n_iter=1, camb=short, Lmax=600, Lmax_delens=600, solver_lmax_unl=1500)
+        hiphi.IterativeLensing(exp, "EB", n_iter=1, camb=short, Lmax=600, Lmax_delens=600, solver_lmax_unl=1500)
     with pytest.raises(ValueError, match="unresolved_E"):
-        qb.IterativeLensing(exp, "EB", camb=c, unresolved_E=False, solver_lmax_unl=1500)
+        hiphi.IterativeLensing(exp, "EB", camb=c, unresolved_E=False, solver_lmax_unl=1500)
     noise = CurvedPixelNoise.healpix(8, 16, ninv_T=np.full(768, 1e3), fields="T")
     with pytest.raises(ValueError, match="Experiment"):
         MAPLensing(spec=s0, Lmax=16, lmax_unl=20, noise=noise, mf="none").forecast()
@@ -80,8 +80,8 @@ def test_iterative_N1():
     to the full C^phiphi at fixed W) contracts to the N1, and N1(clpp=..., flat=True) of Reconstruction."""
     import warnings
     c = spectra.CambLensing(3500)
-    exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=800, lmax_P=800)
-    it = qb.IterativeLensing(exp, "EB", n_iter=2, camb=c, Lmax=1000)
+    exp = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=800, lmax_P=800)
+    it = hiphi.IterativeLensing(exp, "EB", n_iter=2, camb=c, Lmax=1000)
     Ld = it.Lmax_delens                                     # the delensing reconstructions go to 2 lmax = 1600
     assert Ld == 1600 and len(it.N0()) == 1001 and len(it.W) == Ld + 1
     assert np.all(it.clpp_res[Ld + 1:] == it.clpp[Ld + 1:]) and np.all(it.clpp_res[2:Ld + 1] < it.clpp[2:Ld + 1])
@@ -96,7 +96,7 @@ def test_iterative_N1():
     assert np.all(n1[L].real < full[L]) and np.all(n1[L].real < qe[L])
     # N2: step 0 is the quadratic estimator's; the last step has the residual lenses in every spectrum and in the ring
     kw = dict(dl=25.0, nq=(16, 8))
-    rec = qb.Reconstruction(exp, "EB", spec=c.spectra(), Lmax=1000)
+    rec = hiphi.Reconstruction(exp, "EB", spec=c.spectra(), Lmax=1000)
     assert np.allclose(it.N2([100, 500], step=0, **kw), rec.N2([100, 500], **kw), rtol=1e-8)
     a, b = it.N2([100, 500], **kw), it.N2([100, 500], lenses="full", **kw)
     assert np.allclose(a, it.rec.N2([100, 500], clpp=it.clpp_res, **kw), rtol=1e-12)
@@ -114,20 +114,20 @@ def test_iterative_N1():
 
 def test_unresolved_E():
     """The B modes lensed from unmeasured E: against CAMB's lensed BB, and their effect on N0."""
-    from qebias.reconstruction import _UnresolvedB
+    from hiphi.reconstruction import _UnresolvedB
     cam = spectra.CambLensing(3500)
     s = cam.spectra(gradgrad=False)
-    blind = qb.Experiment(delta_T=1e6, fwhm=1.0, lmin=30, lmax_T=800, lmax_P=800)
+    blind = hiphi.Experiment(delta_T=1e6, fwhm=1.0, lmin=30, lmax_T=800, lmax_P=800)
     b = _UnresolvedB(blind, "EB", s).add(np.zeros(801), s["pp"])        # no E measured: all the lensed B modes
     assert np.max(np.abs(b[2:] / s["len_BB"][2:801] - 1)) < 0.01
-    deep = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=800, lmax_P=800)
+    deep = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=800, lmax_P=800)
     kw = dict(n_iter=3, camb=cam, Lmax=800)
-    new, old = (qb.IterativeLensing(deep, "EB", unresolved_E=x, **kw) for x in (True, False))
+    new, old = (hiphi.IterativeLensing(deep, "EB", unresolved_E=x, **kw) for x in (True, False))
     np.testing.assert_allclose(new.N0(step=0)[2:], old.N0(step=0)[2:], rtol=1e-12)      # the quadratic estimator
     r = new.N0()[[30, 100, 300, 600]] / old.N0()[[30, 100, 300, 600]]
     assert np.all((r > 1.05) & (r < 1.2)), r            # 1.07-1.14
-    t = [qb.IterativeLensing(deep, "T", unresolved_E=x, **kw).N0()[2:] for x in (True, False)]
+    t = [hiphi.IterativeLensing(deep, "T", unresolved_E=x, **kw).N0()[2:] for x in (True, False)]
     np.testing.assert_array_equal(*t)                                    # no B modes used
-    e = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=800, lmax_P=800)
-    it = qb.IterativeLensing(e, "T", n_iter=1, camb=cam, Lmax=800, weights="shear", weights_kw=dict(basis="full"))
+    e = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=800, lmax_P=800)
+    it = hiphi.IterativeLensing(e, "T", n_iter=1, camb=cam, Lmax=800, weights="shear", weights_kw=dict(basis="full"))
     assert len(it.rec.est.terms) == 51

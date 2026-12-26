@@ -24,7 +24,7 @@ def _compile():
     # (e.g. on a network file system) never load a library built for another instruction set
     with open(src, "rb") as f:
         tag = hashlib.sha1(f.read() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
-    so = os.path.join(config.cache_dir(), f"qebias_smaps_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
+    so = os.path.join(config.cache_dir(), f"hiphi_smaps_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
     if not os.path.exists(so):
         tmp = f"{so}.{os.getpid()}.{threading.get_ident()}.tmp"
         cmd = shlex.split(cc)
@@ -72,7 +72,7 @@ def library(module, src, compile):
             return compile()
         except (subprocess.CalledProcessError, OSError) as exc:
             raise ImportError(f"{module} was not built at install time and compiling {os.path.basename(src)} failed: a C "
-                              "compiler (gcc or clang; set CC) and a writable cache directory (set QEBIAS_CACHE) are "
+                              "compiler (gcc or clang; set CC) and a writable cache directory (set HIPHI_CACHE) are "
                               "needed") from exc
     try:
         with open(src, "rb") as f:
@@ -81,8 +81,8 @@ def library(module, src, compile):
         return path                     # installed without the source
     try:
         dll = ctypes.CDLL(path)
-        dll.qebias_src_hash.restype = ctypes.c_char_p
-        if dll.qebias_src_hash().decode() == tag and dll.qebias_cpu_ok():
+        dll.hiphi_src_hash.restype = ctypes.c_char_p
+        if dll.hiphi_src_hash().decode() == tag and dll.hiphi_cpu_ok():
             return path
     except (AttributeError, OSError):
         pass                            # built before the hash was recorded
@@ -95,7 +95,7 @@ def library(module, src, compile):
 
 def _load():
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_smaps.c")
-    dll = ctypes.CDLL(library("qebias.fullsky._smaps", src, _compile))
+    dll = ctypes.CDLL(library("hiphi.fullsky._smaps", src, _compile))
     config.OPENMP_LIBS.append(dll)
     dll.accum_auto_c.restype = None
     dll.accum_lowL_q.restype = None

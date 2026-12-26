@@ -6,11 +6,11 @@ import ducc0
 import numpy as np
 import pytest
 
-from qebias import maps, spectra
-from qebias.iterative import CurvedPixelNoise, MAPLensing, PatchPixelNoise, gaussian_beam
-from qebias.iterative.capflat import CapFlatPrecond
-from qebias.iterative.caprings import CapDual, CapRingPrecond
-from qebias.iterative.noise import enclosing_circle
+from hiphi import maps, spectra
+from hiphi.iterative import CurvedPixelNoise, MAPLensing, PatchPixelNoise, gaussian_beam
+from hiphi.iterative.capflat import CapFlatPrecond
+from hiphi.iterative.caprings import CapDual, CapRingPrecond
+from hiphi.iterative.noise import enclosing_circle
 
 DEG = np.pi / 180
 
@@ -227,7 +227,7 @@ def test_enclosing_circle():
 
 def test_very_small_patch(spec):
     # 1 deg^2, with the data-space equation from the lensing of the full sky
-    from qebias.iterative import CurvedLensingOp
+    from hiphi.iterative import CurvedLensingOp
     N = patch("EB", lmax=500, nside=256, radius=0.6, depth=5.0)
     beam = gaussian_beam(2.0, 500, lmin=2)
     N = CurvedPixelNoise(N.geom, 500, ninv_P=N.ninv_P[0], beam_P=beam, fields="EB", wpix=N.wpix, nthreads=1)
@@ -385,7 +385,7 @@ def test_coarse_rings_and_shared_plane(spec):
 
 def test_failed_preconditioner_is_not_convergence(spec):
     # a preconditioner that returns zero or NaN for a residual that is not zero
-    from qebias.iterative.wiener import _solve_dual_fcg, _solve_dual_pcg
+    from hiphi.iterative.wiener import _solve_dual_fcg, _solve_dual_pcg
     N = patch("T", depth=10.0)
     b = (np.random.default_rng(1).standard_normal(N.npix),)
     diag = np.linspace(1.0, 10.0, N.npix)

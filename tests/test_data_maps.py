@@ -6,10 +6,10 @@ import warnings
 import numpy as np
 import pytest
 
-import qebias as qb
+import hiphi
 import test_dense as td
-from qebias import estimators as E
-from qebias import flatsky, maps
+from hiphi import estimators as E
+from hiphi import flatsky, maps
 
 
 def _q01(est, dofs, Lmax):
@@ -49,7 +49,7 @@ def test_two_maps_dense(lmax=3, Lp=4, tol=1e-9):
         dense._Q[id(e)] = ((q01 + qt) / 2, 0.0)                          # both maps with the same sky
     for a, b in (("x", "x"), ("x", "y"), ("y", "y")):
         ea, eb = {"x": x, "y": y}[a], {"x": x, "y": y}[b]
-        fb = qb.FullSkyBiases(ea, eb, Ct, Cresp, Lmax)
+        fb = hiphi.FullSkyBiases(ea, eb, Ct, Cresp, Lmax)
         N0d = td.m_stats(2 * np.einsum("lmij,jk,lmkn,ni->lm", q[a], Cd, np.conj(q[b]), Cd, optimize=True), Lmax)[0]
         assert np.abs(fb.N0u()[L] - N0d[L]).max() < tol * np.abs(N0d[L]).max()
         N1d = td.m_stats(dense.N1u(ea, eb, clpp), Lmax)[0]
@@ -60,9 +60,9 @@ def test_two_maps_dense(lmax=3, Lp=4, tol=1e-9):
 
 @pytest.fixture(scope="module")
 def exps():
-    return (qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=600, lmax_P=600),
-            qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=50, lmax_T=400, lmax_P=500),
-            qb.Experiment(delta_T=20.0, fwhm=4.0, lmin=30, lmax_T=600, lmax_P=600))
+    return (hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=600, lmax_P=600),
+            hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=50, lmax_T=400, lmax_P=500),
+            hiphi.Experiment(delta_T=20.0, fwhm=4.0, lmin=30, lmax_T=600, lmax_P=600))
 
 
 def _absorbed(est):
@@ -77,9 +77,9 @@ def test_gradient_leg_cut(cmb, exps):
     e0, e1, _ = exps
     Ls = [60, 300, 700]
     for fields in ("T", "TEB"):
-        r = qb.Reconstruction(e0, fields, spec=cmb, Lmax=800, exp_grad=e1)
+        r = hiphi.Reconstruction(e0, fields, spec=cmb, Lmax=800, exp_grad=e1)
         assert r.lmax == 600 and r.Ctot.shape == (2, 2, 601, 3, 3) and np.array_equal(r.Ctot[0, 1], r.Ctot[0, 0])
-        s = qb.Reconstruction(e0, spec=cmb, Lmax=800, est=_absorbed(r.est))
+        s = hiphi.Reconstruction(e0, spec=cmb, Lmax=800, est=_absorbed(r.est))
         assert np.allclose(r.response(), s.response(), rtol=1e-10, atol=0)
         assert np.allclose(r.N0()[1:], s.N0()[1:], rtol=1e-10, atol=0)
         assert np.allclose(r.flat.N0u(Ls), s.flat.N0u(Ls), rtol=1e-10) and np.allclose(
@@ -92,12 +92,12 @@ def test_gradient_leg_cut(cmb, exps):
     a = maps.qe_alm(s, *sky)
     assert np.allclose(maps.qe_alm(r, *sky), a, rtol=0, atol=1e-10 * np.abs(a).max())
     # both estimators of a symmetrized pair have the same response, as one map
-    m = qb.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e1, symmetrize=True)
-    p, q = (qb.Reconstruction(a, "T", spec=cmb, Lmax=800, exp_grad=b) for a, b in ((e0, e1), (e1, e0)))
+    m = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e1, symmetrize=True)
+    p, q = (hiphi.Reconstruction(a, "T", spec=cmb, Lmax=800, exp_grad=b) for a, b in ((e0, e1), (e1, e0)))
     assert np.allclose(m.response(), (p.response() + q.response()) / 2, rtol=1e-12, atol=0)
     # equal cuts: the usual estimator, also hardened
-    u = qb.Reconstruction(e0, "T", spec=cmb, Lmax=800)
-    v = qb.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e0)
+    u = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800)
+    v = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e0)
     assert np.allclose(u.N0(), v.N0(), rtol=1e-12) and np.allclose(
         u.hardened(("src", "amp")).N0()[2:], v.hardened(("src", "amp")).N0()[2:], rtol=1e-9)
     h = m.hardened("src")
@@ -109,14 +109,14 @@ def test_noise_of_maps(cmb, exps):
     e0, _, e2 = exps
     kw = dict(spec=cmb, Lmax=700)
     with pytest.raises(ValueError, match="noise that they have in common"):
-        qb.Reconstruction(e0, "T", exp_grad=e2, **kw)
+        hiphi.Reconstruction(e0, "T", exp_grad=e2, **kw)
     with pytest.raises(ValueError, match="two data maps"):
-        qb.Reconstruction(e0, "T", noise_cross=0, **kw)
-    r = qb.Reconstruction(e0, "TEB", exp_grad=e2, noise_cross=0, **kw)
+        hiphi.Reconstruction(e0, "T", noise_cross=0, **kw)
+    r = hiphi.Reconstruction(e0, "TEB", exp_grad=e2, noise_cross=0, **kw)
     N = e0.noise(600)
     assert np.allclose(r.Ctot[0, 1], r.Clen, rtol=1e-14)
     assert np.allclose(r.Ctot[1, 1][:, 0, 0] - r.Clen[:, 0, 0], e2.noise(600)[0], rtol=1e-6)
-    c = qb.Reconstruction(e0, "TEB", exp_grad=e2, noise_cross=N, **kw)
+    c = hiphi.Reconstruction(e0, "TEB", exp_grad=e2, noise_cross=N, **kw)
     assert np.allclose(c.Ctot[0, 1], c.Ctot[0, 0], rtol=1e-14) and not np.allclose(c.N0(), r.N0(), rtol=0.01)
     # RDN0 for data with the model spectra, as an array and by pairs of maps
     d = {(i, j): {k: r.Ctot[i, j][:, a, b] for k, a, b in (("TT", 0, 0), ("EE", 1, 1), ("BB", 2, 2), ("TE", 0, 1))}
@@ -128,11 +128,11 @@ def test_noise_of_maps(cmb, exps):
     with pytest.raises(ValueError, match="keys are pairs"):
         r.RDN0({**d, (0, 2): d[0, 0]})
     # crosses: independent noise leaves the lensed spectra alone; the N1 does not depend on the noise
-    a, b = qb.Reconstruction(e0, "T", **kw), qb.Reconstruction(e2, "T", **kw)
+    a, b = hiphi.Reconstruction(e0, "T", **kw), hiphi.Reconstruction(e2, "T", **kw)
     with pytest.raises(ValueError, match="noise_cross=0"):
         a.cross(b)
     x = a.cross(b, noise_cross=0)
-    ref = qb.FullSkyBiases(a.est, b.est, a.Clen, a.Cresp, 700, Cperp=a.Cperp).N0u() / (a.response() * b.response())
+    ref = hiphi.FullSkyBiases(a.est, b.est, a.Clen, a.Cresp, 700, Cperp=a.Cperp).N0u() / (a.response() * b.response())
     L = np.arange(2, 701)
     assert np.allclose(x.N0(norm="phi")[L], ref[L].real, rtol=1e-12)
     s = a.cross(a, noise_cross=0)                                        # two splits
@@ -146,16 +146,16 @@ def test_noise_of_maps(cmb, exps):
     with pytest.raises(NotImplementedError):
         r.bispectrum()
     with pytest.raises(ValueError, match="uses 2 data maps"):
-        qb.Reconstruction(e0, est=r.est, **kw)
+        hiphi.Reconstruction(e0, est=r.est, **kw)
     with pytest.raises(ValueError, match="Leg.data"):
         E.Estimator([E.Term(E.Leg(0, {0: np.ones(5)}, 1), E.Leg(0, {0: np.ones(5)}), np.ones(9))], np.zeros((5, 3, 3)))
 
 
 def test_maps_simulations(cmb):
     """Gaussian skies of two maps: N0 from the power of the estimates, and mc_rdn0 (full sky and flat box)."""
-    e0 = qb.Experiment(delta_T=30.0, fwhm=20.0, lmin=2, lmax_T=60, lmax_P=60)
-    e1 = qb.Experiment(delta_T=60.0, fwhm=30.0, lmin=2, lmax_T=60, lmax_P=50)
-    r = qb.Reconstruction(e0, "TEB", spec=cmb, Lmax=80, exp_grad=e1, noise_cross=0)
+    e0 = hiphi.Experiment(delta_T=30.0, fwhm=20.0, lmin=2, lmax_T=60, lmax_P=60)
+    e1 = hiphi.Experiment(delta_T=60.0, fwhm=30.0, lmin=2, lmax_T=60, lmax_P=50)
+    r = hiphi.Reconstruction(e0, "TEB", spec=cmb, Lmax=80, exp_grad=e1, noise_cross=0)
     C = r.Ctot
     rng = np.random.default_rng(3)
     grid = maps.GLGrid(2 * 60 + 80, 80, thin=True)
@@ -171,7 +171,7 @@ def test_maps_simulations(cmb):
         ("TT", 0, 0), ("EE", 1, 1), ("BB", 2, 2), ("TE", 0, 1))} for i in range(2) for j in range(2)}
     assert abs(np.mean(rd[10:70] / r.RDN0(d)[10:70]) - 1) < 0.03
     # a cross of reconstructions of different maps takes pairs of skies
-    a, b = (qb.Reconstruction(e, "T", spec=cmb, Lmax=80) for e in (e0, e1))
+    a, b = (hiphi.Reconstruction(e, "T", spec=cmb, Lmax=80) for e in (e0, e1))
     x = a.cross(b, noise_cross=0)
     pair = lambda s: tuple(tuple(None if f is None else f[i] for f in s) for i in range(2))  # noqa: E731
     sk = [pair(s) for s in sims[:17]]
@@ -195,8 +195,8 @@ def test_split_power(cmb):
     """The power without noise bias against the explicit mean over four different splits, for one and two reconstructions, and
     its RDN0; noise that differs between the splits and from the model leaves no bias."""
     from itertools import permutations
-    e = qb.Experiment(delta_T=3000.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
-    r, b = (qb.Reconstruction(e, f, spec=cmb, Lmax=50) for f in ("T", "TEB"))
+    e = hiphi.Experiment(delta_T=3000.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
+    r, b = (hiphi.Reconstruction(e, f, spec=cmb, Lmax=50) for f in ("T", "TEB"))
     rng, m = np.random.default_rng(8), 5
     lens, noise = r.Clen, r.Ctot - r.Clen
 
@@ -246,9 +246,9 @@ def test_split_power(cmb):
 def test_checks_and_self_cross(cmb):
     """A cross of a reconstruction with itself for two independent maps takes pairs of skies; impossible or misplaced
     noise_cross; formats of RDN0; estimators of one map with two cuts are one map in a cross."""
-    e = qb.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
-    r = qb.Reconstruction(e, "T", spec=cmb, Lmax=50)
-    b = qb.Reconstruction(e, "TEB", spec=cmb, Lmax=50)
+    e = hiphi.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
+    r = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=50)
+    b = hiphi.Reconstruction(e, "TEB", spec=cmb, Lmax=50)
     x = r.cross(r, noise_cross=0)
     s = [maps.gaussian_alm(r.Ctot, rng=i) for i in range(6)]
     p = [(s[0], s[1]), (s[2], s[3]), (s[4], s[5])]
@@ -271,15 +271,15 @@ def test_checks_and_self_cross(cmb):
         with pytest.raises(ValueError, match="noise_cross is not possible"):
             r.cross(r, bad)
         with pytest.raises(ValueError, match="noise_cross is not possible"):
-            qb.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=e, noise_cross=bad)
+            hiphi.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=e, noise_cross=bad)
     with pytest.raises(ValueError, match="keys are pairs"):
         r.cross(b, {(0, 1): 0})
-    cut = qb.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=30, lmax_P=30)
-    two = qb.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=cut)
+    cut = hiphi.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=30, lmax_P=30)
+    two = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=cut)
     y = two.cross(b)
     assert two.one_map and not y.separate_maps
     assert np.all(np.isfinite(maps.mc_rdn0(y, s[0], [(s[1], s[2])])[0]))
-    split = qb.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=e, noise_cross=0)
+    split = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=e, noise_cross=0)
     with pytest.raises(ValueError, match="tuple of the 2 data maps"):
         maps.qe_alm(split, *s[0])
     with pytest.raises(ValueError, match="noise_cross is not possible"):      # b cannot have all the noise of both maps
@@ -287,19 +287,19 @@ def test_checks_and_self_cross(cmb):
     with pytest.raises(TypeError, match="each side"):
         maps.mean_field(x, s)
     with pytest.raises(ValueError, match="single data map"):
-        qb.IterativeLensing(e, "T", exp_grad=e)
+        hiphi.IterativeLensing(e, "T", exp_grad=e)
     # sources do not respond to the CMB spectra
-    src = qb.Reconstruction(e, "T", spec=cmb, Lmax=50, field="src")
-    assert not np.any(qb.cmb_derivatives(src, [2, 20, 41], n1=False)[0]["TT"])
-    d = [qb.cmb_derivatives(z, [2, 20, 41], "TT", n1=False)[0]["TT"] for z in (r, r.cross(src))]
+    src = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=50, field="src")
+    assert not np.any(hiphi.cmb_derivatives(src, [2, 20, 41], n1=False)[0]["TT"])
+    d = [hiphi.cmb_derivatives(z, [2, 20, 41], "TT", n1=False)[0]["TT"] for z in (r, r.cross(src))]
     assert np.allclose(d[1], d[0] / 2, rtol=1e-12)
 
 
 def test_review_cases(cmb):
     """RDN0 with cross-spectra that are not symmetric in the fields, and from only the spectra that enter; mean fields of
     split estimates; infinite noise; kernels that are not available."""
-    e = qb.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
-    rT, rE = (qb.Reconstruction(e, f, spec=cmb, Lmax=50) for f in ("T", "EB"))
+    e = hiphi.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
+    rT, rE = (hiphi.Reconstruction(e, f, spec=cmb, Lmax=50) for f in ("T", "EB"))
     x = rE.cross(rT, noise_cross=0)
     C = np.array(rT.Clen)
     C[:, 0, 1] *= 2                                                      # <T_0 E_1>, which does not enter E x T
@@ -310,32 +310,32 @@ def test_review_cases(cmb):
     assert np.allclose(want[2:], 1.5 ** 2 * x.N0()[2:] - 0.5 ** 2 * x.N0()[2:], rtol=1e-9)
     with pytest.raises(ValueError, match="missing required spectra \\['TE'\\]"):
         x.RDN0({"TT": C[:, 0, 0]})
-    cut = qb.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=30, lmax_P=30)
-    two = qb.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=cut)
+    cut = hiphi.Experiment(delta_T=300.0, fwhm=20.0, lmin=2, lmax_T=30, lmax_P=30)
+    two = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=50, exp_grad=cut)
     d = {k: {"TT": two.Ctot[k][:n, 0, 0]} for k, n in (((0, 0), 41), ((0, 1), 31), ((1, 1), 31))}
     assert np.allclose(two.RDN0(d), two.N0(), rtol=1e-12)
     with pytest.raises(NotImplementedError):
         rT.cross(rT, noise_cross=0).bispectrum()
     with pytest.raises(NotImplementedError, match="profile"):
-        qb.Reconstruction(e, "T", spec=cmb, Lmax=50, field=qb.Profile(np.ones(41))).N2_M([10])
+        hiphi.Reconstruction(e, "T", spec=cmb, Lmax=50, field=hiphi.Profile(np.ones(41))).N2_M([10])
     N = e.noise(40)[0].copy()
     N[:6] = np.inf
-    lost = qb.Experiment(delta_T=300.0, fwhm=20.0, N_T=N, N_P=2 * N, lmin=6, lmax_T=40, lmax_P=40)
-    r = qb.Reconstruction(lost, "TEB", spec=cmb, Lmax=50, exp_grad=lost, noise_cross=0)
+    lost = hiphi.Experiment(delta_T=300.0, fwhm=20.0, N_T=N, N_P=2 * N, lmin=6, lmax_T=40, lmax_P=40)
+    r = hiphi.Reconstruction(lost, "TEB", spec=cmb, Lmax=50, exp_grad=lost, noise_cross=0)
     assert np.all(r.Ctot[:, :, :6, 0] == 0) and maps.gaussian_alm(r.Ctot, rng=1)[0][0].shape
     for x in (np.nan, np.inf, -np.inf):
         with pytest.raises(ValueError, match="finite"):
             rT.cross(rT, (np.full(41, x), np.zeros(41)))
-    neg = qb.Experiment(delta_T=300.0, fwhm=20.0, N_T=np.full(41, -1e6), lmin=2, lmax_T=40, lmax_P=40)
+    neg = hiphi.Experiment(delta_T=300.0, fwhm=20.0, N_T=np.full(41, -1e6), lmin=2, lmax_T=40, lmax_P=40)
     with pytest.raises(ValueError, match="negative"):
-        qb.Reconstruction(neg, "T", spec=cmb, Lmax=50, exp_grad=neg, noise_cross=0)
+        hiphi.Reconstruction(neg, "T", spec=cmb, Lmax=50, exp_grad=neg, noise_cross=0)
     for k in (0, 1):                                    # T (or E, B) not observed at one multipole: the other fields still are
         NN = [np.array(x) for x in e.noise(40)]
         NN[k][10] = np.inf
-        gap = qb.Experiment(delta_T=300.0, fwhm=20.0, N_T=NN[0], N_P=NN[1], lmin=2, lmax_T=40, lmax_P=40)
-        r = qb.Reconstruction(gap, "TEB", spec=cmb, Lmax=50)
+        gap = hiphi.Experiment(delta_T=300.0, fwhm=20.0, N_T=NN[0], N_P=NN[1], lmin=2, lmax_T=40, lmax_P=40)
+        r = hiphi.Reconstruction(gap, "TEB", spec=cmb, Lmax=50)
         assert np.isclose(r.est.F[10, 1 - k, 1 - k] * r.Ctot[10, 1 - k, 1 - k], 1) and not np.any(r.est.F[10, k])
-    rG = qb.Reconstruction(e, "TEB", spec=cmb, Lmax=50)
+    rG = hiphi.Reconstruction(e, "TEB", spec=cmb, Lmax=50)
     d = {a + b: rG.Ctot[:, i, j] for i, a in enumerate("TEB") for j, b in enumerate("TEB")}
     assert np.allclose(rG.RDN0(d), rG.N0(), rtol=1e-12)
     with pytest.raises(ValueError, match="must be the same"):
@@ -351,7 +351,7 @@ def test_review_cases(cmb):
                   for i in range(4) for j in range(4) if i != j], axis=0)
     want = q - maps.alm_power(x1, mf[0]) - maps.alm_power(x1, mf[1]) + maps.alm_power(mf[0], mf[1])
     assert np.allclose(p[1:], want[1:], atol=1e-10 * np.abs(want).max())
-    low = qb.Reconstruction(e, "T", spec=cmb, Lmax=40)
+    low = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=40)
     cut = [m[:41, 10:-10] for m in mf]
     assert np.allclose(maps.split_power(low.cross(rT), sims[1], mean_field=(cut[0], mf[1])),
                        maps.split_power(low.cross(rT), sims[1], mean_field=cut), rtol=1e-12)
@@ -375,70 +375,70 @@ def test_asymmetric_cross_reuses_weights():
     from copy import deepcopy
     F = np.tile(np.eye(3), (11, 1, 1))
     F[:2] = 0
-    a = qb.Leg(0, {0: np.ones(11)})
-    b = qb.Leg(0, {2: -0.5 * np.ones(11), -2: -0.5 * np.ones(11)})
-    x = qb.Estimator([qb.Term(t, t, np.ones(11)) for t in (a, b)], F)
+    a = hiphi.Leg(0, {0: np.ones(11)})
+    b = hiphi.Leg(0, {2: -0.5 * np.ones(11), -2: -0.5 * np.ones(11)})
+    x = hiphi.Estimator([hiphi.Term(t, t, np.ones(11)) for t in (a, b)], F)
     C = np.zeros_like(F)
     C[:, 0, 1] = 0.6
-    auto, ref = (qb.FullSkyBiases(x, y, C, F).N0u() for y in (x, deepcopy(x)))
+    auto, ref = (hiphi.FullSkyBiases(x, y, C, F).N0u() for y in (x, deepcopy(x)))
     assert np.allclose(auto, ref, rtol=1e-12, atol=1e-12)
 
 
 def test_self_cross_blocks_and_cuts(cmb):
-    e = qb.Experiment(6, 1.4, 2, 40, 40)
-    g = qb.Experiment(6, 1.4, 2, 30, 30)
-    r = qb.Reconstruction(e, "T", spec=cmb, exp_grad=g, noise_cross=0)
+    e = hiphi.Experiment(6, 1.4, 2, 40, 40)
+    g = hiphi.Experiment(6, 1.4, 2, 30, 30)
+    r = hiphi.Reconstruction(e, "T", spec=cmb, exp_grad=g, noise_cross=0)
     data = {k: r.Ctot[k] for k in ((0, 0), (0, 1), (1, 1))}
     assert np.allclose(r.cross(r).RDN0(data), r.N0(), rtol=1e-10, atol=0)
-    t = qb.Reconstruction(e, "T", spec=cmb)
+    t = hiphi.Reconstruction(e, "T", spec=cmb)
     n = e.noise()[0].copy()
     with pytest.raises(ValueError, match="noise_cross is not possible"):
         t.cross(t, (-2 * n, 0.0))
     n[:10] = np.inf
-    b = qb.Reconstruction(qb.Experiment(6, 1.4, 10, 40, 40, N_T=n), "T", spec=cmb)
+    b = hiphi.Reconstruction(hiphi.Experiment(6, 1.4, 10, 40, 40, N_T=n), "T", spec=cmb)
     assert np.isfinite(t.cross(b).N0()[2])
     assert not np.any(t.hardened("src").N0()[-2:])
-    assert qb.Reconstruction(e, pairs="EB", spec=cmb, exp_grad=e).N0()[-1] == 0
+    assert hiphi.Reconstruction(e, pairs="EB", spec=cmb, exp_grad=e).N0()[-1] == 0
 
 
 def test_noise_of_three_maps(cmb):
     """The noise of all the maps must be a covariance itself, also where the common CMB hides that it is not; only the multipoles that
     the filters use matter."""
-    e = qb.Experiment(6, 1.4, 2, 40, 40)
+    e = hiphi.Experiment(6, 1.4, 2, 40, 40)
     n = e.noise(40, "T")[0]
-    one = qb.Reconstruction(e, "T", spec=cmb)
+    one = hiphi.Reconstruction(e, "T", spec=cmb)
 
     def three(c):
         N = (c * np.where(np.isfinite(n), n, 0.0), 0.0)
-        return qb.Reconstruction(e, "T", spec=cmb, exp_grad=e, noise_cross=N).cross(one, noise_cross=N)
+        return hiphi.Reconstruction(e, "T", spec=cmb, exp_grad=e, noise_cross=N).cross(one, noise_cross=N)
     assert np.isfinite(three(-0.49).N0()[2])
     with pytest.raises(ValueError, match="noise_cross is not possible"):
         three(-0.6)
     m = n.copy()
     m[:10] = np.inf
-    b = qb.Reconstruction(qb.Experiment(6, 1.4, 10, 40, 40, N_T=m), "T", spec=cmb)
+    b = hiphi.Reconstruction(hiphi.Experiment(6, 1.4, 10, 40, 40, N_T=m), "T", spec=cmb)
     ref = b.cross(b, noise_cross=(0.5 * np.where(np.isfinite(m), m, 0.0), 0.0)).N0()
     assert np.allclose(b.cross(b, noise_cross=(0.5 * m, 0.0)).N0(), ref, rtol=1e-12)
     z = np.where(np.arange(41) < 10, 0.0, 1000.0)                                  # no noise given below lmin
-    b = qb.Reconstruction(qb.Experiment(6, 1.4, 10, 40, 40, N_T=z), "T", spec=cmb)
+    b = hiphi.Reconstruction(hiphi.Experiment(6, 1.4, 10, 40, 40, N_T=z), "T", spec=cmb)
     assert np.isfinite(b.cross(b, noise_cross=(500.0, 0.0)).N0()[2])
     with pytest.raises(ValueError, match="real"):
         one.cross(one, noise_cross=(0.5j * np.ones(41), 0.0))
 
 
 def test_end_of_hardened_and_joint(cmb):
-    e, g = qb.Experiment(6, 1.4, 2, 40, 40), qb.Experiment(10, 2.0, 2, 40, 40)
+    e, g = hiphi.Experiment(6, 1.4, 2, 40, 40), hiphi.Experiment(10, 2.0, 2, 40, 40)
     with pytest.warns(UserWarning, match="null target"):
-        n = [qb.Reconstruction(e, pairs="EE", spec=cmb).hardened("amp").N0()]
-        n += [qb.Reconstruction(e, "T", spec=cmb, exp_grad=g, noise_cross=0, symmetrize=s).hardened("src").N0() for s in (False, True)]
+        n = [hiphi.Reconstruction(e, pairs="EE", spec=cmb).hardened("amp").N0()]
+        n += [hiphi.Reconstruction(e, "T", spec=cmb, exp_grad=g, noise_cross=0, symmetrize=s).hardened("src").N0() for s in (False, True)]
     for x in n:
         assert np.all(x[2:79] > 0) and not np.any(x[79:])
     # legs with two different combinations of T and E: the curl responds at L = 2 lmax - 1
-    C = qb.Reconstruction(e, "TEB", spec=cmb).Ctot[:13]
+    C = hiphi.Reconstruction(e, "TEB", spec=cmb).Ctot[:13]
     D = C * np.array([[3.0, 1, 1], [1, 0.5, 1], [1, 1, 1]])
-    F = np.array([qb.estimators.inverse_filter(x, 2, 10, 10) for x in (C, D)])
-    x = qb.quadratic(12, C, F, field="curl", pairs="TT")
-    assert abs(qb.FullSkyBiases(x, x, C, C).response()[19]) > 0
+    F = np.array([hiphi.estimators.inverse_filter(x, 2, 10, 10) for x in (C, D)])
+    x = hiphi.quadratic(12, C, F, field="curl", pairs="TT")
+    assert abs(hiphi.FullSkyBiases(x, x, C, C).response()[19]) > 0
 
 
 @pytest.mark.parametrize("field, against, pairs, lost", [
@@ -446,7 +446,7 @@ def test_end_of_hardened_and_joint(cmb):
     ("amp", "curl", "EB", (80,)), ("curl", "rot", "EE,EB,BB", (1, 79, 80))])
 def test_end_of_hardened(cmb, field, against, pairs, lost):
     """No spurious noise where the response is cancelled completely, as there are too few pairs of multipoles"""
-    r = qb.Reconstruction(qb.Experiment(6, 1.4, 2, 40, 40), pairs=pairs, field=field, spec=cmb)
+    r = hiphi.Reconstruction(hiphi.Experiment(6, 1.4, 2, 40, 40), pairs=pairs, field=field, spec=cmb)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         n = r.hardened(against).N0()
@@ -461,8 +461,8 @@ def test_optimal_symmetrization(cmb, exps):
     for fields, g, gain, kw in (("T", e1, 0.95, {}), ("TEB", e1, 0.95, {}), ("T", e2, 1.0, dict(noise_cross=0)),
                                 ("T", e1, 0.95, dict(weights="squeezed-dilation")), ("TEB", e1, 0.98, dict(curl=True))):
         kw = dict(spec=cmb, Lmax=800, exp_grad=g, symmetrize="optimal", **kw)
-        best = qb.Reconstruction(e0, fields, **kw)
-        one, mean = (qb.Reconstruction(e0, fields, **{**kw, "symmetrize": s}) for s in (False, True))
+        best = hiphi.Reconstruction(e0, fields, **kw)
+        one, mean = (hiphi.Reconstruction(e0, fields, **{**kw, "symmetrize": s}) for s in (False, True))
         for harden in (False, True) if fields == "T" else (False,):
             x = [r.hardened("src") if harden else r for r in (one, mean, best)]
             n1, nm, nb = (r.N0()[L] for r in x)
@@ -472,13 +472,13 @@ def test_optimal_symmetrization(cmb, exps):
             assert x[2].symmetrize == "optimal"
         # no other weights are better
         for d in (-0.02, 0.02):
-            y = qb.Reconstruction(e0, fields, **kw)
+            y = hiphi.Reconstruction(e0, fields, **kw)
             y.est = y._weight_orders(y._order_weights(*(y._order(i).est for i in (0, 1))) * np.array([[1 + d], [1]]))
             assert np.all(y.N0()[L] >= best.N0()[L] * (1 - 1e-9))
     # the same estimator as one of one data map: N1 and the maps
     kw = dict(spec=cmb, Lmax=800, exp_grad=e1)
-    r = qb.Reconstruction(e0, "T", symmetrize="optimal", **kw)
-    s = qb.Reconstruction(e0, spec=cmb, Lmax=800, est=_absorbed(r.est))
+    r = hiphi.Reconstruction(e0, "T", symmetrize="optimal", **kw)
+    s = hiphi.Reconstruction(e0, spec=cmb, Lmax=800, est=_absorbed(r.est))
     assert np.allclose(r.N0()[1:], s.N0()[1:], rtol=1e-10, atol=0)
     c = dict(beta_max=np.radians(5), rk=np.radians(4))
     assert np.allclose(r.N1(flat=True, **c), s.N1(flat=True, **c), rtol=1e-8, atol=0)
@@ -486,7 +486,7 @@ def test_optimal_symmetrization(cmb, exps):
     a = maps.qe_alm(s, *sky)
     assert np.allclose(maps.qe_alm(r, *sky), a, rtol=0, atol=1e-10 * np.abs(a).max())
     # equal maps: the usual estimator
-    u, v = qb.Reconstruction(e0, "T", spec=cmb, Lmax=800), qb.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e0, symmetrize="optimal")
+    u, v = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800), hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e0, symmetrize="optimal")
     assert np.allclose(u.N0(), v.N0(), rtol=1e-9)
     with pytest.raises(ValueError, match="symmetrize must be"):
-        qb.Reconstruction(e0, "T", symmetrize="best", **kw)
+        hiphi.Reconstruction(e0, "T", symmetrize="best", **kw)

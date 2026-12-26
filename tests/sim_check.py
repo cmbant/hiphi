@@ -1,5 +1,5 @@
 """
-End-to-end full-sky simulation check of the analytic response, N0 and N1 of `qebias.Reconstruction` (lenspyx sims).
+End-to-end full-sky simulation check of the analytic response, N0 and N1 of `hiphi.Reconstruction` (lenspyx sims).
 
 Set-up: white noise dT (pol sqrt(2) dT), beam deconvolved, lmin..lmax CMB legs,
 reconstruction L <= Lmax.  Estimators: lensing gradient ("phi") and curl ("curl") for the chosen fields.
@@ -41,10 +41,10 @@ os.environ.setdefault("OMP_NUM_THREADS", "2")
 import numpy as np  # noqa: E402
 import ducc0  # noqa: E402
 
-from qebias import FullSkyBiases as Biases, config  # noqa: E402
-from qebias import maps as qe_maps  # noqa: E402
-from qebias.estimators import lensing, teb_matrix, inverse_filter  # noqa: E402
-from qebias.spectra import camb_spectra, white_noise  # noqa: E402
+from hiphi import FullSkyBiases as Biases, config   # noqa: E402
+from hiphi import maps as qe_maps   # noqa: E402
+from hiphi.estimators import lensing, teb_matrix, inverse_filter   # noqa: E402
+from hiphi.spectra import camb_spectra, white_noise   # noqa: E402
 
 NTH = 2
 config.set_nthreads(NTH)

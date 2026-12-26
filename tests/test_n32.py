@@ -3,9 +3,9 @@ import numpy as np
 import pytest
 from conftest import setup
 
-import qebias as qb
-from qebias import spectra
-from qebias.flatsky.n32 import phi_bispectrum
+import hiphi
+from hiphi import spectra
+from hiphi.flatsky.n32 import phi_bispectrum
 
 
 def local(cl, a=1.0):
@@ -24,8 +24,8 @@ def test_pair_direct(cmb, fields, curl, exact):
         pytest.skip("needs the gradient-gradient spectra of CAMB 2.0.6")
     _, C, Cperp = spectra.matrices(cmb, 1500, perp=True)
     B = local(np.asarray(cmb["pp"]), 1e4)
-    m = qb.FlatN32(est, est, C, B, bnorm="phi", dl=60.0, qmax=700.0, gradgrad=cmb["gradgrad"] if exact else None,
-                   Cperp=Cperp if exact else None)
+    m = hiphi.FlatN32(est, est, C, B, bnorm="phi", dl=60.0, qmax=700.0, gradgrad=cmb["gradgrad"] if exact else None,
+                      Cperp=Cperp if exact else None)
     q = np.array([120.0, 70.0])
     want = m.pair_direct(100, q)
     assert np.all(np.abs(want) > 0)
@@ -39,7 +39,7 @@ def test_threads_and_symmetry(cmb):
     C = spectra.matrices(cmb, 1000)[1]
     cl = np.asarray(cmb["pp"]).copy()
     for B in (local(cl), local(np.where(np.arange(len(cl)) < 60, cl, 0))):
-        m = [qb.FlatN32(est("EB"), est("EB"), C, B, bnorm="phi", dl=20.0, qmax=500.0, nthreads=n) for n in (1, 4)]
+        m = [hiphi.FlatN32(est("EB"), est("EB"), C, B, bnorm="phi", dl=20.0, qmax=500.0, nthreads=n) for n in (1, 4)]
         a, b = (x.N32u([30, 90, 400], nq=(6, 8)) for x in m)
         assert a[0] != 0 and a[1] != 0 and a[2] == 0
         assert np.allclose(a, b, rtol=1e-12)
@@ -47,7 +47,7 @@ def test_threads_and_symmetry(cmb):
         assert np.allclose(m[0].N32u([30, 90], nq=(6, 8), half=False, single=False), ad, rtol=1e-10)
         assert np.allclose(a[:2], ad, rtol=1e-5)
     # An empty-lattice L (L = 400) does not disable half-circle reflection symmetry for the batch
-    m1 = qb.FlatN32(est("EB"), est("EB"), C, local(cl), bnorm="phi", dl=20.0, qmax=500.0, nthreads=1)
+    m1 = hiphi.FlatN32(est("EB"), est("EB"), C, local(cl), bnorm="phi", dl=20.0, qmax=500.0, nthreads=1)
     cnt = []
     orig_lp = m1.loop_P
     m1.loop_P = lambda P: (cnt.append(1), orig_lp(P))[1]
@@ -61,7 +61,7 @@ def test_threads_and_symmetry(cmb):
 def test_table(cmb):
     pytest.importorskip("scipy")
     B = local(np.asarray(cmb["kk"]))
-    T = qb.TabulatedBispectrum(B, 2500)
+    T = hiphi.TabulatedBispectrum(B, 2500)
     a, b, u = np.random.default_rng(1).uniform(size=(3, 5000))
     a = np.exp(np.log(3) + a * np.log(400))
     b = a + b * (1200 - a)
@@ -83,7 +83,7 @@ def test_table(cmb):
         f2 = (z - y) / (x + sh)
         return (1.2 + 0.7 * f0 - 0.5 * f01 + 0.3 * f0 * f2**2 + 0.9 * f2**3 - 0.4 * f0**3) / (x * y * z)
 
-    Tc = qb.TabulatedBispectrum(cubic, Lmax, Lmin=Lmin, n=(10, 9, 8), slope=1.0, shift=sh)
+    Tc = hiphi.TabulatedBispectrum(cubic, Lmax, Lmin=Lmin, n=(10, 9, 8), slope=1.0, shift=sh)
     rng = np.random.default_rng(7)
     y = np.exp(lnmin + rng.uniform(0.05, 0.95, 200) * lnr)
     x = np.exp(lnmin + rng.uniform(0.0, 1.0, 200) * (np.log(y) - lnmin))
@@ -95,7 +95,7 @@ def test_table(cmb):
     assert np.array_equal(T2(z, x, y), Tc(z, x, y))
     for bad in (dict(Lmin=0), dict(Lmin=3000), dict(n=(3, 8, 8)), dict(shift=-0.1)):
         with pytest.raises(ValueError):
-            qb.TabulatedBispectrum(B, 2500, **bad)
+            hiphi.TabulatedBispectrum(B, 2500, **bad)
 
 
 def test_single_batch_aliasing_and_fallbacks(cmb):
@@ -105,15 +105,15 @@ def test_single_batch_aliasing_and_fallbacks(cmb):
     cl = np.asarray(cmb["pp"])
     B = local(cl)
     # Extreme scale invariance in single precision and batch=1 vs batch=8
-    m_lo = qb.FlatN32(est("EB"), est("EB"), C, lambda *L: 1e-20 * B(*L), bnorm="phi", dl=20.0, qmax=300.0, nthreads=2)
-    m_hi = qb.FlatN32(est("EB"), est("EB"), C, lambda *L: 1e20 * B(*L), bnorm="phi", dl=20.0, qmax=300.0, nthreads=2)
+    m_lo = hiphi.FlatN32(est("EB"), est("EB"), C, lambda *L: 1e-20 * B(*L), bnorm="phi", dl=20.0, qmax=300.0, nthreads=2)
+    m_hi = hiphi.FlatN32(est("EB"), est("EB"), C, lambda *L: 1e20 * B(*L), bnorm="phi", dl=20.0, qmax=300.0, nthreads=2)
     v_lo = m_lo.N32u([30, 80], nq=(6, 8), single=True) * 1e20
     v_hi = m_hi.N32u([30, 80], nq=(6, 8), single=True) * 1e-20
     v_d = m_lo.N32u([30, 80], nq=(6, 8), single=False, batch=1) * 1e20
     assert np.allclose(v_lo, v_hi, rtol=1e-5) and np.allclose(v_lo, v_d, rtol=1e-5)
     # Cross-spectra (auto=False) and curl: half=None matches half=False; empty-lattice cross-spectrum keeps auto=False
     for x, y in ((est("T"), est("EB")), (est("EB"), est("EB", curl=True))):
-        mc = qb.FlatN32(x, y, C, B, bnorm="phi", dl=20.0, qmax=300.0, nthreads=2)
+        mc = hiphi.FlatN32(x, y, C, B, bnorm="phi", dl=20.0, qmax=300.0, nthreads=2)
         assert np.allclose(mc.N32u([40, 80], nq=(6, 8), single=False),
                            mc.N32u([40, 80], nq=(6, 8), half=False, single=False), rtol=1e-10)
         assert not mc._prep(201)["auto"] and mc._pack_L(x, 201)[0].nterms == 0
@@ -121,7 +121,7 @@ def test_single_batch_aliasing_and_fallbacks(cmb):
     Cn = C.copy()
     Cn[:, 1, 0] *= 1.5
     e1 = est("TEB")
-    v1, v2 = (qb.FlatN32(e1, y, Cn, B, bnorm="phi", dl=20.0, qmax=300.0).N32u([40], nq=(4, 8), single=False) for y in (e1, est("TEB")))
+    v1, v2 = (hiphi.FlatN32(e1, y, Cn, B, bnorm="phi", dl=20.0, qmax=300.0).N32u([40], nq=(4, 8), single=False) for y in (e1, est("TEB")))
     assert np.allclose(v1, v2, rtol=1e-12)
     # Integer-L packing must not extrapolate h_L past Lmax = 2*lmax into ring_P, and N32u leaves no dead scratch buffers
     assert m_lo._pack_L(m_lo.x, 201)[0].nterms == 0 and m_lo.ring_P(201, np.array([10.0, 0.0])) == 0j
@@ -130,22 +130,22 @@ def test_single_batch_aliasing_and_fallbacks(cmb):
     Ls5 = [20, 40, 60, 80, 100]
     assert np.allclose(m_lo.N32u(Ls5, nq=(4, 8), batch=2), m_lo.N32u(Ls5, nq=(4, 8), batch=5), rtol=1e-12)
     # qmax well above the cuts of the CMB: the lattice of ring_P must cover all lens modes
-    class Large(qb.FlatN32):
+    class Large(hiphi.FlatN32):
         n_P = property(lambda self: 2 * super().n_P)
 
     q = np.array([70.0, 50.0])
     Cshort = spectra.matrices(cmb, 180)[1]
-    ms, ml = (c(est("T"), est("T"), Cshort, B, bnorm="phi", dl=40.0, qmax=900.0, nthreads=1) for c in (qb.FlatN32, Large))
+    ms, ml = (c(est("T"), est("T"), Cshort, B, bnorm="phi", dl=40.0, qmax=900.0, nthreads=1) for c in (hiphi.FlatN32, Large))
     assert ml.n_P > ms.n_P and np.isclose(ms.ring_P(60, q), ml.ring_P(60, q), rtol=1e-10, atol=0)
     assert np.allclose((ms.ring32(60, q), ms.ring_P(60, q)), ms.pair_direct(60, q), rtol=1e-10)
     # Mixed-parity real auto-spectrum (lens + curl: refl=False, auto=True) and complex estimator (use_spin_red=False)
     e_l, e_c = est("EB"), est("EB", curl=True)
-    e_mix = qb.Estimator(list(e_l.terms) + list(e_c.terms), e_l.F, "lens")
-    mm = qb.FlatN32(e_mix, e_mix, C, B, bnorm="phi", dl=30.0, qmax=300.0, nthreads=1)
+    e_mix = hiphi.Estimator(list(e_l.terms) + list(e_c.terms), e_l.F, "lens")
+    mm = hiphi.FlatN32(e_mix, e_mix, C, B, bnorm="phi", dl=30.0, qmax=300.0, nthreads=1)
     assert np.allclose(mm.N32u([60], nq=(4, 8), single=False),
                        mm.N32u([60], nq=(4, 8), half=False, single=False), rtol=1e-10)
-    e_cplx = qb.Estimator(list(e_l.terms) + [qb.Term(t.A, t.B, 1j * np.asarray(t.h)) for t in e_c.terms], e_l.F, "lens")
-    mcx = qb.FlatN32(e_cplx, e_cplx, C, B, bnorm="phi", dl=30.0, qmax=300.0, nthreads=1)
+    e_cplx = hiphi.Estimator(list(e_l.terms) + [hiphi.Term(t.A, t.B, 1j * np.asarray(t.h)) for t in e_c.terms], e_l.F, "lens")
+    mcx = hiphi.FlatN32(e_cplx, e_cplx, C, B, bnorm="phi", dl=30.0, qmax=300.0, nthreads=1)
     assert not mcx._prep(60)["use_spin_red"]
     assert np.allclose((mcx.ring32(60, q), mcx.ring_P(60, q)), mcx.pair_direct(60, q), rtol=1e-10)
     assert np.allclose(mcx.N32u([60], nq=(4, 8), single=False),
@@ -154,8 +154,8 @@ def test_single_batch_aliasing_and_fallbacks(cmb):
 
 def test_mean_mirror_and_validation(cmb):
     """FlatKernels mean2u/N32_M/N32_cross mirror symmetry, tabulate with bnorm='phi', and edge-case validation."""
-    e = qb.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=200, lmax_P=200)
-    t, p, c = (qb.Reconstruction(e, f, curl=cu, spec=cmb, Lmax=220) for f, cu in (("T", False), ("EB", False), ("EB", True)))
+    e = hiphi.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=200, lmax_P=200)
+    t, p, c = (hiphi.Reconstruction(e, f, curl=cu, spec=cmb, Lmax=220) for f, cu in (("T", False), ("EB", False), ("EB", True)))
     kk = np.asarray(cmb["kk"])
     B, Ls = local(kk), [40, 140]
     for rec in (t, p, c):
@@ -165,8 +165,8 @@ def test_mean_mirror_and_validation(cmb):
             b = fn(Ls, B, nq=(16, 12), qmax=1000.0, mirror=False)
             assert np.allclose(a, b, rtol=1e-11, atol=1e-15 * np.max(np.abs(b), initial=1.0))
     # Mixed-parity estimator (mirror probe must fall back cleanly to full grid)
-    e_mix = qb.Estimator(list(p.est.terms) + list(c.est.terms), p.est.F, "lens")
-    rmix = qb.Reconstruction(e, est=e_mix, spec=cmb, Lmax=220)
+    e_mix = hiphi.Estimator(list(p.est.terms) + list(c.est.terms), p.est.F, "lens")
+    rmix = hiphi.Reconstruction(e, est=e_mix, spec=cmb, Lmax=220)
     km = rmix.bispectrum(_noise=False)
     assert np.allclose(km.N32_M(Ls, B, nq=(12, 12), qmax=1000.0, mirror=True),
                        km.N32_M(Ls, B, nq=(12, 12), qmax=1000.0, mirror=False), rtol=1e-11)
@@ -192,7 +192,7 @@ def test_mean_mirror_and_validation(cmb):
     with pytest.raises(TypeError):
         p.N32(Ls, B, unknown_opt=True)
     # Non-lensing field (amp) N32
-    amp = qb.Reconstruction(e, "T", field="amp", spec=cmb, Lmax=220)
+    amp = hiphi.Reconstruction(e, "T", field="amp", spec=cmb, Lmax=220)
     va = amp.N32([40, 140], B, **kw)
     assert np.all(np.isfinite(va)) and np.any(va != 0)
 
@@ -208,8 +208,8 @@ def test_phi_bispectrum():
 
 def test_reconstruction(cmb):
     """Consistency of the methods: parts, normalizations, cross-spectra, linearity and the correlation with the lenses."""
-    e = qb.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=300, lmax_P=300)
-    t, p = (qb.Reconstruction(e, f, spec=cmb, Lmax=320) for f in ("T", "EB"))
+    e = hiphi.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=300, lmax_P=300)
+    t, p = (hiphi.Reconstruction(e, f, spec=cmb, Lmax=320) for f in ("T", "EB"))
     kk, pp = np.asarray(cmb["kk"]), np.asarray(cmb["pp"])
     B, Ls = local(kk), [40, 200]
     kw = dict(dl=15.0, nq=(10, 8), nq_mean=(24, 16))
@@ -229,7 +229,7 @@ def test_reconstruction(cmb):
     assert np.allclose(x, y, rtol=1e-8)
     assert np.allclose(x[0], c + t.N32_cross(Ls, B, nq=(24, 16)), rtol=2e-2, atol=1e-2 * np.abs(c).max())
     # curl: no mean term with the lenses
-    w = qb.Reconstruction(e, "EB", curl=True, spec=cmb, Lmax=320)
+    w = hiphi.Reconstruction(e, "EB", curl=True, spec=cmb, Lmax=320)
     m, r = w.N32(Ls, B, parts=True, **kw)
     assert np.all(np.abs(m) < 1e-6 * np.abs(r)) and np.all(np.isfinite(r))
     with pytest.raises(ValueError, match="multipoles must be"):
@@ -238,8 +238,8 @@ def test_reconstruction(cmb):
 
 @pytest.mark.slow
 def test_convergence(cmb):
-    e = qb.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=500, lmax_P=500)
-    r = qb.Reconstruction(e, "T", spec=cmb, Lmax=500)
+    e = hiphi.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=500, lmax_P=500)
+    r = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=500)
     B = local(np.asarray(cmb["kk"]))
     a, *b = (np.array(r.N32([60, 300], B, parts=True, qmax=1200.0, **kw)) for kw in ({}, dict(dl=5.0), dict(nq=(40, 16), nq_mean=(64, 48))))
     assert all(np.allclose(a, x, rtol=0.02) for x in b)
@@ -248,10 +248,10 @@ def test_convergence(cmb):
 @pytest.mark.parametrize("fields, curl", [("T", False), ("EB", False), ("EB", True)])
 def test_n1_field(cmb, fields, curl):
     """FlatKernels.N1: that of the lenses, and of the curl and rotation (or tau) power."""
-    e = qb.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=400, lmax_P=400)
-    r = qb.Reconstruction(e, fields, curl=curl, spec=cmb, Lmax=400)
+    e = hiphi.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=400, lmax_P=400)
+    r = hiphi.Reconstruction(e, fields, curl=curl, spec=cmb, Lmax=400)
     k, Ls = r.bispectrum(), [50, 200, 350]
-    n1 = r.flat.N1u_points(Ls, r.clpp, dl=8.0) / np.abs(r.flat.response(Ls)) ** 2 * qb.field_norm(np.array(Ls), "kappa", r.field) ** 2
+    n1 = r.flat.N1u_points(Ls, r.clpp, dl=8.0) / np.abs(r.flat.response(Ls)) ** 2 * hiphi.field_norm(np.array(Ls), "kappa", r.field) ** 2
     a = k.N1(Ls, r.clpp, qmax=800.0)                           # (the lenses of N1u_points reach 2 lmax)
     assert np.allclose(a, n1, rtol=0.03, atol=0.02 * np.abs(n1).max()), a / n1
     cl = np.asarray(cmb["pp"]) / 1000

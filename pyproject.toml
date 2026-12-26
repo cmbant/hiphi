@@ -3,9 +3,9 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "qebias"
+name = "hiphi"
 dynamic = ["version"]
-description = "Biases of CMB quadratic estimators with general separable weights, and quadratic and iterative lensing reconstruction, on the full and flat sky"
+description = "High-fidelity CMB lensing reconstruction with quadratic and iterative estimators, and their responses and biases, on the full and flat sky"
 readme = "README.md"
 requires-python = ">=3.10"
 classifiers = [
@@ -19,7 +19,7 @@ classifiers = [
 dependencies = ["numpy>=1.24", "scipy>=1.10", "ducc0>=0.42"]
 
 [project.urls]
-Homepage = "https://github.com/cmbant/CosmologyProjects/tree/master/qebias"
+Homepage = "https://github.com/cmbant/CosmologyProjects/tree/master/hiphi"
 
 [project.optional-dependencies]
 camb = ["camb>=2.0"]
@@ -27,15 +27,15 @@ examples = ["camb>=2.0", "matplotlib", "jupyter"]
 test = ["pytest", "camb>=2.0"]
 
 [tool.setuptools.dynamic]
-version = { attr = "qebias.__version__" }
+version = { attr = "hiphi.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-"qebias.fullsky" = ["_smaps.c"]
-"qebias.flatsky" = ["_bispec.c"]
-"qebias.iterative" = ["_hodlr.c", "_tiles.c", "_flat.c"]
+"hiphi.fullsky" = ["_smaps.c"]
+"hiphi.flatsky" = ["_bispec.c"]
+"hiphi.iterative" = ["_hodlr.c", "_tiles.c", "_flat.c"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

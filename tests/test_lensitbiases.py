@@ -1,5 +1,5 @@
 """Flat-sky response and N1 against lensitbiases (github.com/NextGenCMB/lensitbiases).  Optional and off by default:
-runs only when LENSITBIASES is set to a lensitbiases checkout (lensitbiases is not a requirement of qebias).  Both with |l| = l (shift 0) and lensed-gradient weights; temperature and GMV."""
+runs only when LENSITBIASES is set to a lensitbiases checkout (lensitbiases is not a requirement of hiphi).  Both with |l| = l (shift 0) and lensed-gradient weights; temperature and GMV."""
 import os
 import sys
 
@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from conftest import setup
-from qebias import FlatSkyBiases
+from hiphi import FlatSkyBiases
 
 if not os.environ.get("LENSITBIASES"):
     pytest.skip("optional lensitbiases comparison: set LENSITBIASES to its checkout", allow_module_level=True)

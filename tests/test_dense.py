@@ -1,13 +1,13 @@
 """
 Exact brute-force (dense linear algebra) reference for the response, N0 and N1 of quadratic estimators at low lmax,
-independent of the real-space derivation of qebias.fullsky, and comparison with FullSkyBiases.
+independent of the real-space derivation of hiphi.fullsky, and comparison with FullSkyBiases.
 
 Sky: real DOFs x of the T, E, B harmonic coefficients (l <= lmax; E, B only l >= 2), orthonormal:
     a_l0 = x_(l,0,re),   a_lm = (x_(l,m,re) + i x_(l,m,im)) / sqrt(2)  (m > 0),   a_l,-m = (-1)^m conj(a_lm);
 so <x x^T> = C (block diagonal, the 3x3 TEB spectrum matrix C_l on each (l, m, re/im) block).
 Lenses: phi = sum_alpha p_alpha Y_alpha with the same real DOFs alpha = (L', M', re/im), <p p^T> = C^phiphi_L'.
 
-  * Q^{LM}: xbar_LM(x) = x^T Q^{LM} x, from qebias.maps.qe_alm by polarization on basis vectors (complex symmetric).
+  * Q^{LM}: xbar_LM(x) = x^T Q^{LM} x, from hiphi.maps.qe_alm by polarization on basis vectors (complex symmetric).
   * D_alpha: matrix of x -> grad Y_alpha . grad X (covariant on spin 2), map level:
         delta _sX = (1/2) [eth phi ethbar _sX + ethbar phi eth _sX],
     eth sY_lm = sqrt((l-s)(l+s+1)) (s+1)Y_lm, ethbar sY_lm = -sqrt((l+s)(l-s+1)) (s-1)Y_lm  [checked here by finite
@@ -29,9 +29,9 @@ import time
 import numpy as np
 import pytest
 
-from qebias import estimators as legs
-from qebias import maps as qm
-from qebias import FullSkyBiases as Biases
+from hiphi import estimators as legs
+from hiphi import maps as qm
+from hiphi import FullSkyBiases as Biases
 
 FIELDS = "TEB"
 
@@ -230,7 +230,7 @@ def check_gaunt(n=12, lmax=5, Lp=6, seed=4):
 
 # ---------------------------------------------------------------- quadratic forms
 def Q_matrices(est, dofs, Lmax):
-    """Q[L, Lmax + M] (n, n) with xbar_LM = x^T Q x, by polarization of qebias.maps.qe_alm on DOF basis vectors."""
+    """Q[L, Lmax + M] (n, n) with xbar_LM = x^T Q x, by polarization of hiphi.maps.qe_alm on DOF basis vectors."""
     n = dofs.n
     grid = qm.GLGrid(2 * est.lmax + Lmax, max(est.lmax, Lmax) + 4, nthreads=1)
     e = np.eye(n)
@@ -420,7 +420,7 @@ def run(lmax=5, extra=3, seed=7):
             (N0x, _), (N1x, _) = dense_all(xn, xn)
             (N0y, _), (N1y, _) = dense_all(yn, yn)
             s0, s1 = np.sqrt(np.abs(N0x * N0y)), np.sqrt(np.abs(N1x * N1y))
-        print(f"\n=== x={xn}  y={yn}   (qebias {tn:.1f}s, dense {td:.1f}s)"
+        print(f"\n=== x={xn}  y={yn}   (hiphi {tn:.1f}s, dense {td:.1f}s)"
               + ("   [R expected 0: |R|/R_phi scale]" if zeroR else "")
               + ("   [N0, N1 expected 0: |.|/sqrt(xx yy)]" if zeroN else ""))
         print("  L         R_dense            rel(R)  Mspr(R) resid(R) |          N0u_dense         rel(N0) Mspr(N0) |"
@@ -448,7 +448,7 @@ def run(lmax=5, extra=3, seed=7):
             print(f"{L:3d} {rs} | {N0d[L].real:+.8e}{N0d[L].imag:+.1e}j {r0:8.1e} {sp0:8.1e} |"
                   f" {N1d[L].real:+.8e}{N1d[L].imag:+.1e}j {r1:8.1e} {sp1:8.1e}")
         summary.append((xn, yn, *worst))
-    print("\nresponse to the curl potential, qebias vs dense (worst relative difference over L):")
+    print("\nresponse to the curl potential, hiphi vs dense (worst relative difference over L):")
     curl_worst = 0.0
     for name in est:
         if name.startswith("rand"):

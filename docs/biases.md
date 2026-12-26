@@ -31,7 +31,7 @@ spectra (`perp=False` leaves them out), so the estimator is normalized by its ac
 
 ## Your own spectra
 
-Without `spec` the spectra come from CAMB, and are cached in `$QEBIAS_CACHE` (default `~/.cache/qebias`). The default
+Without `spec` the spectra come from CAMB, and are cached in `$HIPHI_CACHE` (default `~/.cache/hiphi`). The default
 model is H0 = 67.5, ombh2 = 0.022, omch2 = 0.122, mnu = 0.06 eV, tau = 0.055, As = 2.1e-9, ns = 0.965 with non-linear
 lensing; keywords (`H0=70`, ...) or `camb_pars` change it.
 
@@ -78,7 +78,7 @@ responses. `B(L1, L2, L3)` is a function of arrays of multipoles: the bispectrum
 deflection (`bnorm=`).
 
 ```python
-B = qb.LensBispectrum()                                           # non-linear structure and post-Born lensing, from CAMB
+B = hiphi.LensBispectrum()                                        # non-linear structure and post-Born lensing, from CAMB
 N32 = rec.N32([100, 300, 1000], B)
 lss = rec.N32([100, 300, 1000], B.select("lss", "tree"))   # from one of the parts
 ```
@@ -90,7 +90,7 @@ part is that of Pratten & Lewis (2016), in its full-sky form with L(L + 1) in pl
 
 `N32` interpolates a `LensBispectrum` from a table, which is made at the first call (about 2 s) and kept.
 `tabulate=True` makes one for your own slow function, which must then be defined to 2 Lmax; for several calls, pass
-`qb.TabulatedBispectrum(B, Lmax)` instead. `parts=True` returns separately the mean term (one estimator at first and
+`hiphi.TabulatedBispectrum(B, Lmax)` instead. `parts=True` returns separately the mean term (one estimator at first and
 one at second order in the lenses) and the pair term (a ring of a first- and a second-order link). RDN0 removes
 neither. `rec.N32_cross(Ls, B)` is the bias of the cross-spectrum with an external field a, such as galaxies, with `B`
 the bispectrum of two lens modes and a (`L3`). For lmax 3000 and 12 multipoles N32 takes about 10 s for T and 50 s for
@@ -98,24 +98,24 @@ GMV on two threads.
 
 ## Dependence on the spectra
 
-- `qb.cmb_derivatives(rec, edges)`: derivatives of ln R^2 (the response squared, as it enters the power spectrum) and of
+- `hiphi.cmb_derivatives(rec, edges)`: derivatives of ln R^2 (the response squared, as it enters the power spectrum) and of
   N1 with respect to the CMB spectra in bands of `l(l+1) C_l / 2 pi`, for a fixed estimator and normalization, to
   marginalize over the CMB spectra in a lensing likelihood. `n1=False` is much faster.
-- `qb.lensing_derivatives(rec, edges, camb)`: total derivatives of ln R^2 and N1 with respect to ln C^phiphi in bands of
-  the lens multipole, for `camb` a `qb.CambLensing` with the model of the spectra. Unlike `rec.N1(matrix=True)` they
+- `hiphi.lensing_derivatives(rec, edges, camb)`: total derivatives of ln R^2 and N1 with respect to ln C^phiphi in bands of
+  the lens multipole, for `camb` a `hiphi.CambLensing` with the model of the spectra. Unlike `rec.N1(matrix=True)` they
   include the change of the lensed gradient spectra.
 - `Reconstruction(exp, est=rec.est, spec=other)`: the biases of the same estimator for a sky with other spectra.
 
 ## Model of iterative reconstruction
 
-`qb.IterativeLensing(exp, fields, n_iter=4)` is the usual analytic model of iterative (MAP) reconstruction. Each step
+`hiphi.IterativeLensing(exp, fields, n_iter=4)` is the usual analytic model of iterative (MAP) reconstruction. Each step
 rebuilds the estimator, filter and true response from the CMB lensed only by the residual C^phiphi (1 - W), with W =
 C^phiphi / (C^phiphi + N0) of the previous step, and the lensing B modes from E modes that the survey does not measure,
 which cannot be removed (`unresolved_E=False` leaves them out: N0 is then 12-17% too low for EB at 1.4 muK-arcmin and
 lmax 1000, and 2% at lmax 2000).
 
 ```python
-it = qb.IterativeLensing(exp, "EB", n_iter=4)
+it = hiphi.IterativeLensing(exp, "EB", n_iter=4)
 N0_qe, N0_it = it.N0s[0], it.N0s[-1]
 N1_qe, N1_it = it.N1(flat=True, step=0), it.N1(flat=True)   # L = 0..Lmax
 ```
@@ -134,17 +134,17 @@ normalized cross-spectrum is N_L / (R^x_L conj(R^y_L)).
 
 ```python
 import numpy as np
-import qebias as qb
+import hiphi
 
-exp = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=3000, lmax_P=3000)
+exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=3000, lmax_P=3000)
 lmax = exp.lmax
-spec = qb.spectra.camb_spectra(2 * lmax)               # needs camb; or supply your own spectra (C^phiphi to 2 lmax)
+spec = hiphi.spectra.camb_spectra(2 * lmax)            # needs camb; or supply your own spectra (C^phiphi to 2 lmax)
 NT, NP = exp.noise(lmax)
-Ctot, Cg, Cp = qb.spectra.matrices(spec, lmax, NT, NP, perp=True)  # observed, response and perpendicular matrices
-F = qb.inverse_filter(Ctot, exp.lmin, exp.lmax_T, exp.lmax_P, joint=True)
-gmv = qb.lensing(lmax, Cg, F, "TEB")                   # GMV lensing estimator; curl=True for the curl estimator
+Ctot, Cg, Cp = hiphi.spectra.matrices(spec, lmax, NT, NP, perp=True)  # observed, response and perpendicular matrices
+F = hiphi.inverse_filter(Ctot, exp.lmin, exp.lmax_T, exp.lmax_P, joint=True)
+gmv = hiphi.lensing(lmax, Cg, F, "TEB")                # GMV lensing estimator; curl=True for the curl estimator
 
-lb = qb.LensingBiases(gmv, gmv, Ctot, Cg, Cperp=Cp)
+lb = hiphi.LensingBiases(gmv, gmv, Ctot, Cg, Cperp=Cp)
 R = lb.response().real
 L = np.arange(len(R))
 with np.errstate(divide="ignore", invalid="ignore"):   # R_0 = 0
@@ -154,4 +154,4 @@ n1u, dn1 = lb.N1u(spec["pp"], matrix=True)
 N1 = n1u.real * norm
 ```
 
-`qb.set_nthreads(n)` sets the threads of the transforms and kernels (default `OMP_NUM_THREADS`, else all cores).
+`hiphi.set_nthreads(n)` sets the threads of the transforms and kernels (default `OMP_NUM_THREADS`, else all cores).

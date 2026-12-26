@@ -2,9 +2,9 @@
 import numpy as np
 import pytest
 
-import qebias as qb
+import hiphi
 import test_dense as td
-from qebias import estimators as E
+from hiphi import estimators as E
 
 
 def test_dense(lmax=5, Lp=4, tol=1e-9):
@@ -15,8 +15,8 @@ def test_dense(lmax=5, Lp=4, tol=1e-9):
     dense = td.Dense(lmax, Ctot, Cresp, Lp)
     L, clpp = np.arange(2, dense.Lmax + 1), np.array([0, 1.0, 0.5, 0.2, 0.1])
     for kind in ("shear", "dilation"):
-        x = qb.squeezed(lmax, Cw, F, kind)
-        fb = qb.FullSkyBiases(x, x, Ctot, Cresp, dense.Lmax)
+        x = hiphi.squeezed(lmax, Cw, F, kind)
+        fb = hiphi.FullSkyBiases(x, x, Ctot, Cresp, dense.Lmax)
         for a, b in ((fb.response()[1:Lp + 1], td.m_stats(dense.response(x)[0], dense.Lmax)[0][1:Lp + 1]),
                      (fb.N0u()[L], td.m_stats(dense.N0u(x, x), dense.Lmax)[0][L]),
                      (fb.N1u_exact(clpp, Lpmax=Lp)[L], td.m_stats(dense.N1u(x, x, clpp), dense.Lmax)[0][L])):
@@ -25,17 +25,17 @@ def test_dense(lmax=5, Lp=4, tol=1e-9):
 
 def test_flat_weights(cmb):
     """The response on the flat sky against a direct integral of the weights over l, and the full sky."""
-    e = qb.Experiment(delta_T=6.0, fwhm=1.4, lmin=100, lmax_T=1500, lmax_P=1500)
+    e = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=100, lmax_T=1500, lmax_P=1500)
     Ls = np.array([50, 200, 500])
     l1 = np.arange(100, 1501.0)
     th = np.linspace(0, 2 * np.pi, 1440, endpoint=False)
     out = {}
     for kind in ("shear", "dilation"):
-        r = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights=f"squeezed-{kind}")
+        r = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights=f"squeezed-{kind}")
         C, dC = r.Clen[:, 0, 0], np.arange(1501) * np.gradient(r.Clen[:, 0, 0])
         G, F = r.Cresp[:, 0, 0], 1 / np.maximum(r.Ctot[:, 0, 0], 1e-30)
         want = []
-        r0 = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights=f"squeezed-{kind}", perp=False)
+        r0 = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights=f"squeezed-{kind}", perp=False)
         for L in Ls + 0.5:                             # (the spectra at |l| - 1/2, as in the package)
             l, t = l1[:, None] + 0.5, th[None]
             l2 = np.sqrt(L ** 2 + l ** 2 - 2 * L * l * np.cos(t)) - 0.5
@@ -51,17 +51,17 @@ def test_flat_weights(cmb):
         if kind == "shear":
             assert np.allclose(r.full.N0u()[10:40].real / r.response()[10:40], 1, atol=0.1)
         out[kind] = r
-    qe = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000)
+    qe = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=1000)
     for r in out.values():
         assert np.all(r.N0()[10:500] > qe.N0()[10:500])
         assert np.all(np.isfinite(r.N1(flat=True)[2:]))
     # a much smaller response to sources than the usual estimator (zero for L << l)
     rs = [np.abs(x.response("src")[20:100] / x.response()[20:100]) for x in (out["shear"], qe)]
     assert np.all(rs[0] < 0.35 * rs[1])
-    two = qb.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights="squeezed-shear", exp_grad=e, symmetrize=True)
+    two = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=1000, weights="squeezed-shear", exp_grad=e, symmetrize=True)
     assert np.allclose(two.N0()[2:], out["shear"].N0()[2:], rtol=1e-10)
     for kw in (dict(fields="TEB"), dict(field="amp"), dict(curl=True)):
         with pytest.raises(ValueError, match="temperature estimator"):
-            qb.Reconstruction(e, **{"fields": "T", **kw}, spec=cmb, weights="squeezed-shear")
+            hiphi.Reconstruction(e, **{"fields": "T", **kw}, spec=cmb, weights="squeezed-shear")
     with pytest.raises(ValueError, match="kind"):
-        qb.squeezed(10, np.zeros((11, 3, 3)), np.zeros((11, 3, 3)), "m4")
+        hiphi.squeezed(10, np.zeros((11, 3, 3)), np.zeros((11, 3, 3)), "m4")

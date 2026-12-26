@@ -1,5 +1,5 @@
 """Builds the C kernels when a C compiler is available; without one the package still installs and compiles the kernels
-at first use (qebias/fullsky/_clib.py)."""
+at first use (hiphi/fullsky/_clib.py)."""
 import hashlib
 import os
 import sys
@@ -14,11 +14,11 @@ class OptionalBuildExt(build_ext):
         try:
             super().build_extension(ext)
         except Exception as e:      # noqa: BLE001
-            print(f"qebias: building {ext.name} failed ({e}); it will be compiled at first use", file=sys.stderr)
+            print(f"hiphi: building {ext.name} failed ({e}); it will be compiled at first use", file=sys.stderr)
 
 
 omp = [] if sys.platform == "darwin" else ["-fopenmp"]
-if os.environ.get("QEBIAS_NATIVE", "1") == "1":
+if os.environ.get("HIPHI_NATIVE", "1") == "1":
     arch = ["-march=native"]
 elif sysconfig.get_platform().endswith(("x86_64", "amd64")):
     arch = ["-mavx2", "-mfma"]          # to run elsewhere, e.g. wheels (a CPU without AVX2 compiles the kernels at first use)
@@ -31,10 +31,10 @@ def ext(name, src):
     updated source (editable installs) and recompile instead of silently using stale kernels."""
     with open(src, "rb") as f:
         tag = hashlib.sha1(f.read()).hexdigest()
-    return Extension(name, [src], define_macros=[("QEBIAS_PYMODULE", "1"), ("QEBIAS_SRC_HASH", f'"{tag}"')],
-                     depends=["src/qebias/_module.h"], extra_compile_args=["-O3"] + arch + omp, extra_link_args=omp,
+    return Extension(name, [src], define_macros=[("HIPHI_PYMODULE", "1"), ("HIPHI_SRC_HASH", f'"{tag}"')],
+                     depends=["src/hiphi/_module.h"], extra_compile_args=["-O3"] + arch + omp, extra_link_args=omp,
                      libraries=["m"])
 
 
 kernels = ("fullsky._smaps", "flatsky._bispec", "iterative._hodlr", "iterative._tiles", "iterative._flat")
-setup(ext_modules=[ext(f"qebias.{k}", f"src/qebias/{k.replace('.', '/')}.c") for k in kernels], cmdclass={"build_ext": OptionalBuildExt})
+setup(ext_modules=[ext(f"hiphi.{k}", f"src/hiphi/{k.replace('.', '/')}.c") for k in kernels], cmdclass={"build_ext": OptionalBuildExt})

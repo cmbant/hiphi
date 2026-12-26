@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from conftest import setup
-from qebias import FlatSkyBiases, FullSkyBiases, spectra
+from hiphi import FlatSkyBiases, FullSkyBiases, spectra
 
 
 @pytest.fixture(scope="module")
@@ -53,7 +53,7 @@ def test_n1_lowL_vs_exact_perp(cmb, lmax=10):
 
 
 def _c_mp_x(s, t, Cg, Cp, l):
-    """(C^-(s,t), C^+(s,t)) in qebias's _sX convention from the full-sky lensed gradient spectra (C_par +- C_perp)."""
+    """(C^-(s,t), C^+(s,t)) in hiphi's _sX convention from the full-sky lensed gradient spectra (C_par +- C_perp)."""
     tt, ee, bb, te = Cg[l, 0, 0], Cg[l, 1, 1], Cg[l, 2, 2], Cg[l, 0, 1]
     eb_p, tb_p = Cp[l, 1, 2], Cp[l, 0, 2]
     if (s, t) == (0, 0):
@@ -142,7 +142,7 @@ def test_fullsky_n1_perp_vs_dense_3j(cmb, lmax=4):
     with Cperp (both perp_EB and perp_TB, lensing, curl, perp_weights, and cross-spectrum)."""
     from sympy.physics.wigner import wigner_3j
     from test_dense import DOFs, Q_matrices, phi_dofs
-    from qebias import inverse_filter, lensing
+    from hiphi import inverse_filter, lensing
 
     cache = {}
 
