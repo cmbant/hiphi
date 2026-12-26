@@ -85,8 +85,8 @@ def field_norm(L, norm, field):
 
 
 def _check_input_spectra(spec, lmax):
-    """Errors for spectra that are not finite, or auto-spectra that are negative, at 2 <= l <= lmax, and warnings for
-    those that look like D_l = l(l+1)C_l/2pi, or a lensing spectrum that is not raw C^phiphi."""
+    """Errors for spectra that are not finite (for 2 <= l <= lmax, or 2 lmax for C^phiphi) or auto-spectra that are negative,
+    and warnings for those that look like D_l = l(l+1)C_l/2pi, or a lensing spectrum that is not raw C^phiphi."""
     for k, C in spec.items():
         if (k.startswith(("len_", "grad_", "perp_", "unl_")) or k == "pp") and np.ndim(C) == 1:
             top = 2 * lmax + 1 if k == "pp" else lmax + 1

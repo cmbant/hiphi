@@ -158,6 +158,9 @@ def test_many_dynamic_range():
     r = corr.wig_many([(a, 0, 2), (b, 0, -2)], th)
     ref = corr.wig(a, th, 0, 2)
     assert np.abs(r[0] - ref).max() < 1e-12 * np.abs(ref).max()
+    with np.errstate(over="raise", invalid="raise"):        # (the inverse of a subnormal size overflows)
+        r = corr.wig_many([(a, 0, 2), (1e-310 * a, 0, -2)], th)
+    assert np.allclose(r[1] * 1e300 * 1e10, corr.wig(a, th, 0, -2), rtol=1e-6)
 
 
 def test_many_empty():
