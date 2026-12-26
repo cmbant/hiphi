@@ -204,10 +204,10 @@ def test_quadrant_bandlimited_and_single_scaling(ests):
     """Automatic quadrant=None is not fooled when C^phiphi vanishes at the midpoint radius (asymmetric estimator with
     band-limited clpp); single=True stays accurate under extreme spectrum scaling; N2u checks estimator Lmax."""
     E, Cg_ext, clpp = ests
-    # 1. Band-limited clpp supported only on [2, 100] with qmax = 900: midpoint r0 has C^pp(r0) == 0
+    # 1. C^phiphi only at L <= 100, with the middle one of the lens modes beyond its reach (2 lmax + 100), where the integrand vanishes
     cl_band = clpp.copy()
     cl_band[101:] = 0.0
-    m = FlatN2(E["gen"], E["gen"], Cg_ext, cl_band, dl=40.0, qmax=900.0)
+    m = FlatN2(E["gen"], E["gen"], Cg_ext, cl_band, dl=40.0, qmax=2000.0)
     a_full = m.N2u([50], nq=(12, 8), quadrant=False, single=False)
     a_auto = m.N2u([50], nq=(12, 8), quadrant=None, single=False)
     a_quad = m.N2u([50], nq=(12, 8), quadrant=True, single=False)
