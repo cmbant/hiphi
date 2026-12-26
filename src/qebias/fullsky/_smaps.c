@@ -23,47 +23,18 @@ static inline void geom(double sc, double cc, double st, double ct, double sp, d
     else { *ec = 1.0; *ey = cb < 0 ? -1.0 : 1.0; }   /* coincident / antipodal points: limit along the meridian */
 }
 
-static inline void profiles(double beta, double complex ec, double complex ey, int nprof, long ngrid, double dx,
-                            int pad, const double *tab, const int *psc, const int *psy, double complex *out) {
-    double t = beta / dx + pad;
-    long i = (long)floor(t);
-    double f = t - (double)i, w[6];
-    double fm2 = f + 2, fm1 = f + 1, f0 = f, f1 = f - 1, f2 = f - 2, f3 = f - 3;
-    w[0] = -fm1 * f0 * f1 * f2 * f3 / 120.0;
-    w[1] = fm2 * f0 * f1 * f2 * f3 / 24.0;
-    w[2] = -fm2 * fm1 * f1 * f2 * f3 / 12.0;
-    w[3] = fm2 * fm1 * f0 * f2 * f3 / 12.0;
-    w[4] = -fm2 * fm1 * f0 * f1 * f3 / 24.0;
-    w[5] = fm2 * fm1 * f0 * f1 * f2 / 120.0;
-    if (i < 2) i = 2;
-    if (i > ngrid - 4) i = ngrid - 4;
-    double complex pc[9], py[13];           /* ec^k, k = -4..4;  conj(ey)^k, k = -6..6 */
-    pc[4] = 1.0; py[6] = 1.0;
-    for (int k = 1; k <= 4; k++) { pc[4 + k] = pc[3 + k] * ec; pc[4 - k] = conj(pc[4 + k]); }
-    double complex cey = conj(ey);
-    for (int k = 1; k <= 6; k++) { py[6 + k] = py[5 + k] * cey; py[6 - k] = conj(py[6 + k]); }
-    for (int p = 0; p < nprof; p++) {
-        const double *T = tab + (long)p * ngrid + i - 2;
-        double v = w[0] * T[0] + w[1] * T[1] + w[2] * T[2] + w[3] * T[3] + w[4] * T[4] + w[5] * T[5];
-        out[p] = v * pc[4 + psc[p]] * py[6 + psy[p]];
-    }
-}
-
-/* S for one pair: profiles of leg a (x, 6 per component) and leg c (y), matched components */
-static inline double complex sfun(const double complex *a, const double complex *c) {
-    return a[0] * conj(c[1]) + conj(c[0]) * a[1] + a[3] * conj(c[5]) + a[2] * conj(c[4])
-           + conj(c[2]) * a[4] + conj(c[3]) * a[5];
-}
-
 /* The exported kernels below return 0 on success and nonzero when a heap allocation failed (the output is then
    incomplete; the Python wrappers raise MemoryError). Inside parallel regions a thread whose allocation fails sets
    its flag (OR-reduced into `status`), skips its work and still takes part in every worksharing construct. */
 
 #define BLK 32    /* points per ring evaluated together, so that the loops over them vectorize */
-/* phase-free profiles: every term of sfun pairs equal sy, so S = P sum_b q^b [R0 + q R+ + conj(q) R-] with real R,
+/* The kernel S of a pair of legs a (at x) and c (at y) is the sum over the sky components b of
+   a0 conj(c1) + conj(c0) a1 + a3 conj(c5) + a2 conj(c4) + conj(c2) a4 + conj(c3) a5
+   for the 6 profiles of each.  Every term pairs equal spins at y, so S = P sum_b q^b [R0 + q R+ + conj(q) R-] with real R,
    P = ec_a^sA conj(ec_c^sC) and q = conj(ey_a) ey_c */
 typedef struct { double ec_r[9][BLK], ec_i[9][BLK]; double ey_r[BLK], ey_i[BLK]; } pts_t;
 
+/* interpolation weights and spin phases of point jj at separation beta (between grid points of the table) */
 static inline void fill_pt(int jj, double beta, double complex ec, double complex ey, long ngrid, double dx, int pad,
                            int *idx, double w[6][BLK], pts_t *P) {
     double t = beta / dx + pad;
@@ -105,22 +76,32 @@ static inline void interp_blk(int bn, int nprof, const double *T, const int *idx
         for (int jj = 0; jj < bn; jj++) v[(long)p * BLK + jj] = tmp[(long)jj * nprof + p];
 }
 
-/* S of one pair at bn points: leg a from (va, Pa), leg c from (vc, Pc) */
-static inline void pair_blk(int bn, const double *va, const double *vc, const int *ja, const int *jc,
-                            int sA, int sC, const pts_t *Pa, const pts_t *Pc, double *restrict Sr,
-                            double *restrict Si) {
-    double qr[BLK], qi[BLK], q2r[BLK], q2i[BLK], tr[BLK], ti[BLK];
+/* S of one pair at bn points: leg a from (va, Pa), leg c from (vc, Pc), with precomputed
+   q = conj(ey_a) * ey_c (qr, qi) and q^2 (q2r, q2i), scaled in imaginary part by q_sgn (+1 or -1 for conj(q)). */
+typedef struct { int ja[3], jc[3], sA, sC; } pair_info_t;
+
+static inline void compute_q(int bn, const pts_t *Pa, const pts_t *Pc,
+                             double *restrict qr, double *restrict qi,
+                             double *restrict q2r, double *restrict q2i) {
     #pragma omp simd
     for (int k = 0; k < bn; k++) {
         qr[k] = Pa->ey_r[k] * Pc->ey_r[k] + Pa->ey_i[k] * Pc->ey_i[k];
         qi[k] = Pa->ey_r[k] * Pc->ey_i[k] - Pa->ey_i[k] * Pc->ey_r[k];
         q2r[k] = qr[k] * qr[k] - qi[k] * qi[k];
-        q2i[k] = 2 * qr[k] * qi[k];
-        tr[k] = 0; ti[k] = 0;
+        q2i[k] = 2.0 * qr[k] * qi[k];
     }
+}
+
+static inline void pair_blk_q(int bn, const double *va, const double *vc, const pair_info_t *pi,
+                              const pts_t *Pa, const pts_t *Pc, const double *qr, const double *qi,
+                              const double *q2r, const double *q2i, double q_sgn,
+                              double *restrict Sr, double *restrict Si) {
+    double tr[BLK], ti[BLK];
+    #pragma omp simd
+    for (int k = 0; k < bn; k++) { tr[k] = 0.0; ti[k] = 0.0; }
     for (int j = 0; j < 3; j++) {
-        if (ja[j] < 0 || jc[j] < 0) continue;
-        const double *a = va + (long)ja[j] * BLK, *c = vc + (long)jc[j] * BLK;
+        if (pi->ja[j] < 0 || pi->jc[j] < 0) continue;
+        const double *a = va + (long)pi->ja[j] * BLK, *c = vc + (long)pi->jc[j] * BLK;
         #define A(n) a[(n) * BLK + k]
         #define C(n) c[(n) * BLK + k]
         if (j == 0) {
@@ -128,14 +109,14 @@ static inline void pair_blk(int bn, const double *va, const double *vc, const in
             for (int k = 0; k < bn; k++) {
                 double r0 = A(0) * C(1) + C(0) * A(1), rp = A(3) * C(5) + C(3) * A(5), rm = A(2) * C(4) + C(2) * A(4);
                 tr[k] += r0 + qr[k] * (rp + rm);
-                ti[k] += qi[k] * (rp - rm);
+                ti[k] += (q_sgn * qi[k]) * (rp - rm);
             }
         } else {
-            double sg = j == 1 ? 1.0 : -1.0;
+            double sg = (j == 1 ? 1.0 : -1.0) * q_sgn;
             #pragma omp simd
             for (int k = 0; k < bn; k++) {
                 double r0 = A(0) * C(1) + C(0) * A(1), rp = A(3) * C(5) + C(3) * A(5), rm = A(2) * C(4) + C(2) * A(4);
-                double x = r0 + qr[k] * (rp + rm), y = qi[k] * (rp - rm), zi = sg * q2i[k];
+                double x = r0 + qr[k] * (rp + rm), y = (q_sgn * qi[k]) * (rp - rm), zi = sg * q2i[k];
                 tr[k] += q2r[k] * x - zi * y;
                 ti[k] += q2r[k] * y + zi * x;
             }
@@ -143,25 +124,45 @@ static inline void pair_blk(int bn, const double *va, const double *vc, const in
         #undef A
         #undef C
     }
-    const double *ar = Pa->ec_r[4 + sA], *ai = Pa->ec_i[4 + sA], *cr = Pc->ec_r[4 + sC], *ci = Pc->ec_i[4 + sC];
+    const double *ar = Pa->ec_r[4 + pi->sA], *ai = Pa->ec_i[4 + pi->sA],
+                 *cr = Pc->ec_r[4 + pi->sC], *ci = Pc->ec_i[4 + pi->sC];
     #pragma omp simd
     for (int k = 0; k < bn; k++) {
-        double pr = ar[k] * cr[k] + ai[k] * ci[k], pi = ai[k] * cr[k] - ar[k] * ci[k];
-        Sr[k] = pr * tr[k] - pi * ti[k];
-        Si[k] = pr * ti[k] + pi * tr[k];
+        double pr = ar[k] * cr[k] + ai[k] * ci[k], pim = ai[k] * cr[k] - ar[k] * ci[k];
+        Sr[k] = pr * tr[k] - pim * ti[k];
+        Si[k] = pr * ti[k] + pim * tr[k];
+    }
+}
+
+static inline void build_pair_info(int npair, const int *pa, const int *pc_, const int *comp,
+                                   const int *ofs, const int *psc, pair_info_t *pinfo) {
+    for (int q = 0; q < npair; q++) {
+        int a = pa[q], c = pc_[q], sA = 0, sC = 0;
+        for (int j = 0; j < 3; j++) {
+            int ja = comp[3 * a + j] < 0 ? -1 : ofs[a] + 6 * comp[3 * a + j];
+            int jc = comp[3 * c + j] < 0 ? -1 : ofs[c] + 6 * comp[3 * c + j];
+            pinfo[q].ja[j] = ja;
+            pinfo[q].jc[j] = jc;
+            if (ja >= 0) sA = psc[ja];
+            if (jc >= 0) sC = psc[jc];
+        }
+        pinfo[q].sA = sA;
+        pinfo[q].sC = sC;
     }
 }
 
 /* legs: ofs[leg] = first profile of the leg, comp[leg*3 + j] = index of the block (6 profiles) of sky component j
    (j = 0, +2, -2) within the leg, or -1 if absent. */
-/* tab here is (ngrid, nprof), the transpose of the table of the flat-sky kernels */
+/* tab here is (ngrid, nprof), transposed so that the 6-point sum runs over contiguous profiles */
 int s_maps_r(int nring, const double *theta, const double *wr, int nphi, double tc, int nprof, long ngrid,
               double dx, int pad, const double *tab, const int *psc, const int *ofs,
               const int *comp, int npair, const int *pa, const int *pc_, double *F, int nthreads) {
     double sc = sin(tc), cc = cos(tc);
     int nh = nphi / 2, nq = nh / 2 + 1;
     double *sp_tab = (double *)malloc((size_t)nq * 2 * sizeof(double));
-    if (!sp_tab) return 1;
+    pair_info_t *pinfo = (pair_info_t *)malloc((size_t)(npair > 0 ? npair : 1) * sizeof(pair_info_t));
+    if (!sp_tab || !pinfo) { free(sp_tab); free(pinfo); return 1; }
+    build_pair_info(npair, pa, pc_, comp, ofs, psc, pinfo);
     double *cp_tab = sp_tab + nq;
     double dphi = 2 * M_PI / nphi;
     for (int ip = 0; ip < nq; ip++) {
@@ -183,7 +184,7 @@ int s_maps_r(int nring, const double *theta, const double *wr, int nphi, double 
             for (int ip0 = 0; ip0 < nq; ip0 += BLK) {
                 int bn = nq - ip0 < BLK ? nq - ip0 : BLK;
                 int i1[BLK], i2[BLK];
-                double w1[6][BLK], w2[6][BLK];
+                double w1[6][BLK], w2[6][BLK], qr[BLK], qi[BLK], q2r[BLK], q2i[BLK];
                 pts_t P1, P2;
                 for (int jj = 0; jj < bn; jj++) {
                     double sp = sp_tab[ip0 + jj], cp = cp_tab[ip0 + jj], b;
@@ -195,18 +196,11 @@ int s_maps_r(int nring, const double *theta, const double *wr, int nphi, double 
                 }
                 interp_blk(bn, nprof, tab, i1, w1, v1, tmp);
                 interp_blk(bn, nprof, tab, i2, w2, v2, tmp);
+                compute_q(bn, &P2, &P1, qr, qi, q2r, q2i);
                 for (int q = 0; q < npair; q++) {
-                    int a = pa[q], c = pc_[q];
-                    int ja[3], jc[3];
-                    for (int j = 0; j < 3; j++) {
-                        ja[j] = comp[3 * a + j] < 0 ? -1 : ofs[a] + 6 * comp[3 * a + j];
-                        jc[j] = comp[3 * c + j] < 0 ? -1 : ofs[c] + 6 * comp[3 * c + j];
-                    }
-                    int sA = 0, sC = 0;
-                    for (int j = 0; j < 3; j++) { if (ja[j] >= 0) sA = psc[ja[j]]; if (jc[j] >= 0) sC = psc[jc[j]]; }
                     double s1r[BLK], s1i[BLK], s2r[BLK], s2i[BLK];
-                    pair_blk(bn, v2, v1, ja, jc, sA, sC, &P2, &P1, s1r, s1i);
-                    pair_blk(bn, v1, v2, ja, jc, sA, sC, &P1, &P2, s2r, s2i);
+                    pair_blk_q(bn, v2, v1, &pinfo[q], &P2, &P1, qr, qi, q2r, q2i, 1.0, s1r, s1i);
+                    pair_blk_q(bn, v1, v2, &pinfo[q], &P1, &P2, qr, qi, q2r, q2i, -1.0, s2r, s2i);
                     double *Fq = F + ((long)q * nring + ir) * nphi;
                     for (int jj = 0; jj < bn; jj++) {
                         int ip = ip0 + jj;
@@ -223,6 +217,7 @@ int s_maps_r(int nring, const double *theta, const double *wr, int nphi, double 
         free(v1);
         free(v2);
     }
+    free(pinfo);
     free(sp_tab);
     return status;
 }
@@ -279,44 +274,24 @@ int contract_l(int lmax, int mmax, long na, const double *A, const double *w, in
 
 /* ---------------- flat sky ---------------- */
 
-/* planar profiles at (X, Y) from centre c' = (tc, 0): since S(y) is a scalar at y (every bilinear term in sfun pairs
-   equal sy on k1 and k2), using the Cartesian frame at y cancels the polar frame rotation e^{-i sy phi} identically;
-   the pi-rotated partner k2 at (-X, -Y) carries ey = -ec, i.e. (-1)^sy * ec^{sc - sy}. */
-static inline void profiles_flat(double tc, double X, double Y, int neg_odd, int nprof, long ngrid, double dx, int pad,
-                                 const double *tab, const int *psc, const int *psy, double complex *out) {
-    double dX = X - tc, dY = Y, b = hypot(dX, dY);
+/* The point at (dX, dY) from the centre c' (sg = 1) or its partner rotated by pi about the origin (sg = -1).  S is a scalar at y,
+   so the Cartesian frame can be used there: the phase of a profile is ec^(sc - sy), and (-1)^sy times that for the
+   partner, which is ey = sg ec. */
+static inline void fill_pt_flat(int jj, double dX, double dY, double sg, long ngrid, double dx, int pad,
+                                int *idx, double w[6][BLK], pts_t *P) {
+    double b = hypot(dX, dY);
     double complex ec = b > 0 ? (dX + I * dY) / b : 1.0;
-    double t = b / dx + pad;
-    long i = (long)floor(t);
-    double f = t - (double)i, w[6];
-    double fm2 = f + 2, fm1 = f + 1, f0 = f, f1 = f - 1, f2 = f - 2, f3 = f - 3;
-    w[0] = -fm1 * f0 * f1 * f2 * f3 / 120.0;
-    w[1] = fm2 * f0 * f1 * f2 * f3 / 24.0;
-    w[2] = -fm2 * fm1 * f1 * f2 * f3 / 12.0;
-    w[3] = fm2 * fm1 * f0 * f2 * f3 / 12.0;
-    w[4] = -fm2 * fm1 * f0 * f1 * f3 / 24.0;
-    w[5] = fm2 * fm1 * f0 * f1 * f2 / 120.0;
-    if (i < 2) i = 2;
-    if (i > ngrid - 4) i = ngrid - 4;
-    double complex pwr[21];                 /* ec^k, k = -10..10 (|sc| <= 4, |sy| <= 6) */
-    pwr[10] = 1.0;
-    for (int k = 1; k <= 10; k++) { pwr[10 + k] = pwr[9 + k] * ec; pwr[10 - k] = conj(pwr[10 + k]); }
-    for (int p = 0; p < nprof; p++) {
-        const double *T = tab + (long)p * ngrid + i - 2;
-        double v = w[0] * T[0] + w[1] * T[1] + w[2] * T[2] + w[3] * T[3] + w[4] * T[4] + w[5] * T[5];
-        if (neg_odd && (psy[p] & 1)) v = -v;
-        out[p] = v * pwr[10 + psc[p] - psy[p]];
-    }
+    fill_pt(jj, b, ec, sg * ec, ngrid, dx, pad, idx, w, P);
 }
 
-#define JB_BLK 32
-
 int s_maps_r_flat(int nring, const double *theta, const double *wr, int nphi, double tc, int nprof, long ngrid,
-              double dx, int pad, const double *tab, const int *psc, const int *psy, const int *ofs,
+              double dx, int pad, const double *tab, const int *psc, const int *ofs,
               const int *comp, int npair, const int *pa, const int *pc_, double *F, int nthreads) {
     int nh = nphi / 2, nq = nh / 2 + 1;
     double *sp_tab = (double *)malloc((size_t)nq * 2 * sizeof(double));
-    if (!sp_tab) return 1;
+    pair_info_t *pinfo = (pair_info_t *)malloc((size_t)(npair > 0 ? npair : 1) * sizeof(pair_info_t));
+    if (!sp_tab || !pinfo) { free(sp_tab); free(pinfo); return 1; }
+    build_pair_info(npair, pa, pc_, comp, ofs, psc, pinfo);
     double *cp_tab = sp_tab + nq;
     double dphi = 2 * M_PI / nphi;
     for (int ip = 0; ip < nq; ip++) {
@@ -327,49 +302,49 @@ int s_maps_r_flat(int nring, const double *theta, const double *wr, int nphi, do
     int status = 0;
     #pragma omp parallel num_threads(nthreads) reduction(|:status)
     {
-        double complex *k1b = (double complex *)malloc((size_t)JB_BLK * nprof * sizeof(double complex));
-        double complex *k2b = (double complex *)malloc((size_t)JB_BLK * nprof * sizeof(double complex));
-        if (!k1b || !k2b) status = 1;
+        double *v1 = (double *)malloc((size_t)nprof * BLK * sizeof(double));
+        double *v2 = (double *)malloc((size_t)nprof * BLK * sizeof(double));
+        double *tmp = (double *)malloc((size_t)nprof * BLK * sizeof(double));
+        if (!v1 || !v2 || !tmp) status = 1;
         #pragma omp for schedule(dynamic, 4)
         for (int ir = 0; ir < nring; ir++) {
             if (status) continue;
             double rho = theta[ir], w = -0.5 * wr[ir];
-            for (int ip0 = 0; ip0 < nq; ip0 += JB_BLK) {
-                int bn = nq - ip0 < JB_BLK ? nq - ip0 : JB_BLK;
+            for (int ip0 = 0; ip0 < nq; ip0 += BLK) {
+                int bn = nq - ip0 < BLK ? nq - ip0 : BLK;
+                int i1[BLK], i2[BLK];
+                double w1[6][BLK], w2[6][BLK], qr[BLK], qi[BLK], q2r[BLK], q2i[BLK];
+                pts_t P1, P2;
                 for (int jj = 0; jj < bn; jj++) {
                     int ip = ip0 + jj;
                     double rx = rho * cp_tab[ip], ry = rho * sp_tab[ip];
-                    profiles_flat(tc, rx, ry, 0, nprof, ngrid, dx, pad, tab, psc, psy, k1b + (long)jj * nprof);
-                    profiles_flat(tc, -rx, -ry, 1, nprof, ngrid, dx, pad, tab, psc, psy, k2b + (long)jj * nprof);
+                    fill_pt_flat(jj, rx - tc, ry, 1, ngrid, dx, pad, i1, w1, &P1);
+                    fill_pt_flat(jj, -rx - tc, -ry, -1, ngrid, dx, pad, i2, w2, &P2);
                 }
+                interp_blk(bn, nprof, tab, i1, w1, v1, tmp);
+                interp_blk(bn, nprof, tab, i2, w2, v2, tmp);
+                compute_q(bn, &P2, &P1, qr, qi, q2r, q2i);
                 for (int q = 0; q < npair; q++) {
-                    int a = pa[q], c = pc_[q];
-                    int oa[3], oc[3], nj = 0;
-                    for (int j = 0; j < 3; j++) {
-                        int ja = comp[3 * a + j], jc = comp[3 * c + j];
-                        if (ja >= 0 && jc >= 0) { oa[nj] = ofs[a] + 6 * ja; oc[nj] = ofs[c] + 6 * jc; nj++; }
-                    }
+                    double s1r[BLK], s1i[BLK], s2r[BLK], s2i[BLK];
+                    pair_blk_q(bn, v2, v1, &pinfo[q], &P2, &P1, qr, qi, q2r, q2i, 1.0, s1r, s1i);
+                    pair_blk_q(bn, v1, v2, &pinfo[q], &P1, &P2, qr, qi, q2r, q2i, -1.0, s2r, s2i);
                     double *Fq = F + ((long)q * nring + ir) * nphi;
                     for (int jj = 0; jj < bn; jj++) {
                         int ip = ip0 + jj;
-                        const double complex *k1 = k1b + (long)jj * nprof, *k2 = k2b + (long)jj * nprof;
-                        double complex s1 = 0, s2 = 0;
-                        for (int j = 0; j < nj; j++) {
-                            s1 += sfun(k2 + oa[j], k1 + oc[j]);
-                            s2 += sfun(k1 + oa[j], k2 + oc[j]);
-                        }
-                        double r1 = w * creal(s1), i1 = w * cimag(s1), r2 = w * creal(s2), i2 = w * cimag(s2);
-                        Fq[(nphi - ip) % nphi] = r1 - i1;
-                        Fq[nh - ip] = r2 - i2;
-                        Fq[ip] = r1 + i1;
-                        Fq[ip + nh] = r2 + i2;
+                        double r1 = w * s1r[jj], m1 = w * s1i[jj], r2 = w * s2r[jj], m2 = w * s2i[jj];
+                        Fq[(nphi - ip) % nphi] = r1 - m1;
+                        Fq[nh - ip] = r2 - m2;
+                        Fq[ip] = r1 + m1;
+                        Fq[ip + nh] = r2 + m2;
                     }
                 }
             }
         }
-        free(k1b);
-        free(k2b);
+        free(tmp);
+        free(v1);
+        free(v2);
     }
+    free(pinfo);
     free(sp_tab);
     return status;
 }
@@ -378,20 +353,24 @@ int s_maps_r_flat(int nring, const double *theta, const double *wr, int nphi, do
    midpoint with a sin^2 taper of width ctw at its edge, pixel weight D^2.  Writes R = Re S + Im S (npair, N, N) using
    S(x, -y) = conj S(x, y) (one evaluation per quadrant point gives four pixels). */
 int s_maps_cart(int N, double D, double tc, double tcap, double ctw, int nprof, long ngrid, double dx, int pad,
-                 const double *tab, const int *psc, const int *psy, const int *ofs, const int *comp, int npair,
+                 const double *tab, const int *psc, const int *ofs, const int *comp, int npair,
                  const int *pa, const int *pc_, double *R, int nthreads) {
     long NN = (long)N * N;
     int nh = N / 2;
+    pair_info_t *pinfo = (pair_info_t *)malloc((size_t)(npair > 0 ? npair : 1) * sizeof(pair_info_t));
+    if (!pinfo) return 1;
+    build_pair_info(npair, pa, pc_, comp, ofs, psc, pinfo);
     int status = 0;
     #pragma omp parallel num_threads(nthreads) reduction(|:status)
     {
         #pragma omp for schedule(static)
         for (long idx = 0; idx < (long)npair * NN; idx++) R[idx] = 0.0;
 
-        double complex *k1b = (double complex *)malloc((size_t)JB_BLK * nprof * sizeof(double complex));
-        double complex *k2b = (double complex *)malloc((size_t)JB_BLK * nprof * sizeof(double complex));
-        if (!k1b || !k2b) status = 1;
-        double wb[JB_BLK];
+        double *v1 = (double *)malloc((size_t)nprof * BLK * sizeof(double));
+        double *v2 = (double *)malloc((size_t)nprof * BLK * sizeof(double));
+        double *tmp = (double *)malloc((size_t)nprof * BLK * sizeof(double));
+        if (!v1 || !v2 || !tmp) status = 1;
+        double wb[BLK];
         #pragma omp for schedule(dynamic, 2)
         for (int i = 0; i < nh; i++) {
             if (status) continue;
@@ -401,46 +380,45 @@ int s_maps_cart(int N, double D, double tc, double tcap, double ctw, int nprof, 
             if (jmax > nh) jmax = nh;
             while (jmax > 0 && hypot(X, (jmax - 1) * D) >= tcap) jmax--;
             long ip = i, im = (N - i) % N;
-            for (int j0 = 0; j0 < jmax; j0 += JB_BLK) {
-                int bn = jmax - j0 < JB_BLK ? jmax - j0 : JB_BLK;
+            for (int j0 = 0; j0 < jmax; j0 += BLK) {
+                int bn = jmax - j0 < BLK ? jmax - j0 : BLK;
+                int i1[BLK], i2[BLK];
+                double w1[6][BLK], w2[6][BLK], qr[BLK], qi[BLK], q2r[BLK], q2i[BLK];
+                pts_t P1, P2;
                 for (int jj = 0; jj < bn; jj++) {
                     double Y = (j0 + jj) * D, rho = hypot(X, Y);
                     double u = ctw > 0 ? (tcap - rho) / ctw : 1.0;
                     double sw = u >= 1.0 ? 1.0 : sin(0.5 * M_PI * u);
                     wb[jj] = -0.5 * D * D * sw * sw;
-                    profiles_flat(tc, X, Y, 0, nprof, ngrid, dx, pad, tab, psc, psy, k1b + (long)jj * nprof);
-                    profiles_flat(tc, -X, -Y, 1, nprof, ngrid, dx, pad, tab, psc, psy, k2b + (long)jj * nprof);
+                    fill_pt_flat(jj, X - tc, Y, 1, ngrid, dx, pad, i1, w1, &P1);
+                    fill_pt_flat(jj, -X - tc, -Y, -1, ngrid, dx, pad, i2, w2, &P2);
                 }
+                interp_blk(bn, nprof, tab, i1, w1, v1, tmp);
+                interp_blk(bn, nprof, tab, i2, w2, v2, tmp);
+                compute_q(bn, &P2, &P1, qr, qi, q2r, q2i);
                 for (int q = 0; q < npair; q++) {
-                    int a = pa[q], c = pc_[q];
-                    int oa[3], oc[3], nj = 0;
-                    for (int j = 0; j < 3; j++) {
-                        int ja = comp[3 * a + j], jc = comp[3 * c + j];
-                        if (ja >= 0 && jc >= 0) { oa[nj] = ofs[a] + 6 * ja; oc[nj] = ofs[c] + 6 * jc; nj++; }
-                    }
+                    double s1r[BLK], s1i[BLK], s2r[BLK], s2i[BLK];
+                    pair_blk_q(bn, v2, v1, &pinfo[q], &P2, &P1, qr, qi, q2r, q2i, 1.0, s1r, s1i);
+                    pair_blk_q(bn, v1, v2, &pinfo[q], &P1, &P2, qr, qi, q2r, q2i, -1.0, s2r, s2i);
                     double *Rq_ip = R + ((long)q * N + ip) * N;
                     double *Rq_im = R + ((long)q * N + im) * N;
                     for (int jj = 0; jj < bn; jj++) {
                         long jp = j0 + jj, jm = (N - jp) % N;
                         double w = wb[jj];
-                        const double complex *k1 = k1b + (long)jj * nprof, *k2 = k2b + (long)jj * nprof;
-                        double complex s1 = 0, s2 = 0;
-                        for (int j = 0; j < nj; j++) {
-                            s1 += sfun(k2 + oa[j], k1 + oc[j]);
-                            s2 += sfun(k1 + oa[j], k2 + oc[j]);
-                        }
-                        double r1 = w * creal(s1), i1 = w * cimag(s1), r2 = w * creal(s2), i2 = w * cimag(s2);
-                        Rq_ip[jm] = r1 - i1;       /* (x, -y): conj s1 */
-                        Rq_im[jp] = r2 - i2;       /* (-x, y): conj s2 */
-                        Rq_ip[jp] = r1 + i1;       /* (x, y) */
-                        Rq_im[jm] = r2 + i2;       /* (-x, -y) */
+                        double r1 = w * s1r[jj], m1 = w * s1i[jj], r2 = w * s2r[jj], m2 = w * s2i[jj];
+                        Rq_ip[jm] = r1 - m1;       /* (x, -y): conj s1 */
+                        Rq_im[jp] = r2 - m2;       /* (-x, y): conj s2 */
+                        Rq_ip[jp] = r1 + m1;       /* (x, y) */
+                        Rq_im[jm] = r2 + m2;       /* (-x, -y) */
                     }
                 }
             }
         }
-        free(k1b);
-        free(k2b);
+        free(tmp);
+        free(v1);
+        free(v2);
     }
+    free(pinfo);
     return status;
 }
 
@@ -567,6 +545,192 @@ void accum_auto_c(long n, double *T0, double *T1, double *T2, const double compl
             T1[k] += 4.0 * (creal(z1[k]) * ur + cimag(z1[k]) * ui)
                    - w * (x0r * y1r + x0i * y1i + x1r * y0r + x1i * y0i);
             T2[k] += 4.0 * (creal(z2[k]) * ur + cimag(z2[k]) * ui) - w * (x1r * y1r + x1i * y1i);
+        }
+    }
+}
+
+/* Fused Hankel transform + pair contraction for flatsky/twocentre.py low_flush:
+   For each azimuthal mode m = 0..mc (parallelized with OpenMP, avoiding OpenBLAS thread contention):
+     P_m = Gp[m] @ Jtab[m]  (M x n_r) @ (n_r x nL) -> (M x nL), where M = nb * npair;
+     Nm_m = Gn[m-1] @ Jtab[m] for m >= 1;
+   and accumulates into pv[nprod, nb, nL] (matrix != 0) or pv[nprod, nb] (matrix == 0, weighted by wl[nL]).
+   Gp has row stride `stride_m` doubles between consecutive m (allowing nb < nchunk without copying). */
+static inline void dgemm_small(int M, int K, int N, const double *A, const double *B, double *restrict C) {
+    int i = 0;
+    for (; i + 3 < M; i += 4) {
+        double *c0 = C + (long)i * N, *c1 = c0 + N, *c2 = c1 + N, *c3 = c2 + N;
+        const double *a0 = A + (long)i * K, *a1 = a0 + K, *a2 = a1 + K, *a3 = a2 + K;
+        for (int j = 0; j < N; j++) { c0[j] = 0; c1[j] = 0; c2[j] = 0; c3[j] = 0; }
+        for (int k = 0; k < K; k++) {
+            const double *bk = B + (long)k * N;
+            double v0 = a0[k], v1 = a1[k], v2 = a2[k], v3 = a3[k];
+            #pragma omp simd
+            for (int j = 0; j < N; j++) {
+                double bj = bk[j];
+                c0[j] += v0 * bj;
+                c1[j] += v1 * bj;
+                c2[j] += v2 * bj;
+                c3[j] += v3 * bj;
+            }
+        }
+    }
+    for (; i < M; i++) {
+        double *ci = C + (long)i * N;
+        const double *ai = A + (long)i * K;
+        for (int j = 0; j < N; j++) ci[j] = 0;
+        for (int k = 0; k < K; k++) {
+            const double *bk = B + (long)k * N;
+            double vi = ai[k];
+            #pragma omp simd
+            for (int j = 0; j < N; j++) ci[j] += vi * bk[j];
+        }
+    }
+}
+
+int hankel_low_c(int mc, int nb, int npair, int n_r, int nL, long stride_m,
+                 const double *Gp, const double *Gn, const double *Jtab, const double *wl,
+                 int nprod, const int *pi1, const int *pi2, const int *pdf,
+                 int matrix, double *pv, int nthreads) {
+    int M = nb * npair;
+    long pv_len = (long)nprod * nb * (matrix ? nL : 1);
+    for (long idx = 0; idx < pv_len; idx++) pv[idx] = 0.0;
+    int status = 0;
+    #pragma omp parallel num_threads(nthreads) reduction(|:status)
+    {
+        double *Pm = (double *)malloc(((size_t)M * nL + 1) * sizeof(double));
+        double *Nm = (double *)malloc(((size_t)M * nL + 1) * sizeof(double));
+        double *ploc = (double *)calloc((size_t)pv_len + 1, sizeof(double));
+        if (!Pm || !Nm || !ploc) status = 1;
+        #pragma omp for schedule(dynamic, 2)
+        for (int m = 0; m <= mc; m++) {
+            if (status) continue;
+            const double *Jm = Jtab + (long)m * n_r * nL;
+            dgemm_small(M, n_r, nL, Gp + (long)m * stride_m, Jm, Pm);
+            if (m == 0) {
+                for (int ip = 0; ip < nprod; ip++) {
+                    int i1 = pi1[ip], i2 = pi2[ip];
+                    for (int k = 0; k < nb; k++) {
+                        const double *a1 = Pm + ((long)k * npair + i1) * nL;
+                        const double *a2 = Pm + ((long)k * npair + i2) * nL;
+                        if (matrix) {
+                            double *o = ploc + ((long)ip * nb + k) * nL;
+                            #pragma omp simd
+                            for (int l = 0; l < nL; l++) o[l] += a1[l] * a2[l];
+                        } else {
+                            double s = 0.0;
+                            #pragma omp simd reduction(+:s)
+                            for (int l = 0; l < nL; l++) s += wl[l] * a1[l] * a2[l];
+                            ploc[(long)ip * nb + k] += s;
+                        }
+                    }
+                }
+            } else {
+                dgemm_small(M, n_r, nL, Gn + (long)(m - 1) * stride_m, Jm, Nm);
+                double sg = (m & 1) ? -1.0 : 1.0;
+                for (int ip = 0; ip < nprod; ip++) {
+                    int i1 = pi1[ip], i2 = pi2[ip], df = pdf[ip];
+                    double mult = (df == 1 || df == 3) ? sg : 1.0;
+                    int cross = (df == 0 || df == 3);
+                    for (int k = 0; k < nb; k++) {
+                        const double *a1 = Pm + ((long)k * npair + i1) * nL;
+                        const double *b1 = Nm + ((long)k * npair + i1) * nL;
+                        const double *a2 = Pm + ((long)k * npair + i2) * nL;
+                        const double *b2 = Nm + ((long)k * npair + i2) * nL;
+                        if (matrix) {
+                            double *o = ploc + ((long)ip * nb + k) * nL;
+                            if (cross) {
+                                #pragma omp simd
+                                for (int l = 0; l < nL; l++) o[l] += mult * (a1[l] * b2[l] + b1[l] * a2[l]);
+                            } else {
+                                #pragma omp simd
+                                for (int l = 0; l < nL; l++) o[l] += mult * (a1[l] * a2[l] + b1[l] * b2[l]);
+                            }
+                        } else {
+                            double s = 0.0;
+                            if (cross) {
+                                #pragma omp simd reduction(+:s)
+                                for (int l = 0; l < nL; l++) s += wl[l] * (a1[l] * b2[l] + b1[l] * a2[l]);
+                            } else {
+                                #pragma omp simd reduction(+:s)
+                                for (int l = 0; l < nL; l++) s += wl[l] * (a1[l] * a2[l] + b1[l] * b2[l]);
+                            }
+                            ploc[(long)ip * nb + k] += mult * s;
+                        }
+                    }
+                }
+            }
+        }
+        if (!status) {
+            #pragma omp critical
+            for (long idx = 0; idx < pv_len; idx++) pv[idx] += ploc[idx];
+        }
+        free(ploc);
+        free(Nm);
+        free(Pm);
+    }
+    return status;
+}
+
+/* Fused Q[4, ngam] accumulation for FullSkyBiases.N1u_lowL:
+   px: (nM, nxk, ngam) real (is_complex=0) or interleaved complex128 (is_complex=1);
+   py: NULL when auto_mode != 0 (uses conj(px) with factor 0.5), else (nM, nyk, ngam) conjugated on the fly;
+   Q: (4, ngam) real (is_complex=0) or interleaved complex128 (is_complex=1), zero-initialized by caller.
+   msym_pos != 0: for iM > 0 (M > 0), adds each link to both lab[il] and lflip[il]. */
+void accum_lowL_q(int nM, int nxk, int nyk, int ngam, int nlinks, int is_complex, int auto_mode, int msym_pos,
+                  const int *lk1, const int *lk2, const int *lab, const int *lflip,
+                  const double *px, const double *py, double *Q) {
+    double fac = auto_mode ? 0.5 : 1.0;
+    if (!is_complex) {
+        for (int iM = 0; iM < nM; iM++) {
+            const double *pxm = px + (long)iM * nxk * ngam;
+            const double *pym = auto_mode ? pxm : (py + (long)iM * nyk * ngam);
+            int dbl = msym_pos && iM > 0;
+            for (int il = 0; il < nlinks; il++) {
+                const double *a = pxm + (long)lk1[il] * ngam;
+                const double *b = pym + (long)lk2[il] * ngam;
+                double *q0 = Q + (long)lab[il] * ngam;
+                if (dbl) {
+                    double *q1 = Q + (long)lflip[il] * ngam;
+                    #pragma omp simd
+                    for (int g = 0; g < ngam; g++) {
+                        double v = fac * a[g] * b[g];
+                        q0[g] += v;
+                        q1[g] += v;
+                    }
+                } else {
+                    #pragma omp simd
+                    for (int g = 0; g < ngam; g++) q0[g] += fac * a[g] * b[g];
+                }
+            }
+        }
+    } else {
+        long ng2 = 2L * ngam;
+        for (int iM = 0; iM < nM; iM++) {
+            const double *pxm = px + (long)iM * nxk * ng2;
+            const double *pym = auto_mode ? pxm : (py + (long)iM * nyk * ng2);
+            int dbl = msym_pos && iM > 0;
+            for (int il = 0; il < nlinks; il++) {
+                const double *a = pxm + (long)lk1[il] * ng2;
+                const double *b = pym + (long)lk2[il] * ng2;
+                double *q0 = Q + (long)lab[il] * ng2;
+                if (dbl) {
+                    double *q1 = Q + (long)lflip[il] * ng2;
+                    #pragma omp simd
+                    for (int g = 0; g < ngam; g++) {
+                        double ar = a[2 * g], ai = a[2 * g + 1], br = b[2 * g], bi = b[2 * g + 1];
+                        double vr = fac * (ar * br + ai * bi), vi = fac * (ai * br - ar * bi);
+                        q0[2 * g] += vr; q0[2 * g + 1] += vi;
+                        q1[2 * g] += vr; q1[2 * g + 1] += vi;
+                    }
+                } else {
+                    #pragma omp simd
+                    for (int g = 0; g < ngam; g++) {
+                        double ar = a[2 * g], ai = a[2 * g + 1], br = b[2 * g], bi = b[2 * g + 1];
+                        q0[2 * g] += fac * (ar * br + ai * bi);
+                        q0[2 * g + 1] += fac * (ai * br - ar * bi);
+                    }
+                }
+            }
         }
     }
 }

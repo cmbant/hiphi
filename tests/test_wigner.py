@@ -122,6 +122,21 @@ def test_many():
     for got, (v, m, s) in zip(corr.wigc_many(cj, th, lmax), cj):
         ref = corr.wigc(v, th, m, s, lmax)
         assert np.allclose(got, ref, rtol=1e-12, atol=1e-12 * np.abs(ref).max()), (m, s)
+    # In-place `out=` and explicit `nthreads=1` match list return for both real and complex arrays
+    out_w = np.empty((len(jobs), len(th)), complex)
+    assert corr.wig_many(jobs, th, nthreads=1, out=out_w) is out_w
+    assert np.allclose(out_w, np.array(corr.wig_many(jobs, th)), rtol=1e-13, atol=1e-13)
+    out_c = np.empty((len(cj), lmax + 1), complex)
+    assert corr.wigc_many(cj, th, lmax, nthreads=1, out=out_c) is out_c
+    assert np.allclose(out_c, np.array(corr.wigc_many(cj, th, lmax)), rtol=1e-13, atol=1e-13)
+    rjobs = [(v.real, m, s) for v, m, s in jobs]
+    out_wr = np.empty((len(rjobs), len(th)), float)
+    corr.wig_many(rjobs, th, nthreads=1, out=out_wr)
+    assert np.allclose(out_wr, np.array(corr.wig_many(rjobs, th)), rtol=1e-13, atol=1e-13)
+    rcj = [(v.real, m, s) for v, m, s in cj]
+    out_cr = np.empty((len(rcj), lmax + 1), float)
+    corr.wigc_many(rcj, th, lmax, nthreads=1, out=out_cr)
+    assert np.allclose(out_cr, np.array(corr.wigc_many(rcj, th, lmax)), rtol=1e-13, atol=1e-13)
 
 
 if __name__ == "__main__":

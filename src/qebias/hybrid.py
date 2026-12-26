@@ -136,10 +136,10 @@ class LensingBiases:
     def N1u_flat(self, clpp, matrix=False, Lswitch=30, Lpmax=None, Lmax=None, **kw):
         """Unnormalized N1 for L = 0..Lmax (and its matrix) from FlatSkyBiases.N1u
         (points or two-centre, with beta_hi and rk_hi mapped to beta_max and rk), with the multipoles up to Lswitch from the
-        exact full-sky rows of FullSkyBiases.N1u_lowL (Lswitch <= 2: flat sky at all L).  The flat-sky N1 is
-        24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10 for lmax = 3000, from the curvature of the sky; at
-        L >= 30 it is within about 0.3% of the full sky.  self.info["mismatch"]: the relative difference of the two at
-        L = Lswitch.  The flat-sky normalization is self.flat.response."""
+        exact full-sky rows of FullSkyBiases.N1u_lowL (Lswitch <= 2: flat sky at all L).  The flat-sky N1u is
+        24% (T) to 48% (EB) high at L = 2 and 1-2% at L = 10 for lmax = 3000, from the curvature of the sky (19% to 39%
+        low at L = 2 once normalized by the flat-sky response, self.flat.response); at L >= 30 it is within about 0.3% of
+        the full sky.  self.info["mismatch"]: the relative difference of the two at L = Lswitch."""
         Lmax = self.Lmax if Lmax is None else min(int(Lmax), self.Lmax)
         Lp = lens_lmax(clpp, Lpmax, self.full.lmax)
         clpp = np.asarray(clpp, dtype=float)

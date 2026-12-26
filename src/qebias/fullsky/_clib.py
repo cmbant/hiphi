@@ -98,7 +98,9 @@ def _load():
     dll = ctypes.CDLL(library("qebias.fullsky._smaps", src, _compile))
     config.OPENMP_LIBS.append(dll)
     dll.accum_auto_c.restype = None
-    for f in (dll.s_maps_r, dll.s_maps_r_flat, dll.s_maps_cart, dll.contract_cart, dll.contract_s, dll.contract_l):
+    dll.accum_lowL_q.restype = None
+    for f in (dll.s_maps_r, dll.s_maps_r_flat, dll.s_maps_cart, dll.contract_cart, dll.contract_s, dll.contract_l,
+              dll.hankel_low_c):
         f.restype = ctypes.c_int            # 0, or nonzero when a heap allocation failed (see check_alloc)
     return dll
 

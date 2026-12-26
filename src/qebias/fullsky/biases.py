@@ -16,6 +16,7 @@ j_LM = [_1 J_+]_LM - [_{-1} J_-]_LM.
 """
 import ctypes
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import ducc0
@@ -614,29 +615,40 @@ class FullSkyBiases:
         cl = np.asarray(clpp)[:Lp + 1]
         th, wth = wigner.gl_nodes(nth or (2 * lmax + Lmax_low) // 2 + 3)
         gam, wg = wigner.gl_nodes(ngam or (2 * lmax + Lp) // 2 + 3)
+        ngam_len = len(gam)
         x, y = self.x, self.y
-        kern = {}
 
-        def K(est, leg):
-            """[(c, [(i, spin at y, spectrum, profile in theta)])] of a leg; i = 0, 1, 2 for W, eth eta, ethbar eta
-            (kernels that vanish are left out)."""
-            key = (id(est), id(leg))
-            if key not in kern:
+        def dedup_est(est):
+            """Deduplicate legs of `est` by (spin, cW) and compute each distinct leg's theta profiles once."""
+            legs, cWs, k_list = [], [], []
+            def get_id(leg):
+                cW = est.cW(leg)
+                for idx, (m, c) in enumerate(zip(legs, cWs)):
+                    if m.s == leg.s and _same_spectra(c, cW):
+                        return idx
+                idx = len(legs)
+                legs.append(leg)
+                cWs.append(cW)
                 raw = [(c, i, sy, sp)
-                       for c, w, ep, em in LegKernels(leg.s, est.cW(leg), self.Cg).items
+                       for c, w, ep, em in LegKernels(leg.s, cW, self.Cg).items
                        for i, (sy, sp) in enumerate(((c, w), (c - 1, ep), (c + 1, em))) if np.any(sp != 0)]
                 profs = wigner.wig_many([(sp, leg.s, sy) for _, _, sy, sp in raw], th) if raw else []
                 by_c = {}
                 for (c, i, sy, sp), pr in zip(raw, profs):
-                    by_c.setdefault(c, []).append((i, sy, sp, pr))
-                kern[key] = list(by_c.items())
-            return kern[key]
+                    sp_r = sp.real.copy() if (np.iscomplexobj(sp) and not np.any(sp.imag)) else sp
+                    pr_r = pr.real.copy() if (np.iscomplexobj(pr) and not np.any(pr.imag)) else pr
+                    by_c.setdefault(c, []).append((i, sy, sp_r, pr_r))
+                k_list.append(list(by_c.items()))
+                return idx
+            term_ids = [(it, get_id(t.A), get_id(t.B), t.S) for it, t in enumerate(est.terms)]
+            return legs, k_list, term_ids
 
         sig = lambda c, i: c + (0, -1, 1)[i]  # noqa: E731
         jpairs = {"+": ((0, 2), (1, 0)), "-": ((0, 1), (2, 0))}         # J_+ = W conj(C_2) + conj(W_C) A_1, ...
         # D_ab(gamma) = sign * sum_L' C_L' L'(L'+1) (2L'+1)/(4 pi) d^L'_{s1 s2}(gamma)
         dspin = {("+", "+"): (-1, 1, -1), ("+", "-"): (-1, -1, 1), ("-", "+"): (1, 1, 1), ("-", "-"): (1, -1, -1)}
         dspin_items = list(dspin.items())
+        ab_idx = {ab: ia for ia, (ab, _) in enumerate(dspin_items)}
         flip = {(a, b): ("-+"[a == "-"], "-+"[b == "-"]) for a, b in dspin}
         lp = np.arange(Lp + 1.0)
         rows = np.zeros((Lmax_low + 1, Lp + 1), complex)
@@ -645,162 +657,251 @@ class FullSkyBiases:
         n_ok = 0
         auto = y is x
 
-        # Static topology across all L and M: leg orders, kernel keys, contractions, and G-transform templates
-        ox_base = [(t, A, B, t.S) for t in x.terms for A, B in ((t.A, t.B), (t.B, t.A))]
-        # for an auto spectrum both leg orders on the y side too (twice the sum, halved below): the y
-        # coefficients are then those of x, and their transforms the conjugates of the x ones
-        oy_base = ox_base if auto else [(u, u.A, u.B, u.S) for u in y.terms]
+        # Deduplicate legs and build static leg-order topology
+        x_legs, x_K, x_tids = dedup_est(x)
+        ox_base = [(it, idA, idB, S) for it, idA, idB, S in x_tids for idA, idB in ((idA, idB), (idB, idA))]
+        if auto:
+            y_legs, y_K, oy_base = x_legs, x_K, ox_base
+        else:
+            y_legs, y_K, y_tids = dedup_est(y)
+            oy_base = y_tids
 
-        def keys_of(est, orders):
-            return {(c, i, c2, j) for _, X1, X2, _ in orders for c, l1 in K(est, X1) for i, *_ in l1
-                    for c2, l2 in K(est, X2) for j, *_ in l2}
+        def keys_of(k_list, orders):
+            return {(c, i, c2, j) for _, id1, id2, _ in orders for c, l1 in k_list[id1] for i, *_ in l1
+                    for c2, l2 in k_list[id2] for j, *_ in l2}
 
-        def plan_base(est, orders, need):
-            """Static G-transform specs and per-key term lists: (gk -> (F1, s1, -X2.s, S)), (key -> [(gk, term, sp2)])."""
-            gj, terms = {}, {}
-            for t, X1, X2, S in orders:
-                for c, l1 in K(est, X1):
+        def plan_fused(side, legs, k_list, orders, need):
+            """Fuse G-transform inputs sharing (X2 leg, c, i) BEFORE leg2alm by linearity:
+            terms with the same X2 (e.g. swapped orders of S=+1 and S=-1) share both (-X2.s, s1) and sp2,
+            cutting leg2alm work by 25% for standard estimators and more for multi-term estimators."""
+            gj, terms, seen_gk = {}, {}, {}
+            for it, id1, id2, S in orders:
+                s2_spin = legs[id2].s
+                for c, l1 in k_list[id1]:
                     for i, s1, _, F1 in l1:
-                        gk = (id(X1), c, i, X2.s, S)
-                        for c2, l2 in K(est, X2):
-                            for j, s2, sp2, _ in l2:
-                                key = (c, i, c2, j)
-                                if key in need:
-                                    gj.setdefault(gk, (wth * F1, s1, -X2.s, S))
-                                    terms.setdefault(key, []).append((gk, t, sp2))
+                        active_k = [(c2, j, sp2) for c2, l2 in k_list[id2] for j, _, sp2, _ in l2
+                                    if (c, i, c2, j) in need]
+                        if not active_k:
+                            continue
+                        gk = (side, id2, c, i)
+                        entry = gj.get(gk)
+                        if entry is None:
+                            entry = (side, s1, -s2_spin, [])
+                            gj[gk] = entry
+                        entry[3].append((it, S, wth * F1))
+                        for c2, j, sp2 in active_k:
+                            key = (c, i, c2, j)
+                            sk = (key, gk)
+                            if sk not in seen_gk:
+                                seen_gk[sk] = True
+                                terms.setdefault(key, []).append((gk, sp2))
             return gj, terms
 
-        kx_set = keys_of(x, ox_base)
-        ky_set = kx_set if auto else keys_of(y, oy_base)
+        kx_set = keys_of(x_K, ox_base)
+        ky_set = kx_set if auto else keys_of(y_K, oy_base)
         links = [((c, i, c2, j), (c, i1, c2, j1), (a, b)) for (c, i, c2, j) in kx_set
                  for a, pa in jpairs.items() for i0, i1 in pa if i0 == i
                  for b, pb in jpairs.items() for j0, j1 in pb if j0 == j and (c, i1, c2, j1) in ky_set]
         if not links:
             return (rows @ cl, rows) if matrix else rows @ cl
         if auto:
-            gall, tx_base = plan_base(x, ox_base, {l[0] for l in links} | {l[1] for l in links})
+            gall, tx_base = plan_fused(0, x_legs, x_K, ox_base, {l[0] for l in links} | {l[1] for l in links})
             ty_base = {}
         else:
-            gx, tx_base = plan_base(x, ox_base, {l[0] for l in links})
-            gy, ty_base = plan_base(y, oy_base, {l[1] for l in links})
-            gall = {**gx, **{("y",) + k: v for k, v in gy.items()}}
-        Ss = sorted({v[3] for v in gall.values()})
+            gx, tx_base = plan_fused(0, x_legs, x_K, ox_base, {l[0] for l in links})
+            gy, ty_base = plan_fused(1, y_legs, y_K, oy_base, {l[1] for l in links})
+            gall = {**gx, **gy}
+        Ss = sorted({S for v in gall.values() for _, S, _ in v[3]})
         g_list = list(gall.items())
+        g_idx = {gk: ig for ig, (gk, _) in enumerate(g_list)}
+        ng = len(g_list)
         tx_keys = list(tx_base.keys())
         ty_keys = list(ty_base.keys())
-        # Precompute (sig1, -sig2) for each key in tx_keys / ty_keys
+        nxk, nyk = len(tx_keys), len(ty_keys)
+        nmk = nxk + nyk
+        tx_idx = {k: i for i, k in enumerate(tx_keys)}
+        ty_idx = tx_idx if auto else {k: i for i, k in enumerate(ty_keys)}
         tx_sigs = [(sig(k[0], k[1]), -sig(k[2], k[3])) for k in tx_keys]
         ty_sigs = [(sig(k[0], k[1]), -sig(k[2], k[3])) for k in ty_keys]
+        tx_items = [[(g_idx[gk], sp2) for gk, sp2 in tx_base[k]] for k in tx_keys]
+        ty_items = [[(g_idx[gk], sp2) for gk, sp2 in ty_base[k]] for k in ty_keys]
+        # Precompute integer link tables for the C accumulator
+        iarr = lambda a: np.ascontiguousarray(a, dtype=np.int32)  # noqa: E731
+        lk1 = iarr([tx_idx[k1] for k1, _, _ in links])
+        lk2 = iarr([ty_idx[k2] for _, k2, _ in links])
+        lab = iarr([ab_idx[ab] for _, _, ab in links])
+        lflip = iarr([ab_idx[flip[ab]] for _, _, ab in links])
+        nlinks = len(links)
+        kern_real = (all(not np.iscomplexobj(wF1) for _, (_, _, _, lst) in g_list for _, _, wF1 in lst)
+                     and all(not np.iscomplexobj(sp2) for lst in tx_items + ty_items for _, sp2 in lst))
+        lib = _clib()
+        dp, ip_ = ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int)
+        P_ptr = lambda a, t=dp: a.ctypes.data_as(t)  # noqa: E731
 
-        for L in range(max(Lmin, 0), Lmax_low + 1):
-            hx = {id(t): _h(t, L + 1)[L] for t in x.terms}
-            hy = hx if auto else {id(u): _h(u, L + 1)[L] for u in y.terms}
-            if not any(v != 0 for v in hx.values()) or not any(v != 0 for v in hy.values()):
-                continue
+        def compute_L(L, use_msym, nthr):
+            hx = [_h(t, L + 1)[L] for t in x.terms]
+            hy = hx if auto else [_h(u, L + 1)[L] for u in y.terms]
+            if not any(v != 0 for v in hx) or not any(v != 0 for v in hy):
+                return None, None, 0.0
+            # Purely imaginary auto h (e.g. curl): divide out 1j so all transforms stay real (|1j|^2 = 1)
+            all_h = hx if auto else (hx + hy)
+            h_real = all(not np.iscomplexobj(v) or v.imag == 0 for v in all_h)
+            if not h_real and auto and all(complex(v).real == 0 for v in hx):
+                hx = [complex(v).imag for v in hx]
+                hy = hx
+                h_real = True
+            elif h_real:
+                hx = [float(np.real(v)) for v in hx]
+                hy = hx if auto else [float(np.real(v)) for v in hy]
+            else:
+                hx = [complex(v) for v in hx]
+                hy = hx if auto else [complex(v) for v in hy]
+            use_real = kern_real and h_real
+            dt = float if use_real else complex
             dL = np.zeros(L + 1)
             dL[L] = 4 * np.pi / (2 * L + 1)
             pref = 2 * np.pi * np.sqrt((2 * L + 1) / (4 * np.pi))
-            tx_L = {k: [(g, (pref * hx[id(t)]) * sp2) for g, t, sp2 in tx_base[k] if hx[id(t)] != 0]
-                    for k in tx_keys}
-            ty_L = {k: [(("y",) + g, (pref * hy[id(t)]) * sp2) for g, t, sp2 in ty_base[k] if hy[id(t)] != 0]
-                    for k in ty_keys}
-            Ms = list(range(0, L + 1)) if msym else list(range(-L, L + 1))
+            Ms = list(range(0, L + 1)) if use_msym else list(range(-L, L + 1))
+            nM = len(Ms)
 
-            # Batch all M of this L into multi-m Wigner transforms
             dm_jobs = [(dL, M, -S) for M in Ms for S in Ss]
-            dm_res = wigner.wig_many(dm_jobs, th)
-            dms = {}
-            idx_dm = 0
-            for M in Ms:
-                for S in Ss:
-                    dms[(M, S)] = dm_res[idx_dm]
-                    idx_dm += 1
+            dm_res = wigner.wig_many(dm_jobs, th, nthreads=nthr)
+            dm_by_S = {S: np.empty((nM, len(th)), float) for S in Ss}
+            nS = len(Ss)
+            for iM in range(nM):
+                for iS, S in enumerate(Ss):
+                    dm_by_S[S][iM] = dm_res[iM * nS + iS]
 
-            g_jobs = [(wF1 * dms[(M, S)], M + s1, neg_s2)
-                      for M in Ms for _, (wF1, s1, neg_s2, S) in g_list]
-            g_res = wigner.wigc_many(g_jobs, th, lmax)
-            ng = len(g_list)
-            g_idx = {k: i for i, (k, _) in enumerate(g_list)}
-
-            p_jobs = []
-            for iM, M in enumerate(Ms):
-                base = iM * ng
-                for k, (s1k, ns2k) in zip(tx_keys, tx_sigs):
-                    items = tx_L[k]
-                    if not items:
-                        v = np.zeros(lmax + 1)
-                    else:
-                        g0, f0 = items[0]
-                        v = f0 * g_res[base + g_idx[g0]]
-                        for g1, f1 in items[1:]:
-                            v = v + f1 * g_res[base + g_idx[g1]]
-                    p_jobs.append((v, M + s1k, ns2k))
-                for k, (s1k, ns2k) in zip(ty_keys, ty_sigs):
-                    items = ty_L[k]
-                    if not items:
-                        v = np.zeros(lmax + 1)
-                    else:
-                        g0, f0 = items[0]
-                        v = f0 * g_res[base + g_idx[g0]]
-                        for g1, f1 in items[1:]:
-                            v = v + f1 * g_res[base + g_idx[g1]]
-                    p_jobs.append((v, M + s1k, ns2k))
-            p_res = wigner.wig_many(p_jobs, gam)
-            nxk, nyk = len(tx_keys), len(ty_keys)
-            nmk = nxk + nyk
-
-            # For the estimators met in practice (lensing x lensing and curl x curl, T/pol./GMV, auto and cross)
-            # the contribution of -M is that of M with a, b -> -a, -b (the conjugation that flips all spins);
-            # not for lensing x curl or general estimators.  With msym=None it is checked at every M of each
-            # non-vanishing row (L = 1 can only reject it) and used once two rows L >= 2 have passed.
-            Q = {ab: np.zeros(len(gam), complex) for ab in dspin}
-            if msym is None:
-                qs = {}
+            # Build fused G-transform inputs vectorized across M, writing leg2alm directly into G
+            g_jobs = []
+            g_active = []
+            for ig, (_, (side, s1, neg_s2, items)) in enumerate(g_list):
+                hs = hx if side == 0 else hy
+                acc = None
+                for it, S, wF1 in items:
+                    hv = hs[it]
+                    if hv == 0:
+                        continue
+                    term = (hv * dm_by_S[S]) * wF1[None, :]
+                    acc = term if acc is None else (acc + term)
+                if acc is None:
+                    continue
+                g_active.append(ig)
                 for iM, M in enumerate(Ms):
-                    off = iM * nmk
-                    px = dict(zip(tx_keys, p_res[off:off + nxk]))
-                    py = ({k: np.conj(r) for k, r in px.items()} if auto
-                          else {k: np.conj(r) for k, r in zip(ty_keys, p_res[off + nxk:off + nmk])})
-                    qm = {ab: np.zeros(len(gam), complex) for ab in dspin}
-                    for k1, k2, ab in links:
-                        qm[ab] += px[k1] * py[k2]
-                    if auto:
-                        for ab in dspin:
-                            qm[ab] *= 0.5
-                    qs[M] = qm
-                sc = max(np.abs(v).max() for q in qs.values() for v in q.values())
-                ok = all(np.abs(qs[-M][ab] - qs[M][flip[ab]]).max() < 1e-6 * sc   # round-off ~1e-9; else O(1)
-                         for M in range(1, L + 1) for ab in dspin)
-                for qm in qs.values():
-                    for ab in dspin:
-                        Q[ab] += qm[ab]
-                if sc > 0:                     # a row that vanishes (e.g. h_L = 0) decides nothing
-                    if not ok:
-                        msym = False
-                    elif L >= 2:
-                        n_ok += 1
-                        msym = True if n_ok == 2 else None
+                    g_jobs.append((acc[iM], M + s1, neg_s2))
+            if len(g_active) == ng:
+                G_flat = np.empty((ng * nM, lmax + 1), dt)
+                wigner.wigc_many(g_jobs, th, lmax, nthreads=nthr, out=G_flat)
+                G = G_flat.reshape(ng, nM, lmax + 1)
             else:
-                for iM, M in enumerate(Ms):
-                    off = iM * nmk
-                    px = dict(zip(tx_keys, p_res[off:off + nxk]))
-                    py = ({k: np.conj(r) for k, r in px.items()} if auto
-                          else {k: np.conj(r) for k, r in zip(ty_keys, p_res[off + nxk:off + nmk])})
-                    fac_m = 0.5 if auto else 1.0
-                    if msym and M > 0:
-                        for k1, k2, ab in links:
-                            pr = fac_m * (px[k1] * py[k2])
-                            Q[ab] += pr
-                            Q[flip[ab]] += pr
-                    else:
-                        for k1, k2, ab in links:
-                            Q[ab] += fac_m * (px[k1] * py[k2])
+                G_sub = np.empty((len(g_active) * nM, lmax + 1), dt)
+                wigner.wigc_many(g_jobs, th, lmax, nthreads=nthr, out=G_sub)
+                G = np.zeros((ng, nM, lmax + 1), dt)
+                G[g_active] = G_sub.reshape(len(g_active), nM, lmax + 1)
+                del G_sub
+            del g_jobs
 
-            w_res = wigner.wigc_many([(wg * Q[ab], s1, s2) for ab, (s1, s2, _) in dspin_items], gam, Lp)
+            # Build P-transform inputs vectorized across M, writing alm2leg directly into P_all (nM, nmk, ngam)
+            p_jobs = []
+            p_in = np.zeros((nmk, nM, lmax + 1), dt)
+            for ik, ((s1k, ns2k), items) in enumerate(zip(tx_sigs, tx_items)):
+                v = p_in[ik]
+                for ig, sp2 in items:
+                    v += G[ig] * (pref * sp2)[None, :]
+            for ik, ((s1k, ns2k), items) in enumerate(zip(ty_sigs, ty_items)):
+                v = p_in[nxk + ik]
+                for ig, sp2 in items:
+                    v += G[ig] * (pref * sp2)[None, :]
+            del G
+            for iM, M in enumerate(Ms):
+                for ik, (s1k, ns2k) in enumerate(tx_sigs):
+                    p_jobs.append((p_in[ik, iM], M + s1k, ns2k))
+                for ik, (s1k, ns2k) in enumerate(ty_sigs):
+                    p_jobs.append((p_in[nxk + ik, iM], M + s1k, ns2k))
+            P_all = np.empty((nM * nmk, ngam_len), dt)
+            wigner.wig_many(p_jobs, gam, nthreads=nthr, out=P_all)
+            del p_jobs, p_in
+            P_all = P_all.reshape(nM, nmk, ngam_len)
+            Px = P_all if auto else np.ascontiguousarray(P_all[:, :nxk, :])
+            Py = None if auto else np.ascontiguousarray(P_all[:, nxk:, :])
+            del P_all
+
+            ok_sym = None
+            sc_sym = 0.0
+            Q = np.zeros((4, ngam_len), dt)
+            if use_msym is None:
+                # Per-M Q for symmetry verification across M = -L..L
+                Qm = np.zeros((nM, 4, ngam_len), dt)
+                for iM in range(nM):
+                    px_i = Px[iM:iM + 1]
+                    py_i = None if auto else Py[iM:iM + 1]
+                    lib.accum_lowL_q(
+                        ctypes.c_int(1), ctypes.c_int(nxk), ctypes.c_int(nyk), ctypes.c_int(ngam_len),
+                        ctypes.c_int(nlinks), ctypes.c_int(0 if use_real else 1), ctypes.c_int(1 if auto else 0),
+                        ctypes.c_int(0), P_ptr(lk1, ip_), P_ptr(lk2, ip_), P_ptr(lab, ip_), P_ptr(lflip, ip_),
+                        P_ptr(px_i.view(float)), None if py_i is None else P_ptr(py_i.view(float)),
+                        P_ptr(Qm[iM].view(float)))
+                sc_sym = float(np.abs(Qm).max())
+                ok_sym = True
+                for M in range(1, L + 1):
+                    # Ms = [-L..L], so index of +M is L + M and index of -M is L - M
+                    for ia, (ab, _) in enumerate(dspin_items):
+                        if np.abs(Qm[L - M, ia] - Qm[L + M, ab_idx[flip[ab]]]).max() >= 1e-6 * sc_sym:
+                            ok_sym = False
+                            break
+                    if not ok_sym:
+                        break
+                Q = Qm.sum(axis=0)
+            else:
+                lib.accum_lowL_q(
+                    ctypes.c_int(nM), ctypes.c_int(nxk), ctypes.c_int(nyk), ctypes.c_int(ngam_len),
+                    ctypes.c_int(nlinks), ctypes.c_int(0 if use_real else 1), ctypes.c_int(1 if auto else 0),
+                    ctypes.c_int(1 if use_msym else 0), P_ptr(lk1, ip_), P_ptr(lk2, ip_), P_ptr(lab, ip_),
+                    P_ptr(lflip, ip_), P_ptr(Px.view(float)), None if Py is None else P_ptr(Py.view(float)),
+                    P_ptr(Q.view(float)))
+
+            w_res = wigner.wigc_many([(wg * Q[ia], s1, s2) for ia, (_, (s1, s2, _)) in enumerate(dspin_items)],
+                                     gam, Lp, nthreads=nthr)
             pref_lp = 0.25 * lp * (lp + 1) * (2 * lp + 1) * 2 * np.pi / (2 * L + 1)
+            row = np.zeros(Lp + 1, complex)
             for (_, (_, _, sgn)), wv in zip(dspin_items, w_res):
-                rows[L] += sgn * pref_lp * wv
+                row += sgn * pref_lp * wv
+            return row, ok_sym, sc_sym
+
+        # Determine msym sequentially on the first two non-vanishing rows L >= 2 (if msym is None)
+        L_start = max(Lmin, 0)
+        L_cur = L_start
+        while msym is None and L_cur <= Lmax_low:
+            row, ok_sym, sc_sym = compute_L(L_cur, None, config.NTHREADS)
+            if row is not None:
+                rows[L_cur] = row
+                if sc_sym > 0:
+                    if not ok_sym:
+                        msym = False
+                    elif L_cur >= 2:
+                        n_ok += 1
+                        if n_ok == 2:
+                            msym = True
+            L_cur += 1
+
+        Ls_rem = list(range(L_cur, Lmax_low + 1))
+        if Ls_rem:
+            n_workers = min(config.NTHREADS, len(Ls_rem))
+            if n_workers > 1:
+                # Largest L first for balanced scheduling across threads
+                Ls_desc = Ls_rem[::-1]
+                with ThreadPoolExecutor(n_workers) as pool:
+                    for L, (row, _, _) in zip(Ls_desc, pool.map(lambda L: compute_L(L, msym, 1), Ls_desc)):
+                        if row is not None:
+                            rows[L] = row
+            else:
+                for L in Ls_rem:
+                    row, _, _ = compute_L(L, msym, config.NTHREADS)
+                    if row is not None:
+                        rows[L] = row
         rows[:, 0] = 0.0
+        if Lp > 2 * lmax:
+            rows[:, 2 * lmax + 1:] = 0.0
         rows[min(getattr(e, "sky_top", 2 * e.lmax) for e in (x, y)) + 1:] = 0
         return (rows @ cl, rows) if matrix else rows @ cl
 
@@ -911,6 +1012,8 @@ class FullSkyBiases:
         # passes: (largest L', smallest L' used, cap radius beyond beta/2, weight of each separation)
         if not two:
             passes = [(Lp, 0, np.inf, tapered(beta_max))]
+        elif Lsplit == 0:
+            passes = [(Lp, 1, np.inf if rk is None else rk, tapered(b_hi))]
         else:
             passes = [(Lsplit, 0, np.inf, tapered(beta_max)),
                       (Lp, Lsplit + 1, np.inf if rk is None else rk, tapered(b_hi))]
@@ -920,14 +1023,11 @@ class FullSkyBiases:
         dp, ip_ = ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int)
         P = lambda a, t=dp: a.ctypes.data_as(t)  # noqa: E731
         groups = {}
-        for it, (t, u) in enumerate(tpairs):
-            groups.setdefault((t.S, u.S), []).append(it)
-        # Precompute canonical pair indices and signs for every term pair once outside the beta loop
+        # Precompute canonical pair indices and deduplicate term-pair quads once outside the beta loop
         pidx = {p: i for i, p in enumerate(plist)}
-        t_terms = []
-        unique_pairs = []
-        upair_idx = {}
-        for it, (t, _) in enumerate(tpairs):
+        unique_pairs, upair_idx = [], {}
+        quad_map, quad_pairs, tq, tsign = {}, [], [], []
+        for it, (t, u) in enumerate(tpairs):
             A, B, C, D = ps.tidx[it]
             ent = []
             for (a1, c1), (a2, c2) in (((A, C), (B, D)), ((A, D), (B, C))):
@@ -943,12 +1043,23 @@ class FullSkyBiases:
                     upair_idx[pk] = len(unique_pairs)
                     unique_pairs.append(pk)
                 ent.append(upair_idx[pk])
-            t_terms.append((it, (-1.0) ** t.S, ent[0], ent[1]))
+            qkey = (ent[0], ent[1]) if ent[0] <= ent[1] else (ent[1], ent[0])
+            iq = quad_map.get(qkey)
+            if iq is None:
+                iq = len(quad_pairs)
+                quad_map[qkey] = iq
+                quad_pairs.append(qkey)
+            tq.append(iq)
+            tsign.append((-1.0) ** t.S)
+            S1, S2, sgn_s = t.S, u.S, 1.0
+            if S1 < 0 or (S1 == 0 and S2 < 0):
+                S1, S2, sgn_s = -S1, -S2, (-1.0) ** (S1 - S2)
+            groups.setdefault((S1, S2), []).append((it, sgn_s))
         npair = len(plist)
+        nquad = len(quad_pairs)
         ui1, ui2, uodd, usig = (iarr([p[k] for p in unique_pairs]) for k in range(4))
-        ut1, ut2 = (np.array([t[k] for t in t_terms]) for k in (2, 3))
-        tsign = np.array([t[1] for t in t_terms])
-        Xi = np.zeros((len(tpairs), len(bth)) + ((Lp + 1,) if matrix else ()))
+        qu1, qu2 = (np.array([q[k] for q in quad_pairs]) for k in (0, 1))
+        Xi = np.zeros((nquad, len(bth)) + ((Lp + 1,) if matrix else ()))
         tk = ts = tc_ = 0.0
         for Ls, Lfirst, rcap, bwt in passes:
             # rings: exact for the product of S (band 2 lmax) and the harmonics on the whole sphere; on a cap the
@@ -964,6 +1075,10 @@ class FullSkyBiases:
                 print(f"N1u pass L' {Lfirst}..{Ls}: {npair} kernel maps, {len(bth)} separations to "
                       f"{np.degrees(bth[-1]):.1f} deg, {len(th)} rings, cap {np.degrees(min(rcap, np.pi)):.0f} deg",
                       flush=True)
+            # Precompute active separation geometries so F and A buffers can be reused across separations
+            # without repeated large mmap/munmap page faults.
+            steps = []
+            max_fn = max_na = 0
             for ib, beta in enumerate(bth):
                 if bwt[ib] == 0:
                     continue
@@ -973,8 +1088,19 @@ class FullSkyBiases:
                 mb = int(min(2 * lmax, min(2 * lmax * np.sin(beta / 2), 2 * lmax * scap) + margin))  # band of S
                 mmax = int(min(Ls, mb, Ls * scap + margin))
                 nphi = ducc0.fft.good_size((mb + mmax) // 2 + 2) * 2
+                na = (mmax + 1) * (2 * Ls + 2 - mmax) // 2
+                steps.append((ib, beta, tcap, nr, mmax, nphi, na))
+                if nr * nphi > max_fn:
+                    max_fn = nr * nphi
+                if na > max_na:
+                    max_na = na
+            F_pool = np.empty(npair * max_fn, float)
+            A_pool = np.empty(npair * max_na, complex)
+            w_buf = np.empty(2 * max_na, float)
+            xv = np.empty((len(unique_pairs), Ls + 1) if matrix else len(unique_pairs), float)
+            for ib, beta, tcap, nr, mmax, nphi, na in steps:
                 t0 = time.time()
-                F = np.empty((npair, nr, nphi))
+                F = F_pool[:npair * nr * nphi].reshape(npair, nr, nphi)
                 wr = np.ascontiguousarray(w[:nr] * (2 * np.pi / nphi))
                 if np.isfinite(rcap):
                     # taper from the unclipped edge beta/2 + rcap, so that the weights are continuous in beta and rk
@@ -989,49 +1115,53 @@ class FullSkyBiases:
                 t1 = time.time()
                 geom = dict(theta=th[:nr], nphi=_U(np.full(nr, nphi)), phi0=np.zeros(nr),
                             ringstart=_U(np.arange(nr) * nphi))
-                na = len(_slice_m(Ls, mmax))
-                wg, wo = wgt[:na], wodd[:na]
-                A = ducc0.sht.adjoint_synthesis(map=F.reshape(npair, 1, -1), spin=0, lmax=Ls, mmax=mmax,
-                                                nthreads=config.NTHREADS, **geom)[:, 0, :]
-                del F
+                A_3d = A_pool[:npair * na].reshape(npair, 1, na)
+                ducc0.sht.adjoint_synthesis(map=F.reshape(npair, 1, -1), spin=0, lmax=Ls, mmax=mmax,
+                                            alm=A_3d, nthreads=config.NTHREADS, **geom)
+                A = A_3d[:, 0, :]
                 t2 = time.time()
                 bw_ib = bwt[ib]
-                A = np.ascontiguousarray(A)
-                w_arr = np.ascontiguousarray([wg, wo])
+                w_arr = w_buf[:2 * na].reshape(2, na)
+                w_arr[0] = wgt[:na]
+                w_arr[1] = wodd[:na]
                 if not matrix:
                     # in C, not np.dot: the BLAS thread pool competes with the OpenMP and ducc0 threads around it
-                    xv = np.empty(len(unique_pairs))
                     check_alloc(lib.contract_s(ctypes.c_long(na), P(A.view(float)), P(w_arr),
                                                ctypes.c_int(len(unique_pairs)), P(ui1, ip_), P(ui2, ip_),
                                                P(uodd, ip_), P(usig, ip_), P(xv),
                                                ctypes.c_int(config.NTHREADS)), "contract_s")
-                    Xi[:, ib] += bw_ib * tsign * (xv[ut1] + xv[ut2])
+                    Xi[:, ib] += bw_ib * (xv[qu1] + xv[qu2])
                 else:
-                    xv = np.empty((len(unique_pairs), Ls + 1))
                     check_alloc(lib.contract_l(ctypes.c_int(Ls), ctypes.c_int(mmax), ctypes.c_long(na),
                                                P(A.view(float)), P(w_arr), ctypes.c_int(len(unique_pairs)),
                                                P(ui1, ip_), P(ui2, ip_), P(uodd, ip_), P(usig, ip_), P(xv),
                                                ctypes.c_int(config.NTHREADS)), "contract_l")
-                    Xi[:, ib, :Ls + 1] += (bw_ib * tsign)[:, None] * (xv[ut1] + xv[ut2])
-                del A
+                    Xi[:, ib, :Ls + 1] += bw_ib * (xv[qu1] + xv[qu2])
                 tk += t1 - t0
                 ts += t2 - t1
                 tc_ += time.time() - t2
+            del F_pool, A_pool, w_buf, xv
         if verbose:
             print(f"N1u: kernels {tk:.1f}s, transforms {ts:.1f}s, contractions {tc_:.1f}s", flush=True)
         out = np.zeros((Lmax + 1,) + ((Lp + 1,) if matrix else ()), complex)
         contrib = np.zeros((len(bth), Lmax + 1), complex) if per_beta else None
         for (S1, S2), its in groups.items():
-            # terms with the same spins and the same h h* can share one transform
+            # terms with the same canonical (S1, S2) and the same h h* (up to a sign) share one transform
             hh = {}
-            for it in its:
+            for it, sgn_s in its:
                 t, u = tpairs[it]
                 h = _h(t, Lmax + 1) * np.conj(_h(u, Lmax + 1))
+                if not np.any(h):
+                    continue
+                s_h, h = _up_to_sign(h)
+                fac = s_h * sgn_s * tsign[it]
                 key = h.tobytes()
                 if key in hh:
-                    hh[key][1] += Xi[it]
+                    hh[key][1] += fac * Xi[tq[it]]
                 else:
-                    hh[key] = [h, Xi[it].copy()]
+                    hh[key] = [h, fac * Xi[tq[it]]]
+            if not hh:
+                continue
             if matrix:
                 # the transform is linear in the separation profile: one matrix (Lmax + 1, separations) for all L'
                 eye = np.eye(len(bth))
@@ -1083,11 +1213,6 @@ def _h(t, n):
     """The weight h_L of a term for L < n (zero beyond its length)."""
     h = np.asarray(t.h)[:n]
     return np.pad(h, (0, n - len(h))) if len(h) < n else h
-
-
-def _slice_m(lmax, mmax):
-    """range of the coefficients with m <= mmax in the ducc ordering for (lmax, mmax' >= mmax)."""
-    return range((mmax + 1) * (2 * lmax + 2 - mmax) // 2)
 
 
 class _Pairs:

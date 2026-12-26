@@ -1845,12 +1845,21 @@ class FlatKernels:
         (default 2 lmax, where the kernel vanishes beyond; pass a smaller qmax to truncate the lens modes).  norm: of the
         output, for lensing and curl estimators.  Correlations of the field with the unlensed CMB are not included."""
         Ls = np.atleast_1d(np.asarray(Ls, float))
+        if Ls.ndim != 1:
+            raise ValueError("Ls must be a 1D sequence of multipoles")
+        if np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
+            raise ValueError("multipoles Ls must be finite and non-negative")
         lmin_L = 1 if (self.x.field in ("lens", "curl") or self.y.field in ("lens", "curl")) else 0
-        self._check_L((float(np.max(Ls)),) * 2, (self.x, self.y), minimum=lmin_L)
+        pos = Ls >= lmin_L
+        if np.any(pos):
+            self._check_L((float(np.max(Ls[pos])),) * 2, (self.x, self.y), minimum=lmin_L)
+        out = np.zeros(len(Ls), complex)
+        if not np.any(pos):
+            return out.real
         self = self._loops()
         cl = np.asarray(cl, float)
-        out = np.zeros(len(Ls), complex)
-        for i, L in enumerate(Ls):
+        for i in np.flatnonzero(pos):
+            L = Ls[i]
             v = np.array([L + self.shift, 0.0])
             with warnings.catch_warnings():                      # (S3u is not used)
                 warnings.filterwarnings("ignore", message="the response spectra end")

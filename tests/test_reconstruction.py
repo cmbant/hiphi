@@ -32,9 +32,18 @@ def test_reconstruction_options(cmb):
     assert a.Cperp is None
     wa, wb = (r.est.terms[0].B.w for r in (a, b))
     assert max(np.abs(np.asarray(wa[k]) - np.asarray(wb.get(k, 0))).max() for k in wa) > 0
-    # N2 with float multipoles and N2u keywords
+    # N2 with float multipoles and N2u keywords (including single=False) and N2_M with clpp=
     v = rT.N2(np.array([50.0]), dl=50.0, nq=(4, 8), quadrant=False, qmin=4.0)
-    assert np.isfinite(v).all()
+    v_d = rT.N2([50], dl=50.0, nq=(4, 8), quadrant=False, qmin=4.0, single=False)
+    assert np.isfinite(v).all() and np.allclose(v, v_d, rtol=1e-5)
+    m0 = rT.N2_M([50], nq=(8, 6))
+    m2 = rT.N2_M([50], clpp=2.0 * rT.clpp, nq=(8, 6))
+    assert np.allclose(m2, 4.0 * m0, rtol=1e-12)
+    x_ab = a.cross(b)
+    assert np.allclose(x_ab.N2([50], dl=50.0, nq=(4, 8), single=True),
+                       x_ab.N2([50], dl=50.0, nq=(4, 8), single=False), rtol=1e-5)
+    assert np.allclose(x_ab.N2_M([50], clpp=2.0 * a.clpp, nq=(8, 6)),
+                       4.0 * x_ab.N2_M([50], nq=(8, 6)), rtol=1e-12)
     # f2: exact by default when the spectra have gradgrad, else the gradient-spectrum form
     vg = rT.N2([50], dl=50.0, nq=(4, 8), f2="grad")
     nogg = qb.Reconstruction(exp, "T", spec={k: v for k, v in cmb.items() if k != "gradgrad"})

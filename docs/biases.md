@@ -56,8 +56,9 @@ max(Lmax, 2 lmax, lmax + 2500).
 The full-sky N1 at all L costs about as much as a flat-sky calculation: the two estimator points are integrated over
 their separation and the lens position over the sphere (truncated where that is harmless), with exact rows from
 one-dimensional Wigner transforms at low L. `rec.N1(flat=True)` is the flat-sky calculation, with the same output and
-more than twice as fast. Its L <= 30 come from the exact full-sky rows, as the flat-sky N1 is 24% (T) to 48% (EB) high
-at L = 2 and 1-2% at L = 10. `clpp=` is another lensing spectrum in the trispectrum.
+about twice as fast. Its L <= 30 come from the exact full-sky rows, as the flat-sky N1 at L = 2 is 24% (T) to 48% (EB)
+high without the normalization, and 19-39% low with that of the flat-sky response (1-2% at L = 10). `clpp=` is another
+lensing spectrum in the trispectrum.
 
 `rec.bispectrum().N1(Ls, cl, field)` is the flat-sky N1 from the power of any field, e.g. the bias of a lensing or curl
 power spectrum by field rotation (`"curl"`, with `cl` the spectrum of the curl potential) or birefringence (`"rot"`).
@@ -118,11 +119,11 @@ N1_qe, N1_it = it.N1(flat=True, step=0), it.N1(flat=True)   # L = 0..Lmax
 ```
 
 It keeps every step (`it.steps`, each a `Reconstruction`), their N0 (`it.N0s`) and Wiener filters (`it.Ws`; `it.W` the
-last), the residual spectrum `it.clpp_res` and the partially delensed spectra `it.spec`. `it.N1()` and `it.N2(Ls)` use
-the partially delensed spectra in the filter, weights and response and the residual lensing spectrum in the trispectrum
-(as in Legrand & Carron 2022; `lenses="full"` for the full C^phiphi). Do not use `it.rec.N1()`, that of the bare last
-step with the full C^phiphi: for deep polarization it is up to an order of magnitude too large. The reconstructions that
-delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)).
+last), the residual spectrum `it.clpp_res` and the partially delensed spectra `it.spec`. `it.N1()`, `it.N2(Ls)` and
+`it.N2_M(Ls)` use the partially delensed spectra in the filter, weights and response and the residual lensing spectrum in
+the trispectrum (as in Legrand & Carron 2022; `lenses="full"` for the full C^phiphi). Do not use `it.rec.N1()`, that of
+the bare last step with the full C^phiphi: for deep polarization it is up to an order of magnitude too large. The
+reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)).
 
 ## Lower level
 

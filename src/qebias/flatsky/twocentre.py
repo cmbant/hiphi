@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import ducc0
 from scipy.ndimage import convolve1d
-from scipy.special import erf
+from scipy.special import erf, i0
 
 from .. import config, wigner
 from ..bessel import j_small_orders, jn_upto
@@ -53,35 +53,42 @@ def _half_gl(n, rmax):
     return c * th, (c * c) * wth * (th / np.sin(th))
 
 
-def _bessel_tabs(jobs, xg, shift, chunk=512, nthreads=None):
-    """Kernel profiles sum_l (l + shift)/(2 pi) spec_l J_{sy - sc}((l + shift) x) on the signed grid xg, one row per job
-    (spec, sc, sy); J_n(-x) = (-1)^n J_n(x), J_{-n} = (-1)^n J_n."""
-    ax = np.abs(xg)
-    L = max(len(j[0]) for j in jobs)
-    nmax = max(abs(sy - sc) for _, sc, sy in jobs)
-    C = np.zeros((nmax + 1, L, len(jobs)))
-    k = np.arange(L, dtype=float) + shift
-    for i, (spec, sc, sy) in enumerate(jobs):
-        n = sy - sc
-        m = len(spec)
-        C[abs(n), :m, i] = spec * (k[:m] / (2 * np.pi)) * ((-1.0) ** n if n < 0 else 1.0)
-    out = np.zeros((len(jobs), len(xg)))
-    used = [n for n in range(nmax + 1) if np.any(C[n])]
-    if not used:
+def _bessel_tabs(jobs, n, pad, dx, shift, chunk=512, nthreads=None):
+    """Kernel profiles sum_l (l + shift)/(2 pi) spec_l J_{sy - sc}((l + shift) x) on the signed grid x = (i - pad) dx,
+    i = 0..n - 1, one row per job (spec, sc, sy); J_n(-x) = (-1)^n J_n(x), J_{-n} = (-1)^n J_n.  The profiles are band-limited
+    to lmax + shift, so on a finer grid they are interpolated from a coarser one (to about 1e-14)."""
+    orders = [sy - sc for _, sc, sy in jobs]
+    k = np.arange(max(len(j[0]) for j in jobs)) + float(shift)
+    C = {m: np.zeros((len(k), len(jobs))) for m in {abs(m) for m in orders}}
+    for i, (m, (spec, _, _)) in enumerate(zip(orders, jobs)):
+        C[abs(m)][:len(spec), i] = spec * (k[:len(spec)] / (2 * np.pi)) * ((-1.0) ** m if m < 0 else 1.0)
+
+    def signed(npos, nneg, h):
+        """The profiles at x = i h, i = -nneg..npos - 1, from the Bessel functions at x >= 0."""
+        npos = max(npos, nneg + 1)
+        out = np.empty((len(jobs), nneg + npos))
+
+        def work(a):
+            J = j_small_orders(max(C), np.outer(np.arange(a, min(a + chunk, npos)) * h, k))
+            out[:, nneg + a:nneg + a + chunk] = sum(J[m] @ c for m, c in C.items()).T
+        with ThreadPoolExecutor(nthreads or config.NTHREADS) as ex:         # the special functions release the GIL
+            list(ex.map(work, range(0, npos, chunk)))
+        out[:, :nneg] = out[:, 2 * nneg:nneg:-1] * np.where(np.array(orders) % 2, -1.0, 1.0)[:, None]
         return out
-    umax = max(used)
 
-    def work(a):
-        Jn = j_small_orders(umax, np.outer(ax[a:a + chunk], k))
-        for n in used:
-            out[:, a:a + chunk] += (Jn[n] @ C[n]).T
-
-    with ThreadPoolExecutor(nthreads or config.NTHREADS) as ex:         # the special functions release the GIL
-        list(ex.map(work, range(0, len(xg), chunk)))
-    for i, (spec, sc, sy) in enumerate(jobs):
-        if (sy - sc) & 1:
-            out[i] *= np.where(xg < 0, -1.0, 1.0)
-    return out
+    # coarse grid of spacing R dx, at least 3.9 times finer than the Nyquist spacing pi / kmax, and an interpolation kernel
+    # sinc(t) W(t) with a Kaiser-Bessel window W over |t| <= M + 1 points
+    R, M, beta = int(np.pi / (3.9 * max(k[-1], 1.0) * dx)), 24, 34.0
+    if R < 2 or n // R + 2 * M > n // 2:
+        return signed(n - pad, pad, dx)[:, :n]
+    j0, j1 = -pad // R, (n - 1 - pad) // R                              # the grid points are R j + r, j = j0..j1, r = 0..R - 1
+    coarse = signed(j1 + M + 1, M - j0, R * dx)[:, :j1 - j0 + 2 * M + 1]
+    out = np.empty((len(jobs), j1 - j0 + 1, R))
+    for r in range(R):
+        t = np.arange(-M, M + 1) + r / R
+        w = np.sinc(t) * i0(beta * np.sqrt(np.maximum(1 - (t / (M + 1)) ** 2, 0))) / i0(beta)
+        out[:, :, r] = convolve1d(coarse, w, axis=1, mode="constant")[:, M:-M]
+    return out.reshape(len(jobs), -1)[:, -pad - R * j0:][:, :n]
 
 
 class Kernels:
@@ -101,7 +108,6 @@ class Kernels:
         self.pad = 4
         self.ngrid = int(xmax / self.dx) + 2 * self.pad + 8
         self.xmax = xmax
-        xg = (np.arange(self.ngrid) - self.pad) * self.dx
         jobs, psc, psy, ofs, comp = [], [], [], [], []
         for k in ps.K:
             ofs.append(len(jobs))
@@ -123,9 +129,9 @@ class Kernels:
         if max(abs(s) for s in psc) > 4 or max(abs(s) for s in psy) > 6:
             raise ValueError("the two-centre N1 supports leg spins |s| <= 4")
         t = time.time()
-        self.tab = np.ascontiguousarray(_bessel_tabs(jobs, xg, fb.shift, nthreads=fb.nt))
+        self.tab = np.ascontiguousarray(_bessel_tabs(jobs, self.ngrid, self.pad, self.dx, fb.shift, nthreads=fb.nt).T)   # (ngrid, nprof)
         self.t_tables = time.time() - t
-        self.psc, self.psy, self.ofs, self.comp = _iarr(psc), _iarr(psy), _iarr(ofs), _iarr(comp)
+        self.psc, self.ofs, self.comp = _iarr(psc), _iarr(ofs), _iarr(comp)
         # one stored pair per class under swapping the legs and conjugating both (ps.canon):
         # S^{ca}(y) = conj S^{ac}(-y) and S^{a*c*}(y) = conj S^{ac}(y)
         need = {}
@@ -143,8 +149,8 @@ class Kernels:
         return self.pidx[rep], sw + 2 * cf
 
     def _common(self):
-        return (ctypes.c_int(len(self.tab)), ctypes.c_long(self.ngrid), ctypes.c_double(self.dx),
-                ctypes.c_int(self.pad), _P(self.tab), _P(self.psc, _ip), _P(self.psy, _ip), _P(self.ofs, _ip),
+        return (ctypes.c_int(self.tab.shape[1]), ctypes.c_long(self.ngrid), ctypes.c_double(self.dx),
+                ctypes.c_int(self.pad), _P(self.tab), _P(self.psc, _ip), _P(self.ofs, _ip),
                 _P(self.comp, _ip), ctypes.c_int(len(self.plist)), _P(self.pa, _ip), _P(self.pc, _ip))
 
     def cart(self, N, D, tc, tcap, ctw, nthreads=None, out=None):
@@ -256,8 +262,9 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=None, Lsplit=100, rk=None, os_=32, taper=0.
     rr, rw_r = _half_gl(n_r, R_low)                                   # rw_r includes r dr
     rtap = _sin2((R_low - rr) / (low_taper * R_low))
     mtop = int(Llow * R_low + margin)
-    Jtab = jn_upto(mtop, np.outer(Lps + fb.shift, rr)).transpose(0, 2, 1).copy()   # (m, r, L')
-    wl = (2 * (Lps + fb.shift)) / (4 * np.pi) * (1 - whi(Lps)) * (1.0 if matrix else cl[:Llow + 1])
+    Jtab = np.ascontiguousarray(jn_upto(mtop, np.outer(Lps + fb.shift, rr)).transpose(0, 2, 1), dtype=float)   # (m, r, L')
+    wl = np.ascontiguousarray((2 * (Lps + fb.shift)) / (4 * np.pi) * (1 - whi(Lps)) * (1.0 if matrix else cl[:Llow + 1]),
+                              dtype=float)
     wl[0] = 0.0
     # ---- high L': Cartesian cap -------------------------------------------------------------------------------
     Kh = max(2 * lmax, Lp) + Lp + 2 + ring_fac * np.pi / (cap_taper * rk)
@@ -293,7 +300,10 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=None, Lsplit=100, rk=None, os_=32, taper=0.
     tk = tf = tc_ = tl = 0.0
     sizes = set()
     npair = len(fl.plist)
-    sgm = ((-1.0) ** np.arange(1, mtop + 1))[:, None, None]
+    pi1 = _iarr([p[0] for p in prods])
+    pi2 = _iarr([p[1] for p in prods])
+    pdf = _iarr([p[2] for p in prods])
+    nprod = len(prods)
     # Preallocate reusable work buffers across separations to avoid repeated large mmap/munmap page faults
     N_max = grid_size(beta_max)
     R_pool = np.empty(npair * N_max * N_max, float)
@@ -301,72 +311,44 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=None, Lsplit=100, rk=None, os_=32, taper=0.
     max_mb = int(2 * lmax * (beta_max / 2) + margin)
     max_nphi = 2 * ducc0.fft.good_size((max_mb + min(max_mb, mtop)) // 2 + 2)
     F_pool = np.empty(npair * n_r * max_nphi, float)
+    Rh_pool = np.empty(npair * n_r * (max_nphi // 2 + 1), complex)
     acc = np.empty((nquad, Lh + 1) if matrix else nquad)
     # the ring passes of several separations share one Hankel transform (a matrix product with the Bessel table,
     # which is then read once per chunk): chunk of about 128 MB of ring modes
     nchunk = max(1, int(16e6 // (max(mtop + 1, 1) * npair * n_r)))
-    chunk = []
+    Gp_pool = np.empty((mtop + 1, nchunk * npair, n_r))
+    Gn_pool = np.empty((max(mtop, 1), nchunk * npair, n_r))
+    stride_m = nchunk * npair * n_r
+    pv_buf = np.empty((nprod, nchunk, Llow + 1) if matrix else (nprod, nchunk), float)
+    chunk_meta = []
+    clib = _clib()
 
     def low_flush():
         """Hankel transform of the ring modes of the separations in chunk and their contribution to Xi."""
-        nb = len(chunk)
-        mc = max(len(gp) for _, gp, _ in chunk) - 1                   # highest m active in this chunk
-        Gp = np.zeros((mc + 1, nb * npair, n_r))
-        Gn = np.zeros((mc, nb * npair, n_r))
-        for k, (_, gp, gn) in enumerate(chunk):
-            m_k = len(gp)
-            Gp[:m_k, k * npair:(k + 1) * npair] = gp
-            if m_k > 1:
-                Gn[:m_k - 1, k * npair:(k + 1) * npair] = gn
-        # S~_{+m} = (-i)^m A_m, S~_{-m} = (-1)^m i^m B_m with real A, B:
-        # transpose so pair index i is axis 0 -> contiguous (m, nb, Llow+1) slices per pair
-        P = np.ascontiguousarray(np.matmul(Gp, Jtab[:mc + 1]).reshape(mc + 1, nb, npair, Llow + 1).transpose(2, 0, 1, 3))
-        Nm = (np.ascontiguousarray(np.matmul(Gn, Jtab[1:mc + 1]).reshape(mc, nb, npair, Llow + 1).transpose(2, 0, 1, 3))
-              if mc > 0 else np.zeros((npair, 0, nb, Llow + 1)))
-        ibs = [ib for ib, _, _ in chunk]
+        nb = len(chunk_meta)
+        mc = max(m_k for _, m_k in chunk_meta)                        # highest m active in this chunk
+        for k, (_, m_k) in enumerate(chunk_meta):
+            if m_k < mc:
+                sl = slice(k * npair, (k + 1) * npair)
+                Gp_pool[m_k + 1:mc + 1, sl] = 0.0
+                Gn_pool[m_k:mc, sl] = 0.0
+        pv = pv_buf[:, :nb, :] if matrix else pv_buf[:, :nb]
+        pv = np.ascontiguousarray(pv) if nb < nchunk else pv
+        check_alloc(clib.hankel_low_c(
+            ctypes.c_int(mc), ctypes.c_int(nb), ctypes.c_int(npair), ctypes.c_int(n_r), ctypes.c_int(Llow + 1),
+            ctypes.c_long(stride_m), _P(Gp_pool), _P(Gn_pool), _P(Jtab), _P(wl),
+            ctypes.c_int(nprod), _P(pi1, _ip), _P(pi2, _ip), _P(pdf, _ip),
+            ctypes.c_int(1 if matrix else 0), _P(pv), ctypes.c_int(nt)), "hankel_low_c")
+        ibs = [ib for ib, _ in chunk_meta]
         bw_k = bwt[ibs]
-        sg = sgm[:mc]
-        pv = []
         if matrix:
-            for i1, i2, df in prods:
-                A1, B1 = P[i1], Nm[i1]
-                A2, B2 = P[i2], Nm[i2]
-                v = A1[0] * A2[0]
-                if mc > 0:
-                    if df == 0:
-                        v = v + np.einsum("mkl,mkl->kl", A1[1:], B2) + np.einsum("mkl,mkl->kl", B1, A2[1:])
-                    elif df == 1:
-                        v = v + np.einsum("mkl,mkl->kl", sg * A1[1:], A2[1:]) + np.einsum("mkl,mkl->kl", sg * B1, B2)
-                    elif df == 2:
-                        v = v + np.einsum("mkl,mkl->kl", A1[1:], A2[1:]) + np.einsum("mkl,mkl->kl", B1, B2)
-                    else:
-                        v = v + np.einsum("mkl,mkl->kl", sg * A1[1:], B2) + np.einsum("mkl,mkl->kl", sg * B1, A2[1:])
-                pv.append(v)
             w_bw = bw_k[:, None] * wl
             for iq, (ip1, ip2) in enumerate(quad_prods):
                 Xi[iq, ibs] += w_bw * (pv[ip1] + pv[ip2])
         else:
-            Pw = P * wl
-            Nmw = Nm * wl
-            for i1, i2, df in prods:
-                A1w, B1w = Pw[i1], Nmw[i1]
-                A2, B2 = P[i2], Nm[i2]
-                v = np.einsum("kl,kl->k", A1w[0], A2[0])
-                if mc > 0:
-                    if df == 0:
-                        v = v + np.einsum("mkl,mkl->k", A1w[1:], B2) + np.einsum("mkl,mkl->k", B1w, A2[1:])
-                    elif df == 1:
-                        v = v + np.einsum("mkl,mkl->k", sg * A1w[1:], A2[1:]) + np.einsum("mkl,mkl->k", sg * B1w, B2)
-                    elif df == 2:
-                        v = v + np.einsum("mkl,mkl->k", A1w[1:], A2[1:]) + np.einsum("mkl,mkl->k", B1w, B2)
-                    else:
-                        v = v + np.einsum("mkl,mkl->k", sg * A1w[1:], B2) + np.einsum("mkl,mkl->k", sg * B1w, A2[1:])
-                pv.append(v)
             for iq, (ip1, ip2) in enumerate(quad_prods):
                 Xi[iq, ibs] += bw_k * (pv[ip1] + pv[ip2])
-        chunk.clear()
-
-    clib = _clib()
+        chunk_meta.clear()
     for ib, beta in enumerate(bth):
         if bwt[ib] == 0:
             continue
@@ -401,14 +383,18 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=None, Lsplit=100, rk=None, os_=32, taper=0.
         F = F_pool[:npair * n_r * nphi].reshape(npair, n_r, nphi)
         fl.rings(rr, wr, nphi, tc, nthreads=nt, out=F)
         t4 = time.time()
-        Rh = ducc0.fft.r2c(F, axes=(2,), forward=True, nthreads=nt)       # sum_phi R e^{-i m phi}, m >= 0
+        nphi_h = nphi // 2 + 1
+        Rh = Rh_pool[:npair * n_r * nphi_h].reshape(npair, n_r, nphi_h)
+        ducc0.fft.r2c(F, axes=(2,), forward=True, nthreads=nt, out=Rh)      # sum_phi R e^{-i m phi}, m >= 0
         # R = Re S + Im S, so the azimuthal modes of S are S_m = Re Rh_m - Im Rh_m, S_-m = Re Rh_m + Im Rh_m
         rh_sub = Rh[:, :, :mmax + 1]
-        gp = np.ascontiguousarray((rh_sub.real - rh_sub.imag).transpose(2, 0, 1))
-        gn = np.ascontiguousarray((rh_sub[:, :, 1:].real + rh_sub[:, :, 1:].imag).transpose(2, 0, 1))
-        del Rh
-        chunk.append((ib, gp, gn))
-        if len(chunk) == nchunk:
+        k_c = len(chunk_meta)
+        sl = slice(k_c * npair, (k_c + 1) * npair)
+        Gp_pool[:mmax + 1, sl] = (rh_sub.real - rh_sub.imag).transpose(2, 0, 1)
+        if mmax > 0:
+            Gn_pool[:mmax, sl] = (rh_sub[:, :, 1:].real + rh_sub[:, :, 1:].imag).transpose(2, 0, 1)
+        chunk_meta.append((ib, mmax))
+        if len(chunk_meta) == nchunk:
             low_flush()
         t5 = time.time()
         tk += (t1 - t0) + (t4 - t3)
@@ -416,7 +402,7 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=None, Lsplit=100, rk=None, os_=32, taper=0.
         tc_ += t3 - t2
         tl += t5 - t4
     t4 = time.time()
-    if chunk:
+    if chunk_meta:
         low_flush()
     tl += time.time() - t4
     # ---- to L: Hankel transform of Xi in beta ------------------------------------------------------------------

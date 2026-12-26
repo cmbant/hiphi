@@ -200,6 +200,32 @@ def test_n2_batches_threads_dl(ests, cmb):
         m.N2u(Ls, batch=0)
 
 
+def test_quadrant_bandlimited_and_single_scaling(ests):
+    """Automatic quadrant=None is not fooled when C^phiphi vanishes at the midpoint radius (asymmetric estimator with
+    band-limited clpp); single=True stays accurate under extreme spectrum scaling; N2u checks estimator Lmax."""
+    E, Cg_ext, clpp = ests
+    # 1. Band-limited clpp supported only on [2, 100] with qmax = 900: midpoint r0 has C^pp(r0) == 0
+    cl_band = clpp.copy()
+    cl_band[101:] = 0.0
+    m = FlatN2(E["gen"], E["gen"], Cg_ext, cl_band, dl=40.0, qmax=900.0)
+    a_full = m.N2u([50], nq=(12, 8), quadrant=False, single=False)
+    a_auto = m.N2u([50], nq=(12, 8), quadrant=None, single=False)
+    a_quad = m.N2u([50], nq=(12, 8), quadrant=True, single=False)
+    assert abs(a_quad[0] - a_full[0]) > 1e-3 * abs(a_full[0])   # genuinely lacks q_y -> -q_y symmetry
+    assert abs(a_auto[0] - a_full[0]) < 1e-12 * abs(a_full[0])
+    # 2. Scale invariance of single=True across extreme scales (e.g. Kelvin units / tiny or huge clpp)
+    ref = FlatN2(E["TEB"], E["TEB"], Cg_ext, clpp, dl=40.0, qmax=900.0).N2u([100], nq=(6, 8), single=False)[0]
+    for sC, sP in ((1e-25, 1e-20), (1e20, 1e15)):
+        ms = FlatN2(E["TEB"], E["TEB"], Cg_ext * sC, clpp * sP, dl=40.0, qmax=900.0)
+        v_s = ms.N2u([100], nq=(6, 8), single=True)[0]
+        assert np.isfinite(v_s) and abs(v_s / (ref * sC ** 2 * sP ** 2) - 1) < 1e-5
+    # 3. _check_out rejects L beyond estimator Lmax
+    e_short = lensing(E["T"].lmax, Cg_ext[:E["T"].lmax + 1], E["T"].F, "T", Lmax=80)
+    ms_l = FlatN2(e_short, e_short, Cg_ext, clpp, dl=40.0, qmax=900.0)
+    with pytest.raises(ValueError, match="L = 80"):
+        ms_l.N2u([100], nq=(4, 8))
+
+
 def test_gradgrad_derivative_of_lensed_spectra():
     """The second-order response to a pair of opposite lens modes, from the full-sky gradient-gradient spectra, gives the derivative of
     CAMB's lensed spectra with respect to the lensing spectrum."""

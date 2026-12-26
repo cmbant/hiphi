@@ -3,9 +3,11 @@ against the per-multipole flat-sky calculation (N1u_points): lensing auto and cr
 field (L = 0), and the matrix."""
 import numpy as np
 import pytest
+from scipy.special import jv
 
 from qebias import FlatSkyBiases, FullSkyBiases, inverse_filter, spectra
 from qebias.estimators import quadratic
+from qebias.flatsky.twocentre import _bessel_tabs
 
 LMAX = 500
 LS = [0, 1, 2, 3, 5, 9, 16, 30, 31, 60, 150, 400, 700, 950]
@@ -144,3 +146,18 @@ def test_output_range_checks():
     big = quadratic(lmax + 5, np.pad(C, ((0, 5), (0, 0), (0, 0))), np.pad(F, ((0, 5), (0, 0), (0, 0))), fields="T")
     with pytest.raises(ValueError, match="lmax = 65"):
         fb.response([20], est=big)
+
+
+@pytest.mark.parametrize("oversampling, n", [(32, 700), (3, 120), (32, 90)])
+def test_bessel_tables(oversampling, n):
+    """The kernel profiles, interpolated from a coarser grid if oversampled enough, against the Bessel functions."""
+    rng = np.random.default_rng(3)
+    lmax, pad = 120, 4
+    dx = np.pi / (oversampling * lmax)
+    l = np.arange(lmax + 1.0)
+    jobs = [(rng.normal(size=lmax + 1), sc, sy) for sc, sy in ((0, 0), (0, 1), (2, 1), (2, 3), (-2, 3))]
+    for shift in (0.0, 0.5):
+        tab = _bessel_tabs(jobs, n, pad, dx, shift)
+        x = (np.arange(n) - pad) * dx
+        ref = np.array([jv(sy - sc, np.outer(x, l + shift)) @ (spec * (l + shift)) / (2 * np.pi) for spec, sc, sy in jobs])
+        assert np.abs(tab - ref).max() < 1e-12 * np.abs(ref).max()

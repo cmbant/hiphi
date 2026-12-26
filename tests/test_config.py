@@ -59,7 +59,7 @@ def test_input_checks(cmb):
             qb.Experiment(1.0, 1.0, **kw)
     e = qb.Experiment(1.0, 1.0, lmax_T=300.0, lmax_P=300)
     assert e.lmax_T == 300 and isinstance(e.lmax_T, int)
-    for Lmax in (100.5, -5, 0):
+    for Lmax in (100.5, -5):
         with pytest.raises(ValueError, match="Lmax must be"):
             qb.Reconstruction(e, "T", spec=cmb, Lmax=Lmax)
     for x, match in ((np.nan, "not finite at l = 40"), (-1.0, "negative at l = 40")):

@@ -577,3 +577,11 @@ def test_resp_normalization_terms_and_n32m(cmb):
     assert np.isclose(k_nr.terms(10, 10, 10, rec.clpp, bispectrum=B, norm="phi", n_rings=0)["signal"], 1e-12, rtol=1e-12)
     assert np.allclose(k_nr.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8))
                        / k_ng.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8)), R_loop / R_full, rtol=1e-10)
+    # FlatKernels.N1 validates Ls, handles empty Ls and zeros L < lmin_L consistently with N2_M
+    assert len(k_grid.N1([], rec.clpp)) == 0
+    n1_0 = k_grid.N1([0, 100], rec.clpp, nq=(8, 6))
+    assert n1_0[0] == 0.0 and np.isfinite(n1_0[1])
+    with pytest.raises(ValueError):
+        k_grid.N1([-1], rec.clpp)
+    with pytest.raises(ValueError):
+        k_grid.N1(np.array([[10, 20]]), rec.clpp)

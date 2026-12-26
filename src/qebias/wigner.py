@@ -147,7 +147,7 @@ def wigc(xi, theta, s1, s2, lmax):
 
 def _jobs(jobs, n_of):
     """Split (vector, m, s) jobs into real parts grouped by (|s|, n) -> m >= 0 -> {+1: [...], -1: [...]}
-    using d^l_{m s} = (-1)^(m-s) d^l_{-m,-s}: entries are (job index, factor, real vector) by the sign of s."""
+    using d^l_{m s} = (-1)^(m-s) d^l_{-m,-s}: entries are (job index, factor, real vector, inv_scale) by the sign of s."""
     groups = {}
     for k, (v, m, s) in enumerate(jobs):
         v = np.asarray(v)
@@ -158,12 +158,12 @@ def _jobs(jobs, n_of):
             m, s, f = -m, -s, (-1.0) ** (m - s)
         parts = ((v.real, f), (v.imag, 1j * f)) if np.iscomplexobj(v) else ((v, f),)
         for x, fx in parts:
-            sc = np.abs(x).max()
+            sc = float(np.abs(x).max())
             if sc > 0:
-                # unit-normalized, so that packing vectors of very different size loses no precision
+                # unit-normalized on pack, so that packing vectors of very different size loses no precision
                 by_m = groups.setdefault((abs(s), n_of(v)), {})
                 g = by_m.setdefault(m, {1: [], -1: []})
-                g[1 if s >= 0 else -1].append((k, fx * sc, np.ascontiguousarray(x / sc, dtype=float)))
+                g[1 if s >= 0 else -1].append((k, fx * sc, x, 1.0 / sc))
     return groups
 
 
@@ -173,20 +173,31 @@ def _pairs(a):
 
 def _pack(items, n):
     """Complex vector carrying up to two real vectors (real and imaginary parts)."""
-    out = np.zeros(n, complex)
-    for p, (_, _, x) in enumerate(items):
-        out += (1j if p else 1) * x
+    if not items:
+        return np.zeros(n, complex)
+    _, _, x0, inv0 = items[0]
+    if len(items) == 1:
+        return np.asarray(x0, dtype=float) * inv0
+    _, _, x1, inv1 = items[1]
+    out = np.empty(n, complex)
+    out.real = np.asarray(x0, dtype=float) * inv0
+    out.imag = np.asarray(x1, dtype=float) * inv1
     return out
 
 
-def wig_many(jobs, theta):
+def wig_many(jobs, theta, nthreads=None, out=None):
     """[wig(cl, theta, m, s) for (cl, m, s) in jobs], packing four real transforms (real and imaginary parts, spins
-    +s and -s) per m and batching distinct m values into each spin-s ducc0 call (two per m for spin-0)."""
+    +s and -s) per m and batching distinct m values into each spin-s ducc0 call (two per m for spin-0).
+    If `out` is given (array of shape (len(jobs), len(theta))), results are written into it in-place and `out` is returned."""
     theta = np.ascontiguousarray(theta, dtype=float)
     nt = len(theta)
-    out = [np.zeros(nt, complex if np.iscomplexobj(v) else float) for v, _, _ in jobs]
+    if out is None:
+        out = [np.zeros(nt, complex if np.iscomplexobj(v) else float) for v, _, _ in jobs]
+    else:
+        out.fill(0)
     if nt == 0 or not jobs:
         return out
+    nthr = config.NTHREADS if nthreads is None else int(nthreads)
     for (s, n), by_m in _jobs(jobs, len).items():
         lmax = n - 1
         if lmax < s:
@@ -208,7 +219,7 @@ def wig_many(jobs, theta):
             nb = len(batch)
             mval = np.array([b[0] for b in batch], dtype=np.uint64)
             mstart = (np.arange(nb, dtype=np.uint64) * np.uint64(n))
-            kw = dict(lmax=lmax, mval=mval, mstart=mstart, theta=theta, nthreads=config.NTHREADS)
+            kw = dict(lmax=lmax, mval=mval, mstart=mstart, theta=theta, nthreads=nthr)
             if s == 0:
                 alm = np.empty((1, nb * n), complex)
                 for j, (_, ip, _) in enumerate(batch):
@@ -217,8 +228,11 @@ def wig_many(jobs, theta):
                 for j, (_, ip, _) in enumerate(batch):
                     lj = leg[:, j]
                     res = (lj.real, lj.imag)
-                    for p, (k, f, _) in enumerate(ip):
-                        out[k] = out[k] + f * res[p]
+                    for p, (k, f, _, _) in enumerate(ip):
+                        if np.iscomplexobj(f):
+                            out[k].imag += f.imag * res[p]
+                        else:
+                            out[k].real += f * res[p]
             else:
                 alm = np.empty((2, nb * n), complex)
                 for j, (_, ip, im) in enumerate(batch):
@@ -230,25 +244,34 @@ def wig_many(jobs, theta):
                 for j, (_, ip, im) in enumerate(batch):
                     l0, l1 = leg[0, :, j], leg[1, :, j]
                     if ip:
-                        tp = -(l0 - 1j * l1)
-                        res = (tp.real, tp.imag)
-                        for p, (k, f, _) in enumerate(ip):
-                            out[k] = out[k] + f * res[p]
+                        res = (-l0.real - l1.imag, l1.real - l0.imag)
+                        for p, (k, f, _, _) in enumerate(ip):
+                            if np.iscomplexobj(f):
+                                out[k].imag += f.imag * res[p]
+                            else:
+                                out[k].real += f * res[p]
                     if im:
-                        tm = sgn * (l0 + 1j * l1)
-                        res = (tm.real, tm.imag)
-                        for p, (k, f, _) in enumerate(im):
-                            out[k] = out[k] + f * res[p]
+                        res = (sgn * (l0.real - l1.imag), sgn * (l0.imag + l1.real))
+                        for p, (k, f, _, _) in enumerate(im):
+                            if np.iscomplexobj(f):
+                                out[k].imag += f.imag * res[p]
+                            else:
+                                out[k].real += f * res[p]
     return out
 
 
-def wigc_many(jobs, theta, lmax):
-    """[wigc(xi, theta, m, s, lmax) for (xi, m, s) in jobs], packed and m-batched as in wig_many."""
+def wigc_many(jobs, theta, lmax, nthreads=None, out=None):
+    """[wigc(xi, theta, m, s, lmax) for (xi, m, s) in jobs], packed and m-batched as in wig_many.
+    If `out` is given (array of shape (len(jobs), lmax + 1)), results are written into it in-place and `out` is returned."""
     theta = np.ascontiguousarray(theta, dtype=float)
     nt = len(theta)
-    out = [np.zeros(lmax + 1, complex if np.iscomplexobj(v) else float) for v, _, _ in jobs]
+    if out is None:
+        out = [np.zeros(lmax + 1, complex if np.iscomplexobj(v) else float) for v, _, _ in jobs]
+    else:
+        out.fill(0)
     if nt == 0 or not jobs:
         return out
+    nthr = config.NTHREADS if nthreads is None else int(nthreads)
     n = lmax + 1
     fac = np.sqrt(4 * np.pi / (2 * np.arange(n) + 1))
     for (s, _), by_m in _jobs(jobs, lambda v: 0).items():
@@ -270,18 +293,20 @@ def wigc_many(jobs, theta, lmax):
             nb = len(batch)
             mval = np.array([b[0] for b in batch], dtype=np.uint64)
             mstart = (np.arange(nb, dtype=np.uint64) * np.uint64(n))
-            kw = dict(lmax=lmax, mval=mval, mstart=mstart, theta=theta, nthreads=config.NTHREADS)
+            kw = dict(lmax=lmax, mval=mval, mstart=mstart, theta=theta, nthreads=nthr)
             if s == 0:
                 leg = np.empty((1, nt, nb), complex)
                 for j, (_, ip, _) in enumerate(batch):
                     leg[0, :, j] = _pack(ip, nt)
                 alm = ducc0.sht.leg2alm(leg=leg, spin=0, **kw)[0].reshape(nb, n)
                 for j, (m, ip, _) in enumerate(batch):
-                    a = np.zeros(n, complex)               # entries l < m of alm are undefined
-                    a[m:] = alm[j, m:] * fac[m:]
-                    res = (a.real, a.imag)
-                    for p, (k, f, _) in enumerate(ip):
-                        out[k] = out[k] + f * res[p]
+                    am = alm[j, m:] * fac[m:]              # entries l < m of alm are undefined
+                    res = (am.real, am.imag)
+                    for p, (k, f, _, _) in enumerate(ip):
+                        if np.iscomplexobj(f):
+                            out[k][m:].imag += f.imag * res[p]
+                        else:
+                            out[k][m:].real += f * res[p]
             else:
                 leg = np.empty((2, nt, nb), complex)
                 for j, (_, ip, im) in enumerate(batch):
@@ -291,20 +316,21 @@ def wigc_many(jobs, theta, lmax):
                 GC = ducc0.sht.leg2alm(leg=leg, spin=s, **kw).reshape(2, nb, n)
                 for j, (m, ip, im) in enumerate(batch):
                     cut = max(m, s)                        # entries l < cut are undefined
-                    G, C = np.zeros(n, complex), np.zeros(n, complex)
-                    G[cut:], C[cut:] = GC[0, j, cut:] * fac[cut:], GC[1, j, cut:] * fac[cut:]
+                    G, C = GC[0, j, cut:] * fac[cut:], GC[1, j, cut:] * fac[cut:]
                     if ip:
-                        wp = (G - 1j * C) * 0.5
-                        wp[:cut] = 0
-                        res = (wp.real, wp.imag)
-                        for p, (k, f, _) in enumerate(ip):
-                            out[k] = out[k] + f * res[p]
+                        res = ((G.real + C.imag) * 0.5, (G.imag - C.real) * 0.5)
+                        for p, (k, f, _, _) in enumerate(ip):
+                            if np.iscomplexobj(f):
+                                out[k][cut:].imag += f.imag * res[p]
+                            else:
+                                out[k][cut:].real += f * res[p]
                     if im:
-                        wm = (G + 1j * C) * 0.5
-                        wm[:cut] = 0
-                        res = (wm.real, wm.imag)
-                        for p, (k, f, _) in enumerate(im):
-                            out[k] = out[k] + f * res[p]
+                        res = ((G.real - C.imag) * 0.5, (G.imag + C.real) * 0.5)
+                        for p, (k, f, _, _) in enumerate(im):
+                            if np.iscomplexobj(f):
+                                out[k][cut:].imag += f.imag * res[p]
+                            else:
+                                out[k][cut:].real += f * res[p]
     return out
 
 

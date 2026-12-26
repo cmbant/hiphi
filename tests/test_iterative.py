@@ -103,6 +103,13 @@ def test_iterative_N1():
     assert np.all(np.abs(a) < 0.5 * np.abs(b)) and "gradgrad" in it.rec.spec
     with pytest.raises(ValueError, match="norm"):
         it.N2([100], norm="Kappa")
+    # N2_M: step 0 matches QE, default uses residual lenses and attaches gradgrad automatically
+    n2m_0 = it.N2_M([100, 500], step=0, nq=(12, 8))
+    assert np.allclose(n2m_0, rec.N2_M([100, 500], nq=(12, 8)), rtol=1e-8)
+    n2m_it = it.N2_M([100, 500], nq=(12, 8))
+    assert np.allclose(n2m_it, it.rec.N2_M([100, 500], clpp=it.clpp_res, nq=(12, 8)), rtol=1e-12)
+    n2m_full = it.N2_M([100, 500], lenses="full", nq=(12, 8))
+    assert np.all(np.abs(n2m_it) < np.abs(n2m_full))
 
 
 def test_unresolved_E():

@@ -2319,58 +2319,186 @@ int ring_lensed_c(long n, const double *l, const double *q, const double *p, con
 
 typedef double complex zc;
 
-/* v[b][i][j] += sgn q_a H_ab^{ij}(p) in the spin basis (FlatN2._QH): H is the tensor in the frame of p (columns xx, xy, yy, over
-   p^2), linear in |p| - shift between the rows 0..top of the table and zero beyond. */
-static void n2_qh(double px, double py, const double *q, double shift, long top, const zc *H, int na, const int *ca,
-                  double sgn, zc v[2][N2_MAX][N2_MAX])
+/* The spin phases e^{-i b phi} of the components b = ca[i], for (c, s) = (cos phi, sin phi). */
+static inline void n2_u_spin(double c, double s, int na, const int *ca, zc u[N2_MAX])
+{
+    const double c2 = c * c - s * s, s2 = 2.0 * c * s;
+    for (int i = 0; i < na; i++) {
+        const int b = ca[i];
+        if (b == 0) u[i] = 1.0;
+        else if (b == 2) u[i] = c2 - I * s2;
+        else if (b == -2) u[i] = c2 + I * s2;
+        else {
+            const zc e = b >= 0 ? c - I * s : c + I * s;
+            zc p = 1.0;
+            for (int k = abs(b); k > 0; k--) p *= e;
+            u[i] = p;
+        }
+    }
+}
+
+/* The part of the links that does not depend on the lens mode: the tensors H^{ij}(p) at p = l1 and l2 (2, np) in the spin
+   basis, linear in |p| - shift between the rows 0..top of the table H and zero beyond, for all lens modes of an L.
+   is_grad: H is the gradient spectra (top + 1, na, na), H_ab = p_a p_b C, and H12 (np, 2, na * na) is C in the spin basis;
+   otherwise H (top + 1, 3, na, na) is the tensor in the frame of p (columns xx, xy, yy, over p^2) and
+   H12 (np, 2, 3 * na * na) its components in the fixed frame. */
+int n2_prep_h_c(long np, int na, const int *ca, const double *l1, const double *l2,
+                double shift, long top, const zc *H, int is_grad, zc *H12)
+{
+    if (na > N2_MAX) return 1;
+    const int nn = na * na;
+    const int hstride = is_grad ? nn : 3 * nn;
+    for (long n = 0; n < np; n++) {
+        const double xs[2] = {l1[n], l2[n]}, ys[2] = {l1[np + n], l2[np + n]};
+        for (int s = 0; s < 2; s++) {
+            zc *dst = H12 + (size_t)(2 * n + s) * hstride;
+            const double px = xs[s], py = ys[s];
+            const double r = sqrt(px * px + py * py), t = r - shift;
+            if (t > top || r == 0.0) {
+                memset(dst, 0, (size_t)hstride * sizeof(zc));
+                continue;
+            }
+            const double tc = t > 0.0 ? t : 0.0;
+            long i0 = (long)tc;
+            if (i0 > top - 1) i0 = top > 0 ? top - 1 : 0;
+            const double f = tc - i0, f1 = 1.0 - f;
+            const double inv = 1.0 / r, c = px * inv, sn = py * inv;
+            zc u[N2_MAX];
+            n2_u_spin(c, sn, na, ca, u);
+            if (is_grad) {
+                const double *h0 = (const double *)(H + nn * i0);
+                const double *h1 = (const double *)(H + nn * (i0 < top ? i0 + 1 : i0));
+                double T[2 * N2_MAX * N2_MAX];
+                for (int k = 0; k < 2 * nn; k++) T[k] = h0[k] * f1 + h1[k] * f;
+                const zc *T0 = (const zc *)T;
+                for (int i = 0; i < na; i++)
+                    for (int j = 0; j < na; j++) {
+                        const int k = i * na + j;
+                        dst[k] = (i == j) ? T0[k] : (T0[k] * conj(u[i]) * u[j]);
+                    }
+            } else {
+                const double *h0 = (const double *)(H + 3 * nn * i0);
+                const double *h1 = (const double *)(H + 3 * nn * (i0 < top ? i0 + 1 : i0));
+                double T[6 * N2_MAX * N2_MAX];
+                for (int k = 0; k < 6 * nn; k++) T[k] = h0[k] * f1 + h1[k] * f;
+                const zc *T0 = (const zc *)T, *T1 = T0 + nn, *T2 = T1 + nn;
+                const double r2 = r * r, cc = c * c, ss = sn * sn, cs = c * sn, c2 = cc - ss, s2 = 2.0 * cs;
+                zc *L00 = dst, *L01 = dst + nn, *L11 = dst + 2 * nn;
+                for (int i = 0; i < na; i++)
+                    for (int j = 0; j < na; j++) {
+                        const int k = i * na + j;
+                        zc t0 = T0[k], t1 = T1[k], t2 = T2[k];
+                        zc a00 = (cc * t0 - s2 * t1 + ss * t2) * r2;
+                        zc a01 = (cs * (t0 - t2) + c2 * t1) * r2;
+                        zc a11 = (ss * t0 + s2 * t1 + cc * t2) * r2;
+                        if (i != j) {
+                            const zc ph = conj(u[i]) * u[j];
+                            a00 *= ph; a01 *= ph; a11 *= ph;
+                        }
+                        L00[k] = a00; L01[k] = a01; L11[k] = a11;
+                    }
+            }
+        }
+    }
+    return 0;
+}
+
+/* v[b][i][j] += sgn q_a H_ab^{ij}(p) in the spin basis (FlatN2._QH), with H as in n2_prep_h_c. */
+static inline void n2_qh(double px, double py, const double *q, double shift, long top, const zc *H, int is_grad,
+                              int na, const int *ca, double sgn, zc v[2][N2_MAX][N2_MAX])
 {
     const double r = sqrt(px * px + py * py), t = r - shift;
-    if (t > top || r == 0) return;
-    const double tc = t > 0 ? t : 0;
+    if (t > top || r == 0.0) return;
+    const double tc = t > 0.0 ? t : 0.0;
     long i0 = (long)tc;
     if (i0 > top - 1) i0 = top > 0 ? top - 1 : 0;
-    const double f = tc - i0, c = px / r, s = py / r, sc = sgn * r * r;
-    const double a = sc * (q[0] * c + q[1] * s), b = sc * (q[1] * c - q[0] * s);        /* q in the frame of p */
+    const double f = tc - i0, f1 = 1.0 - f;
     const int nn = na * na;
-    const double *h0 = (const double *)(H + 3 * nn * i0), *h1 = (const double *)(H + 3 * nn * (i0 < top ? i0 + 1 : i0));
+    if (is_grad) {
+        const double dot = sgn * (q[0] * px + q[1] * py);
+        if (dot == 0.0) return;
+        const double fx = dot * px, fy = dot * py;
+        const double *h0 = (const double *)(H + nn * i0);
+        const double *h1 = (const double *)(H + nn * (i0 < top ? i0 + 1 : i0));
+        double T[2 * N2_MAX * N2_MAX];
+        for (int k = 0; k < 2 * nn; k++) T[k] = h0[k] * f1 + h1[k] * f;
+        const zc *T0 = (const zc *)T;
+        if (na == 1 && ca[0] == 0) {
+            v[0][0][0] += fx * T0[0];
+            v[1][0][0] += fy * T0[0];
+            return;
+        }
+        const double inv = 1.0 / r;
+        zc u[N2_MAX];
+        n2_u_spin(px * inv, py * inv, na, ca, u);
+        for (int i = 0; i < na; i++)
+            for (int j = 0; j < na; j++) {
+                const int k = i * na + j;
+                const zc m = (i == j) ? T0[k] : (T0[k] * conj(u[i]) * u[j]);
+                v[0][i][j] += fx * m;
+                v[1][i][j] += fy * m;
+            }
+        return;
+    }
+    const double inv = 1.0 / r, c = px * inv, s = py * inv, sc = sgn * r * r;
+    const double a = sc * (q[0] * c + q[1] * s), b = sc * (q[1] * c - q[0] * s);
+    const double *h0 = (const double *)(H + 3 * nn * i0);
+    const double *h1 = (const double *)(H + 3 * nn * (i0 < top ? i0 + 1 : i0));
     double T[6 * N2_MAX * N2_MAX];
-    for (int k = 0; k < 6 * nn; k++) T[k] = h0[k] * (1 - f) + h1[k] * f;
+    for (int k = 0; k < 6 * nn; k++) T[k] = h0[k] * f1 + h1[k] * f;
     const zc *T0 = (const zc *)T, *T1 = T0 + nn, *T2 = T1 + nn;
     zc u[N2_MAX];
-    for (int i = 0; i < na; i++) {
-        const zc e = ca[i] >= 0 ? c - I * s : c + I * s;
-        u[i] = 1;
-        for (int k = abs(ca[i]); k > 0; k--) u[i] *= e;
-    }
+    n2_u_spin(c, s, na, ca, u);
     for (int i = 0; i < na; i++)
         for (int j = 0; j < na; j++) {
             const int k = i * na + j;
-            const zc ph = conj(u[i]) * u[j];
-            const zc x = (a * T0[k] + b * T1[k]) * ph, y = (a * T1[k] + b * T2[k]) * ph;
+            zc x = a * T0[k] + b * T1[k], y = a * T1[k] + b * T2[k];
+            if (i != j) {
+                const zc ph = conj(u[i]) * u[j];
+                x *= ph; y *= ph;
+            }
             v[0][i][j] += c * x - s * y;
             v[1][i][j] += s * x + c * y;
         }
 }
 
 /* The products of the weight g (na, na, np) and the two links with a common lattice point, at the points l1, l2 (2, np) with
-   phases u1, u2 (na, np) and the lens mode q, for the spin pairs (pi, pj): out (7, npair, np), the rows being both links (xx,
-   xy + yx, yy), the first (x, y) and the second (x, y).  yside = 0: the functions of l1 (the links F_A and F_B of FlatN2._sides);
-   1: those of l3 (H_A and H_B, and the conjugate phases). */
+   phases u1, u2 (na, np) and the lens mode q: rows (both links xx, xy + yx, yy; the first x, y; the second x, y).  yside = 0:
+   the functions of l1 (the links F_A and F_B of FlatN2._sides); 1: those of l3 (H_A and H_B, and the conjugate phases).
+   H12: from n2_prep_h_c.  out_self (n_self, 7, np): the real (sig_self = 1) or imaginary (-1) parts for the spin pairs
+   (pi_s, pj_s);  out_can (n_can, 7, np): complex, for the pairs (pi_c, pj_c);  both in single precision if single. */
 int n2_links_c(long np, int na, const int *ca, const double *l1, const double *l2, const zc *u1, const zc *u2, const zc *g,
-               const double *q, double shift, long top, const zc *H, int yside, int npair, const int *pi, const int *pj, zc *out)
+               const double *q, double shift, long top, const zc *H, int is_grad, const zc *H12, int yside,
+               int n_self, const int *pi_s, const int *pj_s, int sig_self, void *out_self,
+               int n_can, const int *pi_c, const int *pj_c, void *out_can, int single)
 {
-    const double sg = yside ? -1 : 1;
+    const double sg = yside ? -1.0 : 1.0;
     const int s2 = yside ? 5 : 3, s3 = yside ? 3 : 5;
     if (na > N2_MAX) return 1;
+    const int nn = na * na, hstride = is_grad ? nn : 3 * nn;
     for (long n = 0; n < np; n++) {
         zc V[2][2][N2_MAX][N2_MAX], F[2][2][N2_MAX][N2_MAX], G[2][N2_MAX][N2_MAX], K[2][N2_MAX][N2_MAX];
         zc gn[N2_MAX][N2_MAX], w[2][N2_MAX];
         const double x[2] = {l1[n], l2[n]}, y[2] = {l1[np + n], l2[np + n]};
-        memset(V, 0, sizeof V);
         for (int s = 0; s < 2; s++) {
+            const zc *h = H12 + (size_t)(2 * n + s) * hstride;
+            if (is_grad) {
+                const double dot = q[0] * x[s] + q[1] * y[s], fx = dot * x[s], fy = dot * y[s];
+                for (int i = 0; i < na; i++)
+                    for (int j = 0; j < na; j++) {
+                        V[s][0][i][j] = fx * h[i * na + j];
+                        V[s][1][i][j] = fy * h[i * na + j];
+                    }
+            } else {
+                for (int i = 0; i < na; i++)
+                    for (int j = 0; j < na; j++) {
+                        const int k = i * na + j;
+                        V[s][0][i][j] = q[0] * h[k] + q[1] * h[nn + k];
+                        V[s][1][i][j] = q[0] * h[nn + k] + q[1] * h[2 * nn + k];
+                    }
+            }
             const double d = s ? sg : -sg;                     /* F: l1 - q and l2 + q;  H: l3 + q and l4 - q */
-            n2_qh(x[s], y[s], q, shift, top, H, na, ca, 1, V[s]);
-            n2_qh(x[s] + d * q[0], y[s] + d * q[1], q, shift, top, H, na, ca, -1, V[s]);
+            n2_qh(x[s] + d * q[0], y[s] + d * q[1], q, shift, top, H, is_grad, na, ca, -1.0, V[s]);
         }
         for (int i = 0; i < na; i++) {
             w[0][i] = yside ? conj(u1[i * np + n]) : u1[i * np + n];
@@ -2392,70 +2520,103 @@ int n2_links_c(long np, int na, const int *ca, const double *l1, const double *l
                     G[b][i][j] = a;
                     K[b][i][j] = c;
                 }
-        for (int p = 0; p < npair; p++) {
-            const int i = pi[p], j = pj[p];
-            zc a = 0, b = 0, c = 0;
+        for (int p = 0; p < n_self + n_can; p++) {
+            const int self = p < n_self, r = self ? p : p - n_self;
+            const int i = self ? pi_s[r] : pi_c[r], j = self ? pj_s[r] : pj_c[r];
+            zc v[7] = {0};
             for (int k = 0; k < na; k++) {
-                a += G[0][i][k] * F[1][0][k][j];
-                b += G[0][i][k] * F[1][1][k][j] + G[1][i][k] * F[1][0][k][j];
-                c += G[1][i][k] * F[1][1][k][j];
+                v[0] += G[0][i][k] * F[1][0][k][j];
+                v[1] += G[0][i][k] * F[1][1][k][j] + G[1][i][k] * F[1][0][k][j];
+                v[2] += G[1][i][k] * F[1][1][k][j];
             }
-            zc *o = out + p * np + n;
-            const long st = (long)npair * np;
-            o[0] = a;
-            o[st] = b;
-            o[2 * st] = c;
             for (int d = 0; d < 2; d++) {
-                o[(s2 + d) * st] = G[d][i][j] * w[1][j];
-                o[(s3 + d) * st] = K[d][i][j] * w[0][i];
+                v[s2 + d] = G[d][i][j] * w[1][j];
+                v[s3 + d] = K[d][i][j] * w[0][i];
+            }
+            for (int m = 0; m < 7; m++) {
+                const long o = (7L * r + m) * np + n;
+                if (self) {
+                    const double t = sig_self == 1 ? creal(v[m]) : cimag(v[m]);
+                    if (single) ((float *)out_self)[o] = (float)t;
+                    else ((double *)out_self)[o] = t;
+                } else if (single) {
+                    ((float *)out_can)[2 * o] = (float)creal(v[m]);
+                    ((float *)out_can)[2 * o + 1] = (float)cimag(v[m]);
+                } else {
+                    ((zc *)out_can)[o] = v[m];
+                }
             }
         }
     }
     return 0;
 }
 
-/* Sums over the nx * ny lattice of FFT modes: out[0..1] = sum (W0 X0 + W1 X1 + W2 X2) Y0 (ny2 = 1), or
-   sum_bd W_bd (X2_b Y2_d + X3_d Y3_b) for X, Y = (X2_x, X2_y, X3_x, X3_y) (ny2 = 4), with conj(Y(-k)) in place of Y(k) if refl.
-   Complex arrays as pairs of real numbers. */
+/* Sums over the nx * ny lattice of FFT modes that share W = (W_xx, W_xy, W_yy) (3, nx, ny), read once per row for all of them:
+   out1[t] = sum (W0 X0 + W1 X1 + W2 X2) Y for X1[t] (3, nx, ny) and Y1[t] (nx, ny), and
+   out4[t] = sum_bd W_bd (X2_b Y2_d + X3_d Y3_b) for X4[t], Y4[t] = (X2_x, X2_y, X3_x, X3_y) (4, nx, ny), with conj(Y(-k)) in
+   place of Y(k) if refl[t].  Complex arrays as pairs of real numbers. */
 #define N2_SUM(name, real)                                                                                             \
-int name(long nx, long ny, const real *const *W, const real *const *X, const real *const *Y, int ny2, int refl, double *out) \
+int name(long nx, long ny, const real *W, int n1, const real *const *X1, const real *const *Y1, double *out1,          \
+         int n4, const real *const *X4, const real *const *Y4, const int *refl, double *out4)                          \
 {                                                                                                                      \
-    double tr = 0, ti = 0;                                                                                             \
-    real yb[2 * ny];                                                                                                   \
+    const long pl = 2 * nx * ny, nr = 2 * ny;                                                                          \
+    real yb[4 * nr];                                                                                                   \
+    for (int t = 0; t < 2 * n1; t++) out1[t] = 0;                                                                      \
+    for (int t = 0; t < 2 * n4; t++) out4[t] = 0;                                                                      \
     for (long r = 0; r < nx; r++) {                                                                                    \
-        const long o = 2 * r * ny;                                                                                     \
-        const real *w0 = W[0] + o, *w1 = W[1] + o, *w2 = W[2] + o;                                                     \
-        for (int m = 0; m < ny2; m++) {                                                                                \
-            const int m2 = m & 2;                                                                                      \
-            const real *y = Y[m] + o, *x0 = X[m2] + o, *x1 = X[m2 + 1] + o, *x2 = ny2 == 1 ? X[2] + o : x1;            \
-            const real *a = m & 1 ? w1 : w0, *b = m & 1 ? w2 : w1;                                                     \
-            if (refl) {                                                                                                \
-                y = Y[m] + 2 * ((nx - r) % nx) * ny;                                                                   \
-                for (long k = 0; k < ny; k++) {                                                                        \
-                    const long j = k ? ny - k : 0;                                                                     \
-                    yb[2 * k] = y[2 * j];                                                                              \
-                    yb[2 * k + 1] = -y[2 * j + 1];                                                                     \
-                }                                                                                                      \
-                y = yb;                                                                                                \
-            }                                                                                                          \
+        const long o = r * nr;                                                                                         \
+        const real *w0 = W + o, *w1 = w0 + pl, *w2 = w1 + pl;                                                          \
+        for (int t = 0; t < n1; t++) {                                                                                 \
+            const real *x0 = X1[t] + o, *x1 = x0 + pl, *x2 = x1 + pl, *y = Y1[t] + o;                                  \
             double sr = 0, si = 0;                                                                                     \
             _Pragma("omp simd reduction(+:sr,si)")                                                                     \
-            for (long k = 0; k < 2 * ny; k += 2) {                                                                     \
-                real vr = a[k] * x0[k] - a[k + 1] * x0[k + 1] + b[k] * x1[k] - b[k + 1] * x1[k + 1];                   \
-                real vi = a[k] * x0[k + 1] + a[k + 1] * x0[k] + b[k] * x1[k + 1] + b[k + 1] * x1[k];                   \
-                if (ny2 == 1) {                                                                                        \
-                    vr += w2[k] * x2[k] - w2[k + 1] * x2[k + 1];                                                       \
-                    vi += w2[k] * x2[k + 1] + w2[k + 1] * x2[k];                                                       \
-                }                                                                                                      \
+            for (long k = 0; k < nr; k += 2) {                                                                         \
+                real vr = w0[k] * x0[k] - w0[k + 1] * x0[k + 1] + w1[k] * x1[k] - w1[k + 1] * x1[k + 1]                \
+                          + w2[k] * x2[k] - w2[k + 1] * x2[k + 1];                                                     \
+                real vi = w0[k] * x0[k + 1] + w0[k + 1] * x0[k] + w1[k] * x1[k + 1] + w1[k + 1] * x1[k]                \
+                          + w2[k] * x2[k + 1] + w2[k + 1] * x2[k];                                                     \
                 sr += vr * y[k] - vi * y[k + 1];                                                                       \
                 si += vr * y[k + 1] + vi * y[k];                                                                       \
             }                                                                                                          \
-            tr += sr;                                                                                                  \
-            ti += si;                                                                                                  \
+            out1[2 * t] += sr;                                                                                         \
+            out1[2 * t + 1] += si;                                                                                     \
+        }                                                                                                              \
+        for (int t = 0; t < n4; t++) {                                                                                 \
+            const real *x0 = X4[t] + o, *x1 = x0 + pl, *x2 = x1 + pl, *x3 = x2 + pl;                                   \
+            const real *y0 = Y4[t] + o, *y1 = y0 + pl, *y2 = y1 + pl, *y3 = y2 + pl;                                   \
+            if (refl[t]) {                                                                                             \
+                for (int m = 0; m < 4; m++) {                                                                          \
+                    const real *y = Y4[t] + m * pl + ((nx - r) % nx) * nr;                                             \
+                    real *b = yb + m * nr;                                                                             \
+                    b[0] = y[0];                                                                                       \
+                    b[1] = -y[1];                                                                                      \
+                    for (long k = 1; k < ny; k++) {                                                                    \
+                        b[2 * k] = y[2 * (ny - k)];                                                                    \
+                        b[2 * k + 1] = -y[2 * (ny - k) + 1];                                                           \
+                    }                                                                                                  \
+                }                                                                                                      \
+                y0 = yb; y1 = yb + nr; y2 = y1 + nr; y3 = y2 + nr;                                                     \
+            }                                                                                                          \
+            double sr = 0, si = 0;                                                                                     \
+            _Pragma("omp simd reduction(+:sr,si)")                                                                     \
+            for (long k = 0; k < nr; k += 2) {                                                                         \
+                real x0r = x0[k], x0i = x0[k + 1], x1r = x1[k], x1i = x1[k + 1];                                       \
+                real x2r = x2[k], x2i = x2[k + 1], x3r = x3[k], x3i = x3[k + 1];                                       \
+                real y0r = y0[k], y0i = y0[k + 1], y1r = y1[k], y1i = y1[k + 1];                                       \
+                real y2r = y2[k], y2i = y2[k + 1], y3r = y3[k], y3i = y3[k + 1];                                       \
+                real p0r = x0r * y0r - x0i * y0i + x2r * y2r - x2i * y2i;                                              \
+                real p0i = x0r * y0i + x0i * y0r + x2r * y2i + x2i * y2r;                                              \
+                real p1r = x1r * y0r - x1i * y0i + x0r * y1r - x0i * y1i + x3r * y2r - x3i * y2i + x2r * y3r - x2i * y3i;\
+                real p1i = x1r * y0i + x1i * y0r + x0r * y1i + x0i * y1r + x3r * y2i + x3i * y2r + x2r * y3i + x2i * y3r;\
+                real p2r = x1r * y1r - x1i * y1i + x3r * y3r - x3i * y3i;                                              \
+                real p2i = x1r * y1i + x1i * y1r + x3r * y3i + x3i * y3r;                                              \
+                sr += w0[k] * p0r - w0[k + 1] * p0i + w1[k] * p1r - w1[k + 1] * p1i + w2[k] * p2r - w2[k + 1] * p2i;   \
+                si += w0[k] * p0i + w0[k + 1] * p0r + w1[k] * p1i + w1[k + 1] * p1r + w2[k] * p2i + w2[k + 1] * p2r;   \
+            }                                                                                                          \
+            out4[2 * t] += sr;                                                                                         \
+            out4[2 * t + 1] += si;                                                                                     \
         }                                                                                                              \
     }                                                                                                                  \
-    out[0] = tr;                                                                                                       \
-    out[1] = ti;                                                                                                       \
     return 0;                                                                                                          \
 }
 
