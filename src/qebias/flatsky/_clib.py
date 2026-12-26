@@ -138,6 +138,7 @@ def lib():
 def _load():
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bispec.c")
     dll = ctypes.CDLL(library("qebias.flatsky._bispec", src, _compile))
+    config.OPENMP_LIBS.append(dll)
     for name in (
         "eval_G_grid_c", "r2u_single_c", "r2u_c", "su_c", "t0u_c", "pair_loops_c", "ring110_c", "response_c",
         "eval_G_grid_real_c", "r2u_real_c", "su_real_c", "t0u_real_c",

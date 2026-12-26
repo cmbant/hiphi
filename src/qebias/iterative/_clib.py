@@ -53,6 +53,7 @@ def _get(name, setup):
                 try:
                     dll = ctypes.CDLL(library(f"qebias.iterative._{name}", src, lambda: _compile(name)))
                     setup(dll)
+                    config.OPENMP_LIBS.append(dll)
                 except Exception as e:      # noqa: BLE001
                     dll = None
                     if not any(v is None for v in _LIBS.values()):

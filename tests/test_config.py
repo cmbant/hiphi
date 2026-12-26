@@ -21,16 +21,18 @@ def test_omp_num_threads(value, n):
 
 FORK = """
 import multiprocessing, numpy as np, qebias as qb
-qb.set_nthreads(2)
 l = np.arange(1001.0)
 C = 1 / (l + 10) ** 2
 spec = {f"{a}_{b}": 0 * C if b == "TE" else C for a in ("len", "grad", "unl") for b in ("TT", "EE", "BB", "TE")} | {"pp": 1e-7 / (l + 1) ** 4}
 rec = qb.Reconstruction(qb.Experiment(30.0, 5.0, lmax_T=200, lmax_P=200), "T", spec=spec, Lmax=50)
-def f(_=0):
+def f(n):
+    if n:
+        qb.set_nthreads(n)
     return rec.N1()
-want = f()
+want = f(2)
 with multiprocessing.get_context("fork").Pool(1) as pool:
-    assert np.allclose(pool.map(f, [0])[0], want, rtol=1e-12)
+    for n in (0, 2):            # the default, and threads asked for in the child or by an object made in the parent
+        assert np.allclose(pool.map(f, [n])[0], want, rtol=1e-12)
 """
 
 

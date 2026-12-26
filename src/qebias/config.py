@@ -22,8 +22,22 @@ def set_nthreads(n):
     NTHREADS = max(1, int(n))
 
 
-if hasattr(os, "register_at_fork"):         # OpenMP regions hang in a forked process if the parent has used OpenMP threads
-    os.register_at_fork(after_in_child=lambda: set_nthreads(1))
+OPENMP_LIBS = []        # the loaded C kernels (ctypes libraries)
+
+
+def _after_fork():
+    """One thread in a forked process, where OpenMP regions with more hang if the parent has used OpenMP threads
+    (whatever number of threads the kernels are called with: objects made in the parent keep theirs)."""
+    set_nthreads(1)
+    for dll in OPENMP_LIBS:
+        try:
+            dll.omp_set_max_active_levels(0)
+        except AttributeError:              # built without OpenMP
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
 
 
 def nthreads():

@@ -195,6 +195,8 @@ def _import_camb():
             raise
         raise ModuleNotFoundError("camb is needed to compute spectra: pip install camb, or "
                                   "pass your own spectra (spec=)", name="camb") from e
+    if _version_tuple(camb.__version__) < (2,):
+        raise ImportError(f"CAMB 2 or later is needed to compute spectra (installed: {camb.__version__}): pip install -U camb")
     return camb
 
 
