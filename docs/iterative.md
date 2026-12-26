@@ -89,7 +89,10 @@ res = mp.run(t=T_obs, n_iter=6, mf_sims=12, mf_seed=7)
 ```
 
 By default (`mf="hybrid"`) the mean field is a Monte Carlo one at `phi = 0` (`res.mf0`, `res.mf_qe`, which can be reused
-over realizations) with the analytic response at finite `phi` for the mean depth of the observed area. `mf="mc"`
+over realizations) with the analytic response at finite `phi` for the mean depth of the observed area. Its simulations
+are filtered to a looser tolerance than the data (`mf_cg_tol`), which makes an error far below their Monte Carlo noise.
+For temperature alone, `mf_method="std"` has two to six times less variance than the default at L < 30, for patches of
+15-20 degrees, and more at L > 200. `mf="mc"`
 evaluates a Monte Carlo mean field at every `phi`, with common random numbers. The analytic response is applied to the
 lenses weighted by the depth (the square root of the inverse variance relative to its mean over the observed area):
 without this, a negative response (low L of deep polarization) would let the lenses in an unobserved or shallow area

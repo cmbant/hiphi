@@ -586,6 +586,7 @@ class MAPLensing:
                         N_unl[2:, 1, 1] = N_unl[2:, 2, 2] = NP_u[2:]
             self.wf = WienerFilter(self.op, self.C, Ninv_full, fields, Clen=Clen, N_unl=N_unl, noise=noise,
                                    prec=prec, chol_max=chol_max, ring_lmax=ring_lmax)
+        self.wf.default_method = self.cg_method
 
     # ---- helpers ------------------------------------------------------------------------------------------------
     def dot(self, a, b):
@@ -746,6 +747,7 @@ class MAPLensing:
             self._wf_qe = WienerFilter(self.op, C_len_u, fields=self.fields, noise=self.noise,
                                        prec=self.prec, chol_max=self.chol_max,
                                        ring_lmax=self.ring_lmax, _shared_M=shared_M)
+            self._wf_qe.default_method = self._qe_method
         return self._wf_qe
 
     def _qe_norm_inv(self, curl=False):
@@ -767,12 +769,24 @@ class MAPLensing:
             setattr(self, attr, np.where(keep_m, 1.0 / (R_mode + prior_m + ~keep_m), 0.0))
         return getattr(self, attr)
 
+    @property
+    def _qe_method(self):
+        return self.cg_method if self.cg_method in ("whitened", "dual_fcg") else "data"
+
+    @staticmethod
+    def _mf_tol(mf_cg_tol, cg_tol, method):
+        """Tolerance of the Wiener filters of the phi = 0 mean-field simulations.  The errors of these defaults are at most
+        a few per cent of the noise of 10 simulations ("whitened" needs a lower one, see WienerFilter.solve)."""
+        if mf_cg_tol is not None:
+            return float(mf_cg_tol)
+        return max(float(cg_tol), 1e-5 if method == "whitened" else 1e-3)
+
     def qe_start(self, t=None, e=None, b=None, *, q=None, u=None, mf_qe=None, mf_sims=20, mf_seed=0,
-                 mf_method="sig_cv", cg_tol=1e-6, cg_maxiter=200, return_mf=False, mu=None):
+                 mf_method="sig_cv", mf_cg_tol=None, cg_tol=1e-6, cg_maxiter=200, return_mf=False, mu=None):
         """Wiener-filtered quadratic estimate of the lensing potential in the layout of phi (or (phi, omega) when
         curl=True), combined with the prior mean mu of the tracers, if given (prior_mean).  For isotropic noise this is
         W_L xbar_LM / R_L of `rec0`; for masked/anisotropic pixel noise it solves the phi = 0 lensed-covariance Wiener filter, subtracts the masked QE mean field (computed by MC unless
-        `mf_qe` is provided or mf='none'), and normalizes with the observed-sky response."""
+        `mf_qe` is provided or mf='none'), and normalizes with the observed-sky response.  mf_cg_tol: as run()."""
         if self.noise.is_isotropic:
             if q is not None or u is not None:
                 raise ValueError("isotropic noise expects harmonic coefficients (t, e, b), not pixel maps (q, u)")
@@ -821,9 +835,7 @@ class MAPLensing:
         d = self.data(t, e, b, q=q, u=u)
         wf_qe = self.wf_qe
         st0 = self.op.deflection(self._zero_phi())
-        qe_method = "whitened" if self.cg_method == "whitened" else (
-"dual_fcg" if self.cg_method == "dual_fcg" else "data"
-        )
+        qe_method = self._qe_method
         xwf, xbar, u_qe, qinfo = wf_qe.solve(None, d, tol=cg_tol, maxiter=cg_maxiter, method=qe_method)
         _warn_cg("qe_start: the Wiener filter of the data", 0 if qinfo["converged"] else 1, 1)
         if (self.cg_method == "dual_fcg" and qe_method == "dual_fcg"
@@ -836,7 +848,8 @@ class MAPLensing:
         gqd, gqd_c = self.op.grad_qd(st0, wf_qe.unstack(xbar), wf_qe.unstack(xwf), self.Lmax)
         if mf_qe is None and self.mf != "none":
             mf_qe, minfo = mc_mean_field(self.op, wf_qe, None, self.Lmax, n_sims=mf_sims, seed=mf_seed + 1000003,
-                                         method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=qe_method,
+                                         method=mf_method, cg_tol=self._mf_tol(mf_cg_tol, cg_tol, qe_method),
+                                         cg_maxiter=cg_maxiter, cg_method=qe_method,
                                          curl=self.curl)
             _warn_cg("qe_start: the Wiener filter of the mean-field simulations", minfo["cg_bad"], minfo["n_sims"])
         if mf_qe is not None:
@@ -1365,7 +1378,7 @@ class MAPLensing:
 
     def run(self, t=None, e=None, b=None, n_iter=None, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
             grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=20, mf_seed=0,
-            mf_method="sig_cv", mf0=None, mf_qe=None, callback=None, cg_tol_adapt=True, cg_tol_max=None,
+            mf_method="sig_cv", mf_cg_tol=None, mf0=None, mf_qe=None, callback=None, cg_tol_adapt=True, cg_tol_max=None,
             ew_gamma=2e-2, tracer_maps=None):
         """MAP estimate from the data (t, e, b) (isotropic harmonic) or (t, q, u) (pixel noise; unused fields may be
         None).  n_iter: largest number of L-BFGS iterations, which stop when the norm of the gradient is grad_tol times
@@ -1377,7 +1390,9 @@ class MAPLensing:
         continue it.  For Monte Carlo mean-field modes ("hybrid",
         "mc0", "mc", and "linear" with pixel noise), `mf_sims`, `mf_seed` and `mf_method` control the simulation ensemble, and precomputed `mf0` /
         `mf_qe` may be passed in to reuse across data realizations (20 simulations leave a noise of 10-25% of phi for a masked
-        temperature map at lmax 1500; use a few hundred for a final result).  With `cg_tol_adapt=True` (default), uses an
+        temperature map at lmax 1500; use a few hundred for a final result).  mf_cg_tol: Wiener-filter tolerance of the simulations at
+        phi = 0; by default the looser of cg_tol and 1e-3 (1e-5 for cg_method "whitened"), which adds an error of at most a few
+        per cent of the noise of 10 simulations (lower it for thousands of them; "mc" uses cg_tol).  With `cg_tol_adapt=True` (default), uses an
         Eisenstat-Walker adaptive Wiener-filter tolerance (loose early, tightened monotonically to `cg_tol` as the
         gradient norm drops, and always solving the final accepted iterate at exact `cg_tol`).  callback(phi, info):
         called after each accepted L-BFGS iteration with the estimate (the tuple (phi, omega) when curl=True) and its
@@ -1410,8 +1425,8 @@ class MAPLensing:
         if self._mf_const:
             if mf0 is None:
                 mf0, minfo = mc_mean_field(self.op, self.wf, None, self.Lmax, n_sims=mf_sims, seed=mf_seed,
-                                           method=mf_method, cg_tol=cg_tol, cg_maxiter=cg_maxiter,
-                                           cg_method=self.cg_method, curl=self.curl)
+                                           method=mf_method, cg_tol=self._mf_tol(mf_cg_tol, cg_tol, self.cg_method),
+                                           cg_maxiter=cg_maxiter, cg_method=self.cg_method, curl=self.curl)
                 _warn_cg("MAPLensing.run: the Wiener filter of the phi = 0 mean-field simulations", minfo["cg_bad"],
                          minfo["n_sims"])
                 mf0_split = minfo.get("split")
@@ -1472,7 +1487,7 @@ class MAPLensing:
                 if init == "qe":
                     qe_tol = min(tol_max, max(float(cg_tol), 1e-4)) if use_adapt else float(cg_tol)
                     x, mf_qe = self.qe_start(t, e, b, q=q, u=u, mf_qe=mf_qe, mf_sims=mf_sims, mf_seed=mf_seed,
-                                             mf_method=mf_method, cg_tol=qe_tol, cg_maxiter=cg_maxiter,
+                                             mf_method=mf_method, mf_cg_tol=mf_cg_tol, cg_tol=qe_tol, cg_maxiter=cg_maxiter,
                                              return_mf=True, mu=mu)
                 else:
                     x = self._vneg(self._vprecond(G))

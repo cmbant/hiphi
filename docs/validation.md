@@ -53,9 +53,17 @@ checkout).
   standard deviation (rms) for EB at 1 muK-arcmin and lmax 1000, 0.05 at lmax 500 and 0.06 for TEB at 0.5 muK-arcmin, on
   patches of 4-9 degrees. (Relative to the estimate that is 0.5-3% at L < 500 and 6-7% at L = 500-1000 for the first,
   where the noise dominates.) The correlation with the input is the same to 0.004 for the first. One simulation of the
-  mean field at the same lenses has an error of 0.3-0.45 with `sig_cv`, the least noisy method of `MCMeanField`, so that
-  40-100 would be needed to do as well, and one used only to correct the response per band does not improve on the
-  analytic one either.
+  mean field at the same lenses has an error of 0.3-0.45 with `sig_cv`, the least noisy method of `MCMeanField` for
+  polarization, so that 40-100 would be needed to do as well, and one used only to correct the response per band does
+  not improve on the analytic one either. The error of the analytic mean field hardly matters: with the exact one the
+  squared error of the estimate is smaller by less than 1% on average at 1 muK-arcmin, and by 2 +- 1% at 0.5 muK-arcmin
+  and lmax 500 (EB patches), with no significant change of the correlation with the input. At the multipoles of real
+  surveys it is smaller: for polarization the part from the B modes (to first order in the lenses) is 0.01 of the
+  posterior standard deviation at L < 300 for 0.5 muK-arcmin and lmax 4000 (like SPT-3G+), where correcting it changes
+  the squared error of the estimate by less than 0.2%, and below 0.002 for surveys like SPT-3G, Advanced SO and LiteBIRD
+  (with a 13 arcmin beam). For temperature alone at 0.5 muK-arcmin and lmax 3500, where the response is that of small
+  lenses, simulated mean fields are 3-11% larger than the analytic one at L < 300, 0.06-0.15 of the posterior standard
+  deviation.
 - **The noise** of the normalized estimate at L = 100-1000, from 24 pairs of simulations with the same lenses, relative
   to N0 + N1 of `IterativeLensing`: 0.972 +- 0.008 for EB at 1 muK-arcmin, 0.981 +- 0.011 at 3 muK-arcmin and 0.988 +-
   0.016 for TEB at 5 muK-arcmin (lmax 2000), and 0.94 for EB at 0.5 muK-arcmin and lmax 4000. The model is therefore

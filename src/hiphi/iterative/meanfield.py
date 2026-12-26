@@ -496,8 +496,9 @@ class MCMeanField:
 
     Supported estimators (all strictly unbiased for g^MF(phi) = grad (1/2) ln det Cov(phi)):
       * "sig_cv" (default): signal-only Carron & Lewis estimator g^QD(phi; Xbar(M X), X) minus the zero-mean
-        isotropic control variate g^QD(0; f_sky F0_obs X, X); eliminates B-mode noise variance, cuts mask MC
-        variance by >10x, and vanishes identically at phi = 0 on uniform unmasked skies.
+        isotropic control variate g^QD(0; f_sky F0_obs X, X); eliminates B-mode noise variance, cuts the
+        variance from a mask by 2-4, and vanishes identically at phi = 0 on uniform unmasked skies.  The least noisy
+        one with polarization; for temperature alone "std" has less noise at low L.
       * "sig": signal-only g^QD(phi; Xbar(M X), X) without control variate.
       * "std": standard full-data g^QD(phi; Xbar(M X + n), X_WF(M X + n)).
       * "noi": noise-only g^QD(phi; B^T P^T N_pix^-1 n, X_WF(n))."""

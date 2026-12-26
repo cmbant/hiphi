@@ -5087,6 +5087,8 @@ class WienerFilter:
     ring_lmax: highest multipole of the curved-sky ring blocks or tiles (default None: all multipoles up to
     lmax_dat where the peak C_l/N_l exceeds 2; set it to bound set-up time and memory at high lmax)."""
 
+    default_method = None   # solver used for method=None; MAPLensing sets it to its cg_method
+
     def __init__(self, op, C, Ninv=None, fields=None, Clen=None, N_unl=None, prec_epsilon=1e-2, noise=None,
                  prec="auto", chol_max=400, ring_lmax=None, _shared_M=None):
         if noise is None:
@@ -5394,6 +5396,7 @@ class WienerFilter:
 
     def can_batch_zero(self, method=None):
         """Return True if phi = 0 solves can use the batched/parallel path."""
+        method = self.default_method if method is None else method
         if self.noise.is_isotropic or getattr(self.noise, "is_uniform", False):
             return False
         if not np.issubdtype(self.op.ells("dat").dtype, np.integer):
@@ -5481,6 +5484,7 @@ class WienerFilter:
         K = len(rhs_list)
         if K == 0:
             return []
+        method = self.default_method if method is None else method
         if method is None:
             method = "whitened"
         if self.prec_mode == "cap" and method == "dual_fcg":
@@ -6100,12 +6104,13 @@ class WienerFilter:
         with pixel noise: the M-energy residual.  Perturbation solves of "dual_fcg" at a lensed phi: the residual
         relative to the phi = 0 solution.  u0: starting guess (u of a
         previous solution with a compatible method); method: "whitened", "data", "delens", or (pixel noise)
-        "dual_fcg".  For pixel noise, info also carries r_ninv_r = r_pix^T N_pix^-1 r_pix; at phi = 0 "dual_fcg"
+        "dual_fcg"; None: default_method if set, as in the filters of MAPLensing.  For pixel noise, info also carries r_ninv_r = r_pix^T N_pix^-1 r_pix; at phi = 0 "dual_fcg"
         (and every dual method on the flat sky) runs single-level PCG (no lensing transforms) with up to min(1500,
         15 maxiter) iterations (min(1000, 6 maxiter) with ring blocks, strip blocks or tiles); "data" and "delens"
         that do not reach tol at a lensed phi continue as "dual_fcg" for up to maxiter more iterations."""
         op, fields, noise = self.op, self.fields, self.noise
         t0 = time.time()
+        method = self.default_method if method is None else method
         if method is None:
             method = "data" if (noise.is_isotropic and self.P is not None) else "whitened"
         if not noise.is_isotropic and method in ("data", "delens", "dual_fcg"):

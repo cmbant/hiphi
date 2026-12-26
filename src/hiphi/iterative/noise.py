@@ -202,6 +202,13 @@ def _parse_beam(beam, lmax, name):
     return np.ascontiguousarray(b[:lmax + 1], dtype=np.float64)
 
 
+def _coarse_beam(beam, lc):
+    """The beam up to lc for the coarse grid of a preconditioner; negligible rather than zero, which the noise models
+    reject, where all of these multipoles are cut."""
+    b = beam[:lc + 1]
+    return b if np.any(b) else np.full(lc + 1, 1e-30)
+
+
 class IsotropicNoise:
     """Isotropic harmonic inverse noise Ninv ((lmax_dat + 1, 3, 3), zero outside multipole cuts and unused fields)
     in the layout of `op` (CurvedLensingOp or FlatLensingOp)."""
@@ -950,8 +957,8 @@ class CurvedPixelNoise:
                 nP = (deg(qq), deg(uu))
             else:
                 nP = (deg(qq), deg(qu), deg(uu))
-        bT = self.beam_T[:lc + 1] if "T" in self.fields else None
-        bP = self.beam_P[:lc + 1] if "E" in self.fields else None
+        bT = _coarse_beam(self.beam_T, lc) if "T" in self.fields else None
+        bP = _coarse_beam(self.beam_P, lc) if "E" in self.fields else None
         return CurvedPixelNoise.healpix(nside_c, lc, ninv_T=nT, ninv_P=nP, beam_T=bT, beam_P=bP,
                                         fields=self.fields, nthreads=self.nthreads)
 
@@ -1434,7 +1441,7 @@ class FlatPixelNoise:
                 nP = (deg(qq), deg(uu))
             else:
                 nP = (deg(qq), deg(qu), deg(uu))
-        bT = self.beam_T[:lc + 1] if "T" in self.fields else None
-        bP = self.beam_P[:lc + 1] if "E" in self.fields else None
+        bT = _coarse_beam(self.beam_T, lc) if "T" in self.fields else None
+        bP = _coarse_beam(self.beam_P, lc) if "E" in self.fields else None
         return FlatPixelNoise(nc, self.box, lc, ninv_T=nT, ninv_P=nP, beam_T=bT, beam_P=bP,
                               fields=self.fields, shift=self.shift, nthreads=self.nthreads)

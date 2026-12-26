@@ -4,7 +4,7 @@ import pytest
 
 import hiphi
 from hiphi import maps, spectra
-from hiphi.iterative import MAPLensing, MeanFieldFunctional, mf_response_curved
+from hiphi.iterative import FlatPixelNoise, MAPLensing, MeanFieldFunctional, gaussian_beam, mc_mean_field, mf_response_curved
 from hiphi.iterative.meanfield import MCMeanField, _ScatterEB
 
 
@@ -496,3 +496,43 @@ def test_response_without_mean_field_warns():
     mp = MAPLensing(exp, "EB", mf="none", spec=spectra.camb_spectra(5000), sky="flat", n=144, box=np.radians(15.0))
     with pytest.warns(UserWarning, match="without the mean field"):
         assert np.all(np.isfinite(mp.expected_response()))
+
+
+@pytest.mark.parametrize("fields,noise,cg_method", [("T", 5, "auto"), ("EB", 3, "auto"), ("EB", 20, "whitened")])
+def test_tolerance_of_mean_field_simulations(cmb, fields, noise, cg_method):
+    """The looser tolerance of the phi = 0 mean-field simulations changes them by much less than their Monte Carlo noise,
+    and the filter of the solver is used with its own method when none is given."""
+    n, box, ld = 72, np.radians(12.0), 800
+    x = np.abs((np.arange(n) + 0.5) / n - 0.5)
+    w = np.clip((0.4 - np.maximum.outer(x, x)) / 0.1, 0, 1) * (box / n / (noise * spectra.ARCMIN)) ** 2
+    kw = dict(ninv_T=w, beam_T=gaussian_beam(1.0, ld)) if fields == "T" else dict(
+        ninv_P=w / 2, beam_P=gaussian_beam(1.0, ld))
+    mp = MAPLensing(noise=FlatPixelNoise(n, box, ld, fields=fields, nthreads=1, **kw), spec=cmb, sky="flat", n=n, box=box,
+                    Lmax=ld, lmax_unl=1000, cg_method=cg_method, nthreads=1)
+    rng = np.random.default_rng(1)
+    data, _ = mp.simulate(rng)
+    d = dict(t=data[0]) if fields == "T" else dict(q=data[1], u=data[2])
+    a, b, c = (mp.run(**d, n_iter=1, mf_sims=6, mf_cg_tol=tol) for tol in (None, 1e-8, 1e-6))
+    size = lambda g: np.sqrt(np.sum((np.abs(g) ** 2 * mp.H0inv)[mp.keep]))  # noqa: E731
+    scatter = size(b.mf0_split[0] - b.mf0_split[1]) / 2
+    for name in ("mf0", "mf_qe"):
+        ga, gb, gc = (getattr(r, name) for r in (a, b, c))
+        assert 3 * size(gc - gb) < size(ga - gb) < 0.05 * scatter
+    for wf, method, ref in ((mp.wf, mp.cg_method, b.mf0), (mp.wf_qe, mp._qe_method, b.mf_qe)):
+        assert wf.default_method == method
+        g, info = mc_mean_field(mp.op, wf, None, ld, n_sims=6, seed=0 if wf is mp.wf else 1000003, cg_tol=1e-8)
+        assert info["cg_bad"] == 0
+        assert size(np.where(mp.keep, g - ref, 0)) < 1e-4 * scatter
+
+
+def test_low_l_cut_of_pixel_noise(cmb):
+    """A beam that is zero below an lmin above the coarse grids of the preconditioner, on a large box."""
+    n, box, ld = 96, np.radians(30.0), 500
+    x = np.abs((np.arange(n) + 0.5) / n - 0.5)
+    w = np.clip((0.4 - np.maximum.outer(x, x)) / 0.1, 0, 1) * (box / n / (5 * spectra.ARCMIN)) ** 2
+    beam = gaussian_beam(1.4, ld) * (np.arange(ld + 1) >= 200)
+    noise = FlatPixelNoise(n, box, ld, fields="T", ninv_T=w, beam_T=beam, nthreads=1)
+    mp = MAPLensing(noise=noise, spec=cmb, sky="flat", Lmax=ld, lmax_unl=560, nthreads=1)
+    data, _ = mp.simulate(np.random.default_rng(1))
+    xwf, _, _, info = mp.wf.solve(None, mp.data(t=data[0]), tol=1e-6)
+    assert info["converged"] and np.all(np.isfinite(xwf)) and np.any(xwf)
