@@ -510,10 +510,27 @@ class FlatN2:
                 P["Y1h"] = self._c2c(P["idx"], Y1.reshape(na * na, -1), inverse=False, tag="py_g").reshape(na, na, n, n).copy()
         return P
 
+    def _worker(self, nthreads=1):
+        """A copy for one thread, with its own work arrays; the rest is shared and only read."""
+        m = copy.copy(self)
+        m._bufs, m._nt = {}, nthreads
+        return m
+
+    @staticmethod
+    def _reflects(f, radii):
+        """Whether f(q) is the same at q and its reflection q_y -> -q_y, checked at the first of a few of the radii where it does
+        not vanish."""
+        n = len(radii) - 1
+        for r in [radii[int(t * n)] for t in (0.5, 0.25, 0.75, 0, 1)] if n >= 0 else []:
+            v = [f(r * np.array([np.cos(p), np.sin(p)])) for p in (0.37, -0.37)]
+            if any(v):
+                return bool(abs(v[1] - v[0]) <= 1e-8 * max(np.abs(v)))
+        return False
+
     def _fft(self, idx, a, inverse=False):
         """2D FFTs (..., n, n) of the values a (..., npts) at the points idx; inverse=True gives sum_s a(s) exp(+i k.s) (for
         the x side of the correlations)."""
-        return self._c2c(idx, a.reshape(-1, a.shape[-1]), inverse, tag="fft").reshape(*a.shape[:-1], self.n, self.n).copy()
+        return self._c2c(idx, a.reshape(int(np.prod(a.shape[:-1])), a.shape[-1]), inverse, tag="fft").reshape(*a.shape[:-1], self.n, self.n).copy()
 
     def _rows(self, idx):
         """The row slices with lattice points idx, about half of the rows: 0..a and b..n - 1 (or all, if not of that form)."""
@@ -783,17 +800,9 @@ class FlatN2:
         rq, wr = tq ** 2, 0.5 * (b - a) * wg * 2 * tq ** 3
         phis = (np.arange(nphi) + 0.5) * 2 * np.pi / nphi
         preps = {L: self._prep(L) for L in Ls}
-        quad = {}
         active = [r for r in rq if self._pp(r) != 0]
-        probes = [active[int(f * (len(active) - 1))] for f in (0.5, 0.25, 0.75, 0, 1)] if active else []
-        for L, P in preps.items():
-            quad[L] = bool(quadrant)
-            if quadrant is None:
-                for r0 in probes:                             # the first one where the integrand does not vanish
-                    v = [self.ring(L, r0 * np.array([np.cos(p), np.sin(p)]), P) for p in (0.37, -0.37)]
-                    if any(v):
-                        quad[L] = abs(v[1] - v[0]) <= 1e-8 * max(np.abs(v))
-                        break
+        quad = {L: self._reflects(lambda q: self.ring(L, q, P), active) if quadrant is None else bool(quadrant)
+                for L, P in preps.items()}
         modes = [(r, w * self._pp(r), ph) for r, w in zip(rq, wr) for ph in phis[phis < np.pi]
                  if self._pp(r) != 0 and (ph < np.pi / 2 or not all(quad.values()))]
         if verbose:
@@ -825,8 +834,8 @@ class FlatN2:
                     (4 if quad[L] else 2) * w * scale[L] * m.ring(L, qv, preps[L], Wh) for L in Ls]
 
         def work(modes_, nthreads=1):
-            m = copy.copy(self)                        # its own work buffers; the rest is only read
-            m._bufs, m._nt, m._H = {}, nthreads, H
+            m = self._worker(nthreads)
+            m._H = H
             return [ring(m, mode) for mode in modes_]
         nt = min(self.nt, len(modes))
         if nt > 1:

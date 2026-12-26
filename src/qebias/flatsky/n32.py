@@ -23,7 +23,6 @@ integrated in polar coordinates, with the others on a lattice:
   P smallest:  for each P the loop over q of f2 is a correlation of the kernel q_a (P - q)_b B(P, |q|, |P - q|) with the
       second-derivative tensor H_ab of the CMB, done with FFTs for all l2 (and shared by all L); the sum over l2 is direct.
 """
-import copy
 from concurrent.futures import ThreadPoolExecutor
 
 import ducc0
@@ -350,9 +349,7 @@ class FlatN32(FlatN2):
         preps = {L: self._prep(L) for L in Ls}
         self._H_lattice()
         if half is None:
-            r0 = rq[nr // 2]
-            v = [[self.ring32(L, r0 * np.array([np.cos(p), np.sin(p)]), preps[L]) for p in (0.37, -0.37)] for L in Ls]
-            half = all(abs(x - y) <= 1e-8 * max(abs(x), 1e-300) for x, y in v)
+            half = all(self._reflects(lambda q: self.ring32(L, q, P), rq) for L, P in preps.items())
         for L in Ls:                                            # (filled before the threads share it)
             if preps[L]["X3h"] is None:
                 self.ring32(L, np.array([rq[0], 0.0]), preps[L])
@@ -361,8 +358,7 @@ class FlatN32(FlatN2):
         meas = self.dl ** 2 / (2 * np.pi) ** 2
 
         def work(modes_):
-            m = copy.copy(self)                        # its own work buffers; the rest is only read
-            m._buf_c, m._buf_r, m._nt = {}, {}, 1
+            m = self._worker()
             out = np.zeros(len(Ls), complex)
             for r, w, ph in modes_:
                 q = r * np.array([np.cos(ph), np.sin(ph)])

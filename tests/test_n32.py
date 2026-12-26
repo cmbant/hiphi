@@ -32,6 +32,20 @@ def test_pair_direct(cmb, fields, curl, exact):
     assert np.allclose((m.ring32(100, q), m.ring_P(100, q)), want, rtol=1e-10)
 
 
+def test_threads_and_symmetry(cmb):
+    """The same result from any number of threads; no lattice points at high L; the reflection check for a bispectrum
+    without the middle lens modes."""
+    est = setup(cmb, 100)[3]
+    C = spectra.matrices(cmb, 1000)[1]
+    cl = np.asarray(cmb["pp"]).copy()
+    for B in (local(cl), local(np.where(np.arange(len(cl)) < 60, cl, 0))):
+        m = [qb.FlatN32(est("EB"), est("EB"), C, B, bnorm="phi", dl=20.0, qmax=500.0, nthreads=n) for n in (1, 4)]
+        a, b = (x.N32u([30, 90, 400], nq=(6, 8)) for x in m)
+        assert a[0] != 0 and a[1] != 0 and a[2] == 0
+        assert np.allclose(a, b, rtol=1e-12)
+        assert np.allclose(m[0].N32u([30, 90], nq=(6, 8), half=False), a[:2], rtol=1e-10)
+
+
 def test_table(cmb):
     pytest.importorskip("scipy")
     B = local(np.asarray(cmb["kk"]))

@@ -147,7 +147,7 @@ def wigc(xi, theta, s1, s2, lmax):
 
 def _jobs(jobs, n_of):
     """Split (vector, m, s) jobs into real parts grouped by (|s|, n) -> m >= 0 -> {+1: [...], -1: [...]}
-    using d^l_{m s} = (-1)^(m-s) d^l_{-m,-s}: entries are (job index, factor, real vector, inv_scale) by the sign of s."""
+    using d^l_{m s} = (-1)^(m-s) d^l_{-m,-s}: entries are (job index, factor, real vector, its size) by the sign of s."""
     groups = {}
     for k, (v, m, s) in enumerate(jobs):
         v = np.asarray(v)
@@ -163,7 +163,7 @@ def _jobs(jobs, n_of):
                 # unit-normalized on pack, so that packing vectors of very different size loses no precision
                 by_m = groups.setdefault((abs(s), n_of(v)), {})
                 g = by_m.setdefault(m, {1: [], -1: []})
-                g[1 if s >= 0 else -1].append((k, fx * sc, x, 1.0 / sc))
+                g[1 if s >= 0 else -1].append((k, fx * sc, x, sc))
     return groups
 
 
@@ -175,13 +175,13 @@ def _pack(items, n):
     """Complex vector carrying up to two real vectors (real and imaginary parts)."""
     if not items:
         return np.zeros(n, complex)
-    _, _, x0, inv0 = items[0]
+    _, _, x0, sc0 = items[0]
     if len(items) == 1:
-        return np.asarray(x0, dtype=float) * inv0
-    _, _, x1, inv1 = items[1]
+        return np.asarray(x0, dtype=float) / sc0
+    _, _, x1, sc1 = items[1]
     out = np.empty(n, complex)
-    out.real = np.asarray(x0, dtype=float) * inv0
-    out.imag = np.asarray(x1, dtype=float) * inv1
+    out.real = np.asarray(x0, dtype=float) / sc0
+    out.imag = np.asarray(x1, dtype=float) / sc1
     return out
 
 
