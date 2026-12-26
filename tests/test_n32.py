@@ -117,6 +117,12 @@ def test_single_batch_aliasing_and_fallbacks(cmb):
         assert np.allclose(mc.N32u([40, 80], nq=(6, 8), single=False),
                            mc.N32u([40, 80], nq=(6, 8), half=False, single=False), rtol=1e-10)
         assert not mc._prep(201)["auto"] and mc._pack_L(x, 201)[0].nterms == 0
+    # the same estimator twice with spectra that are not Hermitian: no symmetry of an auto-spectrum
+    Cn = C.copy()
+    Cn[:, 1, 0] *= 1.5
+    e1 = est("TEB")
+    v1, v2 = (qb.FlatN32(e1, y, Cn, B, bnorm="phi", dl=20.0, qmax=300.0).N32u([40], nq=(4, 8), single=False) for y in (e1, est("TEB")))
+    assert np.allclose(v1, v2, rtol=1e-12)
     # Integer-L packing must not extrapolate h_L past Lmax = 2*lmax into ring_P, and N32u leaves no dead scratch buffers
     assert m_lo._pack_L(m_lo.x, 201)[0].nterms == 0 and m_lo.ring_P(201, np.array([10.0, 0.0])) == 0j
     assert len(m_lo._bufs) == 0

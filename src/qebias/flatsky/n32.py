@@ -338,7 +338,7 @@ class FlatN32(FlatN2):
         l1, l2 = (c([p["x"][keep], p["y"][keep]], float) for p in (p1, p2))
         u1, u2 = c(self._u(*l1)), c(self._u(*l2))
         gx = c(gx_sym[..., keep])
-        gy = None if auto else c(gy_sym[..., keep])
+        gy = None if auto else (np.conj(gx) if gy_sym is None else c(gy_sym[..., keep]))
         na, grad = len(self.act), self._Hs is None
         H2 = np.empty((len(keep), (1 if grad else 3) * na ** 2), complex)
         if len(keep):
@@ -730,83 +730,78 @@ class FlatN32(FlatN2):
         self._H_lattice(single=single)
         zero = lambda P: P["Ex"][0].nterms == 0 or P["Ey"][0].nterms == 0       # noqa: E731 (h_L = 0)
         all_auto = all(zero(P) or P["auto"] for P in preps.values())
-        prev_single = self._single
-        self._single = single
-        try:
-            if half is False:
-                refl, use_auto = False, False
-            elif half is True:
-                refl, use_auto = True, all_auto
-            else:
-                mp = self._worker(self._nt)
-                mp._H32 = H_work
-                mp._single = single
-                probe_cache = {}
+        if half is False:
+            refl, use_auto = False, False
+        elif half is True:
+            refl, use_auto = True, all_auto
+        else:
+            mp = self._worker(self._nt)
+            mp._H32 = H_work
+            mp._single = single
+            probe_cache = {}
 
-                def probe_val(L, P, q):
-                    key = (float(q[0]), float(q[1]))
-                    if key not in probe_cache:
-                        Wh = mp.kernels32(q)
-                        if single:
-                            ws = top(Wh[1])
-                            Wh = tuple((x / ws).astype(np.complex64) for x in Wh)
-                        else:
-                            ws = 1.0
-                        probe_cache[key] = (Wh, ws, mp.loop_P(q))
-                    Wh, ws, loop = probe_cache[key]
-                    return ws * P["scale32"] * mp.ring32(L, q, P, Wh) + mp.ring_P(L, q, loop, P_prep=P)
-
-                tol = 1e-5 if single else 1e-8
-                refl = all(zero(P) or self._reflects(lambda q: probe_val(L, P, q), rq, len(P["idx"]) == 0, tol=tol)
-                           for L, P in preps.items())
-                use_auto = all_auto
-                del probe_cache, mp
-
-            phis = (np.arange(nphi) + 0.5) * 2 * np.pi / nphi
-            if use_auto and refl:
-                # First quadrant only: q -> -q conjugates (2 Re) and q_y -> -q_y reflects (x 2) -> 4 Re
-                modes = [(r, w * 4, ph, True) for r, w in zip(rq, wr) for ph in phis if ph < np.pi / 2]
-            elif use_auto:
-                # Half circle: q -> -q conjugates -> 2 Re
-                modes = [(r, w * 2, ph, True) for r, w in zip(rq, wr) for ph in phis if ph < np.pi]
-            elif refl:
-                # Upper half circle: q_y -> -q_y reflects -> x 2
-                modes = [(r, w * 2, ph, False) for r, w in zip(rq, wr) for ph in phis if ph < np.pi]
-            else:
-                modes = [(r, w, ph, False) for r, w in zip(rq, wr) for ph in phis]
-            if verbose:
-                print(f"N32u: L = {Ls[0]}..{Ls[-1]}, {len(modes)} lens modes (single={single})", flush=True)
-
-            meas = self.dl ** 2 / (2 * np.pi) ** 2
-
-            def work(modes_, nthreads=1):
-                m = self._worker(nthreads)
-                m._H32 = H_work
-                m._single = single
-                out = np.zeros(len(Ls), complex)
-                for r, w, ph, take_re in modes_:
-                    q = r * np.array([np.cos(ph), np.sin(ph)])
-                    Wh = m.kernels32(q)
+            def probe_val(L, P, q):
+                key = (float(q[0]), float(q[1]))
+                if key not in probe_cache:
+                    Wh = mp.kernels32(q)
                     if single:
                         ws = top(Wh[1])
                         Wh = tuple((x / ws).astype(np.complex64) for x in Wh)
                     else:
                         ws = 1.0
-                    loop = m.loop_P(q)
-                    for i, L in enumerate(Ls):
-                        P_L = preps[L]
-                        if zero(P_L):
-                            continue
-                        v = ws * P_L["scale32"] * m.ring32(L, q, P_L, Wh) + m.ring_P(L, q, loop, P_prep=P_L)
-                        out[i] += w * (v.real if take_re else v)
-                return out
+                    probe_cache[key] = (Wh, ws, mp.loop_P(q))
+                Wh, ws, loop = probe_cache[key]
+                return ws * P["scale32"] * mp.ring32(L, q, P, Wh) + mp.ring_P(L, q, loop, P_prep=P)
 
-            nt = max(1, min(self.nt, len(modes)))
-            if nt > 1:
-                with ThreadPoolExecutor(nt) as pool:
-                    out = sum(pool.map(work, [modes[i::nt] for i in range(nt)]))
-            else:
-                out = work(modes, self._nt)
-        finally:
-            self._single = prev_single
+            tol = 1e-5 if single else 1e-8
+            refl = all(zero(P) or self._reflects(lambda q: probe_val(L, P, q), rq, len(P["idx"]) == 0, tol=tol)
+                       for L, P in preps.items())
+            use_auto = all_auto
+            del probe_cache, mp
+
+        phis = (np.arange(nphi) + 0.5) * 2 * np.pi / nphi
+        if use_auto and refl:
+            # First quadrant only: q -> -q conjugates (2 Re) and q_y -> -q_y reflects (x 2) -> 4 Re
+            modes = [(r, w * 4, ph, True) for r, w in zip(rq, wr) for ph in phis if ph < np.pi / 2]
+        elif use_auto:
+            # Half circle: q -> -q conjugates -> 2 Re
+            modes = [(r, w * 2, ph, True) for r, w in zip(rq, wr) for ph in phis if ph < np.pi]
+        elif refl:
+            # Upper half circle: q_y -> -q_y reflects -> x 2
+            modes = [(r, w * 2, ph, False) for r, w in zip(rq, wr) for ph in phis if ph < np.pi]
+        else:
+            modes = [(r, w, ph, False) for r, w in zip(rq, wr) for ph in phis]
+        if verbose:
+            print(f"N32u: L = {Ls[0]}..{Ls[-1]}, {len(modes)} lens modes (single={single})", flush=True)
+
+        meas = self.dl ** 2 / (2 * np.pi) ** 2
+
+        def work(modes_, nthreads=1):
+            m = self._worker(nthreads)
+            m._H32 = H_work
+            m._single = single
+            out = np.zeros(len(Ls), complex)
+            for r, w, ph, take_re in modes_:
+                q = r * np.array([np.cos(ph), np.sin(ph)])
+                Wh = m.kernels32(q)
+                if single:
+                    ws = top(Wh[1])
+                    Wh = tuple((x / ws).astype(np.complex64) for x in Wh)
+                else:
+                    ws = 1.0
+                loop = m.loop_P(q)
+                for i, L in enumerate(Ls):
+                    P_L = preps[L]
+                    if zero(P_L):
+                        continue
+                    v = ws * P_L["scale32"] * m.ring32(L, q, P_L, Wh) + m.ring_P(L, q, loop, P_prep=P_L)
+                    out[i] += w * (v.real if take_re else v)
+            return out
+
+        nt = max(1, min(self.nt, len(modes)))
+        if nt > 1:
+            with ThreadPoolExecutor(nt) as pool:
+                out = sum(pool.map(work, [modes[i::nt] for i in range(nt)]))
+        else:
+            out = work(modes, self._nt)
         return 2 * out * meas ** 2 / (2 * np.pi) ** 2
