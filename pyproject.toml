@@ -19,7 +19,7 @@ classifiers = [
 dependencies = ["numpy>=1.24", "scipy>=1.10", "ducc0>=0.42"]
 
 [project.urls]
-Homepage = "https://github.com/cmbant/CosmologyProjects/tree/master/hiphi"
+Homepage = "https://github.com/cmbant/hiphi"
 
 [project.optional-dependencies]
 camb = ["camb>=2.0"]

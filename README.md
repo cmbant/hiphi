@@ -69,15 +69,15 @@ L, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))
 
 | | page | example notebook |
 |---|---|---|
-| Surveys, spectra, response, N0, N1, N2, N^(3/2), derivatives, model of iterative reconstruction | [docs/biases.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/biases.md) | [biases](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/examples/biases.ipynb) |
-| Other fields, Hu-Okamoto pairs, bias hardening, different maps for the legs, shear, your own estimator | [docs/estimators.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/estimators.md) | [estimators](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/examples/estimators.ipynb) |
-| Estimators on maps, RDN0, Monte Carlo N1, data splits, mean fields | [docs/simulations.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/simulations.md) | [simulations](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/examples/simulations.ipynb) |
-| Bispectra of reconstructions and tracers | [docs/bispectra.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/bispectra.md) | [bispectra](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/examples/bispectra.ipynb) |
-| Iterative (MAP) reconstruction and its debiasing | [docs/iterative.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/iterative.md) | [iterative](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/examples/iterative.ipynb) |
-| Masks, anisotropic noise, small patches | [docs/iterative.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/iterative.md#masks-and-anisotropic-noise) | [masks and patches](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/examples/masks_and_patches.ipynb) |
-| Wiener filter methods and preconditioners, with timings | [docs/wiener_filter.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/wiener_filter.md) | |
-| Accuracy: comparisons with simulations and other codes | [docs/validation.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/validation.md) | |
-| Papers to cite | [docs/references.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/references.md) | |
+| Surveys, spectra, response, N0, N1, N2, N^(3/2), derivatives, model of iterative reconstruction | [docs/biases.md](https://github.com/cmbant/hiphi/blob/main/docs/biases.md) | [biases](https://github.com/cmbant/hiphi/blob/main/examples/biases.ipynb) |
+| Other fields, Hu-Okamoto pairs, bias hardening, different maps for the legs, shear, your own estimator | [docs/estimators.md](https://github.com/cmbant/hiphi/blob/main/docs/estimators.md) | [estimators](https://github.com/cmbant/hiphi/blob/main/examples/estimators.ipynb) |
+| Estimators on maps, RDN0, Monte Carlo N1, data splits, mean fields | [docs/simulations.md](https://github.com/cmbant/hiphi/blob/main/docs/simulations.md) | [simulations](https://github.com/cmbant/hiphi/blob/main/examples/simulations.ipynb) |
+| Bispectra of reconstructions and tracers | [docs/bispectra.md](https://github.com/cmbant/hiphi/blob/main/docs/bispectra.md) | [bispectra](https://github.com/cmbant/hiphi/blob/main/examples/bispectra.ipynb) |
+| Iterative (MAP) reconstruction and its debiasing | [docs/iterative.md](https://github.com/cmbant/hiphi/blob/main/docs/iterative.md) | [iterative](https://github.com/cmbant/hiphi/blob/main/examples/iterative.ipynb) |
+| Masks, anisotropic noise, small patches | [docs/iterative.md](https://github.com/cmbant/hiphi/blob/main/docs/iterative.md#masks-and-anisotropic-noise) | [masks and patches](https://github.com/cmbant/hiphi/blob/main/examples/masks_and_patches.ipynb) |
+| Wiener filter methods and preconditioners, with timings | [docs/wiener_filter.md](https://github.com/cmbant/hiphi/blob/main/docs/wiener_filter.md) | |
+| Accuracy: comparisons with simulations and other codes | [docs/validation.md](https://github.com/cmbant/hiphi/blob/main/docs/validation.md) | |
+| Papers to cite | [docs/references.md](https://github.com/cmbant/hiphi/blob/main/docs/references.md) | |
 
 The docstrings have the full lists of arguments. Notes on the development of the masked Wiener filters are in `dev/`.
 
@@ -98,8 +98,9 @@ The docstrings have the full lists of arguments. Notes on the development of the
 ## Tests
 
 `pytest -m "not slow"` runs the quick checks (a few minutes); `pytest` adds the slow ones. Comparisons with other codes
-are skipped where these are not installed; see [docs/validation.md](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/validation.md).
+are skipped where these are not installed; see [docs/validation.md](https://github.com/cmbant/hiphi/blob/main/docs/validation.md).
 
 The spherical harmonic and non-uniform transforms are those of [ducc0](https://gitlab.mpcdf.mpg.de/mtr/ducc), and the
-spectra come from [CAMB](https://camb.info). Please cite the [papers](https://github.com/cmbant/CosmologyProjects/blob/master/hiphi/docs/references.md) behind the parts you use, as
-well as this package.
+spectra come from [CAMB](https://camb.info). Please cite the
+[papers](https://github.com/cmbant/hiphi/blob/main/docs/references.md) behind the parts you use, as well as this
+package.
