@@ -1147,9 +1147,9 @@ class FlatKernels(PackedEstimators):
         q of qgrid(nq, qmin, qmax) (or q = (modes, weights)), their weights, Ku(q) and S3u; divide by R_x(L1)
         R_y(L2) (and apply field_norm per lensing/curl leg: n_x(L1) n_y(L2) for Ku, n_x(L1) n_y(L2) / n_lens(L3) for
         S3u) to normalize.  kinds: the fields of the two first-order links of Ku ("lens", "curl", ...; S3u is always
-        for lensing).  At L2 = -L1, int_q Ku C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra should reach
-        lmax + min(|L3|, max(|L1|, |L2|)) for S3u (at most 2 lmax for |L1|, |L2| <= lmax; zero beyond, with a warning when
-        the band reaches further)."""
+        for lensing).  At L2 = -L1, int_q Ku C^phiphi_q is the flat-sky N1 (unnormalized).  The response spectra
+        should reach lmax + min(|L3|, max(|L1|, |L2|)) for S3u (at most 2 lmax for |L1|, |L2| <= lmax; zero beyond, with a
+        warning when the band reaches further)."""
         _check_kinds(kinds, tuple(_FIELD_CODE))
         k0, k1 = self._field_code(kinds[0]), self._field_code(kinds[1])
         L1, L2 = self._vec(L1), self._vec(L2)
@@ -1407,8 +1407,6 @@ class FlatKernels(PackedEstimators):
         t2 = self.T2loop(v1, v2, clpp, nq=nq, qmin=qmin, q=q, qmax=qmax)
         n = _fnorm(L1, norm, self.x.field) * _fnorm(L2, norm, self.y.field) * _fnorm(L3, norm, self.z.field)
         return _real(n * t2 / denom)
-
-    T2 = T1                # earlier name (T2 of terms and rings has three lens-induced covariances)
 
     # ---- rings of three lens-induced covariances -------------------------------------------------------------------
     def _ring_values(self, v, l, q, p, bisp):
