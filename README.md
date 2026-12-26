@@ -22,9 +22,10 @@ pip install -e .[test]      # with pytest and camb
 ```
 
 Python >= 3.10. The C kernels are built at install time, or compiled at first use, so a C compiler (gcc or clang) is
-needed at one of the two (tested on Linux). Only the Wiener filters of `qebias.iterative` work without, more slowly. The install-time build uses `-march=native`; with `QEBIAS_NATIVE=0` it
-uses AVX2 on x86, for installs or wheels to be used on other CPUs. Where the CPU does not have the instructions of the
-installed build, the kernels are compiled at first use instead.
+needed at one of the two (tested on Linux). Only the Wiener filters of `qebias.iterative` work without, more slowly. The
+install-time build uses `-march=native`; with `QEBIAS_NATIVE=0` it uses AVX2 on x86, for installs or wheels to be used
+on other CPUs. Where the CPU does not have the instructions of the installed build, the kernels are compiled at first
+use instead.
 
 The full-sky gradient spectra and the exact second-order response of N2 need CAMB 2.0.6 ([PR
 238](https://github.com/cmbant/CAMB/pull/238)), which may not yet be on PyPI. With an older CAMB the flat-sky gradient

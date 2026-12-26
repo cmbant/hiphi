@@ -67,9 +67,9 @@ power spectrum by field rotation (`"curl"`, with `cl` the spectrum of the curl p
 
 N2 is calculated on the flat sky, at a few seconds per multipole. It uses the exact second-order lensing response (the
 lens-averaged second-derivative tensor of the CMB correlations) when the spectra have `gradgrad`, which `camb_spectra`
-adds with CAMB 2.0.6 (as do N^(3/2) and the bispectrum of reconstructions). `f2="grad"` uses the lensed gradient spectra instead, which changes N2 by up to 4% at 100 <= L <=
-2000 for an SO-like survey, and N^(3/2) by about 5%. The default accuracy is about 2e-4 at lmax 2000 and 2e-3 at lmax 3000 (`qmax=lmax + 3000,
-nq=(64, 16)`: 2e-4 there).
+adds with CAMB 2.0.6 (as do N^(3/2) and the bispectrum of reconstructions). `f2="grad"` uses the lensed gradient spectra
+instead, which changes N2 by up to 4% at 100 <= L <= 2000 for an SO-like survey, and N^(3/2) by about 5%. The default
+accuracy is about 2e-4 at lmax 2000 and 2e-3 at lmax 3000 (`qmax=lmax + 3000, nq=(64, 16)`: 2e-4 there).
 
 ## Lens bispectrum: N^(3/2)
 

@@ -105,8 +105,8 @@ around the patch follows from `lmax` and the beam (`cap=radius` in radians sets 
 For quadratic estimators `maps.CapGrid` replaces `GLGrid`:
 
 ```python
-alm = [maps.rotate_alm(a, lon, lat) for a in (tlm, elm, blm)]            # of the masked maps; lon, lat (radians): centre of the patch
-grid = maps.CapGrid(2 * rec.lmax + rec.Lmax, np.radians(10 + 4), rec.Lmax)       # patch of radius 10 degrees and a margin
+alm = [maps.rotate_alm(a, lon, lat) for a in (tlm, elm, blm)]      # of the masked maps; lon, lat (radians) of the centre
+grid = maps.CapGrid(2 * rec.lmax + rec.Lmax, np.radians(10 + 4), rec.Lmax)      # patch radius 10 degrees and a margin
 xbar = maps.qe_alm(rec, *alm, grid=grid)
 ```
 
