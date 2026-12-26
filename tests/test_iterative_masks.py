@@ -2196,11 +2196,11 @@ def test_deep_pol_adaptive_inner_tol(cmb):
         xl = np.stack([a for a in (Tl, El, Bl) if a is not None])
         d = tuple(a + b for a, b in zip(noise.signal_to_data(xl), noise.simulate_noise(rng)))
         xwf, xbar, u1, inf1 = mp.wf.solve(st, d, tol=1e-6, maxiter=50, method=mp.cg_method)
-        # (27 and 28 iterations normally; this failed once in a long run of the whole iterative suite, so report the
-        # run if it fails again)
+        # (27 and 28 iterations)
         assert inf1["converged"] and inf1["iters"] <= 38, (fields, inf1["iters"], inf1["residuals"][::4])
-        xwr, xbr, _, infr = mp.wf.solve(st, d, tol=1e-9, maxiter=60, method=mp.cg_method, u0=u1)
-        assert infr["converged"]
+        # reference: with epsilon = 1e-7 the true residual of TEB does not go much below 1e-9
+        xwr, xbr, _, infr = mp.wf.solve(st, d, tol=1e-8, maxiter=60, method=mp.cg_method, u0=u1)
+        assert infr["converged"], (fields, infr["iters"], infr["residuals"])
         assert np.sqrt(_dot(mp.op, xwf - xwr, xwf - xwr) / _dot(mp.op, xwr, xwr)) < 5e-5
         assert np.sqrt(_dot(mp.op, xbar - xbr, xbar - xbr) / _dot(mp.op, xbr, xbr)) < 2e-5
 
