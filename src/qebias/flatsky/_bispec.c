@@ -2623,6 +2623,338 @@ int name(long nx, long ny, const real *W, int n1, const real *const *X1, const r
 N2_SUM(n2_sum_f, float)
 N2_SUM(n2_sum_d, double)
 
+/* ---- tricubic B-spline evaluator for TabulatedBispectrum (n32.py) --------------------------------------------------
+   Coordinates on the smooth triangle domain a <= b <= c:
+     f0 = (ln b - ln Lmin) / ln(Lmax / Lmin) * (nb - 1)
+     f1 = (ln a - ln Lmin) / (ln b - ln Lmin) * (ns - 1)   (ns - 1 when b == Lmin)
+     f2 = clip((c - b) / (a + shift), 0, 1) * (nu - 1)
+   coef has shape (nb + 2, ns + 2, nu + 2) with exact not-a-knot cubic B-spline boundary coefficients, so evaluation
+   uses the 4 contiguous coefficients [i..i+3] without boundary-clamping artifacts, and divides by (a b c)^slope. */
+static inline int bspline3_nak(double f, int n, double w[4])
+{
+    if (f < 0.0) f = 0.0;
+    else if (f > (double)(n - 1)) f = (double)(n - 1);
+    int i = (int)f;
+    if (i > n - 2) i = n - 2;
+    double t = f - (double)i;
+    double tm = 1.0 - t, t2 = t * t, t3 = t2 * t;
+    w[0] = (tm * tm * tm) * (1.0 / 6.0);
+    w[1] = (3.0 * t3 - 6.0 * t2 + 4.0) * (1.0 / 6.0);
+    w[2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * (1.0 / 6.0);
+    w[3] = t3 * (1.0 / 6.0);
+    return i;
+}
+
+int tab_bispec_eval_c(long npts, const double *L1, const double *L2, const double *L3,
+                      int nb, int ns, int nu, double Lmin, double Lmax, double slope, double shift,
+                      const double *coef, double *out, int nthreads)
+{
+    if (nb < 4 || ns < 4 || nu < 4) return 1;
+    const double lnmin = log(Lmin);
+    const double inv_lnr = (double)(nb - 1) / log(Lmax / Lmin);
+    const double a_lo = Lmin * (1.0 - 1e-12);
+    const double c_hi = Lmax * (1.0 + 1e-12);
+    const double ns1 = (double)(ns - 1), nu1 = (double)(nu - 1);
+    const long nu2 = (long)(nu + 2), sn = (long)(ns + 2) * nu2;
+    #pragma omp parallel for schedule(static) num_threads(nthreads) if(nthreads > 1 && npts >= 4096)
+    for (long k = 0; k < npts; k++) {
+        double a = L1[k], b = L2[k], c = L3[k];
+        if (a > b) { double t = a; a = b; b = t; }
+        if (b > c) { double t = b; b = c; c = t; }
+        if (a > b) { double t = a; a = b; b = t; }
+        if (!(a >= a_lo && c <= c_hi && (c - b) <= a * (1.0 + 1e-9) + 1.0)) {
+            out[k] = 0.0;
+            continue;
+        }
+        double lb = log(b);
+        double dlb = lb - lnmin;
+        double f0 = dlb * inv_lnr;
+        double f1 = (dlb > 1e-12) ? ((log(a) - lnmin) / dlb) * ns1 : ns1;
+        double u = (c - b) / (a + shift);
+        if (u < 0.0) u = 0.0;
+        else if (u > 1.0) u = 1.0;
+        double f2 = u * nu1;
+        double w0[4], w1[4], w2[4];
+        int i0 = bspline3_nak(f0, nb, w0);
+        int i1 = bspline3_nak(f1, ns, w1);
+        int i2 = bspline3_nak(f2, nu, w2);
+        double val = 0.0;
+        for (int p0 = 0; p0 < 4; p0++) {
+            const double *c0 = coef + (long)(i0 + p0) * sn;
+            double s0 = 0.0;
+            for (int p1 = 0; p1 < 4; p1++) {
+                const double *c1 = c0 + (long)(i1 + p1) * nu2 + i2;
+                s0 += w1[p1] * (w2[0] * c1[0] + w2[1] * c1[1] + w2[2] * c1[2] + w2[3] * c1[3]);
+            }
+            val += w0[p0] * s0;
+        }
+        if (slope == 1.0) val /= (a * b * c);
+        else if (slope == 2.0) { double p = a * b * c; val /= p * p; }
+        else if (slope == 3.0) { double p = a * b * c; val /= p * p * p; }
+        else if (slope != 0.0) val /= pow(a * b * c, slope);
+        out[k] = val;
+    }
+    return 0;
+}
+
+/* ---- lattice link assembly and sums of N^(3/2) pair term (n32.py) --------------------------------------------------
+   n32_links_c: for the region where q (or P - q) is smallest, builds the 6 x-side fields [X1_00, X1_01, X1_10, X1_11,
+   X3_0, X3_1] and 6 y-side fields [Y4_00, Y4_01, Y4_10, Y4_11, Y2_0, Y2_1] for each spin pair (self_pairs as real/imag
+   scalars for r2c FFTs, canon/general pairs as complex). */
+int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, const zc *u2,
+                const zc *gx, const zc *gy, const zc *GA, const zc *Y4a,
+                const double *q, double shift, long top, const zc *H, int is_grad, const zc *H12,
+                int n_self, const int *pi_s, const int *pj_s, int sig_x, int sig_y, void *out_xs, void *out_ys,
+                int n_can, const int *pi_c, const int *pj_c, void *out_xc, void *out_yc, int single)
+{
+    if (na > N2_MAX) return 1;
+    const int nn = na * na, hstride = is_grad ? nn : 3 * nn;
+    for (long n = 0; n < np; n++) {
+        zc V0[2][N2_MAX][N2_MAX], VF[2][N2_MAX][N2_MAX], VH[2][N2_MAX][N2_MAX];
+        zc FB[2][N2_MAX][N2_MAX], HB[2][N2_MAX][N2_MAX];
+        zc ux[N2_MAX], cu1[N2_MAX], u2n[N2_MAX], cu2[N2_MAX];
+        zc gxn[N2_MAX][N2_MAX], gyn[N2_MAX][N2_MAX];
+        zc gan[2][N2_MAX][N2_MAX], y4n[2][N2_MAX][N2_MAX];
+        const double x = l2[n], y = l2[np + n];
+        const zc *h = H12 + (size_t)(2 * n + 1) * hstride;             /* s = 1: l2 */
+        if (is_grad) {
+            const double dot = q[0] * x + q[1] * y, fx = dot * x, fy = dot * y;
+            for (int i = 0; i < na; i++)
+                for (int j = 0; j < na; j++) {
+                    V0[0][i][j] = fx * h[i * na + j];
+                    V0[1][i][j] = fy * h[i * na + j];
+                }
+        } else {
+            for (int i = 0; i < na; i++)
+                for (int j = 0; j < na; j++) {
+                    const int k = i * na + j;
+                    V0[0][i][j] = q[0] * h[k] + q[1] * h[nn + k];
+                    V0[1][i][j] = q[0] * h[nn + k] + q[1] * h[2 * nn + k];
+                }
+        }
+        memcpy(VF, V0, sizeof(V0));
+        memcpy(VH, V0, sizeof(V0));
+        n2_qh(x + q[0], y + q[1], q, shift, top, H, is_grad, na, ca, -1.0, VF);
+        n2_qh(x - q[0], y - q[1], q, shift, top, H, is_grad, na, ca, -1.0, VH);
+        for (int i = 0; i < na; i++) {
+            ux[i] = u1[i * np + n];
+            cu1[i] = conj(ux[i]);
+            u2n[i] = u2[i * np + n];
+            cu2[i] = conj(u2n[i]);
+            for (int j = 0; j < na; j++) {
+                const long idx = (i * na + j) * np + n;
+                gxn[i][j] = gx[idx];
+                gyn[i][j] = gy[idx];
+                gan[0][i][j] = GA[idx];
+                gan[1][i][j] = GA[nn * np + idx];
+                y4n[0][i][j] = Y4a[idx];
+                y4n[1][i][j] = Y4a[nn * np + idx];
+            }
+        }
+        for (int b = 0; b < 2; b++)
+            for (int j = 0; j < na; j++)
+                for (int k = 0; k < na; k++) {
+                    FB[b][j][k] = u2n[j] * VF[b][j][k];
+                    HB[b][j][k] = VH[b][j][k] * cu2[k];
+                }
+        for (int p = 0; p < n_self + n_can; p++) {
+            const int self = p < n_self, r = self ? p : p - n_self;
+            const int pi = self ? pi_s[r] : pi_c[r], pj = self ? pj_s[r] : pj_c[r];
+            zc vx[6] = {0}, vy[6] = {0};
+            for (int k = 0; k < na; k++) {
+                const zc fb0 = FB[0][k][pj], fb1 = FB[1][k][pj];
+                const zc hb0 = HB[0][pj][k], hb1 = HB[1][pj][k];
+                vx[0] += gan[0][pi][k] * fb0;
+                vx[1] += gan[0][pi][k] * fb1;
+                vx[2] += gan[1][pi][k] * fb0;
+                vx[3] += gan[1][pi][k] * fb1;
+                vx[4] += gxn[pi][k] * fb0;
+                vx[5] += gxn[pi][k] * fb1;
+                vy[0] += y4n[0][pi][k] * hb0;
+                vy[1] += y4n[0][pi][k] * hb1;
+                vy[2] += y4n[1][pi][k] * hb0;
+                vy[3] += y4n[1][pi][k] * hb1;
+                vy[4] += gyn[pi][k] * hb0;
+                vy[5] += gyn[pi][k] * hb1;
+            }
+            vx[4] *= ux[pi];
+            vx[5] *= ux[pi];
+            vy[4] *= cu1[pi];
+            vy[5] *= cu1[pi];
+            for (int m = 0; m < 6; m++) {
+                const long o = (6L * r + m) * np + n;
+                if (self) {
+                    const double tx = sig_x == 1 ? creal(vx[m]) : cimag(vx[m]);
+                    const double ty = sig_y == 1 ? creal(vy[m]) : cimag(vy[m]);
+                    if (single) { ((float *)out_xs)[o] = (float)tx; ((float *)out_ys)[o] = (float)ty; }
+                    else { ((double *)out_xs)[o] = tx; ((double *)out_ys)[o] = ty; }
+                } else if (single) {
+                    ((float *)out_xc)[2 * o] = (float)creal(vx[m]);
+                    ((float *)out_xc)[2 * o + 1] = (float)cimag(vx[m]);
+                    ((float *)out_yc)[2 * o] = (float)creal(vy[m]);
+                    ((float *)out_yc)[2 * o + 1] = (float)cimag(vy[m]);
+                } else {
+                    ((zc *)out_xc)[o] = vx[m];
+                    ((zc *)out_yc)[o] = vy[m];
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Fused lattice sum for N^(3/2) ring32 sharing W = (W_00, W_01, W_10, W_11) (4, nx, ny):
+   for each pair t in 0..npairs-1,
+     out[t] = sum_{a,b} W[2*a+b] * (X1[2*a+b] * Y1 + X2[a] * Y2[b] + X3[b] * Y3[a] + X4 * Y4[2*a+b]),
+   with X16 = (X1_00, X1_01, X1_10, X1_11, X3_0, X3_1), Y46 = (Y4_00, Y4_01, Y4_10, Y4_11, Y2_0, Y2_1),
+   X2 = (X2_0, X2_1), Y3 = (Y3_0, Y3_1). */
+#define N32_SUM(name, real)                                                                                            \
+int name(long nx, long ny, const real *W, int npairs,                                                                  \
+         const real *const *X16, const real *const *Y1, const real *const *X4, const real *const *Y46,                 \
+         const real *const *X2, const real *const *Y3, double *out)                                                    \
+{                                                                                                                      \
+    const long pl = 2 * nx * ny, nr = 2 * ny;                                                                          \
+    for (int t = 0; t < 2 * npairs; t++) out[t] = 0;                                                                   \
+    for (long r = 0; r < nx; r++) {                                                                                    \
+        const long o = r * nr;                                                                                         \
+        const real *w0 = W + o, *w1 = w0 + pl, *w2 = w1 + pl, *w3 = w2 + pl;                                           \
+        for (int t = 0; t < npairs; t++) {                                                                             \
+            const real *x10 = X16[t] + o, *x11 = x10 + pl, *x12 = x11 + pl, *x13 = x12 + pl;                           \
+            const real *x30 = x13 + pl, *x31 = x30 + pl;                                                               \
+            const real *y40 = Y46[t] + o, *y41 = y40 + pl, *y42 = y41 + pl, *y43 = y42 + pl;                           \
+            const real *y20 = y43 + pl, *y21 = y20 + pl;                                                               \
+            const real *y1 = Y1[t] + o, *x4 = X4[t] + o;                                                               \
+            const real *x20 = X2[t] + o, *x21 = x20 + pl;                                                              \
+            const real *y30 = Y3[t] + o, *y31 = y30 + pl;                                                              \
+            double sr = 0, si = 0;                                                                                     \
+            _Pragma("omp simd reduction(+:sr,si)")                                                                     \
+            for (long k = 0; k < nr; k += 2) {                                                                         \
+                real y1r = y1[k], y1i = y1[k + 1], x4r = x4[k], x4i = x4[k + 1];                                       \
+                real x20r = x20[k], x20i = x20[k + 1], x21r = x21[k], x21i = x21[k + 1];                               \
+                real y20r = y20[k], y20i = y20[k + 1], y21r = y21[k], y21i = y21[k + 1];                               \
+                real x30r = x30[k], x30i = x30[k + 1], x31r = x31[k], x31i = x31[k + 1];                               \
+                real y30r = y30[k], y30i = y30[k + 1], y31r = y31[k], y31i = y31[k + 1];                               \
+                real p0r = (x10[k] * y1r - x10[k + 1] * y1i) + (x20r * y20r - x20i * y20i)                             \
+                         + (x30r * y30r - x30i * y30i) + (x4r * y40[k] - x4i * y40[k + 1]);                            \
+                real p0i = (x10[k] * y1i + x10[k + 1] * y1r) + (x20r * y20i + x20i * y20r)                             \
+                         + (x30r * y30i + x30i * y30r) + (x4r * y40[k + 1] + x4i * y40[k]);                            \
+                real p1r = (x11[k] * y1r - x11[k + 1] * y1i) + (x20r * y21r - x20i * y21i)                             \
+                         + (x31r * y30r - x31i * y30i) + (x4r * y41[k] - x4i * y41[k + 1]);                            \
+                real p1i = (x11[k] * y1i + x11[k + 1] * y1r) + (x20r * y21i + x20i * y21r)                             \
+                         + (x31r * y30i + x31i * y30r) + (x4r * y41[k + 1] + x4i * y41[k]);                            \
+                real p2r = (x12[k] * y1r - x12[k + 1] * y1i) + (x21r * y20r - x21i * y20i)                             \
+                         + (x30r * y31r - x30i * y31i) + (x4r * y42[k] - x4i * y42[k + 1]);                            \
+                real p2i = (x12[k] * y1i + x12[k + 1] * y1r) + (x21r * y20i + x21i * y20r)                             \
+                         + (x30r * y31i + x30i * y31r) + (x4r * y42[k + 1] + x4i * y42[k]);                            \
+                real p3r = (x13[k] * y1r - x13[k + 1] * y1i) + (x21r * y21r - x21i * y21i)                             \
+                         + (x31r * y31r - x31i * y31i) + (x4r * y43[k] - x4i * y43[k + 1]);                            \
+                real p3i = (x13[k] * y1i + x13[k + 1] * y1r) + (x21r * y21i + x21i * y21r)                             \
+                         + (x31r * y31i + x31i * y31r) + (x4r * y43[k + 1] + x4i * y43[k]);                            \
+                sr += (w0[k] * p0r - w0[k + 1] * p0i) + (w1[k] * p1r - w1[k + 1] * p1i)                                \
+                    + (w2[k] * p2r - w2[k + 1] * p2i) + (w3[k] * p3r - w3[k + 1] * p3i);                               \
+                si += (w0[k] * p0i + w0[k + 1] * p0r) + (w1[k] * p1i + w1[k + 1] * p1r)                                \
+                    + (w2[k] * p2i + w2[k + 1] * p2r) + (w3[k] * p3i + w3[k + 1] * p3r);                               \
+            }                                                                                                          \
+            out[2 * t] += sr;                                                                                          \
+            out[2 * t + 1] += si;                                                                                      \
+        }                                                                                                              \
+    }                                                                                                                  \
+    return 0;                                                                                                          \
+}
+
+N32_SUM(n32_sum_f, float)
+N32_SUM(n32_sum_d, double)
+
+/* Region where P is smallest (FlatN32.ring_P): evaluates symmetrized G_x(l1, l2), conj(G_y(l3, l4)), f1(l1, l3) (with
+   Cresp and optional Cperp), and contracts with J[n, j, k] over the lattice points l2, l4. */
+static inline void n32_pv(double lx, double ly, double r, double complex e, double Px, double Py,
+                          double shift, int na, const int *ca, long lr_g, const zc *Cg, long lr_p, const zc *Cp,
+                          zc u[N2_MAX], zc pv[N2_MAX][N2_MAX])
+{
+    const double t = r - shift;
+    const int nn = na * na;
+    n2_u_spin(creal(e), cimag(e), na, ca, u);
+    const double dot = Px * lx + Py * ly;
+    const double pdot = -Px * ly + Py * lx;
+    for (int i = 0; i < na; i++)
+        for (int j = 0; j < na; j++) pv[i][j] = 0.0;
+    if (t <= (double)lr_g) {
+        const double tc = t > 0.0 ? t : 0.0;
+        long i0 = (long)tc;
+        if (i0 > lr_g - 1) i0 = lr_g > 0 ? lr_g - 1 : 0;
+        const double f = tc - i0, f1 = 1.0 - f;
+        const zc *c0 = Cg + i0 * nn, *c1 = Cg + (i0 < lr_g ? i0 + 1 : i0) * nn;
+        for (int i = 0; i < na; i++)
+            for (int j = 0; j < na; j++) {
+                const int k = i * na + j;
+                pv[i][j] = dot * (c0[k] * f1 + c1[k] * f);
+            }
+    }
+    if (Cp != NULL) {
+        const double tc = t < 0.0 ? 0.0 : (t > (double)lr_p ? (double)lr_p : t);
+        long i0 = (long)tc;
+        if (i0 > lr_p - 1) i0 = lr_p > 0 ? lr_p - 1 : 0;
+        const double f = tc - i0, f1 = 1.0 - f;
+        const zc *c0 = Cp + i0 * nn, *c1 = Cp + (i0 < lr_p ? i0 + 1 : i0) * nn;
+        for (int i = 0; i < na; i++)
+            for (int j = 0; j < na; j++) {
+                const int k = i * na + j;
+                pv[i][j] += pdot * (c0[k] * f1 + c1[k] * f);
+            }
+    }
+    for (int i = 0; i < na; i++)
+        for (int j = 0; j < na; j++)
+            if (i != j) pv[i][j] *= conj(u[i]) * u[j];
+}
+
+int n32_ring_P_c(long npts, const double *l2x, const double *l2y, const double *l4x, const double *l4y,
+                 double Lx, double Px, double Py, double shift, double dl,
+                 const EstData *Ex, const EstData *Ey,
+                 int na, const int *ca, long lr_g, const zc *Cg, long lr_p, const zc *Cp,
+                 const zc *J, double *out_re, double *out_im)
+{
+    if (na > N2_MAX) return 1;
+    const int nn = na * na;
+    double sr = 0.0, si = 0.0;
+    if (Ex->nterms <= 0 || Ey->nterms <= 0) {
+        *out_re = 0.0; *out_im = 0.0;
+        return 0;
+    }
+    for (long n = 0; n < npts; n++) {
+        const double x2 = l2x[n], y2 = l2y[n], x4 = l4x[n], y4 = l4y[n];
+        const double x1 = Lx - x2, y1 = -y2, x3 = Lx - x4, y3 = -y4;
+        double r1, r3;
+        zc e1, e3, gx[N2_MAX * N2_MAX], gy[N2_MAX * N2_MAX];
+        int okx = eval_G_geom(Ex, shift, dl, x1, y1, x2, y2, gx, &r1, NULL, &e1, NULL);
+        if (okx < 0) return 1;
+        if (okx == 0) continue;
+        int oky = eval_G_geom(Ey, shift, dl, x3, y3, x4, y4, gy, &r3, NULL, &e3, NULL);
+        if (oky < 0) return 1;
+        if (oky == 0) continue;
+        zc u1[N2_MAX], u3[N2_MAX], pv1[N2_MAX][N2_MAX], pv3[N2_MAX][N2_MAX], f1[N2_MAX][N2_MAX];
+        n32_pv(x1, y1, r1, e1, Px, Py, shift, na, ca, lr_g, Cg, lr_p, Cp, u1, pv1);
+        n32_pv(x3, y3, r3, e3, Px, Py, shift, na, ca, lr_g, Cg, lr_p, Cp, u3, pv3);
+        for (int i = 0; i < na; i++)
+            for (int c = 0; c < na; c++)
+                f1[i][c] = u1[i] * (pv1[i][c] - pv3[i][c]) * conj(u3[c]);
+        const zc *Jn = J + (size_t)n * nn;
+        zc acc = 0.0;
+        for (int c = 0; c < na; c++) {
+            for (int j = 0; j < na; j++) {
+                zc a = 0.0, b = 0.0;
+                for (int i = 0; i < na; i++) a += gx[i * na + j] * f1[i][c];
+                for (int k = 0; k < na; k++) b += conj(gy[c * na + k]) * Jn[j * na + k];
+                acc += a * b;
+            }
+        }
+        sr += creal(acc);
+        si += cimag(acc);
+    }
+    *out_re = sr;
+    *out_im = si;
+    return 0;
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
 #endif

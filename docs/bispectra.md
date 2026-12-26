@@ -29,7 +29,7 @@ skies and any trilinear (binned) bispectrum estimate, on the flat or the full sk
 
 The rings are six-dimensional integrals: `k.rings(L1, L2, L3, rec.clpp, B)` returns them with their errors from adaptive
 quasi-Monte Carlo integration, to about 1% in a second (`n`, or `n_rings` of `terms`, for more points). They evaluate
-the bispectrum of the lenses at about 10^5 to 10^6 triangles, so tabulate it as above (about 30 s, once): with
+the bispectrum of the lenses at about 10^5 to 10^6 triangles, so tabulate it as above (about 2 s, once): with
 `LensBispectrum` itself `terms` takes minutes. `n_rings=0` leaves the rings out.
 
 ## Kernels
@@ -44,6 +44,8 @@ All take `norm="kappa"` (default), `"phi"` or `"deflection"`; non-lensing fields
 | `k.pair_kernels(L1, L2, L3, rec.clpp)` | `(qv, wq, K, Q)`: `N^(2)_P = Q C^{kappa a}_{L3}` and `N^(3/2)_P = int_q K(q) B^{phi phi a}(q, -v3 - q, L3)` |
 | `k.T1(L1, L2, L3, rec.clpp)` | `T1`: the ring with one isotropic and two lens-induced covariances (`T2` is from `k.rings`) |
 | `k.N2_M(Ls, rec.clpp)` | the second-order mean-squared bias of the power spectrum (as `rec.N2_M`) |
+| `k.N32_M(Ls, B)` | mean term of the `N^(3/2)` power bias of a lens bispectrum `B` |
+| `k.N32_cross(Ls, B)` | `N^(3/2)` bias of the cross-spectrum with an external field (as `rec.N32_cross`) |
 
 - `R` needs the response spectra and `gradgrad` to `lmax + max(L2, L3)` (`spec_lmax` of `Reconstruction`), and the loops
   need `clpp` to their largest lens mode `qmax`.

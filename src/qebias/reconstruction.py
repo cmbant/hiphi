@@ -608,31 +608,38 @@ class Reconstruction:
         return np.where(np.abs(self._response()[Ls]) > 0, out, 0.0)
 
     def N32(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, tabulate=False, parts=False, dl=None, nq=(24, 12),
-            nq_mean=(40, 32), qmin=2.0, qmax=None, nthreads=None):
+            nq_mean=(40, 32), qmin=2.0, qmax=None, nthreads=None, **kw):
         """N^(3/2) bias of the power spectrum at the multipoles Ls (flat sky): the terms of first order in the bispectrum of the
         lenses (large-scale structure and post-Born), which RDN0 does not remove (flatsky.n32): the mean term,
         FlatKernels.N32_M, plus the pair term, FlatN32.
 
         bispectrum: B(L1, L2, L3), a symmetric function of three one-dimensional arrays of (non-integer) multipoles, of the
         convergence (bnorm="kappa"; "phi" or "deflection" for these fields), e.g. a LensBispectrum.  tabulate=True
-        interpolates it from a table (flatsky.n32.TabulatedBispectrum) from qmin - 1/2 to qmax, worthwhile for a function
+        interpolates it from a table (flatsky.n32.TabulatedBispectrum) from qmin - shift to qmax, worthwhile for a function
         slower than about a microsecond a triangle, as it is evaluated at 10^7-10^8 triangles; the function must then be
         defined to 2 qmax.  parts=True returns (mean, pair) in place of the sum.  f2: the second-order response, as for N2.
         qmin, qmax: range of the lens modes (default to lmax + 2000).  dl, nq: lattice spacing (default lmax / 70, at most 40)
-        and polar grid of the pair term, as N2; nq_mean: polar grid of the mean term."""
+        and polar grid of the pair term, as N2; nq_mean: polar grid of the mean term.  kw: FlatN32 / FlatN32.N32u options
+        (shift, half, batch, single, verbose) or mirror (for the mean term)."""
         return _n32(self, self, self, self.est, self.est, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, nq, nq_mean,
-                    qmin, qmax, nthreads)
+                    qmin, qmax, nthreads, kw)
 
     def N32_cross(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, nq=(40, 32), qmin=2.0, qmax=None, **kw):
         """N^(3/2) bias of the cross-spectrum of this reconstruction with an external field a, e.g. galaxies, at the multipoles
         Ls (flat sky, FlatKernels.N32_cross).  bispectrum: B(L1, L2, L3) of two lens modes (L1 and L2, in the normalization bnorm) and a
-        (L3), a function of arrays of multipoles.  kw: FlatKernels grid options."""
+        (L3), a function of arrays of multipoles.  kw: FlatKernels grid options or mirror."""
         Ls = _check_Ls(Ls)
         if np.any(Ls > self.Lmax):
             raise ValueError(f"multipoles must be in 0..Lmax = {self.Lmax}")
+        field_norm(Ls, norm, self.field)
+        field_norm(1.0, bnorm, "lens")
+        qmax = self.lmax + 2000.0 if qmax is None else float(qmax)
+        self._n2_resp(qmax)
+        mkw = {k: kw.pop(k) for k in ("mirror",) if k in kw}
+        if len(Ls) == 0:
+            return np.zeros(0, float)
         k = self.bispectrum(f2=f2, _noise=False, **kw)
-        qmax = self.lmax + 2000.0 if qmax is None else qmax
-        out = k.N32_cross(Ls, bispectrum, norm=norm, bnorm=bnorm, nq=nq, qmin=qmin, qmax=qmax)
+        out = k.N32_cross(Ls, bispectrum, norm=norm, bnorm=bnorm, nq=nq, qmin=qmin, qmax=qmax, **mkw)
         return np.where(np.abs(self._response()[Ls]) > 0, out, 0.0)
 
     def bispectrum(self, y=None, z=None, f2=None, resp=None, _noise=True, **kw):
@@ -791,25 +798,42 @@ def _rdn0u(x, y, Ctot, cl_data, Cresp, Lmax, cl_model=None):
     return n_d - n_dd
 
 
-def _n32(a, b, m, ea, eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, nq, nq_mean, qmin, qmax, nthreads):
+def _n32(a, b, m, ea, eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, nq, nq_mean, qmin, qmax, nthreads, kw):
     """N^(3/2) of the reconstructions a, b (estimators ea, eb padded to the lmax of m): Reconstruction.N32."""
     Ls = _check_Ls(Ls)
     if np.any(Ls > min(a.Lmax, b.Lmax)):
         raise ValueError(f"multipoles must be in 0..Lmax = {min(a.Lmax, b.Lmax)}")
     for r in (a, b):
         field_norm(Ls, norm, r.field)
+    field_norm(1.0, bnorm, "lens")
+    kw = dict(kw)
+    ukw = {k: kw.pop(k) for k in ("half", "batch", "single", "verbose") if k in kw}
+    mkw = {k: kw.pop(k) for k in ("mirror",) if k in kw}
+    shift = float(kw.pop("shift", 0.5))
+    if kw:
+        raise TypeError(f"unexpected keyword argument(s): {', '.join(sorted(kw))}")
     qmax = m.lmax + 2000.0 if qmax is None else float(qmax)
     resp = m._n2_resp(qmax)
+    gg = m._n2_gradgrad(f2, len(resp) - 1)
+    if len(Ls) == 0:
+        z = np.zeros(0, float)
+        return (z, z.copy()) if parts else z
     if tabulate:
-        bispectrum = TabulatedBispectrum(bispectrum, max(qmax, float(np.max(Ls, initial=0)) + 1),
-                                         max(min(qmin - 0.5, float(np.min(Ls, initial=qmin))), 0.5))
-    k = a.bispectrum(b, f2=f2, _noise=False, **({} if nthreads is None else dict(nthreads=nthreads)))
-    mean = k.N32_M(Ls, bispectrum, norm=norm, bnorm=bnorm, nq=nq_mean, qmin=qmin, qmax=qmax)
-    p = FlatN32(ea, eb, resp, bispectrum, bnorm=bnorm, Cperp=m.Cperp, dl=dl, qmax=qmax, qmin=qmin, nthreads=nthreads,
-                gradgrad=m._n2_gradgrad(f2, len(resp) - 1))
+        pos = Ls[Ls > 0]
+        lmin_t = max(min(qmin - shift, float(np.min(pos)) if len(pos) else qmin), 0.5)
+        slope = {"kappa": 1.0, "deflection": 2.0, "phi": 3.0}[bnorm]
+        bispectrum = TabulatedBispectrum(bispectrum, max(qmax, float(np.max(Ls, initial=0)) + 1), lmin_t,
+                                         slope=slope, shift=shift)
+    bkw = dict(shift=shift)
+    if nthreads is not None:
+        bkw["nthreads"] = nthreads
+    k = a.bispectrum(b, f2=f2, _noise=False, **bkw)
+    mean = k.N32_M(Ls, bispectrum, norm=norm, bnorm=bnorm, nq=nq_mean, qmin=qmin, qmax=qmax, **mkw)
+    p = FlatN32(ea, eb, resp, bispectrum, bnorm=bnorm, Cperp=m.Cperp, dl=dl, shift=shift, qmax=qmax, qmin=qmin,
+                nthreads=nthreads, gradgrad=gg)
     RR = a._response()[Ls] * b._response()[Ls]
-    pair = _flat_normalize(p.N32u(Ls, nq=nq), a._n2_response(Ls, p.shift), b._n2_response(Ls, p.shift), Ls, norm, a.field,
-                           b.field, RR)
+    pair = _flat_normalize(p.N32u(Ls, nq=nq, **ukw), a._n2_response(Ls, p.shift), b._n2_response(Ls, p.shift), Ls, norm,
+                           a.field, b.field, RR)
     mean = np.where(np.abs(RR) > 0, mean, 0.0)
     return (mean, pair) if parts else mean + pair
 
@@ -1085,10 +1109,10 @@ class CrossReconstruction:
                                self.a.field, self.b.field, self.a._response()[Ls] * self.b._response()[Ls])
 
     def N32(self, Ls, bispectrum, norm="kappa", bnorm="kappa", f2=None, tabulate=False, parts=False, dl=None, nq=(24, 12),
-            nq_mean=(40, 32), qmin=2.0, qmax=None, nthreads=None):
+            nq_mean=(40, 32), qmin=2.0, qmax=None, nthreads=None, **kw):
         """N^(3/2) bias of the cross-spectrum of the two reconstructions; arguments as Reconstruction.N32."""
         return _n32(self.a, self.b, self._m, self.ea, self.eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, nq,
-                    nq_mean, qmin, qmax, nthreads)
+                    nq_mean, qmin, qmax, nthreads, kw)
 
     def bispectrum(self, z=None, **kw):
         """Flat-sky kernels of the bispectrum biases of the two estimators (at L1, L2) with the reconstruction z (at

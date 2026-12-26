@@ -144,6 +144,7 @@ def _load():
         "eval_G_grid_real_c", "r2u_real_c", "su_real_c", "t0u_real_c",
         "pair_loops_real_c", "ring110_real_c", "response_real_c", "ring_lensed_c", "ring_lensed_real_c",
         "n2_prep_h_c", "n2_links_c", "n2_sum_f", "n2_sum_d",
+        "tab_bispec_eval_c", "n32_links_c", "n32_sum_f", "n32_sum_d", "n32_ring_P_c",
     ):
         getattr(dll, name).restype = ctypes.c_int   # 0, or nonzero when a heap allocation failed (see check_alloc)
     return dll

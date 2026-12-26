@@ -15,16 +15,17 @@ sources) and for cross-spectra of two estimators.  Guides are in docs/ and examp
   FlatN2          second-order pair bias N2 on the flat sky, for general estimators
   FlatN32         pair term of the N^(3/2) bias of a lens bispectrum on the flat sky (Reconstruction.N32 for the total)
   LensBispectrum  the lens bispectrum of non-linear structure (fitted kernel) and post-Born lensing, for N^(3/2)
-  FlatKernels     flat-sky kernels of reconstruction-bispectrum biases (R, S, T0, pair_kernels, T2, pair_loops,
-                       T2loop) and the second-order mean-squared power bias (N2_M)
+  FlatKernels     flat-sky kernels of reconstruction-bispectrum biases (R, S, T0, pair_kernels, T1, rings, terms,
+                  pair_loops, T2loop), the second-order mean-squared power bias (N2_M), and the N^(3/2) mean/cross
+                  biases (N32_M, N32_cross)
   Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0 (and
-                  semi-analytic RDN0), N1, N2, N2_M and bispectrum kernels for an Experiment, with CAMB spectra
-                  computed when none are given; IterativeLensing for analytic iterative biases
+                  semi-analytic RDN0), N1, N2, N2_M, N32, N32_cross and bispectrum kernels for an Experiment, with
+                  CAMB spectra computed when none are given; IterativeLensing for analytic iterative biases
   maps            estimators on the sphere, simulations, realization-dependent N0, splits, Monte Carlo N1; flatsky
                   has the same for a periodic box
   iterative       map-level MAP lensing reconstruction (MAPLensing) on the full sky and the flat sky
 
-All low-level bias classes (FullSkyBiases, FlatSkyBiases, LensingBiases, FlatN2) return unnormalized quantities: for
+All low-level bias classes (FullSkyBiases, FlatSkyBiases, LensingBiases, FlatN2, FlatN32) return unnormalized quantities: for
 estimators x, y with responses R^x, R^y (FullSkyBiases.response) the bias of the normalized cross spectrum is
 N_L / (R^x_L conj(R^y_L)).  Reconstruction, CrossReconstruction and IterativeLensing normalize by the true response.
 """

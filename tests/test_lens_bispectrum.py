@@ -76,6 +76,49 @@ def test_perturbation_theory_limit(model, fit):
     assert np.isclose(model.lss(*L, fit=fit), want, rtol=1e-12 if fit in ("tree", "linear") else 0.1, atol=0)
 
 
+def test_edge_cases_and_continuity(model, pars):
+    """Zero multipoles, invalid arguments, high-z linear GM limit, and smooth continuation across kmax."""
+    # L <= 0 returns 0 without warnings or NaNs
+    for fn in (model, model.lss, model.postborn):
+        v = fn(np.array([0.0, 100.0]), np.array([100.0, 100.0]), np.array([100.0, 100.0]))
+        assert v[0] == 0.0 and np.isfinite(v[1]) and v[1] != 0.0
+    t0 = model.terms(0.0, 100.0, 100.0)
+    assert np.all(t0["lss"] == 0.0) and np.all(t0["postborn"] == 0.0)
+    # High-z linear slices must return tree-level (a, b, c) = (1, 1, 1) for GM rather than diverging
+    if np.any(model._lin_z):
+        k = (np.array([500.0, 5000.0])[:, None] + 0.5) / model.chi
+        for f in model._abc(k, "GM"):
+            assert np.all(f[:, model._lin_z] == 1.0)
+    # Squeezed-triangle continuity across k = kmax (no step-function spikes)
+    Ls = np.linspace(800.0, 2600.0, 37)
+    for part in ("lss", "postborn"):
+        v = getattr(model, part)(10.0, Ls, Ls)
+        assert np.all(np.isfinite(v))
+        # Second differences of log|v| stay smooth (old hard kmax cliff gave ~10% jumps)
+        d2 = np.diff(np.log(np.abs(v)), 2)
+        assert np.max(np.abs(d2)) < 0.01, (part, np.max(np.abs(d2)))
+    for bad in (dict(nchi=0), dict(kmax=0.0)):
+        with pytest.raises(ValueError):
+            qb.LensBispectrum(pars, **bad)
+
+
+def test_postborn_full_sky(model):
+    """The post-Born couplings at low L against the integrals over the sphere of grad^a Y_i (grad_a grad_b Y_j) grad^b Y_m."""
+    x, w = np.polynomial.legendre.leggauss(30)
+
+    def Y(L):                                              # m = 0: the function and its first two derivatives in theta
+        P = np.polynomial.Legendre.basis(L)
+        return P(x), -np.sqrt(1 - x ** 2) * P.deriv()(x), (1 - x ** 2) * P.deriv(2)(x) - x * P.deriv()(x)
+
+    for Ls in ((3, 4, 5), (2, 7, 7)):
+        y, sq = [Y(L) for L in Ls], [L * (L + 1) for L in Ls]
+        P, _, C = zip(*(model._leg_data(np.array([float(L)]), "GM", False, True) for L in Ls))
+        M = lambda j, m: (P[j] * C[m])[0] @ (model.W ** 2 / model.chi ** 2 * model.dchi)                     # noqa: E731
+        c = lambda i, j, m: np.sum(w * y[i][1] * y[j][2] * y[m][1]) / np.sum(w * y[i][0] * y[j][0] * y[m][0])  # noqa: E731
+        want = [2 / (sq[j] * sq[m]) * (c(i, j, m) * M(j, m) + c(i, m, j) * M(m, j)) for i, j, m in ((0, 1, 2), (1, 2, 0), (2, 0, 1))]
+        assert np.allclose(model.terms(*map(float, Ls))["postborn"], want, rtol=1e-10, atol=0)
+
+
 @pytest.mark.parametrize("pair", ["TT", "EB"])
 def test_published_n32(parts, pars, pair):
     exp = qb.Experiment(delta_T=1.0, fwhm=1.0, lmin=2, lmax_T=4000, lmax_P=4000)

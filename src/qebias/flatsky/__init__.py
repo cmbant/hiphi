@@ -1,4 +1,5 @@
-"""Flat-sky response, N0, N1, the second-order pair bias N2 and the kernels of reconstruction-bispectrum biases."""
+"""Flat-sky response, N0, N1, second-order pair bias N2, N^(3/2) pair bias (FlatN32, TabulatedBispectrum), and
+reconstruction-bispectrum kernels (FlatKernels)."""
 from .biases import FlatSkyBiases
 from .n2 import FlatN2
 from .n32 import FlatN32, TabulatedBispectrum

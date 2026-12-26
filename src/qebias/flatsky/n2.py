@@ -49,7 +49,7 @@ import ducc0
 
 from .. import config, wigner
 from ..estimators import COMPS, _U, cov_to_spin
-from ._clib import call
+from ._clib import EstDataC, call
 from .biases import NEG, FlatSkyBiases, _spin_conj_sign
 
 
@@ -61,6 +61,18 @@ def _interp(a, t):
     f = tc - i
     v = a[i] * (1 - f) + a[np.minimum(i + 1, n)] * f
     return np.where(t <= n, v, 0.0)
+
+
+def _interp_cell(a, t):
+    """Linear interpolation of the spectrum a (index = multipole) at t, continued by the end values over one cell
+    (t in [-1, 0) and (n, n + 1], n = len(a) - 1: the half cells about the end multipoles), zero beyond."""
+    a = np.atleast_1d(a)
+    n = len(a) - 1
+    tc = np.clip(t, 0, n)
+    i = np.minimum(np.floor(tc).astype(np.int64), max(n - 1, 0))
+    f = tc - i
+    v = a[i] * (1 - f) + a[np.minimum(i + 1, n)] * f
+    return np.where((t >= -1) & (t <= n + 1), v, 0.0)
 
 
 def _ptr(a):
@@ -141,7 +153,119 @@ def gradgrad_frame(gg):
     return out
 
 
-class FlatN2:
+class PackedEstimators:
+    """Estimators in the form used by the C kernels (EstData), with the weights of the legs cached.  Uses self.shift, self.edge (the
+    width of the edges of the bands of multipoles) and the dict self._est_cache."""
+
+    def _est_static(self, est, act):
+        """Cache transposed leg weight table and unique bands of `est` restricted to `act`."""
+        key = (id(est), act)
+        hit = self._est_cache.get(key)
+        if hit is not None and hit[0] is est:              # the entry keeps est alive, so its id is not reused
+            return hit[1]
+        na = len(act)
+        act_map = {COMPS[i]: ia for ia, i in enumerate(act)}
+        lmax_p1 = est.lmax + 1
+        legs, leg_idx = [], {}
+        leg_s = []
+        bands, band_map = [], {}
+        ent_leg, ent_ia, ent_band, ent_cols = [], [], [], []
+        def add_leg(leg):
+            lid = id(leg)
+            if lid in leg_idx:
+                return leg_idx[lid]
+            u = len(legs)
+            leg_idx[lid] = u
+            legs.append(leg)
+            leg_s.append(int(leg.s))
+            cw = est.cW(leg)
+            for b, w in cw.items():
+                if b in act_map:
+                    ia = act_map[b]
+                    nz = np.flatnonzero(w)
+                    if len(nz):
+                        bpair = (int(nz[0]), int(nz[-1]))
+                        if bpair not in band_map:
+                            band_map[bpair] = len(bands)
+                            bands.append(bpair)
+                        ent_leg.append(u)
+                        ent_ia.append(ia)
+                        ent_band.append(band_map[bpair])
+                        col = np.zeros(lmax_p1, dtype=np.complex128)
+                        col[:len(w)] = w[:lmax_p1]
+                        ent_cols.append(col)
+            return u
+        term_A, term_B, term_h_arrs, term_S = [], [], [], []
+        for t in est.terms:
+            uA = add_leg(t.A)
+            uB = add_leg(t.B)
+            term_A.append(uA)
+            term_B.append(uB)
+            term_h_arrs.append(np.atleast_1d(t.h))
+            term_S.append(int(t.S))
+        n_ent, n_bands = len(ent_leg), len(bands)
+        leg_s_a = np.ascontiguousarray(leg_s, dtype=np.int32)
+        band_i0_a = np.ascontiguousarray([b[0] for b in bands], dtype=np.int32)
+        band_i1_a = np.ascontiguousarray([b[1] for b in bands], dtype=np.int32)
+        ent_leg_a = np.ascontiguousarray(ent_leg, dtype=np.int32)
+        ent_ia_a = np.ascontiguousarray(ent_ia, dtype=np.int32)
+        ent_band_a = np.ascontiguousarray(ent_band, dtype=np.int32)
+        # Transposed layout (lmax + 1, n_ent) so all leg weights at multipole l are contiguous in L1 cache
+        leg_w_a = np.ascontiguousarray(np.column_stack(ent_cols) if ent_cols else np.zeros((lmax_p1, 0), np.complex128),
+                                       dtype=np.complex128)
+        if n_bands:
+            i0_min, i1_max = int(band_i0_a.min()), int(band_i1_a.max())
+        else:
+            i0_min, i1_max = 1, -1
+        res = (na, len(legs), n_ent, n_bands, leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a,
+               term_A, term_B, term_h_arrs, term_S, i0_min, i1_max)
+        self._est_cache[key] = (est, res)
+        return res
+
+    def _pack_est(self, est, L, act):
+        """Build EstDataC for `est` at fixed external wavevector L = (Lx, Ly)."""
+        (na, nlegs, n_ent, n_bands, leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a,
+         term_A, term_B, term_h_arrs, term_S, i0_min, i1_max) = self._est_static(est, act)
+        tL = float(np.hypot(L[0], L[1])) - self.shift
+        aL = float(np.arctan2(L[1], L[0]))
+        tA, tB, th = [], [], []
+        for uA, uB, harr, S in zip(term_A, term_B, term_h_arrs, term_S):
+            hv = complex(_interp_cell(harr, tL))
+            if hv != 0.0:
+                tA.append(uA)
+                tB.append(uB)
+                th.append(hv * np.exp(-1j * S * aL))
+        tA_a = np.ascontiguousarray(tA, dtype=np.int32)
+        tB_a = np.ascontiguousarray(tB, dtype=np.int32)
+        th_a = np.ascontiguousarray(th, dtype=np.complex128)
+        ed = EstDataC()
+        ed.na = na
+        ed.nlegs = nlegs
+        ed.n_ent = n_ent
+        ed.n_bands = n_bands
+        ed.leg_s = leg_s_a.ctypes.data
+        ed.band_i0 = band_i0_a.ctypes.data
+        ed.band_i1 = band_i1_a.ctypes.data
+        ed.ent_leg = ent_leg_a.ctypes.data
+        ed.ent_ia = ent_ia_a.ctypes.data
+        ed.ent_band = ent_band_a.ctypes.data
+        ed.leg_w = leg_w_a.ctypes.data
+        ed.nterms = len(tA)
+        ed.term_A = tA_a.ctypes.data
+        ed.term_B = tB_a.ctypes.data
+        ed.term_h = th_a.ctypes.data
+        if i0_min <= i1_max:
+            rmin = max(0.0, i0_min - 0.5 - 0.5 * self.edge + self.shift - 1e-12)
+            rmax = i1_max + 0.5 + 0.5 * self.edge + self.shift + 1e-12
+            ed.rmin2 = 0.0 if rmin <= 0.0 else rmin * rmin
+            ed.rmax2 = rmax * rmax
+        else:
+            ed.rmin2, ed.rmax2 = 1.0, 0.0
+        keep = (leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a, tA_a, tB_a, th_a)
+        return ed, keep
+
+
+class FlatN2(PackedEstimators):
     """N2 pair bias of estimators x, y on the flat sky.
 
     Cresp: (lr + 1, 3, 3) TEB response spectra to any lr >= lmax (the intermediate momenta of f2 exceed the CMB
@@ -214,7 +338,8 @@ class FlatN2:
         if len(self.clpp) - 1 < self.qmax - shift:
             raise ValueError(f"clpp ends at L = {len(self.clpp) - 1} < qmax = {self.qmax:g}, the largest lens mode (default "
                              "lmax + 2000): give C^phiphi to there, or a smaller qmax")
-        self.shift, self.dl = shift, dl
+        self.shift, self.dl, self.edge = shift, dl, dl
+        self._est_cache = {}
         self.partition = partition
         self.qmin = float(qmin)
         if not 0 <= self.qmin < self.qmax:
@@ -517,15 +642,15 @@ class FlatN2:
         return m
 
     @staticmethod
-    def _reflects(f, radii):
+    def _reflects(f, radii, empty=False):
         """Whether f(q) is the same at q and its reflection q_y -> -q_y, checked at the first of a few of the radii where it does
-        not vanish."""
+        not vanish (empty: the answer if it vanishes at all of them)."""
         n = len(radii) - 1
         for r in dict.fromkeys(radii[int(t * n)] for t in (0.5, 0.25, 0.75, 0, 1)) if n >= 0 else ():
             v = [f(r * np.array([np.cos(p), np.sin(p)])) for p in (0.37, -0.37)]
             if any(v):
                 return bool(abs(v[1] - v[0]) <= 1e-8 * max(np.abs(v)))
-        return False
+        return empty
 
     def _fft(self, idx, a, inverse=False):
         """2D FFTs (..., n, n) of the values a (..., npts) at the points idx; inverse=True gives sum_s a(s) exp(+i k.s) (for
@@ -803,8 +928,8 @@ class FlatN2:
         phis = (np.arange(nphi) + 0.5) * 2 * np.pi / nphi
         preps = {L: self._prep(L) for L in Ls}
         active = [r for r in rq if self._pp(r) != 0]
-        quad = {L: (len(P["idx"]) == 0 or self._reflects(lambda q: self.ring(L, q, P), active))
-                if quadrant is None else bool(quadrant) for L, P in preps.items()}
+        quad = {L: self._reflects(lambda q: self.ring(L, q, P), active, len(P["idx"]) == 0) if quadrant is None else bool(quadrant)
+                for L, P in preps.items()}
         modes = [(r, w * self._pp(r), ph) for r, w in zip(rq, wr) for ph in phis[phis < np.pi]
                  if self._pp(r) != 0 and (ph < np.pi / 2 or not all(quad.values()))]
         if verbose:

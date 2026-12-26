@@ -69,8 +69,8 @@ import numpy as np
 
 from .. import config
 from ..estimators import COMPS, MODULATIONS, _U, _UI, cov_to_spin
-from ._clib import EstDataC, EstDataRealC, SpecDataC, SpecDataRealC, call as _bispec_call
-from .n2 import gradgrad_frame
+from ._clib import EstDataRealC, SpecDataC, SpecDataRealC, call as _bispec_call
+from .n2 import PackedEstimators, _interp_cell as _interp, gradgrad_frame
 
 NEG = [0, 2, 1]          # index of the component -b
 LOOP_GRID = (128, 96)    # default (nr, nphi) of the normalized loop kernels, whose integrands are averaged over lens modes
@@ -85,18 +85,6 @@ def _ang(v):
 
 def _dot(a, b):
     return a[..., 0] * b[..., 0] + a[..., 1] * b[..., 1]
-
-
-def _interp(a, t):
-    """Linear interpolation of the spectrum a (index = multipole) at t, continued by the end values over one cell
-    (t in [-1, 0) and (n, n + 1], n = len(a) - 1: the half cells about the end multipoles), zero beyond."""
-    a = np.atleast_1d(a)
-    n = len(a) - 1
-    tc = np.clip(t, 0, n)
-    i = np.minimum(np.floor(tc).astype(np.int64), max(n - 1, 0))
-    f = tc - i
-    v = a[i] * (1 - f) + a[np.minimum(i + 1, n)] * f
-    return np.where((t >= -1) & (t <= n + 1), v, 0.0)
 
 
 def _band(a, t, width=1.0):
@@ -158,7 +146,7 @@ def _odd_negligible(off, d1, d2, row):
     return bool(np.all(np.abs(off) <= 1e-12 * np.sqrt(np.abs(d1 * d2)) + 1e-15 * row))
 
 
-class FlatKernels:
+class FlatKernels(PackedEstimators):
     """Kernels of reconstruction-bispectrum biases for the estimators x (at L1), y (at L2) and z (at L3), default
     y = x, z = y.  Ctot: (lmax + 1, 3, 3) TEB matrix of the observed spectra; Cresp: response (lensed gradient) spectra,
     to lr >= lmax (the intermediate momenta of f2 go beyond lmax; zero past the end); Cperp: perpendicular gradient
@@ -365,113 +353,6 @@ class FlatKernels:
         keep = (Ct_p, Cg_p, Cp_p, Cl_p, Ht_p)
         self._spec_cache[act] = (sig, sd, keep)
         return sd, keep
-
-    def _est_static(self, est, act):
-        """Cache transposed leg weight table and unique bands of `est` restricted to `act`."""
-        key = (id(est), act)
-        hit = self._est_cache.get(key)
-        if hit is not None and hit[0] is est:              # the entry keeps est alive, so its id is not reused
-            return hit[1]
-        na = len(act)
-        act_map = {COMPS[i]: ia for ia, i in enumerate(act)}
-        lmax_p1 = est.lmax + 1
-        legs, leg_idx = [], {}
-        leg_s = []
-        bands, band_map = [], {}
-        ent_leg, ent_ia, ent_band, ent_cols = [], [], [], []
-        def add_leg(leg):
-            lid = id(leg)
-            if lid in leg_idx:
-                return leg_idx[lid]
-            u = len(legs)
-            leg_idx[lid] = u
-            legs.append(leg)
-            leg_s.append(int(leg.s))
-            cw = est.cW(leg)
-            for b, w in cw.items():
-                if b in act_map:
-                    ia = act_map[b]
-                    nz = np.flatnonzero(w)
-                    if len(nz):
-                        bpair = (int(nz[0]), int(nz[-1]))
-                        if bpair not in band_map:
-                            band_map[bpair] = len(bands)
-                            bands.append(bpair)
-                        ent_leg.append(u)
-                        ent_ia.append(ia)
-                        ent_band.append(band_map[bpair])
-                        col = np.zeros(lmax_p1, dtype=np.complex128)
-                        col[:len(w)] = w[:lmax_p1]
-                        ent_cols.append(col)
-            return u
-        term_A, term_B, term_h_arrs, term_S = [], [], [], []
-        for t in est.terms:
-            uA = add_leg(t.A)
-            uB = add_leg(t.B)
-            term_A.append(uA)
-            term_B.append(uB)
-            term_h_arrs.append(np.atleast_1d(t.h))
-            term_S.append(int(t.S))
-        n_ent, n_bands = len(ent_leg), len(bands)
-        leg_s_a = np.ascontiguousarray(leg_s, dtype=np.int32)
-        band_i0_a = np.ascontiguousarray([b[0] for b in bands], dtype=np.int32)
-        band_i1_a = np.ascontiguousarray([b[1] for b in bands], dtype=np.int32)
-        ent_leg_a = np.ascontiguousarray(ent_leg, dtype=np.int32)
-        ent_ia_a = np.ascontiguousarray(ent_ia, dtype=np.int32)
-        ent_band_a = np.ascontiguousarray(ent_band, dtype=np.int32)
-        # Transposed layout (lmax + 1, n_ent) so all leg weights at multipole l are contiguous in L1 cache
-        leg_w_a = np.ascontiguousarray(np.column_stack(ent_cols) if ent_cols else np.zeros((lmax_p1, 0), np.complex128),
-                                       dtype=np.complex128)
-        if n_bands:
-            i0_min, i1_max = int(band_i0_a.min()), int(band_i1_a.max())
-        else:
-            i0_min, i1_max = 1, -1
-        res = (na, len(legs), n_ent, n_bands, leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a,
-               term_A, term_B, term_h_arrs, term_S, i0_min, i1_max)
-        self._est_cache[key] = (est, res)
-        return res
-
-    def _pack_est(self, est, L, act):
-        """Build EstDataC for `est` at fixed external wavevector L = (Lx, Ly)."""
-        (na, nlegs, n_ent, n_bands, leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a,
-         term_A, term_B, term_h_arrs, term_S, i0_min, i1_max) = self._est_static(est, act)
-        tL = float(np.hypot(L[0], L[1])) - self.shift
-        aL = float(np.arctan2(L[1], L[0]))
-        tA, tB, th = [], [], []
-        for uA, uB, harr, S in zip(term_A, term_B, term_h_arrs, term_S):
-            hv = complex(_interp(harr, tL))
-            if hv != 0.0:
-                tA.append(uA)
-                tB.append(uB)
-                th.append(hv * np.exp(-1j * S * aL))
-        tA_a = np.ascontiguousarray(tA, dtype=np.int32)
-        tB_a = np.ascontiguousarray(tB, dtype=np.int32)
-        th_a = np.ascontiguousarray(th, dtype=np.complex128)
-        ed = EstDataC()
-        ed.na = na
-        ed.nlegs = nlegs
-        ed.n_ent = n_ent
-        ed.n_bands = n_bands
-        ed.leg_s = leg_s_a.ctypes.data
-        ed.band_i0 = band_i0_a.ctypes.data
-        ed.band_i1 = band_i1_a.ctypes.data
-        ed.ent_leg = ent_leg_a.ctypes.data
-        ed.ent_ia = ent_ia_a.ctypes.data
-        ed.ent_band = ent_band_a.ctypes.data
-        ed.leg_w = leg_w_a.ctypes.data
-        ed.nterms = len(tA)
-        ed.term_A = tA_a.ctypes.data
-        ed.term_B = tB_a.ctypes.data
-        ed.term_h = th_a.ctypes.data
-        if i0_min <= i1_max:
-            rmin = max(0.0, i0_min - 0.5 - 0.5 * self.edge + self.shift - 1e-12)
-            rmax = i1_max + 0.5 + 0.5 * self.edge + self.shift + 1e-12
-            ed.rmin2 = 0.0 if rmin <= 0.0 else rmin * rmin
-            ed.rmax2 = rmax * rmax
-        else:
-            ed.rmin2, ed.rmax2 = 1.0, 0.0
-        keep = (leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a, tA_a, tB_a, th_a)
-        return ed, keep
 
     def _eval_Gw_nz(self, est, L, act):
         """Evaluate nonzero (lv, G(est, l, L - l) * w) on self.lv in active components `act`."""
@@ -1724,6 +1605,36 @@ class FlatKernels:
         o["rd"] = sum(o.get(a, 0.0) for a in ("signal", "M", "P2", "P32", "T2", "T32"))
         return o
 
+    @staticmethod
+    def _mirror_spec(nq, n_qv, mirror):
+        """Reflection index pairs (up, mir, probe) for a polar qgrid with L along x, or None if mirror is disabled."""
+        nth = int(nq[1])
+        if mirror and nth % 2 == 0 and nth >= 4:
+            j = np.arange(n_qv) % nth
+            up = np.flatnonzero(j < nth // 2)
+            mir = up + (nth - 1 - 2 * j[up])                                 # the reflected modes, theta -> -theta
+            probe = np.arange(0, len(up), nth // 2 + 1)                      # one per ring, cycling in angle
+            return up, mir, probe
+        return None
+
+    def _r2u_grid(self, Lv, qv, est, mspec):
+        """Evaluate R2u(Lv, qv, est=est), using reflection symmetry q_y -> -q_y when checked on `probe`."""
+        if mspec is None:
+            return self.R2u(Lv, qv, est=est)
+        up, mir, probe = mspec
+        r = np.empty(len(qv), complex)
+        both = self.R2u(Lv, qv[np.concatenate([up, mir[probe]])], est=est)
+        r[up] = both[:len(up)]
+        a, b = both[len(up):], np.conj(r[up[probe]])
+        tol = 1e-9 * max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+        if np.all(np.abs(a - b) <= tol):
+            r[mir] = np.conj(r[up])
+        elif np.all(np.abs(a + b) <= tol):
+            r[mir] = -np.conj(r[up])
+        else:
+            r[mir] = self.R2u(Lv, qv[mir], est=est)
+        return r
+
     # ---- second-order mean-squared power-spectrum bias N^(2)_M ----------------------------------------------------
     def N2_Mu(self, Ls, clpp, nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """Unnormalized second-order mean-squared power-spectrum bias of estimators x and y at the multipoles Ls
@@ -1769,33 +1680,7 @@ class FlatKernels:
         qn4 = qn ** 4
         out = np.zeros(len(Ls), complex)
         same = self.y is self.x
-        # With L along x the kernels of estimators of definite parity obey R2u(L; q reflected in the x axis) =
-        # +- conj(R2u(L; q)) (+ lensing-like, - curl-like), so half of the lens modes suffice: the relation is
-        # checked on a subset of the reflected modes for each L and estimator, and the rest are computed when it
-        # does not hold (estimators of mixed parity).
-        nth = int(nq[1])
-        up = mir = probe = None
-        if mirror and nth % 2 == 0 and nth >= 4:
-            j = np.arange(len(qv)) % nth
-            up = np.flatnonzero(j < nth // 2)
-            mir = up + (nth - 1 - 2 * j[up])                                 # the reflected modes, theta -> -theta
-            probe = np.arange(0, len(up), nth // 2 + 1)                      # one per ring, cycling in angle
-
-        def r2(Lv, est):
-            if up is None:
-                return self.R2u(Lv, qv, est=est)
-            r = np.empty(len(qv), complex)
-            both = self.R2u(Lv, qv[np.concatenate([up, mir[probe]])], est=est)
-            r[up] = both[:len(up)]
-            a, b = both[len(up):], np.conj(r[up[probe]])
-            tol = 1e-9 * max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
-            if np.all(np.abs(a - b) <= tol):
-                r[mir] = np.conj(r[up])
-            elif np.all(np.abs(a + b) <= tol):
-                r[mir] = -np.conj(r[up])
-            else:
-                r[mir] = self.R2u(Lv, qv[mir], est=est)
-            return r
+        mspec = self._mirror_spec(nq, len(qv), mirror)
 
         for i, L in enumerate(Ls):
             Lv = np.array([float(L) + self.shift, 0.0])
@@ -1803,8 +1688,8 @@ class FlatKernels:
             d4 = d ** 4
             w_pou = d4 / np.maximum(qn4 + d4, 1e-300)
             cl_d = np.where((qmin <= d) & (d <= qm), _interp(clpp, d - self.shift), 0.0)
-            rx = r2(Lv, self.x)
-            ry = rx if same else r2(Lv, self.y)
+            rx = self._r2u_grid(Lv, qv, self.x, mspec)
+            ry = rx if same else self._r2u_grid(Lv, qv, self.y, mspec)
             out[i] = np.sum(w_pou * wq * rx * np.conj(ry) * cl_q * cl_d)
         return _real_arr(out)
 
@@ -1869,70 +1754,102 @@ class FlatKernels:
         return _real_arr(out)
 
     # ---- bispectrum of the lenses: N^(3/2) ------------------------------------------------------------------------
-    def mean2u(self, Ls, b, est=None, nq=(40, 32), qmin=2.0, qmax=None):
+    def mean2u(self, Ls, b, est=None, nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """Mean of the unnormalized estimator est (default x) at second order in the lenses, correlated with a third field
         a: (1/2) int_q R2u(L; q, L - q) b(|q|, |L - q|, |L|) at the multipoles Ls, for the bispectrum b(q1, q2, q3) of phi, phi
         and a at three wavenumbers (arrays), real and symmetric in the first two (flatsky.n32.phi_bispectrum).  Lens modes as
-        N2_Mu, on the grid qgrid(nq, qmin, qmax) with q the smaller of the two."""
+        N2_Mu, on the grid qgrid(nq, qmin, qmax) with q the smaller of the two.  mirror: use reflection symmetry q_y -> -q_y
+        (checked per L, as in N2_Mu)."""
         Ls = np.atleast_1d(np.asarray(Ls, float))
         if Ls.ndim != 1 or np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
             raise ValueError("Ls must be a 1D sequence of finite non-negative multipoles")
         qm = max(2 * self.lmax, self.lmax + N2M_QMAX_MARGIN) if qmax is None else float(qmax)
+        if not 0 < float(qmin) < float(qm):
+            raise ValueError(f"need 0 < qmin < qmax, not qmin = {qmin}, qmax = {qm}")
         need = self.lmax + min(int(np.ceil(qm)), N2M_QMAX_MARGIN)
         have = min(len(self.Cg), len(self.Ht) if self.Ht is not None else len(self.Cg)) - 1
         if have < need:
             raise ValueError(f"the response spectra end at {have} < lmax + min(qmax, {N2M_QMAX_MARGIN}) = {need}, needed for "
                              "the second-order response (Cresp / gradgrad, or spec_lmax)")
+        if len(Ls) == 0:
+            return np.zeros(0, complex)
         qv, wq = self.qgrid(nq, qmin=float(qmin), qmax=float(qm))
         qn = np.hypot(*qv.T)
+        qn4 = qn ** 4
+        mspec = self._mirror_spec(nq, len(qv), mirror)
         out = np.zeros(len(Ls), complex)
         for i, L in enumerate(Ls):
             Lv = np.array([L + self.shift, 0.0])
             d = np.hypot(*(Lv - qv).T)
-            w = 2 * d ** 4 / (qn ** 4 + d ** 4)                             # (symmetric in q and L - q)
-            w = w * np.where((d >= qmin) & (d <= qm), 1.0, 0.0)
-            out[i] = 0.5 * np.sum(wq * w * self.R2u(Lv, qv, est=est) * b(qn, d, np.full(len(qn), Lv[0])))
+            d4 = d ** 4
+            ok = (d >= qmin) & (d <= qm)
+            w = np.where(ok, 2 * d4 / np.maximum(qn4 + d4, 1e-300), 0.0)     # (symmetric in q and L - q)
+            # b(|q|, |L - q|, |L|) is always even in q_y; only evaluate on active modes (and half-grid when mirrored)
+            bval = np.zeros(len(qn), float)
+            if mspec is not None:
+                up, mir, _ = mspec
+                uok = up[ok[up]]
+                if len(uok):
+                    bval[uok] = b(qn[uok], d[uok], np.full(len(uok), Lv[0]))
+                    bval[mir] = bval[up]
+            elif np.any(ok):
+                bval[ok] = b(qn[ok], d[ok], np.full(int(np.sum(ok)), Lv[0]))
+            out[i] = 0.5 * np.sum(wq * w * self._r2u_grid(Lv, qv, est, mspec) * bval)
         return out
+
+    def _outputs(self, Ls, ests, norm):
+        """An array of zeros for the multipoles Ls of the estimators ests, and the indices and values of the multipoles to
+        calculate (not L = 0 for lensing and curl), after checking the arguments."""
+        Ls = np.atleast_1d(np.asarray(Ls, float))
+        if Ls.ndim != 1 or np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
+            raise ValueError("Ls must be a 1D sequence of finite non-negative multipoles")
+        for e in ests:
+            _fnorm(1.0, norm, e.field)
+        lmin = 1 if any(e.field in ("lens", "curl") for e in ests) else 0
+        ind = np.flatnonzero(Ls >= lmin)
+        if len(ind):
+            self._check_L((float(np.max(Ls)),) * len(ests), ests, minimum=lmin)
+        return np.zeros(len(Ls), complex), ind, Ls[ind]
 
     def _mean_norm(self, i, est, L, norm):
         den = self._norm(i, est, L)
         return 0.0 if den == 0 else _fnorm(L, norm, est.field) / den
 
-    def N32_M(self, Ls, bispectrum, norm="kappa", bnorm="kappa", nq=(40, 32), qmin=2.0, qmax=None):
+    def N32_M(self, Ls, bispectrum, norm="kappa", bnorm="kappa", nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """Mean term of the N^(3/2) bias of the power spectrum of x and y at the multipoles Ls, with one estimator at first and
         one at second order in the lenses: R_x conj(m_y) + m_x conj(R_y), m = mean2u, normalized.  bispectrum: B(L1, L2, L3) of
         the lenses, a symmetric function of arrays of multipoles, in the normalization bnorm (convergence by default).  The
         pair term is flatsky.n32.FlatN32; see Reconstruction.N32 for the sum.  R_x is the response of x to the lenses: zero for
         a curl estimator."""
         from .n32 import phi_bispectrum
+        out, ind, Lp = self._outputs(Ls, (self.x, self.y), norm)
         b = phi_bispectrum(bispectrum, bnorm, self.shift)
-        Ls = np.atleast_1d(np.asarray(Ls, float))
         self = self._loops()
-        kw = dict(nq=nq, qmin=qmin, qmax=qmax)
-        mx = self.mean2u(Ls, b, self.x, **kw)
-        my = mx if self.y is self.x else self.mean2u(Ls, b, self.y, **kw)
-        out = np.zeros(len(Ls), complex)
-        for i, L in enumerate(Ls):
+        kw = dict(nq=nq, qmin=qmin, qmax=qmax, mirror=mirror)
+        mx = self.mean2u(Lp, b, self.x, **kw)
+        my = mx if self.y is self.x else self.mean2u(Lp, b, self.y, **kw)
+        for j, (i, L) in enumerate(zip(ind, Lp)):
             Lv = np.array([L + self.shift, 0.0])
             nx, ny = self._mean_norm(0, self.x, L, norm), self._mean_norm(1, self.y, L, norm)
-            rx, ry = (self._norm(j, e, L) if e.field in ("lens", None) else self.response(Lv, e, "lens")
-                      for j, e in enumerate((self.x, self.y)))
-            out[i] = nx * np.conj(ny) * (rx * np.conj(my[i]) + mx[i] * np.conj(ry))
+            rx, ry = (self._norm(k, e, L) if e.field in ("lens", None) else self.response(Lv, e, "lens")
+                      for k, e in enumerate((self.x, self.y)))
+            out[i] = nx * np.conj(ny) * (rx * np.conj(my[j]) + mx[j] * np.conj(ry))
         return _real_arr(out)
 
-    def N32_cross(self, Ls, bispectrum, norm="kappa", bnorm="kappa", nq=(40, 32), qmin=2.0, qmax=None):
+    def N32_cross(self, Ls, bispectrum, norm="kappa", bnorm="kappa", nq=(40, 32), qmin=2.0, qmax=None, mirror=True):
         """N^(3/2) bias of the cross-spectrum of x with an external field a (galaxies, or the lenses themselves) at the
         multipoles Ls: (1/2) int_q R(L; q, L - q) B(q, |L - q|, L), with bispectrum B(L1, L2, L3) that of two lens modes (L1 and L2, each in
         the normalization bnorm, symmetric) and a (L3, as it is), a function of arrays of multipoles.  Not removed by RDN0
         or the cross-correlation; the only bias of this order (Fabbian, Lewis & Beck 2019)."""
         from .n32 import phi_bispectrum
-        Ls = np.atleast_1d(np.asarray(Ls, float))
+        out, ind, Lp = self._outputs(Ls, (self.x,), norm)
         _fnorm(1.0, bnorm, "lens")
         b3 = lambda a, b, c: bispectrum(a, b, c) * _fnorm(c, bnorm, "lens")              # noqa: E731 (the third leg as given)
         b = phi_bispectrum(b3, bnorm, self.shift)
         self = self._loops()
-        m = self.mean2u(Ls, b, self.x, nq, qmin, qmax)
-        return _real_arr(np.array([m[i] * self._mean_norm(0, self.x, L, norm) for i, L in enumerate(Ls)], complex))
+        m = self.mean2u(Lp, b, self.x, nq=nq, qmin=qmin, qmax=qmax, mirror=mirror)
+        out[ind] = [m[j] * self._mean_norm(0, self.x, L, norm) for j, L in enumerate(Lp)]
+        return _real_arr(out)
 
 
 def _fnorm(L, norm, field):
