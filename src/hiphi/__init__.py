@@ -22,6 +22,7 @@ notebooks in examples/.
   Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0 (and
                   semi-analytic RDN0), N1, N2, N2_M, N32, N32_cross and bispectrum kernels for an Experiment, with
                   CAMB spectra computed when none are given; IterativeLensing for analytic iterative biases
+  LensingTracers  other tracers of the lenses (galaxies, CIB, an external reconstruction) for the iterative estimators
   maps            estimators on the sphere, simulations, realization-dependent N0, splits, Monte Carlo N1; flatsky
                   has the same for a periodic box
   iterative       map-level MAP lensing reconstruction (MAPLensing) on the full sky and the flat sky
@@ -41,10 +42,11 @@ from .moments import moment
 from .reconstruction import (CrossReconstruction, IterativeLensing, Reconstruction, cmb_derivatives, field_norm, iterative_N0,
                              lensing_derivatives, norm_factor)
 from .spectra import CambLensing, Experiment
+from .tracers import LensingTracers
 
 __version__ = "0.1.0"
 
 __all__ = ["FIELDS", "Estimator", "Leg", "Term", "Profile", "lensing", "quadratic", "moment", "squeezed", "inverse_filter", "teb_matrix",
            "FullSkyBiases", "FlatSkyBiases", "LensingBiases", "FlatN2", "FlatN32", "TabulatedBispectrum", "LensBispectrum", "FlatKernels", "Reconstruction",
-           "CrossReconstruction", "IterativeLensing", "iterative_N0", "cmb_derivatives", "lensing_derivatives", "Experiment",
+           "CrossReconstruction", "IterativeLensing", "LensingTracers", "iterative_N0", "cmb_derivatives", "lensing_derivatives", "Experiment",
            "CambLensing", "norm_factor", "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "iterative", "maps", "spectra", "wigner"]

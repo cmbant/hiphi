@@ -86,6 +86,7 @@ The docstrings have the full lists of arguments. Notes on the development of the
 | module | contents |
 |---|---|
 | `reconstruction` | high level: `Reconstruction`, `CrossReconstruction` (`rec.cross(other)`), `IterativeLensing`, `cmb_derivatives`, `lensing_derivatives` |
+| `tracers` | `LensingTracers`: other tracers of the lenses, for the iterative estimators |
 | `spectra` | `Experiment`, `camb_spectra`, `CambLensing` (partially delensed spectra), `matrices` (observed, response and perpendicular TEB matrices) |
 | `estimators`, `moments` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic`, `lensing`, `squeezed`, `Profile`, `inverse_filter`; shear and dilation from angular moments |
 | `hybrid`, `fullsky` | `LensingBiases`: full-sky N1 at all L; `FullSkyBiases`: full-sky response, N0, N1 |

@@ -449,3 +449,50 @@ def test_teb_unmasked_pol_and_curved_cap_mf_grid(cmb):
     k = mp_cap._lidx * (mp_cap._lidx + 1.0)
     a, b = k * mp_cap._observed_part(phi_c, mp_cap.keep), k * mp_full._observed_part(phi_c, mp_full.keep)
     assert np.linalg.norm(a - b) < 1e-3 * np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("fields", ["T", "EB"])
+def test_linear_response_from_noise(cmb, fields):
+    """R^MF is the response of the quadratic estimator to lensing of a CMB with the spectrum of the noise, very large above lmax
+    with the sums over all unlensed multipoles (as in Legrand & Carron 2504.20919 and lenspyx)."""
+    from hiphi import estimators
+    from hiphi.fullsky.biases import FullSkyBiases
+    ld, lu, Lmax = 300, 500, 200
+    C, _, _ = _model(cmb, ld, lu, 5.0)
+    i = [0] if fields == "T" else [1, 2]
+    C[:, [j for j in range(3) if j not in i]] = 0
+    C[:, 0, 1] = C[:, 1, 0] = 0
+    N, F, Fd = np.zeros((lu + 1, 3, 3)), np.zeros((lu + 1, 3, 3)), np.zeros((ld + 1, 3, 3))
+    for j in i:
+        N[2:, j, j] = (5.0 * spectra.ARCMIN) ** 2
+        Fd[2:, j, j] = 1 / (C + N)[2:ld + 1, j, j]
+        N[ld + 1:, j, j] *= 1e12
+        F[2:, j, j] = 1 / (C + N)[2:, j, j]
+    est = estimators.lensing(lu, C, F, fields, Lmax=Lmax, **({} if fields == "T" else dict(pairs=("EE", "BB", "EB"))))
+    R = FullSkyBiases(est, est, C + N, N, Lmax).response().real
+    np.testing.assert_allclose(R[2:], mf_response_curved(C, Fd, Lmax, fields)[0][2:], rtol=1e-5)
+
+
+@pytest.mark.parametrize("fields,noise", [("T", 2.0), ("EB", 5.0)])
+def test_response_without_mean_field(fields, noise):
+    """expected_response includes the missing mean field of mf="none": ratio to the default, on the same simulations."""
+    pytest.importorskip("camb")
+    exp = hiphi.Experiment(delta_T=noise, fwhm=1.0, lmin=30, lmax_T=2000, lmax_P=2000)
+    kw = dict(spec=spectra.camb_spectra(5000), sky="flat", n=144, box=np.radians(10.0))
+    a, b = (MAPLensing(exp, fields, mf=mf, **kw) for mf in ("analytic", "none"))
+    edges = np.array([30, 100, 200, 400, 800])
+    data, phi = a.simulate(rng=0)
+    phi = np.where(a.keep, phi, 0)
+    p = [mp.band_power(mp.run(*data, grad_tol=2e-3).phi[-1], phi, edges)[1] for mp in (a, b)]
+    want = b.expected_response() / np.where(a.expected_response() > 0, a.expected_response(), 1)
+    assert (want[50] > 1.04) if fields == "T" else (want[50] < 0.9)            # (either sign, from the cut at lmax)
+    np.testing.assert_allclose(p[1] / p[0], [want[lo:hi].mean() for lo, hi in zip(edges, edges[1:])], atol=0.03)
+
+
+def test_response_without_mean_field_warns():
+    """Deep polarization at low lmax: the first-order response of mf="none" is not good enough."""
+    pytest.importorskip("camb")
+    exp = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=1000, lmax_P=1000)
+    mp = MAPLensing(exp, "EB", mf="none", spec=spectra.camb_spectra(5000), sky="flat", n=144, box=np.radians(15.0))
+    with pytest.warns(UserWarning, match="without the mean field"):
+        assert np.all(np.isfinite(mp.expected_response()))

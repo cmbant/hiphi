@@ -47,6 +47,9 @@ Please cite the papers behind the parts you use, as well as `hiphi`.
 - S. Belkner et al., ApJ 964, 148 (2024), [2310.06729](https://arxiv.org/abs/2310.06729): the curved-sky method with
   masks of [delensalot](https://github.com/NextGenCMB/delensalot).
 - K. M. Smith et al., JCAP 06 (2012) 014, [1010.0048](https://arxiv.org/abs/1010.0048): iterative delensing forecasts.
+- B. D. Sherwin & M. Schmittfull, PRD 92, 043005 (2015), [1502.05356](https://arxiv.org/abs/1502.05356), and B. Yu, J. C.
+  Hill & B. D. Sherwin, PRD 96, 123511 (2017), [1705.02332](https://arxiv.org/abs/1705.02332): other tracers of the
+  lenses and their combination with a reconstruction (`LensingTracers`).
 - K. M. Smith, O. Zahn & O. Dore, PRD 76, 043510 (2007), [0705.3980](https://arxiv.org/abs/0705.3980): multigrid
   preconditioning of masked Wiener filters.
 - M. Reinecke, S. Belkner & J. Carron, A&A 678, A165 (2023), [2304.10431](https://arxiv.org/abs/2304.10431): fast

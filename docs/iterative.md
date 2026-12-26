@@ -22,6 +22,20 @@ L, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))   
 
 This run takes 16 s on four cores (7 s for `"EB"`).
 
+## What it assumes
+
+The estimate is the maximum of the posterior for Gaussian unlensed CMB, noise and lenses, and so depends on their
+assumed spectra: the unlensed spectra and `C^phiphi` of `spec` (default: the fiducial model) and the noise model
+(isotropic with any `N_l`, or uncorrelated between pixels with any depth and mask). The solver uses the unlensed spectra
+only, as the lensing is explicit in its operator. The lensed gradient spectra enter in the quadratic estimate it starts
+from, and in the model (`mp.forecast()`), which uses at each step those lensed by the residual lenses.
+
+A wrong `C^phiphi` or noise level mostly rescales `phi`, by as much as the Wiener filter that `res.normalized()` divides
+by. With `C^phiphi` 10% too high the MAP lenses are 0.2-2% larger at L < 1000 and 5-7% at L = 1000-2000 for EB at 1
+muK-arcmin, and up to 9% for TEB at 5 muK-arcmin. The filter for the same assumptions follows this to better than 1% at L >
+300, and the correlation with the true lenses changes by less than 0.001 (0.006 for half the true `C^phiphi`). A 10%
+error of the noise power has similar effects. Unlensed spectra 2% too high change `phi` by 0.3% at most.
+
 ## Options
 
 - **Range of multipoles.** `lmax_unl` must exceed the data band to model the power lensed into it (default lmax + 500;
@@ -33,8 +47,13 @@ This run takes 16 s on four cores (7 s for `"EB"`).
   continues an earlier run, and `callback=f` calls `f(phi, info)` after each iteration (return `True` to stop). The
   Wiener filter has the tolerance `cg_tol`, looser in the first iterations (`cg_tol_adapt`).
 - **Mean field.** For isotropic noise `mf="analytic"` (the default) is the average over lenses with the power of `phi`:
-  exact near `phi = 0` and within about 5% of simulations at `L >= 100` for a MAP estimate. `mf="linear"` is the
-  response at `phi = 0` alone, which is too large for deep polarization at low lmax, and `mf="none"` leaves it out.
+  exact near `phi = 0`, and for a MAP estimate its error moves the lenses by 0.03-0.06 of their posterior standard
+  deviation per mode, less than the Monte Carlo noise of `mf="mc"` with 40 simulations. `mf="linear"` is the
+  response at `phi = 0` alone, which is too large for deep polarization at low lmax, and `mf="none"` leaves it out. The
+  estimate then has another response: for temperature at lmax 3000-4000 it is up to about 30% lower, and for deep
+  polarization at low lmax tens of per cent higher. `mp.expected_response()` and `res.normalized()` include this to first
+  order and warn where that is not enough. They do not model the response with `mf="linear"`, and `mp.map_wiener` is
+  always for the default mean field: use simulations (`mp.empirical_response`, `mp.calibrate_debias`) for the others.
 - **Simulations.** `mp.simulate(rng, phi=None, lmax_sim=None, Lmax_sim=None, omega=None)` draws the unlensed CMB and the
   lenses, and adds the beam, pixels and noise of the noise model. `omega` adds a curl potential. With `phi` given, calls
   with the same seed share the CMB and the noise.
@@ -85,6 +104,44 @@ The solver chooses the method and the preconditioner of the Wiener filter; `mp.d
 memory they take. See [Wiener filter](wiener_filter.md) for the choices, their limits and timings. Apodizing cuts that
 are not along the pixel rings by 1-2 degrees avoids a slowdown from the staircase of HEALPix pixels, and with an S/N per
 mode above about 2000 at `lmax`, raise `lmax` towards the beam scale.
+
+## Other tracers of the lenses
+
+Galaxies, the cosmic infrared background or a lensing reconstruction from other data can be combined with the CMB in the
+same MAP estimate. The prior of the lenses is then that given the tracers: Gaussian, with their Wiener-filtered
+combination as its mean and the power `C^phiphi (1 - rho^2)`, where `rho` is the correlation of that combination with
+the lenses.
+
+```python
+kk = mp.spec["kk"][:3001]                                         # example: galaxies with C^kg = kk, C^gg = 1.5 kk + noise
+gals = hiphi.LensingTracers(cl_cross=kk, cl_auto=1.5 * kk + 1e-8)
+mpt = MAPLensing(exp, "EB", sky="flat", n=512, box=np.radians(15.0), tracers=gals)
+data, phi_in = mpt.simulate(rng=1)
+maps = mpt.simulate_tracers(phi_in, rng=1)                        # maps of the tracers, in the layout of phi
+res = mpt.run(*data, tracer_maps=maps)
+rho2 = mpt.forecast().rho2()                                      # model of the squared correlation with the lenses
+```
+
+- `LensingTracers` takes any number of tracers: `cl_cross` of shape (n, lmax + 1) with the convergence (`norm="phi"` for
+  the potential), and `cl_auto` (n, n, lmax + 1) with the total auto- and cross-spectra between tracers (including noise
+  and their shared lensing signal). `np.inf` in an auto-spectrum leaves those multipoles of the tracer out.
+  `LensingTracers.from_noise(spec["pp"], N)` is a reconstruction from other data with noise `N`,
+  `from_correlation(spec["pp"], rho)` is for forecasts, and `LensingTracers.combine(t1, t2, ..., clpp=spec["pp"])`
+  combines tracer sets whose noises are mutually independent while keeping their original map units.
+- `res.normalized()` and `res.b_template()` work as without tracers. The normalization is that of the average over the
+  scatter of the tracers about the lenses.
+- The noise of the tracers has to be independent of the CMB maps: foregrounds that are in both (the CIB in the
+  temperature, for example) are not modelled. The tracers have to cover the area of the CMB data, and their maps are
+  taken to be isotropic, without a mask (on a rotated patch with `PatchPixelNoise` / `cap=True`, pass tracer maps
+  rotated into the patch frame with `patch.to_patch`).
+- `hiphi.IterativeLensing(exp, fields, tracers=gals)` is the forecast. Its `N0()` and `N1()` are those of the CMB part, on
+  the CMB delensed with both.
+- Do not cross-correlate the combined estimate with the same tracers, or with others that share their noise: their noise
+  is in the estimate.
+- `simulate_tracers` and `simulate` can take the same seed. For masked data, outside the mask the estimate is that of
+  the tracers alone.
+- The debiasing of the power spectrum is for reconstructions from the CMB alone, since the spectrum of the combined
+  estimate depends on the assumed cross-spectra.
 
 ## Small patches
 

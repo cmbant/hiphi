@@ -46,6 +46,25 @@ checkout).
 
 ## MAP reconstruction
 
+- **The posterior maximum** (`tests/test_iterative_exact.py`): on small flat patches the covariance of the data modes
+  for given lenses can be a dense matrix, with the exact determinant and mean field. The data term agrees to round-off,
+  and its gradient to 1e-9. The starts from zero, the quadratic estimate and the true lenses reach the same maximum. The
+  only approximation is the analytic mean field. Its error moves each mode of the lenses by 0.03 of the posterior
+  standard deviation (rms) for EB at 1 muK-arcmin and lmax 1000, 0.05 at lmax 500 and 0.06 for TEB at 0.5 muK-arcmin, on
+  patches of 4-9 degrees. (Relative to the estimate that is 0.5-3% at L < 500 and 6-7% at L = 500-1000 for the first,
+  where the noise dominates.) The correlation with the input is the same to 0.004 for the first. One simulation of the
+  mean field at the same lenses has an error of 0.3-0.45 with `sig_cv`, the least noisy method of `MCMeanField`, so that
+  40-100 would be needed to do as well, and one used only to correct the response per band does not improve on the
+  analytic one either.
+- **The noise** of the normalized estimate at L = 100-1000, from 24 pairs of simulations with the same lenses, relative
+  to N0 + N1 of `IterativeLensing`: 0.972 +- 0.008 for EB at 1 muK-arcmin, 0.981 +- 0.011 at 3 muK-arcmin and 0.988 +-
+  0.016 for TEB at 5 muK-arcmin (lmax 2000), and 0.94 for EB at 0.5 muK-arcmin and lmax 4000. The model is therefore
+  slightly pessimistic for the deepest polarization. The reason is
+  that the same E modes make the residual lensing B modes and are used to estimate the lenses, so the two are correlated.
+  This raises the noise of the lenses, by N1, but it also lowers the effective power of the residual B modes by several per
+  cent, which the model leaves out. For linear lensing with known E modes the noise can be calculated exactly, from the
+  inverse curvature matrix averaged over E modes on a small patch: N0 + N1 is then 3-5% too high where N1 is about 0.1 N0,
+  and 0.4-2% too high with the leading-order reduction of the B modes included.
 - The squared correlation with the input agrees with C^pp / (C^pp + N0 + N1) of `IterativeLensing` to within 0.01 in
   bands above L = 100 for 1 muK-arcmin, 1 arcmin and lmax 3000 on the flat sky, and at 5 muK-arcmin and lmax 1500 on the
   full sky. N1 matters here: without it the prediction is 3-4% high at L > 700 for polarization. At lmax 1000 the model
@@ -56,5 +75,10 @@ checkout).
 - Debiased spectra from `calibrate_debias` recovered the input within about 2 sigma in every band for flat EB at 1 and 5
   muK-arcmin and lmax 1200, isotropic EB on the sphere and masked flat EB, including bands with N0 up to 80 times the
   signal. Check new configurations on simulations.
+- The linear mean-field response agrees with the calculation of Legrand & Carron (arXiv:2504.20919), as coded in lenspyx,
+  to four digits for temperature with the noise, beams and multipole cuts of that paper. The response of an estimate
+  without the mean field, relative to one with it, agrees with `mp.expected_response()` to 0.02 for temperature at 1
+  muK-arcmin (lmax 3000) and EB at 5 muK-arcmin (lmax 2000). For EB at 1.4 muK-arcmin and lmax 1000 it is 1.2 at L =
+  600-800 where the first-order model gives 1.9, with a warning.
 - With `cap=True` the lenses of a patch of 10 degrees radius (lmax 1000, 4 muK-arcmin) agree with those of the full-sky
   calculation to 0.4% rms (3% at L = 2-10), from the lensing of the sky beyond the cap.

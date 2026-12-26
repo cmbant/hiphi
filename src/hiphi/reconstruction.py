@@ -1245,6 +1245,10 @@ class IterativeLensing:
     approximation to the normalization of the MAP estimate: a solver assumes a sky without E modes above its lmax_unl and
     without lenses above its Lmax, and so a B-mode residual without those (solver_lmax_unl; MAPLensing.expected_response).
 
+    tracers: a LensingTracers of other tracers of the lenses, combined with the CMB: they count as an estimate of the
+    lenses with independent noise N^ext, so that W = C / (C + N) with 1 / N = 1 / N0 + 1 / N^ext.  N0 and N1 are still those
+    of the CMB estimator, on the CMB delensed by both.  rho2() is the squared correlation of the estimate with the lenses.
+
     exp, fields and the Reconstruction keywords (perp, weights, perp_weights, joint, pairs) as Reconstruction
     (lensing).  Lmax: largest multipole of the outputs (N0, N1, response; default 2 lmax); Lmax_delens: largest
     multipole of the reconstructions that delens the CMB (default max(Lmax, 2 lmax): delensing with the lenses to
@@ -1257,7 +1261,7 @@ class IterativeLensing:
     (with those from unmeasured E to l = lmax_P) and spec["pp_res"] the residual lensing spectrum, for n_iter > 0)."""
 
     def __init__(self, exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, camb_pars=None,
-                 Lmax_delens=None, unresolved_E=True, solver_lmax_unl=None, **kw):
+                 Lmax_delens=None, unresolved_E=True, solver_lmax_unl=None, tracers=None, **kw):
         if n_iter < 0:
             raise ValueError(f"n_iter must be >= 0, not {n_iter}")
         if camb is not None and spec_lmax is not None:
@@ -1294,6 +1298,9 @@ class IterativeLensing:
             raise ValueError("solver_lmax_unl needs unresolved_E=True")
         self._unres = (_UnresolvedB(exp, used, spec, Ld, solver_lmax_unl)
                        if unresolved_E and n_iter > 0 and "B" in used else None)
+        self.tracers = tracers
+        # inverse noise (phi normalization) of the tracers
+        self._Next_inv = 0.0 if tracers is None else 1.0 / tracers.noise(clpp, Ld, norm="phi")
         self.steps, self.N0s, R = [], [], 0.0
         self.Ws = [np.zeros(Ld + 1)]
         for it in range(n_iter + 1):
@@ -1303,9 +1310,10 @@ class IterativeLensing:
             self.N0s.append(n0[:Lmax + 1] * nf)
             if it == n_iter:
                 break
+            # inverse noise of the estimate with the E modes above lmax_P that a solver recovers (R), and the tracers
             with np.errstate(divide="ignore", invalid="ignore"):
-                n = n0 / (1.0 + n0 * R)                 # (R: response of the solver from E above lmax_P)
-                W = np.where(n > 0, clpp[:Ld + 1] / (clpp[:Ld + 1] + n), 0.0)
+                p = np.where(n0 > 0, 1.0 / n0, 0.0) + R + self._Next_inv
+            W = clpp[:Ld + 1] * p / (1 + clpp[:Ld + 1] * p)
             W[L < 2] = 0
             self.Ws.append(W)
             res = clpp[:Ld + 1] * (1 - W)
@@ -1339,6 +1347,27 @@ class IterativeLensing:
     def N0(self, norm="kappa", step=-1):
         """Gaussian noise of step `step` (default the last), L = 0..Lmax."""
         return self.steps[step].N0(norm=norm)[:self.Lmax + 1]
+
+    def rho2(self, step=-1, N1=True, flat=True, **kw):
+        """Squared correlation coefficient C / (C + N) of the estimate of step `step` (default the last) with the lenses, L =
+        0..Lmax, with N = N0 + N1 combined with the noise of the tracers, if any.  N1: False leaves it out, or a given N1 in
+        the kappa normalization; flat and kw as in N1()."""
+        k = np.arange(self.Lmax + 1)
+        n = np.real(self.N0(norm="phi", step=step))
+        ok = n > 0
+        if N1 is True:
+            n = n + np.real(self.N1(norm="phi", flat=flat, step=step, **kw))
+        elif N1 is not False:
+            n1_arr = np.asarray(N1, float)
+            if n1_arr.ndim != 1 or len(n1_arr) < self.Lmax + 1:
+                raise ValueError(f"N1 must be a 1D array covering L = 0..{self.Lmax}, got shape {n1_arr.shape}")
+            f = norm_factor(k, "kappa")
+            n = n + np.divide(n1_arr[:self.Lmax + 1], f, out=np.zeros(len(k)), where=f > 0)
+        C = self.clpp[:self.Lmax + 1]
+        x = np.divide(C, n, out=np.zeros(len(k)), where=ok & (n > 0))
+        if self.tracers is not None:
+            x = x + C * self._Next_inv[:self.Lmax + 1]
+        return np.where(k >= 2, x / (1 + x), 0.0)
 
     def response(self, step=-1):
         """Response of the estimator of step `step` (default the last, with the partially delensed spectra), L =

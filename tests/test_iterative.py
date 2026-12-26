@@ -131,3 +131,6 @@ def test_unresolved_E():
     e = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=800, lmax_P=800)
     it = hiphi.IterativeLensing(e, "T", n_iter=1, camb=cam, Lmax=800, weights="shear", weights_kw=dict(basis="full"))
     assert len(it.rec.est.terms) == 51
+    # extra response R from E modes above lmax_P also acts where n0 == 0 (L > 2 lmax_P)
+    it_hi = hiphi.IterativeLensing(deep, "EB", n_iter=2, camb=cam, Lmax=1800, Lmax_delens=1800, solver_lmax_unl=1200)
+    assert np.all(it_hi.N0()[1601:] == 0) and np.all(it_hi.W[1601:1800] > 0)

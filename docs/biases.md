@@ -125,7 +125,9 @@ last), the residual spectrum `it.clpp_res` and the partially delensed spectra `i
 `it.N2_M(Ls)` use the partially delensed spectra in the filter, weights and response and the residual lensing spectrum in
 the trispectrum (as in Legrand & Carron 2022; `lenses="full"` for the full C^phiphi). Do not use `it.rec.N1()`, that of
 the bare last step with the full C^phiphi: for deep polarization it is up to an order of magnitude too large. The
-reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)).
+reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)). Pass `tracers=hiphi.LensingTracers(...)`
+to include external tracers of the lenses ([iterative.md](iterative.md#other-tracers-of-the-lenses)), and call `it.rho2()`
+for the squared correlation of the combined estimate with the true lenses (with N0 + N1 by default).
 
 ## Lower level
 

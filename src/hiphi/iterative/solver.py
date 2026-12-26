@@ -3,7 +3,8 @@ Maximum a posteriori (MAP) lensing reconstruction (Hirata & Seljak 2003; Carron 
 
     J(phi) = (1/2) d^T Cov(phi)^-1 d + (1/2) ln det Cov(phi) + (1/2) phi^T Cpp^-1 phi,
 
-with Cov(phi) = P B D(phi) C D(phi)^T B^T P^T + N_pix and C the unlensed CMB covariance, on the full sky
+(with other tracers of the lenses, phi in the prior becomes phi - mu and Cpp its conditional power: hiphi.tracers), with
+Cov(phi) = P B D(phi) C D(phi)^T B^T P^T + N_pix and C the unlensed CMB covariance, on the full sky
 (CurvedLensingOp) or a periodic flat box (FlatLensingOp), for either isotropic harmonic noise (IsotropicNoise,
 default from Experiment) or masked/anisotropic pixel noise (CurvedPixelNoise / FlatPixelNoise).  With curl=True,
 jointly optimizes the lensing gradient and curl potentials (phi, Omega) with an additional curl prior
@@ -102,6 +103,7 @@ class MAPResult:
         L < 700 and 10% up to L = 1000 (0.7 muK-arcmin: 14% below it at L = 700-1000), and at lmax 500 within 10%: measure W on simulations if
         that is not enough (MAPLensing.empirical_response).
         It needs the isotropic noise of an Experiment; otherwise give W.
+        These numbers are for the default mean field; see expected_response for others.
         norm: "kappa" (default: times L(L+1)/2, comparable to the defaults of IterativeLensing.N0 / N1), "phi" or
         "deflection" (times sqrt(L(L+1)))."""
         if field == "lens":
@@ -240,11 +242,14 @@ class MAPLensing:
     cap: for a small patch around the north pole (full sky and a pixel noise model): True, or the radius (radians) of a cap that
       contains the observed pixels with a margin.  The lensing operator then works on that cap alone (CapLensingOp), which
       is much faster and gives the same reconstruction (no flat-sky approximation).  True takes the observed pixels and a margin for
-      the width of the beam and the cut at lmax (3 degrees at lmax = 1000 and 1.5 at 2000 for a small beam)."""
+      the width of the beam and the cut at lmax (3 degrees at lmax = 1000 and 1.5 at 2000 for a small beam);
+    tracers: a hiphi.LensingTracers, the spectra of other tracers of the lenses (galaxies, CIB, an independent lensing reconstruction), whose
+      maps are then given to run(tracer_maps=...).  The prior of the lenses becomes that given the tracers.  They must cover the area of the
+      CMB data and be independent of the unlensed CMB and its noise."""
 
     def __init__(self, exp=None, fields=None, spec=None, Lmax=None, lmax_unl=None, sky=None, n=None, box=None,
                  mf="auto", epsilon=1e-7, band=None, nthreads=None, cg_method="auto", noise=None, prec="auto",
-                 chol_max=400, ring_lmax=None, curl=False, cloo=None, cap=None):
+                 chol_max=400, ring_lmax=None, curl=False, cloo=None, cap=None, tracers=None):
         if noise is not None:
             if fields is None:
                 fields = noise.fields
@@ -312,6 +317,9 @@ class MAPLensing:
                                      np.asarray(spec["unl_TE"], float)[:lu + 1])
         clpp = np.asarray(spec["pp"], float)[:Lmax + 1].copy()
         clpp[0] = 0.0                                              # monopole has no deflection
+        self.tracers = tracers
+        rho2 = np.zeros(Lmax + 1) if tracers is None else tracers.rho2(clpp)
+        clpp_prior = clpp * (1 - rho2)                             # power of the lenses given the tracers
         if band is None:
             band = ld + lu + Lmax
         if cap is not None and cap is not False and sky != "full":
@@ -392,10 +400,9 @@ class MAPLensing:
             t = self.op.t
             cpp_t = _interp(clpp, t, band=True)
             keep = self.op.band_phi(Lmax) & (t >= 0.5) & (cpp_t > 0)
-            clpp_mode = cpp_t
             per = lambda a: np.where(keep, a, 0.0)                         # noqa: E731
         self.keep = keep
-        cpp_mode = per(clpp) if sky == "full" else np.where(keep, clpp_mode, 0.0)
+        cpp_mode = per(clpp_prior) if sky == "full" else np.where(keep, _interp(clpp_prior, t, band=True), 0.0)
         self.prior = np.where(keep, 1.0 / np.where(keep, cpp_mode, 1.0), 0.0)
         self.RF = per(RF)
         # Where part of the sky is not observed (or depth is non-uniform), the analytic mean field is that of the observed part
@@ -420,7 +427,7 @@ class MAPLensing:
                     self._mf_interp = (i, tc - i)
                 # response at the expected power W C^phiphi of the estimate, for the initial Hessian
                 rf = RF_full if sky == "full" else mf_response_curved(self.C, F0_mf, Lmax, fields)[2]
-                x = clpp * np.maximum(rf, 0)
+                x = clpp * np.maximum(rf, 0) + rho2 / (1 - rho2)
                 _, dR, Rh_c = fun(clpp * x / (1 + x), np.zeros(Lmax + 1) if curl else None)
                 Rh = self.Rmf + self._mf_modes(dR)
         # initial inverse Hessian: Fisher response, prior and the curvature R^MF of the analytic mean-field term (left
@@ -761,10 +768,10 @@ class MAPLensing:
         return getattr(self, attr)
 
     def qe_start(self, t=None, e=None, b=None, *, q=None, u=None, mf_qe=None, mf_sims=20, mf_seed=0,
-                 mf_method="sig_cv", cg_tol=1e-6, cg_maxiter=200, return_mf=False):
+                 mf_method="sig_cv", cg_tol=1e-6, cg_maxiter=200, return_mf=False, mu=None):
         """Wiener-filtered quadratic estimate of the lensing potential in the layout of phi (or (phi, omega) when
-        curl=True).  For isotropic noise this is W_L xbar_LM / R_L of `rec0`; for masked/anisotropic pixel noise it
-        solves the phi = 0 lensed-covariance Wiener filter, subtracts the masked QE mean field (computed by MC unless
+        curl=True), combined with the prior mean mu of the tracers, if given (prior_mean).  For isotropic noise this is
+        W_L xbar_LM / R_L of `rec0`; for masked/anisotropic pixel noise it solves the phi = 0 lensed-covariance Wiener filter, subtracts the masked QE mean field (computed by MC unless
         `mf_qe` is provided or mf='none'), and normalizes with the observed-sky response."""
         if self.noise.is_isotropic:
             if q is not None or u is not None:
@@ -775,8 +782,14 @@ class MAPLensing:
             R = np.asarray(rec.response(), float)
             N0 = np.asarray(rec.N0(norm="phi"), float)
             cpp = np.asarray(self.spec["pp"], float)[:len(R)]
+            if self.tracers is not None:
+                cpp = cpp * (1 - self.tracers.rho2(cpp))
             with np.errstate(divide="ignore", invalid="ignore"):
-                f = np.where((R != 0) & (cpp + N0 > 0), cpp / (cpp + N0) / np.where(R != 0, R, 1.0), 0.0)
+                W = np.where((R != 0) & (cpp + N0 > 0), cpp / (cpp + N0), 0.0)
+            f = W / np.where(R != 0, R, 1.0)
+            # weight 1 - W of the prior mean
+            per = (lambda a: a[self._lidx]) if self.sky == "full" else (lambda a: _interp(a, self.op.t, band=True))
+            prior_part = 0.0 if mu is None else (1 - per(W)) * mu
             if self.curl:
                 rec_c = self.rec0_curl
                 Rc = np.asarray(rec_c.response(), float)
@@ -787,12 +800,12 @@ class MAPLensing:
                 if self.sky == "full":
                     from ..maps import packed_from_full, qe_alm
                     xb, xbc = qe_alm([rec, rec_c], *maps_, Lmax=self.Lmax)
-                    phi = np.where(self.keep, packed_from_full(xb) * f[self._lidx], 0)
+                    phi = np.where(self.keep, packed_from_full(xb) * f[self._lidx] + prior_part, 0)
                     om = np.where(self.keep_curl, packed_from_full(xbc) * fc[self._lidx], 0)
                 else:
                     from ..flatsky.maps import qe_flat
                     xb, xbc = qe_flat([rec, rec_c], *maps_, self.op.box, Lmax=self.Lmax)
-                    phi = np.where(self.keep, xb * _interp(f, self.op.t, band=True), 0)
+                    phi = np.where(self.keep, xb * _interp(f, self.op.t, band=True) + prior_part, 0)
                     om = np.where(self.keep_curl, xbc * _interp(fc, self.op.t, band=True), 0)
                 return ((phi, om), None) if return_mf else (phi, om)
             if self.sky == "full":
@@ -803,7 +816,7 @@ class MAPLensing:
                 from ..flatsky.maps import qe_flat
                 xb = qe_flat(rec, *maps_, self.op.box, Lmax=self.Lmax)
                 phi = xb * _interp(f, self.op.t, band=True)
-            phi = np.where(self.keep, phi, 0)
+            phi = np.where(self.keep, phi + prior_part, 0)
             return (phi, None) if return_mf else phi
         d = self.data(t, e, b, q=q, u=u)
         wf_qe = self.wf_qe
@@ -828,16 +841,17 @@ class MAPLensing:
             _warn_cg("qe_start: the Wiener filter of the mean-field simulations", minfo["cg_bad"], minfo["n_sims"])
         if mf_qe is not None:
             self._check_mf_layout(mf_qe, "mf_qe")
+        prior_g = 0.0 if mu is None else self.prior * mu
         if self.curl:
             if mf_qe is not None:
                 gqd = gqd - np.asarray(mf_qe[0])
                 gqd_c = gqd_c - np.asarray(mf_qe[1])
-            phi = np.where(self.keep, self._qe_norm_inv(curl=False) * gqd, 0)
+            phi = np.where(self.keep, self._qe_norm_inv(curl=False) * (gqd + prior_g), 0)
             om = np.where(self.keep_curl, self._qe_norm_inv(curl=True) * gqd_c, 0)
             return ((phi, om), mf_qe) if return_mf else (phi, om)
         if mf_qe is not None:
             gqd = gqd - np.asarray(mf_qe)
-        phi = np.where(self.keep, self._qe_norm_inv() * gqd, 0)
+        phi = np.where(self.keep, self._qe_norm_inv() * (gqd + prior_g), 0)
         return (phi, mf_qe) if return_mf else phi
 
     def _check_amplitude(self, d):
@@ -877,7 +891,8 @@ class MAPLensing:
         """The IterativeLensing model of this reconstruction: the same experiment and fields, with the outputs and
         the delensing both to the solver's Lmax (IterativeLensing alone delenses to max(Lmax, 2 lmax), more than a
         solver with a smaller Lmax can), whose N0() + N1() is the noise of the normalized estimate
-        (MAPResult.normalized, by expected_response).  kw: IterativeLensing keywords (camb= or CAMB parameters when the solver's spectra
+        (MAPResult.normalized, by expected_response), to be combined with that of the tracers, if any (IterativeLensing.rho2).
+        kw: IterativeLensing keywords (camb= or CAMB parameters when the solver's spectra
         are not those of the fiducial model).  For isotropic noise from an Experiment."""
         if self.exp is None or not self.noise.is_isotropic:
             raise ValueError("forecast, and the default W of normalized, need the isotropic noise of an Experiment (exp=); for "
@@ -886,6 +901,7 @@ class MAPLensing:
             raise ValueError("forecast uses the noise of exp, but the solver was given a separate noise= model: "
                              "call hiphi.IterativeLensing with the Experiment that describes that noise")
         from ..reconstruction import IterativeLensing
+        kw.setdefault("tracers", self.tracers)
         it = IterativeLensing(self.exp, self.fields, n_iter=n_iter, Lmax=self.Lmax, Lmax_delens=self.Lmax, **kw)
         ref = {**it.spec, "pp": it.clpp}
         for k, top in [("pp", self.Lmax)] + [("unl_" + 2 * f, self.lmax) for f in "TE" if f in self.fields]:
@@ -937,9 +953,28 @@ class MAPLensing:
     def expected_response(self, n_iter=6, **kw):
         """W_L, L = 0..Lmax, by which the MAP estimate is low: that of an iterated forecast (IterativeLensing) of the sky the
         solver assumes, without E modes above lmax_unl and lenses above Lmax, and with the E modes above the data band that the
-        solver recovers from the lensed B modes.  It is what MAPResult.normalized uses by default.  The response hardly depends on whether the real sky has them, but its noise does: use forecast() for
-        that.  kw as forecast."""
-        return self.forecast(n_iter=n_iter, solver_lmax_unl=self.lmax_unl, **kw).W[:self.Lmax + 1]
+        solver recovers from the lensed B modes.  It is what MAPResult.normalized uses by default.  The response hardly depends
+        on whether the real sky has them, but its noise does: use forecast() for that.  kw as forecast.
+
+        With mf="none" or "mc0" the response of the mean field to phi, R^MF, is missing from the gradient, and to first order
+        in R^MF the estimate has the response W / (1 - R^MF C^phiphi (1 - W)): for temperature at lmax 3000-4000 lower by
+        up to about 30%, but higher where R^MF > 0 (polarization at low lmax).  There the correction can be much too large,
+        with a warning: measure W on simulations (empirical_response).  The response with mf="linear", which can differ by
+        up to about 20% from that of the default for deep polarization, is not modelled."""
+        W = self.forecast(n_iter=n_iter, solver_lmax_unl=self.lmax_unl, **kw).W[:self.Lmax + 1]
+        if self.mf in ("none", "mc0"):
+            clpp = np.asarray(self.spec["pp"], float)[:self.Lmax + 1]
+            Rmf = mf_response_curved(self.C, self.F0, self.Lmax, self.fields)[0]
+            fun = MeanFieldFunctional(self.C, self.Ninv, self.Lmax, self.fields)
+            if fun.active:
+                Rmf = Rmf + fun(clpp * W)[1]
+            x = Rmf * clpp * (1 - W)                                   # C (1 - W): the posterior variance
+            if np.max(x) > 0.1:
+                warnings.warn(f'the response without the mean field (mf="{self.mf}") is up to {1 / (1 - min(np.max(x), 0.9)) - 1:.0%} '
+                              "above that with it, too much for the linear model used here: measure W on simulations (empirical_response)",
+                              stacklevel=2)
+            W = W / (1 - np.minimum(x, 0.9))
+        return W
 
     def _lens_band(self, x, name):
         """A lensing or curl potential given to simulate as a complex array, and its band."""
@@ -1088,6 +1123,78 @@ class MAPLensing:
             phi = truncate_alm(phi, self.Lmax)
         return tuple(out), phi if Lmax_sim is None else np.where(self.keep, phi, 0)
 
+    def _tracer_modes(self, a):
+        """A spectrum of the tracers, L = 0.., on the modes of phi (zero beyond its end)."""
+        if self.sky == "flat":
+            return np.where(self.keep, _interp(a, self.op.t, band=True), 0.0)
+        out = np.zeros(self.Lmax + 1)
+        out[:min(len(a), self.Lmax + 1)] = a[:self.Lmax + 1]
+        return np.where(self.keep, out[self._lidx], 0.0)
+
+    def prior_mean(self, tracer_maps):
+        """Mean mu of the lenses given the tracers (their Wiener filter), in the layout of phi.  tracer_maps: one array of harmonic
+        coefficients per tracer (or the array itself for one tracer), in the layout of phi: packed alm covering that tracer's
+        used multipoles (up to Lmax or more) on the full sky, or n x n Fourier grids on the flat sky."""
+        if self.tracers is None:
+            raise ValueError("tracer_maps needs a solver with the spectra of the tracers: MAPLensing(..., tracers=hiphi.LensingTracers(...))")
+        n = self.tracers.n
+        if isinstance(tracer_maps, np.ndarray) and tracer_maps.ndim == self.keep.ndim:
+            tracer_maps = [tracer_maps]
+        if len(tracer_maps) != n:
+            raise ValueError(f"expected the maps of {n} tracers, not {len(tracer_maps)}")
+        mu = self._zero_phi()
+        for i, (w, a) in enumerate(zip(self.tracers.weights, tracer_maps)):
+            a = np.asarray(a, complex)
+            if self.sky == "full" and a.ndim == 1 and len(a) != len(mu):
+                from .operators import _lmax
+                try:
+                    la = _lmax(len(a))
+                except ValueError as e:
+                    raise ValueError(f"the tracer maps need the layout of phi, shape {mu.shape}, not {a.shape}") from e
+                nz = np.flatnonzero(w[:self.Lmax + 1])
+                need = int(nz[-1]) if len(nz) else 0
+                if la < need:
+                    raise ValueError(f"tracer map {i} ends at lmax = {la} < {need}, where its weights are nonzero")
+                a = _cut(a, self.Lmax)
+            if a.shape != mu.shape:
+                raise ValueError(f"the tracer maps need the layout of phi, shape {mu.shape}, not {a.shape}")
+            if not np.all(np.isfinite(a)):
+                raise ValueError("the tracer maps have nan or infinite coefficients")
+            mu += self._tracer_modes(w) * np.where(self.keep, a, 0)
+        return mu
+
+    def simulate_tracers(self, phi, rng=None):
+        """Gaussian maps of the tracers for the lenses phi (as returned by simulate), a list to give to run(tracer_maps=...).
+        rng: a numpy Generator or seed; the same seed as in simulate gives independent noise."""
+        if self.tracers is None:
+            raise ValueError("simulate_tracers needs a solver with tracers")
+        if rng is not None and not isinstance(rng, (np.random.Generator, np.random.BitGenerator, np.random.SeedSequence)):
+            rng = [0x7472, *np.atleast_1d(rng)]                    # not the random numbers of simulate with this seed
+        tr, rng = self.tracers, np.random.default_rng(rng)
+        phi, _ = self._lens_band(phi, "phi")
+        phi = np.where(self.keep, _cut(phi, self.Lmax) if self.sky == "full" else phi, 0)
+        m = min(tr.lmax, self.Lmax) + 1
+        C = np.asarray(self.spec["pp"], float)[:m]
+        g = np.divide(tr.clpt[:, :m], C, out=np.zeros((tr.n, m)), where=C > 0)       # regression on phi
+        active = tr.use[:, :m] & (C[None] > 0)
+        both = active[:, None] & active[None]
+        # Cholesky (unique, smooth with positive diagonal; avoids eigenvector sign flips when interpolating on the flat sky)
+        cov = np.moveaxis(np.where(both, tr.cltt[:, :, :m] - g[:, None] * tr.clpt[None, :, :m],
+                                   np.eye(tr.n)[:, :, None]), -1, 0)
+        d = np.sqrt(np.maximum(np.einsum("lii->li", cov), 0.0))
+        d1 = np.where(d > 0, d, 1.0)
+        L_chol = np.linalg.cholesky(cov / d1[:, :, None] / d1[:, None])
+        sq = np.where(both, np.einsum("li,lij->ijl", d, L_chol), 0.0)
+        if self.sky == "full":
+            one = np.zeros((self.Lmax + 1, 3, 3))
+            one[:, 0, 0] = 1
+            white = [gaussian_alm(one, rng=rng)[0] for _ in range(tr.n)]
+        else:
+            from .meanfield import _draw_white_flat
+            white = _draw_white_flat(self.op, tr.n, rng)
+        return [self._tracer_modes(g[i]) * phi + sum(self._tracer_modes(sq[i, j]) * white[j] for j in range(i + 1))
+                for i in range(tr.n)]
+
     def _mf_modes(self, R, keep=None):
         """A response R_L, L = 0..Lmax, on the modes of phi (or Omega, given its own keep)."""
         if self.sky == "full":
@@ -1173,14 +1280,15 @@ class MAPLensing:
         f = fs if self.sky == "full" else fs * self.op.box ** 2 / (4 * np.pi)
         return f * P, self._mf_modes(dR) * phi, 0.0 if om is None else self._mf_modes(dRc, self.keep_curl) * om
 
-    def evaluate(self, phi, d, u0=None, cg_tol=1e-6, cg_maxiter=200, mf0=None, mc_mf=None, maxiter=None, omega=None):
+    def evaluate(self, phi, d, u0=None, cg_tol=1e-6, cg_maxiter=200, mf0=None, mc_mf=None, maxiter=None, omega=None, mu=None):
         """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi, for data d = self.data(...);
         u0: warm start of the Wiener filter (aux["u"] of an earlier call); cg_tol, cg_maxiter: as run() (maxiter is
         accepted as another name of cg_maxiter).  With curl=True, omega is the curl potential (default zero), phi
         may also be a tuple (phi, omega), and the gradient is the tuple (G_phi, G_omega).  Returns (J, gradient,
         aux) with aux a dict of xwf, xbar, u and the conjugate-gradient report cg. For mf="mc", J excludes
         the log determinant while the gradient includes its MC estimate. For hybrid and mc0 (and linear with pixel noise)
-        supply mf0, the mean field at phi = 0 (MAPResult.mf0), which is otherwise left out."""
+        supply mf0, the mean field at phi = 0 (MAPResult.mf0), which is otherwise left out.  mu: the prior mean of a solver with
+        tracers, prior_mean(tracer_maps) (default zero)."""
         maxiter = cg_maxiter if maxiter is None else maxiter
         if self.mf == "mc" and mc_mf is None:
             raise ValueError("mf='mc' requires an MCMeanField instance `mc_mf`")
@@ -1224,18 +1332,21 @@ class MAPLensing:
             if self.curl:
                 g_mf_p = np.where(self.keep, g_mf[0], 0)
                 g_mf_c = np.where(self.keep_curl, g_mf[1], 0)
-                Ap = self.prior * phi
+                dphi = phi if mu is None else phi - mu
+                Ap = self.prior * dphi
                 Ac = self.prior_curl * om
-                J = J_data + 0.5 * self.dot(phi, Ap) + 0.5 * self.dot(om, Ac)
+                J = J_data + 0.5 * self.dot(dphi, Ap) + 0.5 * self.dot(om, Ac)
                 return J, (Ap + g_mf_p - gqd, Ac + g_mf_c - gqd_c), dict(xwf=xwf, xbar=xbar, u=u, cg=info, mf=mf_info)
             g_mf = np.where(self.keep, g_mf, 0)
-            A = self.prior * phi
-            J = J_data + 0.5 * self.dot(phi, A)
+            dphi = phi if mu is None else phi - mu
+            A = self.prior * dphi
+            J = J_data + 0.5 * self.dot(dphi, A)
             return J, A + g_mf - gqd, dict(xwf=xwf, xbar=xbar, u=u, cg=info, mf=mf_info)
         aux = dict(xwf=xwf, xbar=xbar, u=u, cg=info)
         with_mf0 = mf0 is not None and self._mf_const
-        A = self.prior * phi
-        J = J_data + 0.5 * self.dot(phi, A) + Pf
+        dphi = phi if mu is None else phi - mu
+        A = self.prior * dphi
+        J = J_data + 0.5 * self.dot(dphi, A) + Pf
         G = A + gf - gqd
         if with_mf0:
             g0 = np.where(self.keep, mf0[0] if self.curl else mf0, 0)
@@ -1255,10 +1366,10 @@ class MAPLensing:
     def run(self, t=None, e=None, b=None, n_iter=None, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
             grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=20, mf_seed=0,
             mf_method="sig_cv", mf0=None, mf_qe=None, callback=None, cg_tol_adapt=True, cg_tol_max=None,
-            ew_gamma=2e-2):
+            ew_gamma=2e-2, tracer_maps=None):
         """MAP estimate from the data (t, e, b) (isotropic harmonic) or (t, q, u) (pixel noise; unused fields may be
         None).  n_iter: largest number of L-BFGS iterations, which stop when the norm of the gradient is grad_tol times
-        that at phi = 0 (MAPResult.converged).  The default is 60, with a warning when that is not enough: 3-10 suffice for
+        that of the CMB data at phi = 0 (MAPResult.converged).  The default is 60, with a warning when that is not enough: 3-10 suffice for
         most data, but polarization at 1 muK-arcmin and lmax 1000 takes 20-40 (there the correlation with the input is
         within 0.004 of its final value after 10-12, while phi itself is still 6-20% from the maximum).  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
         quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi (or `(phi, omega)` tuple when
@@ -1272,7 +1383,11 @@ class MAPLensing:
         called after each accepted L-BFGS iteration with the estimate (the tuple (phi, omega) when curl=True) and its
         info dict (e.g. to save a checkpoint to continue from with init=); returning True stops the iteration.  cg_tol, cg_maxiter: tolerance and iteration
         limit of each Wiener-filter solve (WienerFilter.solve; pixel-noise solves at phi = 0, which need no lensing
-        transforms, may take up to min(1500, 15 cg_maxiter) iterations).  Returns a MAPResult."""
+        transforms, may take up to min(1500, 15 cg_maxiter) iterations).  tracer_maps: the maps of the tracers of a solver with
+        tracers (see prior_mean).  Returns a MAPResult."""
+        if self.tracers is not None and tracer_maps is None:
+            raise ValueError("this solver has tracers: give their maps as tracer_maps=")
+        mu = None if tracer_maps is None else self.prior_mean(tracer_maps)
         d = self.data(t, e, b, q=q, u=u)
         self._check_amplitude(d)
         default_iter = n_iter is None
@@ -1324,11 +1439,14 @@ class MAPLensing:
         t0 = time.time()
         is_qe_init = isinstance(init, str) and init == "qe"
         tol_0 = min(tol_max, max(float(cg_tol), 1e-4)) if (use_adapt and is_qe_init and not self.noise.is_isotropic) else float(cg_tol)
-        J, G, aux = self.evaluate(x, d, cg_tol=tol_0, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+        J, G, aux = self.evaluate(x, d, cg_tol=tol_0, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf, mu=mu)
         gn = np.sqrt(self._vdot(G, self._vprecond(G)))
         info = [dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_tol=tol_0, cg_converged=aux["cg"]["converged"], step=0.0,
                      seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0))]
         g0 = gn
+        if mu is not None:                                         # without the pull of the tracers, which is large for rho near 1
+            Gd = (G[0] + self.prior * mu, G[1]) if self.curl else G + self.prior * mu
+            g0 = np.sqrt(self._vdot(Gd, self._vprecond(Gd)))
         phis = [x[0] if self.curl else x]
         oms = [x[1]] if self.curl else None
 
@@ -1355,11 +1473,11 @@ class MAPLensing:
                     qe_tol = min(tol_max, max(float(cg_tol), 1e-4)) if use_adapt else float(cg_tol)
                     x, mf_qe = self.qe_start(t, e, b, q=q, u=u, mf_qe=mf_qe, mf_sims=mf_sims, mf_seed=mf_seed,
                                              mf_method=mf_method, cg_tol=qe_tol, cg_maxiter=cg_maxiter,
-                                             return_mf=True)
+                                             return_mf=True, mu=mu)
                 else:
                     x = self._vneg(self._vprecond(G))
             tol_cur = float(np.clip(ew_gamma * 0.5, cg_tol, tol_max)) if use_adapt else float(cg_tol)
-            J, G, aux = self.evaluate(x, d, u0=None, cg_tol=tol_cur, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+            J, G, aux = self.evaluate(x, d, u0=None, cg_tol=tol_cur, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf, mu=mu)
             gn = np.sqrt(self._vdot(G, self._vprecond(G)))
             info.append(dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_tol=tol_cur, cg_converged=aux["cg"]["converged"],
                              step=1.0, seconds=time.time() - t0, mf_cg_bad=aux.get("mf", {}).get("cg_bad", 0)))
@@ -1372,7 +1490,7 @@ class MAPLensing:
             tol_cur = tol_max
 
         S, Y = [], []
-        if g0 == 0 and start:
+        if g0 == 0 and (start or mu is not None):
             g0 = gn
         if g0 > 0 and gn > grad_tol * g0:
             for it in range(n_iter):
@@ -1415,7 +1533,7 @@ class MAPLensing:
                         x_new = self._vadd(x, p, step)
                         try:
                             J_new, G_new, aux_new = self.evaluate(x_new, d, u0=aux["u"], cg_tol=tol_next,
-                                                                  cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+                                                                  cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf, mu=mu)
                         except MeanFieldError:                      # (lenses that are far too large)
                             step *= 0.5
                             continue
@@ -1434,7 +1552,7 @@ class MAPLensing:
                         # Tighten tolerance to requested cg_tol before declaring line-search failure
                         tol_next = tol_cur = float(cg_tol)
                         J, G, aux = self.evaluate(x, d, u0=aux["u"], cg_tol=cg_tol, cg_maxiter=cg_maxiter,
-                                                  mf0=mf0, mc_mf=mc_mf)
+                                                  mf0=mf0, mc_mf=mc_mf, mu=mu)
                         gn = np.sqrt(self._vdot(G, self._vprecond(G)))
                         info[-1].update(J=J, gnorm=gn, cg_tol=tol_cur,
                                         cg=info[-1]["cg"] + aux["cg"]["iters"],
@@ -1479,7 +1597,7 @@ class MAPLensing:
                         # Refine final Wiener filter at requested cg_tol
                         tol_cur = float(cg_tol)
                         J, G, aux = self.evaluate(x, d, u0=aux["u"], cg_tol=cg_tol, cg_maxiter=cg_maxiter,
-                                                  mf0=mf0, mc_mf=mc_mf)
+                                                  mf0=mf0, mc_mf=mc_mf, mu=mu)
                         gn = np.sqrt(self._vdot(G, self._vprecond(G)))
                         info[-1]["J"] = J
                         info[-1]["gnorm"] = gn
@@ -1493,7 +1611,7 @@ class MAPLensing:
                         break
         # Ensure final xwf / xbar are solved at exact cg_tol if loop stopped early (e.g., already converged at init)
         if tol_cur > float(cg_tol) and len(phis) > 1:
-            J, G, aux = self.evaluate(x, d, u0=aux["u"], cg_tol=cg_tol, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf)
+            J, G, aux = self.evaluate(x, d, u0=aux["u"], cg_tol=cg_tol, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf, mu=mu)
             gn = np.sqrt(self._vdot(G, self._vprecond(G)))
             info[-1]["J"] = J
             info[-1]["gnorm"] = gn

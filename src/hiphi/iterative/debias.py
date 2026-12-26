@@ -225,14 +225,24 @@ def map_wiener(mp, it=None, spec_res=None, perp=True, curl=False, unl_filter=Fal
     residual-filter estimator on isotropic skies and extends it to masked skies via `_eff_ninv_and_fsky`.
     `it.W` is the factor used to delens the CMB that enters that estimator.  Accurate to a few percent at moderate
     noise (>= 5 uK') and on signal-dominated bands; for deep polarization (1 uK' EB) in noise-dominated bands
-    (N0 >~ C^phiphi) or under anisotropic masks, calibrate with `calibrate_debias`."""
+    (N0 >~ C^phiphi) or under anisotropic masks, calibrate with `calibrate_debias`.  With tracers it is the response of
+    the combined estimate, on the observed area (outside, that of the tracers alone, rho^2)."""
     n0 = map_n0(mp, it=it, spec_res=spec_res, perp=perp, curl=curl, norm="phi", unl_filter=unl_filter)
     cl = mp.cloo if (curl and mp.cloo is not None) else np.asarray(mp.spec["pp"], float)[:mp.Lmax + 1]
     cl = np.asarray(cl, float)[:mp.Lmax + 1].copy()
     cl[0] = 0.0
-    with np.errstate(divide="ignore", invalid="ignore"):
-        W = np.where((n0 > 0) & (cl > 0), cl / (cl + n0), 0.0)
+    x = np.divide(cl, n0, out=np.zeros(len(cl)), where=n0 > 0)
+    if mp.tracers is not None and not curl:
+        r2 = mp.tracers.rho2(cl)
+        x = x + r2 / (1 - r2)
+    W = x / (1 + x)
     return np.where(np.isfinite(W), W, 0.0)
+
+
+def _no_tracers(mp, what, res=None):
+    if mp.tracers is not None or getattr(getattr(res, "solver", None), "tracers", None) is not None:
+        raise ValueError(f"{what} is for lenses reconstructed from the CMB alone: the power spectrum of an estimate that includes tracers depends on "
+                         "their assumed cross-spectra.  Use a solver without tracers")
 
 
 def _calibration_scale(mp, edges, band_transfer):
@@ -854,7 +864,11 @@ def empirical_response(mp, phis_hat, phis_in, phis_hat_b=None, W_ref=None, norm=
     When `W_ref` (a 1D per-L transfer function such as `IterativeLensing.W` or `mp.map_wiener(it=it)`) is provided,
     `phis_hat` is first divided per multipole by `W_ref` so the measured ratio is nearly flat across wide L bins,
     and `W_cal = interp(cal_obs) * W_ref` is returned (per-L array to Lmax).
-    Entries of `phis_hat` / `phis_hat_b` may be MAPResult instances or phi arrays."""
+    Entries of `phis_hat` / `phis_hat_b` may be MAPResult instances or phi arrays.
+    A solver with tracers needs isotropic noise here: outside a mask the estimate is that of the tracers, not zero."""
+    if mp.tracers is not None and not mp.noise.is_isotropic:
+        raise ValueError("empirical_response with tracers needs isotropic noise: outside a mask the estimate is that of the tracers, so that "
+                         "dividing by fsky does not give the response of the observed area")
     fsky_use = _eff_ninv_and_fsky(mp.noise)[1] if fsky is None else float(fsky)
     scale = mp._norm_scale(norm) if norm != "phi" else 1.0
     W_ref_arr = None if W_ref is None else np.asarray(getattr(W_ref, "W", W_ref), float)
@@ -976,6 +990,7 @@ def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_re
         "auto" selects "paired" when `phis_hat_b` is provided on a pixel-noise (masked) solver, and "cross"
         otherwise (avoiding N0^2 variance in `R_pow_pair` on isotropic skies where `W_cal` is exact).
     """
+    _no_tracers(mp, "calibrate_debias")
     if mode not in ("auto", "cross", "paired"):
         raise ValueError("mode must be 'auto', 'cross' or 'paired'")
     if mode == "paired" and phis_hat_b is None:
@@ -1249,6 +1264,7 @@ def map_rdn0(mp, res=None, data=None, *, cal=None, rd=True, it=None, spec_res=No
          Does not include N1 (add `it.N1(norm=norm)`, in the same bands: `bin_spectrum`).
          Accurate to ~1-7% at >= 5 uK'; at 1 uK' EB it overestimates MAP noise by ~7-12% in N0 >~ C^phiphi bands
          (use `calibrate_debias` for precision)."""
+    _no_tracers(mp, "rdn0", res)
     if cal is not None:
         _check_cal_args(cal, norm=norm, edges=edges)
         if mp is not cal.solver or it is not None or spec_res is not None or data is not None:
@@ -1416,6 +1432,7 @@ def mf_noise_bias(mp, res, W=None, *, cal=None, it=None, spec_res=None, res_spli
     With an odd number of mean-field simulations (`res.mf0_n`) the halves hold 2 (n // 2) of them, and the
     estimate is rescaled to the noise of the n-simulation mean field.
     Returns None when there is neither `res_split` nor `res.mf0_split`."""
+    _no_tracers(mp, "mf_noise_bias", res)
     if cal is not None:
         _check_cal_args(cal, norm=norm, edges=edges, fsky=fsky, W=W)
         if it is None and spec_res is None:
@@ -1485,6 +1502,7 @@ def debiased_spectrum(mp, res, W=None, rdn0=None, n1=None, mf_bias="auto", *, ca
     matching `edges`) and `rdn0`, `n1`, `mf_bias` are in the same `norm` and full-sky units.
     `mf_bias="auto"` (default) subtracts `mf_noise_bias` when `res.mf0_split` is available; `None` or `False`
     subtracts nothing. With `cal=`, the calibration fixes `W`, `norm`, `edges`, `fsky`, `it` and `spec_res`."""
+    _no_tracers(mp, "debiased_spectrum", res)
     if cal is not None:
         if rdn0 is not None or n1 is not None:
             raise ValueError("pass either `cal=` (which already includes calibrated N0 + N1) or manual `(W, rdn0, n1)`, not both")
