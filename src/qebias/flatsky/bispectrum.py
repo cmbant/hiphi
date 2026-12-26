@@ -1699,26 +1699,15 @@ class FlatKernels(PackedEstimators):
         does not vanish where the full-sky one does, e.g. temperature curl at L = 1, so pass resp= or use
         Reconstruction.N2_M).  Close to L = 2 lmax the default nq is not enough (15% low at 1.93 lmax for lmax 3000; within
         1% for L <= 1.7 lmax)."""
-        Ls = np.atleast_1d(np.asarray(Ls, float))
-        if Ls.ndim != 1:
-            raise ValueError("Ls must be a 1D sequence of multipoles")
-        if np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
-            raise ValueError("multipoles Ls must be finite and non-negative")
-        # L = 0 is a physical mode of fields other than lens/curl (amp, tau, rot, src), as in N2
-        lmin_L = 1 if (self.x.field in ("lens", "curl") or self.y.field in ("lens", "curl")) else 0
-        pos = Ls >= lmin_L
-        if np.any(pos):
-            self._check_L((float(np.max(Ls[pos])),) * 2, (self.x, self.y), minimum=lmin_L)
-        out = np.zeros(len(Ls), complex)
-        if not np.any(pos):
+        out, ind, Lp = self._outputs(Ls, (self.x, self.y), norm)
+        if not len(ind):
             return out.real
         self = self._loops()
-        Lp = Ls[pos]
         nu = self.N2_Mu(Lp, clpp, nq=nq, qmin=qmin, qmax=qmax, mirror=mirror)
         den = np.array([self._norm(0, self.x, L) * np.conj(self._norm(1, self.y, L)) for L in Lp])
         nf = _fnorm(Lp, norm, self.x.field) * _fnorm(Lp, norm, self.y.field)
         with np.errstate(divide="ignore", invalid="ignore"):
-            out[pos] = np.where(np.abs(den) > 0, nf * nu / np.where(np.abs(den) > 0, den, 1.0), 0.0)
+            out[ind] = np.where(np.abs(den) > 0, nf * nu / np.where(np.abs(den) > 0, den, 1.0), 0.0)
         return _real_arr(out)
 
     def N1(self, Ls, cl, field="lens", norm="kappa", nq=(48, 32), qmin=2.0, qmax=None):
@@ -1729,22 +1718,12 @@ class FlatKernels(PackedEstimators):
         spectrum by rotation, or of a birefringence estimate by itself.  cl: the power spectrum indexed by multipole, to qmax
         (default 2 lmax, where the kernel vanishes beyond; pass a smaller qmax to truncate the lens modes).  norm: of the
         output, for lensing and curl estimators.  Correlations of the field with the unlensed CMB are not included."""
-        Ls = np.atleast_1d(np.asarray(Ls, float))
-        if Ls.ndim != 1:
-            raise ValueError("Ls must be a 1D sequence of multipoles")
-        if np.any(Ls < 0) or not np.all(np.isfinite(Ls)):
-            raise ValueError("multipoles Ls must be finite and non-negative")
-        lmin_L = 1 if (self.x.field in ("lens", "curl") or self.y.field in ("lens", "curl")) else 0
-        pos = Ls >= lmin_L
-        if np.any(pos):
-            self._check_L((float(np.max(Ls[pos])),) * 2, (self.x, self.y), minimum=lmin_L)
-        out = np.zeros(len(Ls), complex)
-        if not np.any(pos):
+        out, ind, Lp = self._outputs(Ls, (self.x, self.y), norm)
+        if not len(ind):
             return out.real
         self = self._loops()
         cl = np.asarray(cl, float)
-        for i in np.flatnonzero(pos):
-            L = Ls[i]
+        for i, L in zip(ind, Lp):
             v = np.array([L + self.shift, 0.0])
             with warnings.catch_warnings():                      # (S3u is not used)
                 warnings.filterwarnings("ignore", message="the response spectra end")

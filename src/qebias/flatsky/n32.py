@@ -38,17 +38,21 @@ from .n2 import FlatN2, _ptr
 
 
 def _sums32(W, X16s, Y1s, X4s, Y46s, X2s, Y3s):
-    """Fused C/SIMD lattice sums for FlatN32.ring32 sharing W = (W_00, W_01, W_10, W_11) (4, nx, ny)."""
+    """Fused C/SIMD lattice sums for FlatN32.ring32 sharing W = (W_00, W_01, W_10, W_11) (4, nx, ny).
+    When Y1s is None (auto-spectrum), Y1 = conj(X4) and Y3 = -conj(X2) are formed in-register."""
     npairs = len(X16s)
     if npairs == 0:
         return np.zeros(0, complex)
-    arrays = [W, *X16s, *Y1s, *X4s, *Y46s, *X2s, *Y3s]
+    is_auto = Y1s is None
+    arrays = [W, *X16s, *X4s, *Y46s, *X2s] if is_auto else [W, *X16s, *Y1s, *X4s, *Y46s, *X2s, *Y3s]
     assert all(a.dtype == W.dtype and a.flags.c_contiguous for a in arrays)
     ptrs = lambda v: (ctypes.c_void_p * npairs)(*(a.ctypes.data for a in v))  # noqa: E731
     out = np.zeros(npairs, complex)
+    p_y1 = ctypes.c_void_p(0) if is_auto else ptrs(Y1s)
+    p_y3 = ctypes.c_void_p(0) if is_auto else ptrs(Y3s)
     call("n32_sum_f" if W.dtype == np.complex64 else "n32_sum_d",
          *(ctypes.c_long(n) for n in W.shape[1:]), _ptr(W), ctypes.c_int(npairs),
-         ptrs(X16s), ptrs(Y1s), ptrs(X4s), ptrs(Y46s), ptrs(X2s), ptrs(Y3s), _ptr(out))
+         ptrs(X16s), p_y1, ptrs(X4s), ptrs(Y46s), ptrs(X2s), p_y3, _ptr(out))
     return out
 
 
@@ -247,7 +251,9 @@ class FlatN32(FlatN2):
     def pair_direct(self, L, q):
         """Brute-force lattice sums (small lattices only, for tests) of the two regions at one polar mode q: as ring32 and ring_P."""
         P = self._prep(L)
-        l1, l2, gx, gy = P["l1"], P["l2"], P["gx"], P["gy"]
+        l2, gx = P["l2"], P["gx"]
+        l1 = np.array([[L + self.shift], [0.0]]) - l2
+        gy = np.conj(gx) if P["gy"] is None else P["gy"]
         q = np.asarray(q, float)[:, None]
         nq = np.hypot(*q)
         tot = 0.0
@@ -276,84 +282,133 @@ class FlatN32(FlatN2):
         return complex(tot), complex(np.einsum("ijn,ckn,icn,jkn->", gx, gy, f1, J))
 
     def _pack_L(self, est, L):
-        return self._pack_est(est, (L + self.shift, 0.0), tuple(self.act))
+        return self._pack_est(est, int(L), tuple(self.act))
 
     # ---- region where q (or P - q) is the smallest ------------------------------------------------------------------
-    def _prep(self, L):
+    def _prep_fft_c(self, idx, arr, inverse, cdt):
+        """2D complex FFTs of arr (m, npts) at idx in-place into a fresh array of dtype cdt (zero extra scratch memory)."""
+        n = self.n
+        out = np.zeros((len(arr), n, n), cdt)
+        rows = self._rows(idx)
+        for o, a in zip(out, arr):
+            o.reshape(-1)[idx] = a
+            self._fft2(o, rows, inverse)
+        return out
+
+    def _prep_fft_r(self, idx, arr, sig, inverse, cdt):
+        """Half-plane r2c FFTs of real (sig=1) or imag (sig=-1) part of arr (m, npts) into a fresh array of dtype cdt."""
+        n, nh = self.n, self.n // 2 + 1
+        rdt = np.float32 if np.dtype(cdt) == np.complex64 else np.float64
+        out = np.zeros((len(arr), n, nh), cdt)
+        b = np.zeros((n, n), rdt)
+        kw = dict(forward=True, nthreads=self.nt, inorm=0)
+        rows = self._rows(idx)
+        for o, a in zip(out, arr):
+            for r in rows:
+                b[r] = 0.0
+            b.reshape(-1)[idx] = a.real if sig == 1 else a.imag
+            for r in rows:
+                ducc0.fft.r2c(b[r], axes=(1,), out=o[r], **kw)
+            ducc0.fft.c2c(o, axes=(0,), out=o, **kw)
+            if inverse:
+                np.conj(o, out=o)
+            if sig == -1:
+                o *= 1j
+        return out
+
+    def _prep(self, L, single=False, h_scale=1.0):
         fb, n, dl = self.fb, self.n, self.dl
         idx, p1, p2 = fb._points(L, dl, n)
         Gx = fb._G(self.x, L, p1, p2)
         Gxs = fb._G(self.x, L, p2, p1)
         gx_sym = 0.5 * (Gx + np.swapaxes(Gxs, 0, 1))
         if self.x is self.y:
-            gy = np.conj(gx_sym)
+            gy_sym = None
+            keep = np.flatnonzero(np.abs(gx_sym).sum((0, 1)) > 0)
             auto = True
         else:
             Gy = fb._G(self.y, L, p1, p2)
             Gys = fb._G(self.y, L, p2, p1)
-            gy = np.conj(0.5 * (Gy + np.swapaxes(Gys, 0, 1)))
-            auto = np.max(np.abs(gx_sym - np.conj(gy)), initial=0.0) <= 1e-12 * np.max(np.abs(gx_sym), initial=0.0)
+            gy_sym = np.conj(0.5 * (Gy + np.swapaxes(Gys, 0, 1)))
+            keep = np.flatnonzero(np.abs(gx_sym).sum((0, 1)) + np.abs(gy_sym).sum((0, 1)) > 0)
+            auto = (len(keep) > 0 and np.max(np.abs(gx_sym[..., keep] - np.conj(gy_sym[..., keep])))
+                    <= 1e-12 * np.max(np.abs(gx_sym[..., keep])))
         auto = auto and self.cs_herm and self._cps_herm
-        keep = np.flatnonzero(np.abs(gx_sym).sum((0, 1)) + np.abs(gy).sum((0, 1)) > 0)
         c = lambda a, t=complex: np.ascontiguousarray(a, dtype=t)  # noqa: E731
         l1, l2 = (c([p["x"][keep], p["y"][keep]], float) for p in (p1, p2))
         u1, u2 = c(self._u(*l1)), c(self._u(*l2))
-        gx, gy = c(gx_sym[..., keep]), c(gy[..., keep])
+        gx = c(gx_sym[..., keep])
+        gy = None if auto else c(gy_sym[..., keep])
         na, grad = len(self.act), self._Hs is None
-        H12 = np.empty((len(keep), 2, (1 if grad else 3) * na ** 2), complex)
+        H2 = np.empty((len(keep), (1 if grad else 3) * na ** 2), complex)
         if len(keep):
-            call("n2_prep_h_c", ctypes.c_long(len(keep)), ctypes.c_int(na), _ptr(self._ca_i32), _ptr(l1), _ptr(l2),
-                 ctypes.c_double(self.shift), ctypes.c_long(len(self._H) - 1), _ptr(self._H), ctypes.c_int(grad), _ptr(H12))
+            call("n2_prep_h_c", ctypes.c_long(len(keep)), ctypes.c_int(na), _ptr(self._ca_i32), _ptr(l2),
+                 ctypes.c_void_p(0), ctypes.c_double(self.shift), ctypes.c_long(len(self._H) - 1), _ptr(self._H),
+                 ctypes.c_int(grad), _ptr(H2))
         sig_x = _spin_conj_sign(gx, self.neg_act) if self.cs_conj else None
         sig_y = sig_x if auto else (_spin_conj_sign(gy, self.neg_act) if self.cs_conj else None)
         use_spin_red = (sig_x is not None and sig_y is not None and self._cps_conj)
         V = self._first(l1) if len(keep) else np.zeros((2, na, na, 0), complex)
         FA = u1[None, :, None] * V
-        HA = -V * np.conj(u1)[None, None]
         GA = c(np.einsum("ijn,aicn->acjn", gx, FA))
-        Y4a = c(np.einsum("ckn,aicn->aikn", gy, HA))
+        Y4a = None if auto else c(np.einsum("ckn,aicn->aikn", gy, -V * np.conj(u1)[None, None]))
+        vscale = float(np.max(np.abs(V), initial=0.0)) or 1.0
+        del V, FA, l1
+        if single and len(keep):
+            top = lambda arr: float(np.max(np.abs(arr), initial=0.0)) or 1.0  # noqa: E731
+            scX = top(gx)
+            scY = scX if auto else top(gy)
+            scale32 = scX * scY * vscale * h_scale
+            gx /= scX
+            GA /= (scX * vscale)
+            H2 /= h_scale
+            if not auto:
+                gy /= scY
+                Y4a /= (scY * vscale)
+        else:
+            scale32 = 1.0
         Ex = self._pack_L(self.x, L)
         Ey = Ex if self.x is self.y else self._pack_L(self.y, L)
-        P = dict(idx=idx[keep], gx=gx, gy=gy, auto=auto, l1=l1, l2=l2, u1=u1, u2=u2, H12=H12,
-                 GA=GA, Y4a=Y4a, vscale=float(np.max(np.abs(V), initial=0.0)) or 1.0,
+        P = dict(idx=idx[keep], gx=gx, gy=gy, auto=auto, l2=l2, u1=u1, u2=u2, H2=H2,
+                 GA=GA, Y4a=Y4a, vscale=vscale, scale32=scale32,
                  sig_x=sig_x, sig_y=sig_y, use_spin_red=use_spin_red, Ex=Ex, Ey=Ey)
         if len(keep) == 0:
             return P
+        cdt = np.complex64 if single else np.complex128
         X4 = gx * u1[:, None] * u2[None]
-        Y1 = gy * np.conj(u1)[:, None] * np.conj(u2)[None]
         X2 = GA * u2[None, None, :]
-        Y3 = Y4a * np.conj(u2)[None, None, :]
+        Y1 = None if auto else (gy * np.conj(u1)[:, None] * np.conj(u2)[None])
+        Y3 = None if auto else (Y4a * np.conj(u2)[None, None, :])
         nh = n // 2 + 1
         if use_spin_red:
             if self.self_pairs:
                 ii, jj = [p[0] for p in self.self_pairs], [p[1] for p in self.self_pairs]
                 n_s = len(self.self_pairs)
-                def rfft_p(arr, sig, inv, tag):
-                    v = arr.real if sig == 1 else arr.imag
-                    h = self._r2c(P["idx"], v.reshape(-1, len(keep)), inverse=inv, tag=tag).copy()
-                    if sig == -1:
-                        h *= 1j
-                    return h
-                P["X4h_self"] = rfft_p(X4[ii, jj], sig_x, True, "p32_x4r").reshape(n_s, n, nh)
-                P["Y1h_self"] = rfft_p(Y1[ii, jj], sig_y, False, "p32_y1r").reshape(n_s, n, nh)
-                P["X2h_self"] = rfft_p(np.swapaxes(X2[:, ii, jj], 0, 1), sig_x, True, "p32_x2r").reshape(n_s, 2, n, nh)
-                P["Y3h_self"] = rfft_p(np.swapaxes(Y3[:, ii, jj], 0, 1), sig_y, False, "p32_y3r").reshape(n_s, 2, n, nh)
+                P["X4h_self"] = self._prep_fft_r(P["idx"], X4[ii, jj], sig_x, True, cdt).reshape(n_s, n, nh)
+                P["X2h_self"] = self._prep_fft_r(P["idx"], np.swapaxes(X2[:, ii, jj], 0, 1).reshape(2 * n_s, -1),
+                                                 sig_x, True, cdt).reshape(n_s, 2, n, nh)
+                if not auto:
+                    P["Y1h_self"] = self._prep_fft_r(P["idx"], Y1[ii, jj], sig_y, False, cdt).reshape(n_s, n, nh)
+                    P["Y3h_self"] = self._prep_fft_r(P["idx"], np.swapaxes(Y3[:, ii, jj], 0, 1).reshape(2 * n_s, -1),
+                                                     sig_y, False, cdt).reshape(n_s, 2, n, nh)
             if self.canon_pairs:
                 ii, jj = [p[0] for p in self.canon_pairs], [p[1] for p in self.canon_pairs]
                 n_c = len(self.canon_pairs)
-                P["X4h_canon"] = self._c2c(P["idx"], X4[ii, jj], inverse=True, tag="p32_x4c").copy().reshape(n_c, n, n)
-                P["Y1h_canon"] = self._c2c(P["idx"], Y1[ii, jj], inverse=False, tag="p32_y1c").copy().reshape(n_c, n, n)
-                P["X2h_canon"] = self._c2c(P["idx"], np.swapaxes(X2[:, ii, jj], 0, 1).reshape(2 * n_c, -1),
-                                           inverse=True, tag="p32_x2c").copy().reshape(n_c, 2, n, n)
-                P["Y3h_canon"] = self._c2c(P["idx"], np.swapaxes(Y3[:, ii, jj], 0, 1).reshape(2 * n_c, -1),
-                                           inverse=False, tag="p32_y3c").copy().reshape(n_c, 2, n, n)
+                P["X4h_canon"] = self._prep_fft_c(P["idx"], X4[ii, jj], True, cdt).reshape(n_c, n, n)
+                P["X2h_canon"] = self._prep_fft_c(P["idx"], np.swapaxes(X2[:, ii, jj], 0, 1).reshape(2 * n_c, -1),
+                                                  True, cdt).reshape(n_c, 2, n, n)
+                if not auto:
+                    P["Y1h_canon"] = self._prep_fft_c(P["idx"], Y1[ii, jj], False, cdt).reshape(n_c, n, n)
+                    P["Y3h_canon"] = self._prep_fft_c(P["idx"], np.swapaxes(Y3[:, ii, jj], 0, 1).reshape(2 * n_c, -1),
+                                                      False, cdt).reshape(n_c, 2, n, n)
         else:
-            P["X4h"] = self._c2c(P["idx"], X4.reshape(na * na, -1), inverse=True, tag="p32_x4g").copy().reshape(na * na, n, n)
-            P["Y1h"] = self._c2c(P["idx"], Y1.reshape(na * na, -1), inverse=False, tag="p32_y1g").copy().reshape(na * na, n, n)
-            P["X2h"] = self._c2c(P["idx"], X2.reshape(2, na * na, -1).transpose(1, 0, 2).reshape(2 * na * na, -1),
-                                 inverse=True, tag="p32_x2g").copy().reshape(na * na, 2, n, n)
-            P["Y3h"] = self._c2c(P["idx"], Y3.reshape(2, na * na, -1).transpose(1, 0, 2).reshape(2 * na * na, -1),
-                                 inverse=False, tag="p32_y3g").copy().reshape(na * na, 2, n, n)
+            P["X4h"] = self._prep_fft_c(P["idx"], X4.reshape(na * na, -1), True, cdt).reshape(na * na, n, n)
+            P["X2h"] = self._prep_fft_c(P["idx"], X2.reshape(2, na * na, -1).transpose(1, 0, 2).reshape(2 * na * na, -1),
+                                        True, cdt).reshape(na * na, 2, n, n)
+            if not auto:
+                P["Y1h"] = self._prep_fft_c(P["idx"], Y1.reshape(na * na, -1), False, cdt).reshape(na * na, n, n)
+                P["Y3h"] = self._prep_fft_c(P["idx"], Y3.reshape(2, na * na, -1).transpose(1, 0, 2).reshape(2 * na * na, -1),
+                                            False, cdt).reshape(na * na, 2, n, n)
         return P
 
     def _conj(self, C):
@@ -386,10 +441,12 @@ class FlatN32(FlatN2):
         ij = [i32([p[k] for p in prs]) for prs in (self_pairs, pairs) for k in (0, 1)]
         qv = np.ascontiguousarray(q, dtype=float)
         H32 = self._H if self._H32 is None else self._H32
+        gy_p = ctypes.c_void_p(0) if P["gy"] is None else _ptr(P["gy"])
+        y4_p = ctypes.c_void_p(0) if P["Y4a"] is None else _ptr(P["Y4a"])
         call("n32_links_c", ctypes.c_long(npts), ctypes.c_int(len(self.act)), _ptr(self._ca_i32),
-             *(_ptr(P[k]) for k in ("l2", "u1", "u2", "gx", "gy", "GA", "Y4a")),
+             _ptr(P["l2"]), _ptr(P["u1"]), _ptr(P["u2"]), _ptr(P["gx"]), gy_p, _ptr(P["GA"]), y4_p,
              _ptr(qv), ctypes.c_double(self.shift), ctypes.c_long(len(H32) - 1), _ptr(H32),
-             ctypes.c_int(self._Hs is None), _ptr(P["H12"]),
+             ctypes.c_int(self._Hs is None), _ptr(P["H2"]),
              ctypes.c_int(len(self_pairs)), _ptr(ij[0]), _ptr(ij[1]), ctypes.c_int(sig_x), ctypes.c_int(sig_y),
              _ptr(xs), _ptr(ys),
              ctypes.c_int(len(pairs)), _ptr(ij[2]), _ptr(ij[3]), _ptr(xc), _ptr(yc), ctypes.c_int(single))
@@ -409,46 +466,50 @@ class FlatN32(FlatN2):
         else:
             Wh_full = Wh.reshape(4, self.n, self.n)
             Wh_half = Wh_full[:, :, :self.n // 2 + 1]
-        idx, n, nh = P["idx"], self.n, self.n // 2 + 1
+        idx, n = P["idx"], self.n
         dt, rdt = Wh_full.dtype, Wh_full.real.dtype
+        auto = P["auto"]
         total = 0.0 + 0.0j
 
+        # Transform and sum one spin pair at a time so each worker holds only 2 x 6 planes (not 2 x 6 x npairs)
         if not P["use_spin_red"]:
             na = len(self.act)
             pairs = [(i, j) for i in range(na) for j in range(na)]
             _, _, xc, yc = self._links32(P, q, [], pairs, dtype=dt)
-            hX = self._c2c(idx, xc.reshape(6 * na * na, -1), inverse=True, tag="x32_g", dtype=dt).reshape(na * na, 6, n, n)
-            hY = self._c2c(idx, yc.reshape(6 * na * na, -1), inverse=False, tag="y32_g", dtype=dt).reshape(na * na, 6, n, n)
-            out = _sums32(Wh_full, [hX[p] for p in range(na * na)], [P["Y1h"][p] for p in range(na * na)],
-                          [P["X4h"][p] for p in range(na * na)], [hY[p] for p in range(na * na)],
-                          [P["X2h"][p] for p in range(na * na)], [P["Y3h"][p] for p in range(na * na)])
-            return complex(np.sum(out)) / n ** 2
+            for p in range(na * na):
+                hX = self._c2c(idx, xc[p], inverse=True, tag="x32_c", dtype=dt)
+                hY = self._c2c(idx, yc[p], inverse=False, tag="y32_c", dtype=dt)
+                y1p = None if auto else [P["Y1h"][p]]
+                y3p = None if auto else [P["Y3h"][p]]
+                total += _sums32(Wh_full, [hX], y1p, [P["X4h"][p]], [hY], [P["X2h"][p]], y3p)[0]
+            return complex(total) / n ** 2
 
         sx, sy = P["sig_x"], P["sig_y"]
         sign = sx * sy
         n_self, n_can = len(self.self_pairs), len(self.canon_pairs)
         xs, ys, xc, yc = self._links32(P, q, self.self_pairs, self.canon_pairs, sx, sy, dt)
         if n_self:
-            def half(v, sig, inv, tag):
-                h = self._r2c(idx, v.reshape(6 * n_self, -1), inverse=inv, tag=tag, dtype=rdt).reshape(n_self, 6, n, nh)
-                if sig == -1:
-                    h *= 1j
-                return h
             W = np.ascontiguousarray(Wh_half * self._r2c_wt.astype(rdt))
-            hX = half(xs, sx, True, "x32_r")
-            hY = half(ys, sy, False, "y32_r")
-            out = _sums32(W, [hX[p] for p in range(n_self)], [P["Y1h_self"][p] for p in range(n_self)],
-                          [P["X4h_self"][p] for p in range(n_self)], [hY[p] for p in range(n_self)],
-                          [P["X2h_self"][p] for p in range(n_self)], [P["Y3h_self"][p] for p in range(n_self)])
-            v = np.sum(out)
+            v = 0.0j
+            for p in range(n_self):
+                hX = self._r2c(idx, xs[p], inverse=True, tag="x32_r", dtype=rdt)
+                if sx == -1:
+                    hX *= 1j
+                hY = self._r2c(idx, ys[p], inverse=False, tag="y32_r", dtype=rdt)
+                if sy == -1:
+                    hY *= 1j
+                y1p = None if auto else [P["Y1h_self"][p]]
+                y3p = None if auto else [P["Y3h_self"][p]]
+                v += _sums32(W, [hX], y1p, [P["X4h_self"][p]], [hY], [P["X2h_self"][p]], y3p)[0]
             total += v.real if sign == 1 else 1j * v.imag
         if n_can:
-            hX = self._c2c(idx, xc.reshape(6 * n_can, -1), inverse=True, tag="x32_c", dtype=dt).reshape(n_can, 6, n, n)
-            hY = self._c2c(idx, yc.reshape(6 * n_can, -1), inverse=False, tag="y32_c", dtype=dt).reshape(n_can, 6, n, n)
-            out = _sums32(Wh_full, [hX[p] for p in range(n_can)], [P["Y1h_canon"][p] for p in range(n_can)],
-                          [P["X4h_canon"][p] for p in range(n_can)], [hY[p] for p in range(n_can)],
-                          [P["X2h_canon"][p] for p in range(n_can)], [P["Y3h_canon"][p] for p in range(n_can)])
-            v = np.sum(out)
+            v = 0.0j
+            for p in range(n_can):
+                hX = self._c2c(idx, xc[p], inverse=True, tag="x32_c", dtype=dt)
+                hY = self._c2c(idx, yc[p], inverse=False, tag="y32_c", dtype=dt)
+                y1p = None if auto else [P["Y1h_canon"][p]]
+                y3p = None if auto else [P["Y3h_canon"][p]]
+                v += _sums32(Wh_full, [hX], y1p, [P["X4h_canon"][p]], [hY], [P["X2h_canon"][p]], y3p)[0]
             total += 2 * v.real if sign == 1 else 2j * v.imag
         return complex(total) / n ** 2
 
@@ -487,44 +548,58 @@ class FlatN32(FlatN2):
         return out[0], np.conj(out[1])
 
     def _tensor_c(self, p):
-        """H_xx, H_xy, H_yy at p (2, npts) via C n2_prep_h_c: (3, na, na, npts)."""
+        """H_xx, H_xy, H_yy at p (2, npts) via single-point C n2_prep_h_c: (3, na, na, npts)."""
         npts = p.shape[1]
         na = len(self.act)
         if npts == 0:
             return np.zeros((3, na, na, 0), complex)
         grad = self._Hs is None
         p_c = np.ascontiguousarray(p, dtype=float)
-        H12 = np.empty((npts, 2, (1 if grad else 3) * na ** 2), complex)
-        call("n2_prep_h_c", ctypes.c_long(npts), ctypes.c_int(na), _ptr(self._ca_i32), _ptr(p_c), _ptr(p_c),
-             ctypes.c_double(self.shift), ctypes.c_long(len(self._H) - 1), _ptr(self._H), ctypes.c_int(grad), _ptr(H12))
+        H1 = np.empty((npts, (1 if grad else 3) * na ** 2), complex)
+        call("n2_prep_h_c", ctypes.c_long(npts), ctypes.c_int(na), _ptr(self._ca_i32), _ptr(p_c), ctypes.c_void_p(0),
+             ctypes.c_double(self.shift), ctypes.c_long(len(self._H) - 1), _ptr(self._H), ctypes.c_int(grad), _ptr(H1))
         if grad:
-            M = H12[:, 0, :].reshape(npts, na, na).transpose(1, 2, 0)
+            M = H1.reshape(npts, na, na).transpose(1, 2, 0)
             return np.stack([p_c[0] * p_c[0], p_c[0] * p_c[1], p_c[1] * p_c[1]])[:, None, None] * M[None]
-        return H12[:, 0, :].reshape(npts, 3, na, na).transpose(1, 2, 3, 0)
+        return H1.reshape(npts, 3, na, na).transpose(1, 2, 3, 0)
 
     def _H_lattice(self, single=False):
-        """FFTs of unique (i, j) entries of H_xx, H_xy, H_yy on the p lattice, conjugated for correlations."""
+        """FFTs of unique (i, j) entries of H_xx, H_xy, H_yy on the p lattice, conjugated for correlations
+        (evaluated in row chunks to keep peak memory small at high lmax)."""
         key = bool(single)
         if key not in self._Hhat_cache:
             n = self.n_P
-            p = np.stack([self._pxP, self._pyP])
-            H = self._tensor_c(p)                                   # (3, na, na, n*n)
-            sc = float(np.max(np.abs(H), initial=0.0)) or 1.0
-            scale = sc if key else 1.0
-            H = H / scale
+            if key:
+                l2 = (np.arange(len(self._H), dtype=float) + self.shift) ** 2
+                sc = float(np.max(np.abs(self._H) * l2.reshape((-1,) + (1,) * (self._H.ndim - 1)), initial=0.0))
+                scale = sc if sc > 0.0 else 1.0
+            else:
+                scale = 1.0
+            inv_sc = 1.0 / scale
             rdt = np.float32 if key else np.float64
             cdt = np.complex64 if key else np.complex128
-            h_real = []
-            for i, j, _ in self._hp_real:
-                hr = np.ascontiguousarray(H[:, i, j].real.reshape(3, n, n), dtype=rdt)
-                # inverse r2c: conj(r2c(H)) / n^2 -> matches c2r(..., forward=True)
-                hh = np.conj(ducc0.fft.r2c(hr, axes=(-2, -1), forward=True, nthreads=self.nt, inorm=2))
-                h_real.append(np.ascontiguousarray(hh, dtype=cdt))
+            hr_bufs = [np.empty((3, n, n), rdt) for _ in self._hp_real]
+            hc_bufs = [np.empty((3, n, n), cdt) for _ in self._hp_cplx]
+            kP_p = (np.fft.fftfreq(n, 1.0 / n) + 0.5) * self.dl
+            chunk = max(1, min(n, 64))
+            for r0 in range(0, n, chunk):
+                r1 = min(n, r0 + chunk)
+                px, py = np.meshgrid(kP_p[r0:r1], kP_p, indexing="ij")
+                H = self._tensor_c(np.stack([px.ravel(), py.ravel()]))
+                if inv_sc != 1.0:
+                    H *= inv_sc
+                nr = r1 - r0
+                for buf, (i, j, _) in zip(hr_bufs, self._hp_real):
+                    buf[:, r0:r1, :] = H[:, i, j].real.reshape(3, nr, n)
+                for buf, (i, j, _) in zip(hc_bufs, self._hp_cplx):
+                    buf[:, r0:r1, :] = H[:, i, j].reshape(3, nr, n)
+            h_real = [np.ascontiguousarray(np.conj(ducc0.fft.r2c(buf, axes=(-2, -1), forward=True, nthreads=self.nt, inorm=2)),
+                                           dtype=cdt) for buf in hr_bufs]
+            del hr_bufs
             h_cplx = []
-            for i, j, _ in self._hp_cplx:
-                hc = np.ascontiguousarray(H[:, i, j].reshape(3, n, n), dtype=cdt)
-                hh = ducc0.fft.c2c(hc, axes=(-2, -1), forward=False, nthreads=self.nt, inorm=2)
-                h_cplx.append(np.ascontiguousarray(hh, dtype=cdt))
+            for buf in hc_bufs:
+                ducc0.fft.c2c(buf, axes=(-2, -1), forward=False, nthreads=self.nt, inorm=2, out=buf)
+                h_cplx.append(buf)
             self._Hhat_cache[key] = (scale, h_real, h_cplx)
         return self._Hhat_cache[key]
 
@@ -549,6 +624,7 @@ class FlatN32(FlatN2):
             c[nh:, 0] = c_h[n_rem:0:-1, 0]
             c[nh:, 1:] = c_h[n_rem:0:-1, :0:-1]
         W = np.stack([qx * ax * c, (qx * ay + qy * ax) * c, qy * ay * c])           # contracted with H_xx, H_xy, H_yy
+        del qx, qy, ax, ay, c
         pts = self._points_P(P)
         na, idx = len(self.act), pts["idx"]
         Wsum = W.sum((1, 2))
@@ -557,7 +633,9 @@ class FlatN32(FlatN2):
         w_scale = (float(np.max(np.abs(W), initial=0.0)) or 1.0) if single else 1.0
         rdt = np.float32 if single else np.float64
         Ws = np.ascontiguousarray(W / w_scale, dtype=rdt)
+        del W
         Wh_half = ducc0.fft.r2c(Ws, axes=(-2, -1), forward=True, nthreads=self.nt, inorm=0)
+        del Ws
         Wh_full = _expand_r2c(Wh_half, n) if self._hp_cplx else None
         T = np.empty((na, na, len(idx)), complex)
         sc_tot = w_scale * h_scale
@@ -572,9 +650,13 @@ class FlatN32(FlatN2):
             t_cc = np.conj(t_c)
             for ti, tj, is_c in grp:
                 T[ti, tj] = t_cc if is_c else t_c
+        del Wh_half, Wh_full
         # the terms H(l2 + q) and H(l4 - q) are equal by the symmetry q <-> P - q of the lattice
-        J = np.einsum("a,aijn->ijn", Wsum, self._tensor_c(pts["l2"]) + self._tensor_c(pts["l4"])) - 2 * T
-        J = self._u(*pts["l2"])[:, None] * J * np.conj(self._u(*pts["l4"]))[None]
+        J = -2.0 * T
+        del T
+        for lp_pts in (pts["l2"], pts["l4"]):
+            J += np.einsum("a,aijn->ijn", Wsum, self._tensor_c(lp_pts))
+        J *= self._u(*pts["l2"])[:, None] * np.conj(self._u(*pts["l4"]))[None]
         pts["J_T"] = np.ascontiguousarray(J.transpose(2, 0, 1), dtype=np.complex128)
         return pts, J
 
@@ -608,20 +690,32 @@ class FlatN32(FlatN2):
         return complex(out_re.value, out_im.value)
 
     # ---- driver ---------------------------------------------------------------------------------------------------------
-    def N32u(self, Ls, nq=(24, 12), half=None, batch=8, single=True, verbose=False):
+    def _default_batch(self, single):
+        """Batch size keeping prepared per-L tables under ~280 MB (up to 8; e.g. 8 at lmax 3000, 4 for GMV at lmax 5000)."""
+        na = len(self.act)
+        n_s, n_c = len(self.self_pairs), len(self.canon_pairs)
+        npts = min(self.n * self.n, int(np.pi * (self.lmax / self.dl) ** 2))
+        mult_y = 1 if (self.x is self.y and self.cs_herm and self._cps_herm) else 2
+        fft_b = mult_y * (3 * n_c * self.n * self.n + 3 * n_s * self.n * (self.n // 2 + 1)) * (8 if single else 16)
+        pts_b = npts * ((1 if self._Hs is None else 3) * na * na + mult_y * 3 * na * na) * 16
+        return max(1, min(8, int(280_000_000 // max(1, fft_b + pts_b))))
+
+    def N32u(self, Ls, nq=(24, 12), half=None, batch=None, single=True, verbose=False):
         """Unnormalized pair term at the integer multipoles Ls (complex array).  nq: polar grid of the smallest lens mode
         (Gauss-Legendre points in sqrt(q), angles over the circle, a multiple of 4); half: use reflection symmetry q_y -> -q_y
         (and q -> -q conjugate symmetry for auto-spectra, reducing to one quadrant) when True, disable all angular folding
-        when False, or check automatically when None; batch: number of L done together (limiting memory); single: transforms
-        and lattice sums in single precision (within ~1e-5 of double precision)."""
+        when False, or check automatically when None; batch: number of L done together (default None: up to 8, capped to
+        limit memory at high lmax); single: transforms and lattice sums in single precision (within ~1e-5 of double precision)."""
         Ls = self.fb._check_out(Ls, self.x, self.y)
         if len(Ls) == 0 or not self.act:
             return np.zeros(len(Ls), complex)
-        if int(batch) < 1:
+        bsize = self._default_batch(single) if batch is None else int(batch)
+        if bsize < 1:
             raise ValueError("batch must be at least 1")
-        if len(Ls) > batch:
-            return np.concatenate([self.N32u(Ls[i:i + int(batch)], nq=nq, half=half, batch=batch, single=single, verbose=verbose)
-                                   for i in range(0, len(Ls), int(batch))])
+        if len(Ls) > bsize:
+            nb = (len(Ls) + bsize - 1) // bsize
+            return np.concatenate([self.N32u(chunk, nq=nq, half=half, batch=bsize, single=single, verbose=verbose)
+                                   for chunk in np.array_split(Ls, nb)])
         nr, nphi = nq
         if nphi % 4 or nphi < 4:
             raise ValueError("the angular node count must be a multiple of 4")
@@ -629,95 +723,90 @@ class FlatN32(FlatN2):
         a, b = np.sqrt(self.qmin), np.sqrt(self.qmax)
         tq = 0.5 * (b - a) * (xg + 1) + a
         rq, wr = tq ** 2, 0.5 * (b - a) * wg * 2 * tq ** 3 * 2 * np.pi / nphi
-        preps = {L: self._prep(L) for L in Ls}
-        self._H_lattice(single=single)
-        all_auto = all(P["auto"] for P in preps.values())
-        if half is False:
-            refl, use_auto = False, False
-        elif half is True:
-            refl, use_auto = True, all_auto
-        else:
-            probe_cache = {}
-
-            def probe_val(L, P, q):
-                key = (float(q[0]), float(q[1]))
-                if key not in probe_cache:
-                    probe_cache[key] = (self.kernels32(q), self.loop_P(q))
-                Wh, loop = probe_cache[key]
-                return self.ring32(L, q, P, Wh) + self.ring_P(L, q, loop, P_prep=P)
-
-            zero = lambda P: P["Ex"][0].nterms == 0 or P["Ey"][0].nterms == 0       # noqa: E731 (h_L = 0)
-            refl = all(zero(P) or self._reflects(lambda q: probe_val(L, P, q), rq, len(P["idx"]) == 0) for L, P in preps.items())
-            use_auto = all_auto
-
-        phis = (np.arange(nphi) + 0.5) * 2 * np.pi / nphi
-        if use_auto and refl:
-            # First quadrant only: q -> -q conjugates (2 Re) and q_y -> -q_y reflects (x 2) -> 4 Re
-            modes = [(r, w * 4, ph, True) for r, w in zip(rq, wr) for ph in phis if ph < np.pi / 2]
-        elif use_auto:
-            # Half circle: q -> -q conjugates -> 2 Re
-            modes = [(r, w * 2, ph, True) for r, w in zip(rq, wr) for ph in phis if ph < np.pi]
-        elif refl:
-            # Upper half circle: q_y -> -q_y reflects -> x 2
-            modes = [(r, w * 2, ph, False) for r, w in zip(rq, wr) for ph in phis if ph < np.pi]
-        else:
-            modes = [(r, w, ph, False) for r, w in zip(rq, wr) for ph in phis]
-        if verbose:
-            print(f"N32u: L = {Ls[0]}..{Ls[-1]}, {len(modes)} lens modes (single={single})", flush=True)
-
-        # In single precision scale ring32 arrays to ~1 against overflow and underflow
-        scale32 = dict.fromkeys(Ls, 1.0)
-        H_work = self._H
         top = lambda arr: float(np.max(np.abs(arr), initial=0.0)) or 1.0  # noqa: E731
-        if single:
-            hs = top(H_work)
-            H_work = H_work / hs
-            for L, P in preps.items():
-                if len(P["idx"]) == 0:
-                    continue
-                scX, scY, scV = top(P["gx"]), top(P["gy"]), P["vscale"]
-                scale32[L] = scX * scY * scV * hs
-                P["gx"] = P["gx"] / scX
-                P["gy"] = P["gy"] / scY
-                P["GA"] = P["GA"] / (scX * scV)
-                P["Y4a"] = P["Y4a"] / (scY * scV)
-                P["H12"] = P["H12"] / hs
-                for k in list(P):
-                    if k.startswith("X4h"):
-                        P[k] = (P[k] / scX).astype(np.complex64)
-                    elif k.startswith("Y1h"):
-                        P[k] = (P[k] / scY).astype(np.complex64)
-                    elif k.startswith("X2h"):
-                        P[k] = (P[k] / (scX * scV)).astype(np.complex64)
-                    elif k.startswith("Y3h"):
-                        P[k] = (P[k] / (scY * scV)).astype(np.complex64)
+        hs = top(self._H) if single else 1.0
+        H_work = (self._H / hs) if single else self._H
+        preps = {L: self._prep(L, single=single, h_scale=hs) for L in dict.fromkeys(Ls)}
+        self._H_lattice(single=single)
+        zero = lambda P: P["Ex"][0].nterms == 0 or P["Ey"][0].nterms == 0       # noqa: E731 (h_L = 0)
+        all_auto = all(zero(P) or P["auto"] for P in preps.values())
+        prev_single = self._single
+        self._single = single
+        try:
+            if half is False:
+                refl, use_auto = False, False
+            elif half is True:
+                refl, use_auto = True, all_auto
+            else:
+                mp = self._worker(self._nt)
+                mp._H32 = H_work
+                mp._single = single
+                probe_cache = {}
 
-        meas = self.dl ** 2 / (2 * np.pi) ** 2
+                def probe_val(L, P, q):
+                    key = (float(q[0]), float(q[1]))
+                    if key not in probe_cache:
+                        Wh = mp.kernels32(q)
+                        if single:
+                            ws = top(Wh[1])
+                            Wh = tuple((x / ws).astype(np.complex64) for x in Wh)
+                        else:
+                            ws = 1.0
+                        probe_cache[key] = (Wh, ws, mp.loop_P(q))
+                    Wh, ws, loop = probe_cache[key]
+                    return ws * P["scale32"] * mp.ring32(L, q, P, Wh) + mp.ring_P(L, q, loop, P_prep=P)
 
-        def work(modes_, nthreads=1):
-            m = self._worker(nthreads)
-            m._H32 = H_work
-            m._single = single
-            out = np.zeros(len(Ls), complex)
-            for r, w, ph, take_re in modes_:
-                q = r * np.array([np.cos(ph), np.sin(ph)])
-                Wh = m.kernels32(q)
-                if single:
-                    ws = top(Wh[1])
-                    Wh = tuple((a / ws).astype(np.complex64) for a in Wh)
-                else:
-                    ws = 1.0
-                loop = m.loop_P(q)
-                for i, L in enumerate(Ls):
-                    P_L = preps[L]
-                    v = ws * scale32[L] * m.ring32(L, q, P_L, Wh) + m.ring_P(L, q, loop, P_prep=P_L)
-                    out[i] += w * (v.real if take_re else v)
-            return out
+                tol = 1e-5 if single else 1e-8
+                refl = all(zero(P) or self._reflects(lambda q: probe_val(L, P, q), rq, len(P["idx"]) == 0, tol=tol)
+                           for L, P in preps.items())
+                use_auto = all_auto
+                del probe_cache, mp
 
-        nt = max(1, min(self.nt, len(modes)))
-        if nt > 1:
-            with ThreadPoolExecutor(nt) as pool:
-                out = sum(pool.map(work, [modes[i::nt] for i in range(nt)]))
-        else:
-            out = work(modes, self._nt)
+            phis = (np.arange(nphi) + 0.5) * 2 * np.pi / nphi
+            if use_auto and refl:
+                # First quadrant only: q -> -q conjugates (2 Re) and q_y -> -q_y reflects (x 2) -> 4 Re
+                modes = [(r, w * 4, ph, True) for r, w in zip(rq, wr) for ph in phis if ph < np.pi / 2]
+            elif use_auto:
+                # Half circle: q -> -q conjugates -> 2 Re
+                modes = [(r, w * 2, ph, True) for r, w in zip(rq, wr) for ph in phis if ph < np.pi]
+            elif refl:
+                # Upper half circle: q_y -> -q_y reflects -> x 2
+                modes = [(r, w * 2, ph, False) for r, w in zip(rq, wr) for ph in phis if ph < np.pi]
+            else:
+                modes = [(r, w, ph, False) for r, w in zip(rq, wr) for ph in phis]
+            if verbose:
+                print(f"N32u: L = {Ls[0]}..{Ls[-1]}, {len(modes)} lens modes (single={single})", flush=True)
+
+            meas = self.dl ** 2 / (2 * np.pi) ** 2
+
+            def work(modes_, nthreads=1):
+                m = self._worker(nthreads)
+                m._H32 = H_work
+                m._single = single
+                out = np.zeros(len(Ls), complex)
+                for r, w, ph, take_re in modes_:
+                    q = r * np.array([np.cos(ph), np.sin(ph)])
+                    Wh = m.kernels32(q)
+                    if single:
+                        ws = top(Wh[1])
+                        Wh = tuple((x / ws).astype(np.complex64) for x in Wh)
+                    else:
+                        ws = 1.0
+                    loop = m.loop_P(q)
+                    for i, L in enumerate(Ls):
+                        P_L = preps[L]
+                        if zero(P_L):
+                            continue
+                        v = ws * P_L["scale32"] * m.ring32(L, q, P_L, Wh) + m.ring_P(L, q, loop, P_prep=P_L)
+                        out[i] += w * (v.real if take_re else v)
+                return out
+
+            nt = max(1, min(self.nt, len(modes)))
+            if nt > 1:
+                with ThreadPoolExecutor(nt) as pool:
+                    out = sum(pool.map(work, [modes[i::nt] for i in range(nt)]))
+            else:
+                out = work(modes, self._nt)
+        finally:
+            self._single = prev_single
         return 2 * out * meas ** 2 / (2 * np.pi) ** 2

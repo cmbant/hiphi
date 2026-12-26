@@ -2348,10 +2348,12 @@ int n2_prep_h_c(long np, int na, const int *ca, const double *l1, const double *
     if (na > N2_MAX) return 1;
     const int nn = na * na;
     const int hstride = is_grad ? nn : 3 * nn;
+    const int ns = l2 != NULL ? 2 : 1;
     for (long n = 0; n < np; n++) {
-        const double xs[2] = {l1[n], l2[n]}, ys[2] = {l1[np + n], l2[np + n]};
-        for (int s = 0; s < 2; s++) {
-            zc *dst = H12 + (size_t)(2 * n + s) * hstride;
+        const double xs[2] = {l1[n], l2 != NULL ? l2[n] : 0.0};
+        const double ys[2] = {l1[np + n], l2 != NULL ? l2[np + n] : 0.0};
+        for (int s = 0; s < ns; s++) {
+            zc *dst = H12 + (size_t)(ns * n + s) * hstride;
             const double px = xs[s], py = ys[s];
             const double r = sqrt(px * px + py * py), t = r - shift;
             if (t > top || r == 0.0) {
@@ -2700,15 +2702,17 @@ int tab_bispec_eval_c(long npts, const double *L1, const double *L2, const doubl
 /* ---- lattice link assembly and sums of N^(3/2) pair term (n32.py) --------------------------------------------------
    n32_links_c: for the region where q (or P - q) is smallest, builds the 6 x-side fields [X1_00, X1_01, X1_10, X1_11,
    X3_0, X3_1] and 6 y-side fields [Y4_00, Y4_01, Y4_10, Y4_11, Y2_0, Y2_1] for each spin pair (self_pairs as real/imag
-   scalars for r2c FFTs, canon/general pairs as complex). */
+   scalars for r2c FFTs, canon/general pairs as complex).  When gy == NULL (auto-spectrum with Hermitian spectra),
+   gyn = conj(gxn) and y4n = -conj(gan) are computed directly without loading gy or Y4a.  H2 has stride 1 * hstride. */
 int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, const zc *u2,
                 const zc *gx, const zc *gy, const zc *GA, const zc *Y4a,
-                const double *q, double shift, long top, const zc *H, int is_grad, const zc *H12,
+                const double *q, double shift, long top, const zc *H, int is_grad, const zc *H2,
                 int n_self, const int *pi_s, const int *pj_s, int sig_x, int sig_y, void *out_xs, void *out_ys,
                 int n_can, const int *pi_c, const int *pj_c, void *out_xc, void *out_yc, int single)
 {
     if (na > N2_MAX) return 1;
     const int nn = na * na, hstride = is_grad ? nn : 3 * nn;
+    const int is_auto = (gy == NULL);
     for (long n = 0; n < np; n++) {
         zc V0[2][N2_MAX][N2_MAX], VF[2][N2_MAX][N2_MAX], VH[2][N2_MAX][N2_MAX];
         zc FB[2][N2_MAX][N2_MAX], HB[2][N2_MAX][N2_MAX];
@@ -2716,7 +2720,7 @@ int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, 
         zc gxn[N2_MAX][N2_MAX], gyn[N2_MAX][N2_MAX];
         zc gan[2][N2_MAX][N2_MAX], y4n[2][N2_MAX][N2_MAX];
         const double x = l2[n], y = l2[np + n];
-        const zc *h = H12 + (size_t)(2 * n + 1) * hstride;             /* s = 1: l2 */
+        const zc *h = H2 + (size_t)n * hstride;                        /* H at l2 */
         if (is_grad) {
             const double dot = q[0] * x + q[1] * y, fx = dot * x, fy = dot * y;
             for (int i = 0; i < na; i++)
@@ -2744,11 +2748,17 @@ int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, 
             for (int j = 0; j < na; j++) {
                 const long idx = (i * na + j) * np + n;
                 gxn[i][j] = gx[idx];
-                gyn[i][j] = gy[idx];
                 gan[0][i][j] = GA[idx];
                 gan[1][i][j] = GA[nn * np + idx];
-                y4n[0][i][j] = Y4a[idx];
-                y4n[1][i][j] = Y4a[nn * np + idx];
+                if (is_auto) {
+                    gyn[i][j] = conj(gxn[i][j]);
+                    y4n[0][i][j] = -conj(gan[0][i][j]);
+                    y4n[1][i][j] = -conj(gan[1][i][j]);
+                } else {
+                    gyn[i][j] = gy[idx];
+                    y4n[0][i][j] = Y4a[idx];
+                    y4n[1][i][j] = Y4a[nn * np + idx];
+                }
             }
         }
         for (int b = 0; b < 2; b++)
@@ -2807,13 +2817,45 @@ int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, 
    for each pair t in 0..npairs-1,
      out[t] = sum_{a,b} W[2*a+b] * (X1[2*a+b] * Y1 + X2[a] * Y2[b] + X3[b] * Y3[a] + X4 * Y4[2*a+b]),
    with X16 = (X1_00, X1_01, X1_10, X1_11, X3_0, X3_1), Y46 = (Y4_00, Y4_01, Y4_10, Y4_11, Y2_0, Y2_1),
-   X2 = (X2_0, X2_1), Y3 = (Y3_0, Y3_1). */
+   X2 = (X2_0, X2_1), Y3 = (Y3_0, Y3_1).  When Y1 == NULL (auto-spectrum), Y1 = conj(X4) and Y3 = -conj(X2). */
+#define N32_SUM_INNER(real, Y1_LOAD, Y3_LOAD)                                                                          \
+    _Pragma("omp simd reduction(+:sr,si)")                                                                             \
+    for (long k = 0; k < nr; k += 2) {                                                                                 \
+        real x4r = x4[k], x4i = x4[k + 1];                                                                             \
+        real x20r = x20[k], x20i = x20[k + 1], x21r = x21[k], x21i = x21[k + 1];                                       \
+        Y1_LOAD                                                                                                        \
+        Y3_LOAD                                                                                                        \
+        real y20r = y20[k], y20i = y20[k + 1], y21r = y21[k], y21i = y21[k + 1];                                       \
+        real x30r = x30[k], x30i = x30[k + 1], x31r = x31[k], x31i = x31[k + 1];                                       \
+        real p0r = (x10[k] * y1r - x10[k + 1] * y1i) + (x20r * y20r - x20i * y20i)                                     \
+                 + (x30r * y30r - x30i * y30i) + (x4r * y40[k] - x4i * y40[k + 1]);                                    \
+        real p0i = (x10[k] * y1i + x10[k + 1] * y1r) + (x20r * y20i + x20i * y20r)                                     \
+                 + (x30r * y30i + x30i * y30r) + (x4r * y40[k + 1] + x4i * y40[k]);                                    \
+        real p1r = (x11[k] * y1r - x11[k + 1] * y1i) + (x20r * y21r - x20i * y21i)                                     \
+                 + (x31r * y30r - x31i * y30i) + (x4r * y41[k] - x4i * y41[k + 1]);                                    \
+        real p1i = (x11[k] * y1i + x11[k + 1] * y1r) + (x20r * y21i + x20i * y21r)                                     \
+                 + (x31r * y30i + x31i * y30r) + (x4r * y41[k + 1] + x4i * y41[k]);                                    \
+        real p2r = (x12[k] * y1r - x12[k + 1] * y1i) + (x21r * y20r - x21i * y20i)                                     \
+                 + (x30r * y31r - x30i * y31i) + (x4r * y42[k] - x4i * y42[k + 1]);                                    \
+        real p2i = (x12[k] * y1i + x12[k + 1] * y1r) + (x21r * y20i + x21i * y20r)                                     \
+                 + (x30r * y31i + x30i * y31r) + (x4r * y42[k + 1] + x4i * y42[k]);                                    \
+        real p3r = (x13[k] * y1r - x13[k + 1] * y1i) + (x21r * y21r - x21i * y21i)                                     \
+                 + (x31r * y31r - x31i * y31i) + (x4r * y43[k] - x4i * y43[k + 1]);                                    \
+        real p3i = (x13[k] * y1i + x13[k + 1] * y1r) + (x21r * y21i + x21i * y21r)                                     \
+                 + (x31r * y31i + x31i * y31r) + (x4r * y43[k + 1] + x4i * y43[k]);                                    \
+        sr += (w0[k] * p0r - w0[k + 1] * p0i) + (w1[k] * p1r - w1[k + 1] * p1i)                                        \
+            + (w2[k] * p2r - w2[k + 1] * p2i) + (w3[k] * p3r - w3[k + 1] * p3i);                                       \
+        si += (w0[k] * p0i + w0[k + 1] * p0r) + (w1[k] * p1i + w1[k + 1] * p1r)                                        \
+            + (w2[k] * p2i + w2[k + 1] * p2r) + (w3[k] * p3i + w3[k + 1] * p3r);                                       \
+    }
+
 #define N32_SUM(name, real)                                                                                            \
 int name(long nx, long ny, const real *W, int npairs,                                                                  \
          const real *const *X16, const real *const *Y1, const real *const *X4, const real *const *Y46,                 \
          const real *const *X2, const real *const *Y3, double *out)                                                    \
 {                                                                                                                      \
     const long pl = 2 * nx * ny, nr = 2 * ny;                                                                          \
+    const int is_auto = (Y1 == NULL);                                                                                  \
     for (int t = 0; t < 2 * npairs; t++) out[t] = 0;                                                                   \
     for (long r = 0; r < nx; r++) {                                                                                    \
         const long o = r * nr;                                                                                         \
@@ -2823,37 +2865,19 @@ int name(long nx, long ny, const real *W, int npairs,                           
             const real *x30 = x13 + pl, *x31 = x30 + pl;                                                               \
             const real *y40 = Y46[t] + o, *y41 = y40 + pl, *y42 = y41 + pl, *y43 = y42 + pl;                           \
             const real *y20 = y43 + pl, *y21 = y20 + pl;                                                               \
-            const real *y1 = Y1[t] + o, *x4 = X4[t] + o;                                                               \
+            const real *x4 = X4[t] + o;                                                                                \
             const real *x20 = X2[t] + o, *x21 = x20 + pl;                                                              \
-            const real *y30 = Y3[t] + o, *y31 = y30 + pl;                                                              \
             double sr = 0, si = 0;                                                                                     \
-            _Pragma("omp simd reduction(+:sr,si)")                                                                     \
-            for (long k = 0; k < nr; k += 2) {                                                                         \
-                real y1r = y1[k], y1i = y1[k + 1], x4r = x4[k], x4i = x4[k + 1];                                       \
-                real x20r = x20[k], x20i = x20[k + 1], x21r = x21[k], x21i = x21[k + 1];                               \
-                real y20r = y20[k], y20i = y20[k + 1], y21r = y21[k], y21i = y21[k + 1];                               \
-                real x30r = x30[k], x30i = x30[k + 1], x31r = x31[k], x31i = x31[k + 1];                               \
-                real y30r = y30[k], y30i = y30[k + 1], y31r = y31[k], y31i = y31[k + 1];                               \
-                real p0r = (x10[k] * y1r - x10[k + 1] * y1i) + (x20r * y20r - x20i * y20i)                             \
-                         + (x30r * y30r - x30i * y30i) + (x4r * y40[k] - x4i * y40[k + 1]);                            \
-                real p0i = (x10[k] * y1i + x10[k + 1] * y1r) + (x20r * y20i + x20i * y20r)                             \
-                         + (x30r * y30i + x30i * y30r) + (x4r * y40[k + 1] + x4i * y40[k]);                            \
-                real p1r = (x11[k] * y1r - x11[k + 1] * y1i) + (x20r * y21r - x20i * y21i)                             \
-                         + (x31r * y30r - x31i * y30i) + (x4r * y41[k] - x4i * y41[k + 1]);                            \
-                real p1i = (x11[k] * y1i + x11[k + 1] * y1r) + (x20r * y21i + x20i * y21r)                             \
-                         + (x31r * y30i + x31i * y30r) + (x4r * y41[k + 1] + x4i * y41[k]);                            \
-                real p2r = (x12[k] * y1r - x12[k + 1] * y1i) + (x21r * y20r - x21i * y20i)                             \
-                         + (x30r * y31r - x30i * y31i) + (x4r * y42[k] - x4i * y42[k + 1]);                            \
-                real p2i = (x12[k] * y1i + x12[k + 1] * y1r) + (x21r * y20i + x21i * y20r)                             \
-                         + (x30r * y31i + x30i * y31r) + (x4r * y42[k + 1] + x4i * y42[k]);                            \
-                real p3r = (x13[k] * y1r - x13[k + 1] * y1i) + (x21r * y21r - x21i * y21i)                             \
-                         + (x31r * y31r - x31i * y31i) + (x4r * y43[k] - x4i * y43[k + 1]);                            \
-                real p3i = (x13[k] * y1i + x13[k + 1] * y1r) + (x21r * y21i + x21i * y21r)                             \
-                         + (x31r * y31i + x31i * y31r) + (x4r * y43[k + 1] + x4i * y43[k]);                            \
-                sr += (w0[k] * p0r - w0[k + 1] * p0i) + (w1[k] * p1r - w1[k + 1] * p1i)                                \
-                    + (w2[k] * p2r - w2[k + 1] * p2i) + (w3[k] * p3r - w3[k + 1] * p3i);                               \
-                si += (w0[k] * p0i + w0[k + 1] * p0r) + (w1[k] * p1i + w1[k + 1] * p1r)                                \
-                    + (w2[k] * p2i + w2[k + 1] * p2r) + (w3[k] * p3i + w3[k + 1] * p3r);                               \
+            if (is_auto) {                                                                                             \
+                N32_SUM_INNER(real,                                                                                    \
+                    real y1r = x4r; real y1i = -x4i;,                                                                  \
+                    real y30r = -x20r; real y30i = x20i; real y31r = -x21r; real y31i = x21i;)                         \
+            } else {                                                                                                   \
+                const real *y1 = Y1[t] + o;                                                                            \
+                const real *y30 = Y3[t] + o, *y31 = y30 + pl;                                                          \
+                N32_SUM_INNER(real,                                                                                    \
+                    real y1r = y1[k]; real y1i = y1[k + 1];,                                                           \
+                    real y30r = y30[k]; real y30i = y30[k + 1]; real y31r = y31[k]; real y31i = y31[k + 1];)           \
             }                                                                                                          \
             out[2 * t] += sr;                                                                                          \
             out[2 * t + 1] += si;                                                                                      \

@@ -223,18 +223,26 @@ class PackedEstimators:
         return res
 
     def _pack_est(self, est, L, act):
-        """Build EstDataC for `est` at fixed external wavevector L = (Lx, Ly)."""
+        """Build EstDataC for `est` at fixed external wavevector L = (Lx, Ly), or exact integer multipole L (along x)."""
         (na, nlegs, n_ent, n_bands, leg_s_a, band_i0_a, band_i1_a, ent_leg_a, ent_ia_a, ent_band_a, leg_w_a,
          term_A, term_B, term_h_arrs, term_S, i0_min, i1_max) = self._est_static(est, act)
-        tL = float(np.hypot(L[0], L[1])) - self.shift
-        aL = float(np.arctan2(L[1], L[0]))
         tA, tB, th = [], [], []
-        for uA, uB, harr, S in zip(term_A, term_B, term_h_arrs, term_S):
-            hv = complex(_interp_cell(harr, tL))
-            if hv != 0.0:
-                tA.append(uA)
-                tB.append(uB)
-                th.append(hv * np.exp(-1j * S * aL))
+        if np.ndim(L) == 0:
+            Li = int(L)
+            for uA, uB, harr, S in zip(term_A, term_B, term_h_arrs, term_S):
+                if 0 <= Li < len(harr) and harr[Li] != 0:
+                    tA.append(uA)
+                    tB.append(uB)
+                    th.append(complex(harr[Li]))
+        else:
+            tL = float(np.hypot(L[0], L[1])) - self.shift
+            aL = float(np.arctan2(L[1], L[0]))
+            for uA, uB, harr, S in zip(term_A, term_B, term_h_arrs, term_S):
+                hv = complex(_interp_cell(harr, tL))
+                if hv != 0.0:
+                    tA.append(uA)
+                    tB.append(uB)
+                    th.append(hv * np.exp(-1j * S * aL))
         tA_a = np.ascontiguousarray(tA, dtype=np.int32)
         tB_a = np.ascontiguousarray(tB, dtype=np.int32)
         th_a = np.ascontiguousarray(th, dtype=np.complex128)
@@ -642,14 +650,14 @@ class FlatN2(PackedEstimators):
         return m
 
     @staticmethod
-    def _reflects(f, radii, empty=False):
+    def _reflects(f, radii, empty=False, tol=1e-8):
         """Whether f(q) is the same at q and its reflection q_y -> -q_y, checked at the first of a few of the radii where it does
         not vanish (empty: the answer if it vanishes at all of them)."""
         n = len(radii) - 1
         for r in dict.fromkeys(radii[int(t * n)] for t in (0.5, 0.25, 0.75, 0, 1)) if n >= 0 else ():
             v = [f(r * np.array([np.cos(p), np.sin(p)])) for p in (0.37, -0.37)]
             if any(v):
-                return bool(abs(v[1] - v[0]) <= 1e-8 * max(np.abs(v)))
+                return bool(abs(v[1] - v[0]) <= tol * max(np.abs(v)))
         return empty
 
     def _fft(self, idx, a, inverse=False):

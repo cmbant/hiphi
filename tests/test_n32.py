@@ -111,17 +111,25 @@ def test_single_batch_aliasing_and_fallbacks(cmb):
     v_hi = m_hi.N32u([30, 80], nq=(6, 8), single=True) * 1e-20
     v_d = m_lo.N32u([30, 80], nq=(6, 8), single=False, batch=1) * 1e20
     assert np.allclose(v_lo, v_hi, rtol=1e-5) and np.allclose(v_lo, v_d, rtol=1e-5)
-    # Cross-spectra (auto=False) and curl: half=None matches half=False
+    # Cross-spectra (auto=False) and curl: half=None matches half=False; empty-lattice cross-spectrum keeps auto=False
     for x, y in ((est("T"), est("EB")), (est("EB"), est("EB", curl=True))):
         mc = qb.FlatN32(x, y, C, B, bnorm="phi", dl=20.0, qmax=300.0, nthreads=2)
         assert np.allclose(mc.N32u([40, 80], nq=(6, 8), single=False),
                            mc.N32u([40, 80], nq=(6, 8), half=False, single=False), rtol=1e-10)
+        assert not mc._prep(201)["auto"] and mc._pack_L(x, 201)[0].nterms == 0
+    # Integer-L packing must not extrapolate h_L past Lmax = 2*lmax into ring_P, and N32u leaves no dead scratch buffers
+    assert m_lo._pack_L(m_lo.x, 201)[0].nterms == 0 and m_lo.ring_P(201, np.array([10.0, 0.0])) == 0j
+    assert len(m_lo._bufs) == 0
+    # Balanced batch splitting matches single-batch evaluation
+    Ls5 = [20, 40, 60, 80, 100]
+    assert np.allclose(m_lo.N32u(Ls5, nq=(4, 8), batch=2), m_lo.N32u(Ls5, nq=(4, 8), batch=5), rtol=1e-12)
     # qmax well above the cuts of the CMB: the lattice of ring_P must cover all lens modes
     class Large(qb.FlatN32):
         n_P = property(lambda self: 2 * super().n_P)
 
     q = np.array([70.0, 50.0])
-    ms, ml = (c(est("T"), est("T"), spectra.matrices(cmb, 180)[1], B, bnorm="phi", dl=40.0, qmax=900.0, nthreads=1) for c in (qb.FlatN32, Large))
+    Cshort = spectra.matrices(cmb, 180)[1]
+    ms, ml = (c(est("T"), est("T"), Cshort, B, bnorm="phi", dl=40.0, qmax=900.0, nthreads=1) for c in (qb.FlatN32, Large))
     assert ml.n_P > ms.n_P and np.isclose(ms.ring_P(60, q), ml.ring_P(60, q), rtol=1e-10, atol=0)
     assert np.allclose((ms.ring32(60, q), ms.ring_P(60, q)), ms.pair_direct(60, q), rtol=1e-10)
     # Mixed-parity real auto-spectrum (lens + curl: refl=False, auto=True) and complex estimator (use_spin_red=False)
