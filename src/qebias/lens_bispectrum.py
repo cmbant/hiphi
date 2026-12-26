@@ -41,7 +41,8 @@ class LensBispectrum:
     same instance; B.select(parts, fit) is a copy with another choice that shares the tables, to pass to N32 or N32_cross.
     pars: camb.CAMBparams (default the fiducial model of spectra.camb_spectra, with changes in kw).
     kmax: of the calculated matter power, in 1/Mpc (above it a power law).  The result is zero if one of the sides is.
-    N32 interpolates it from a table; use a TabulatedBispectrum for several calls, or for FlatKernels.terms."""
+    Reconstruction.N32 and FlatKernels.terms and rings interpolate it from a table, which is made at the first call and
+    kept (flatsky.n32.tabulated); for many triangles elsewhere use a TabulatedBispectrum."""
 
     def __init__(self, pars=None, parts=("lss", "postborn"), fit="GM", nchi=200, kmax=40.0, **kw):
         from scipy.interpolate import RectBivariateSpline
@@ -49,6 +50,7 @@ class LensBispectrum:
 
         from . import spectra
         self.parts, self.fit = self._check(parts, fit)
+        self._tables = {}                                       # of flatsky.n32.tabulated, shared by the copies of select
         if int(nchi) < 1 or not np.isfinite(kmax) or kmax <= 1e-3:
             raise ValueError(f"need nchi >= 1 and kmax > 1e-3, not nchi = {nchi}, kmax = {kmax}")
         nchi, kmax = int(nchi), float(kmax)

@@ -69,6 +69,7 @@ import numpy as np
 
 from .. import config
 from ..estimators import COMPS, MODULATIONS, _U, _UI, cov_to_spin
+from ..lens_bispectrum import LensBispectrum
 from ._clib import EstDataRealC, SpecDataC, SpecDataRealC, call as _bispec_call
 from .n2 import PackedEstimators, _interp_cell as _interp, gradgrad_frame
 
@@ -1442,7 +1443,8 @@ class FlatKernels(PackedEstimators):
         """Rings of three lens-induced covariances in the third cumulant of the normalized estimators x, y, z,
         8 Tr[G_x D G_y D G_z D], at the order of the signal: (T2) two first-order links and one of second order, whose lens modes are
         contracted with those of the other two by clpp (three placements), and (T32) three first-order links with the bispectrum
-        of the lenses (as in terms; None: 0).  They are not removed by realization-dependent subtraction.
+        of the lenses (as in terms; None: 0; a LensBispectrum is interpolated from a table).  They are not removed by
+        realization-dependent subtraction.
 
         The integrals over one CMB mode and two lens modes in [qmin, qmax] (default 2 lmax) use nrep independently scrambled Sobol
         sequences of n points (a power of two), with the density of the moduli adapted to the integrands in short first runs.
@@ -1450,7 +1452,7 @@ class FlatKernels(PackedEstimators):
         0.5-2% of T2, more where the placements cancel (some squeezed triangles).  The response spectra should reach lmax + min(qmax, 2000), as for the means of terms."""
         from scipy.stats import qmc
 
-        from .n32 import phi_bispectrum
+        from .n32 import phi_bispectrum, tabulated
         ests = self.x, self.y, self.z
         self._check_L((L1, L2, L3), ests)
         if int(nrep) < 2:
@@ -1468,6 +1470,8 @@ class FlatKernels(PackedEstimators):
                              "the second-order response (Cresp / gradgrad, or spec_lmax)")
         v = self.vectors(L1, L2, L3)
         nrm = 8 * np.prod([self._mean_norm(i, e, L, norm) for i, (e, L) in enumerate(zip(ests, (L1, L2, L3)))])
+        if isinstance(bispectrum, LensBispectrum):
+            bispectrum = tabulated(bispectrum, norm, (L1, L2, L3), qmin, qmax, self.shift)
         b = None if bispectrum is None else phi_bispectrum(bispectrum, norm, self.shift, qmin, qmax)
 
         def run(n, seed, maps, bisp=False):
@@ -1523,8 +1527,8 @@ class FlatKernels(PackedEstimators):
         of one and two tracers (tracers = [C^{kappa a}, C^{kappa b}]), at the multipoles L1, L2, L3 with the tracers last.
         clpp: the lensing power spectrum; the tracer spectra are arrays from L = 0 in the normalization norm of the lenses.
         bispectrum: optional B(L1, L2, L3) of the lenses (and tracers), a function of arrays of multipoles in the
-        normalization norm; tabulate a slow one (TabulatedBispectrum), as the rings evaluate it at 10^5 to 10^6 triangles.  Returns
-        a dictionary with
+        normalization norm.  The rings evaluate it at 10^5 to 10^6 triangles: a LensBispectrum is interpolated from a table for
+        them; tabulate another slow function (TabulatedBispectrum).  Returns a dictionary with
 
           signal  the bispectrum (with bispectrum)
           M       second-order means, R C C for each reconstruction
@@ -1558,13 +1562,14 @@ class FlatKernels(PackedEstimators):
         P = [r[i] * _fnorm(L[i], norm, "lens") ** 2 * _interp(clpp, L[i]) for i in range(n)]
         P += [_interp(np.asarray(c, float), x) for c, x in zip(tracers, L[n:])]
         o = dict.fromkeys(("M", "P1", "T0", "T1", "P2"), 0.0)
-        b = None
+        b, qm = None, 2 * self.lmax if qmax is None else float(qmax)
         if bispectrum is not None:
-            from .n32 import phi_bispectrum
-            b = phi_bispectrum(bispectrum, norm, self.shift)
+            from .n32 import phi_bispectrum, tabulated
             o["signal"] = np.prod(r) * float(np.asarray(bispectrum(*(np.array([float(x)]) for x in L)))[0])
             o["P32"] = 0.0
-        qm = 2 * self.lmax if qmax is None else float(qmax)
+            if n == 3 and n_rings and isinstance(bispectrum, LensBispectrum):
+                bispectrum = tabulated(bispectrum, norm, L, qmin, qm, self.shift)
+            b = phi_bispectrum(bispectrum, norm, self.shift)
         if n == 3:
             have = min(len(self.Cg), len(self.Cg if self.Ht is None else self.Ht)) - 1
             need = self.lmax + min(int(np.ceil(qm)), N2M_QMAX_MARGIN)

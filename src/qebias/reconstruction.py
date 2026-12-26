@@ -30,8 +30,9 @@ from . import spectra as _spectra
 from .spectra import _multipole
 from .estimators import (Estimator, Profile, Term, _check_field, _data_cov_maps, _is_source, _used_fields, field_pairs,
                          harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
-from .flatsky import FlatN2, FlatN32, FlatSkyBiases, TabulatedBispectrum
+from .flatsky import FlatN2, FlatN32, FlatSkyBiases
 from .flatsky.biases import _check_Ls
+from .flatsky.n32 import tabulated
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
 from .lens_bispectrum import LensBispectrum
@@ -618,8 +619,8 @@ class Reconstruction:
         convergence (bnorm="kappa"; "phi" or "deflection" for these fields), e.g. a LensBispectrum.  tabulate=True
         interpolates it from a table (flatsky.n32.TabulatedBispectrum) from qmin - shift to qmax, worthwhile for a function
         slower than about a microsecond a triangle, as it is evaluated at 10^7-10^8 triangles; the function must then be
-        defined to 2 qmax.  The default (None) does so for a LensBispectrum only.  parts=True returns (mean, pair) in place of
-        the sum.  f2: the second-order response, as for N2.
+        defined to 2 qmax.  The default (None) does so for a LensBispectrum only, which keeps the table for the next call.
+        parts=True returns (mean, pair) in place of the sum.  f2: the second-order response, as for N2.
         qmin, qmax: range of the lens modes (default to lmax + 2000).  dl, nq: lattice spacing (default lmax / 70, at most 40)
         and polar grid of the pair term, as N2; nq_mean: polar grid of the mean term.  kw: FlatN32 / FlatN32.N32u options
         (shift, half, batch, single, verbose) or mirror (for the mean term)."""
@@ -822,11 +823,7 @@ def _n32(a, b, m, ea, eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, 
         z = np.zeros(0, float)
         return (z, z.copy()) if parts else z
     if isinstance(bispectrum, LensBispectrum) if tabulate is None else tabulate:
-        pos = Ls[Ls > 0]
-        lmin_t = max(min(qmin - shift, float(np.min(pos)) if len(pos) else qmin), 0.5)
-        slope = {"kappa": 1.0, "deflection": 2.0, "phi": 3.0}[bnorm]
-        bispectrum = TabulatedBispectrum(bispectrum, max(qmax, float(np.max(Ls, initial=0)) + 1), lmin_t,
-                                         slope=slope, shift=shift)
+        bispectrum = tabulated(bispectrum, bnorm, Ls, qmin, qmax, shift)
     bkw = dict(shift=shift)
     if nthreads is not None:
         bkw["nthreads"] = nthreads

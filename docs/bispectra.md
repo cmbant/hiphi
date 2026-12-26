@@ -7,8 +7,8 @@ estimators: `rec.bispectrum(y, z)` for three different ones, at the multipoles L
 
 ```python
 k = rec.bispectrum()
-B = qb.TabulatedBispectrum(qb.LensBispectrum(), 2 * rec.lmax)  # or your own function B(L1, L2, L3)
-t = k.terms(500, 500, 500, rec.clpp, bispectrum=B)            # three reconstructions
+B = qb.LensBispectrum()                              # or your own function B(L1, L2, L3)
+t = k.terms(500, 500, 500, rec.clpp, bispectrum=B)   # three reconstructions
 ```
 
 `tracers=[C^{kappa a}]` replaces the last reconstruction by a tracer, and `[C^{kappa a}, C^{kappa b}]` the last two. The
@@ -29,8 +29,9 @@ skies and any trilinear (binned) bispectrum estimate, on the flat or the full sk
 
 The rings are six-dimensional integrals: `k.rings(L1, L2, L3, rec.clpp, B)` returns them with their errors from adaptive
 quasi-Monte Carlo integration, to about 1% in a second (`n`, or `n_rings` of `terms`, for more points). They evaluate
-the bispectrum of the lenses at about 10^5 to 10^6 triangles, so tabulate it as above (about 2 s, once): with
-`LensBispectrum` itself `terms` takes minutes. `n_rings=0` leaves the rings out.
+the bispectrum of the lenses at about 10^5 to 10^6 triangles, so they interpolate a `LensBispectrum` from a table, which
+is made at the first call (about 2 s) and kept. Tabulate a slow function of your own with `qb.TabulatedBispectrum(B,
+2 * rec.lmax)`. `n_rings=0` leaves the rings out.
 
 ## Kernels
 

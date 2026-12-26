@@ -88,9 +88,9 @@ Couchman (`fit="SC"`), or the tree-level kernel (`fit="tree"`; `fit="linear"`: a
 part is that of Pratten & Lewis (2016), in its full-sky form with L(L + 1) in place of L^2, and partly cancels it.
 `B.lss(...)`, `B.postborn(...)` and `B.terms(...)` give the parts of the bispectrum.
 
-`N32` interpolates a `LensBispectrum` from a table, which takes about 2 s to make (`qb.TabulatedBispectrum(B, Lmax)`
-makes one for several calls). `tabulate=True` does the same for your own slow function, which must then be defined to
-2 Lmax. `parts=True` returns separately the mean term (one estimator at first and one at second order in the lenses)
+`N32` interpolates a `LensBispectrum` from a table, which is made at the first call (about 2 s) and kept.
+`tabulate=True` makes one for your own slow function, which must then be defined to 2 Lmax; for several calls, pass
+`qb.TabulatedBispectrum(B, Lmax)` instead. `parts=True` returns separately the mean term (one estimator at first and one at second order in the lenses)
 and the pair term (a ring of a first- and a second-order link). RDN0 removes neither. `rec.N32_cross(Ls, B)` is the
 bias of the cross-spectrum with an external field a, such as galaxies, with `B` the bispectrum of two lens modes and a
 (`L3`). For lmax 3000 and 12 multipoles N32 takes about 10 s for T and 50 s for GMV on two threads.
