@@ -58,6 +58,12 @@ class Experiment:
         for k in ("delta_T", "fwhm", "pol_factor"):
             if not (np.isfinite(getattr(self, k)) and getattr(self, k) >= 0):
                 raise ValueError(f"{k} must be a finite number >= 0, not {getattr(self, k)!r}")
+        for k in ("lmin", "lmax_T", "lmax_P", "lmin_P"):
+            v = getattr(self, k)
+            if not (k == "lmin_P" and v is None):
+                if v != int(v) or v < 0:
+                    raise ValueError(f"{k} must be an integer >= 0, not {v!r}")
+                object.__setattr__(self, k, int(v))
         if 0 < self.fwhm < 0.01:
             warnings.warn(f"fwhm = {self.fwhm:g} arcmin is a very small beam: fwhm is in arcmin, not radians", stacklevel=3)
         if self.lmin > self.lmax_T and self.lmin_pol > self.lmax_P:
@@ -187,7 +193,7 @@ def _import_camb():
     except ModuleNotFoundError as e:
         if e.name != "camb":
             raise
-        raise ModuleNotFoundError("camb is needed to compute spectra: pip install camb (or pip install -e .[camb]), or "
+        raise ModuleNotFoundError("camb is needed to compute spectra: pip install camb, or "
                                   "pass your own spectra (spec=)", name="camb") from e
     return camb
 
@@ -208,8 +214,6 @@ def _camb_pars(lmax, pars, lens_potential_accuracy, full_sky, kw):
     import camb
     fid = _FIDUCIAL
     if pars is None:
-        if lens_potential_accuracy is None and _version_tuple(camb.__version__) < (2,):
-            lens_potential_accuracy = 4
         pars = camb.set_params(**{**fid, **kw}, lmax=max(lmax, CAMB_LMIN), lens_potential_accuracy=lens_potential_accuracy,
                                lens_output_margin=CAMB_MARGIN)
         pars.NonLinear = camb.model.NonLinear_both
@@ -305,7 +309,7 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full
     CAMB version and build.
     The lensed spectra come from a CAMB calculation accurate to at least max(lmax, CAMB_LMIN = 2500), with a lensing
     margin of CAMB_MARGIN (and pars must allow that).
-    lens_potential_accuracy: as for camb.set_params, by default automatic (4 for CAMB 1).
+    lens_potential_accuracy: as for camb.set_params, by default automatic.
     full_sky: full-sky gradient and gradient-gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation;
     default: when available.  The result has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
     full-sky perpendicular spectra at l < 30 change by up to 50% without it (they are small there)."""
@@ -321,11 +325,14 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**fid, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 9,
+                                                      "camb": camb.__version__, "fmt": 10, "lm": (CAMB_MARGIN, CAMB_LMIN),
                                                       "gg": hasattr(camb.CAMBdata, "get_lensed_gradient_gradient_cls"),
                                                       "full": bool(full_sky), "lib": _camb_build_id()}.items()))
-        fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
-        if os.path.exists(fn):
+        try:
+            fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
+        except OSError as e:
+            warnings.warn(f"the spectra are not cached: {e} (set QEBIAS_CACHE to a writable directory)", stacklevel=2)
+        if fn and os.path.exists(fn):
             try:
                 with np.load(fn) as d:
                     return {k: bool(d[k]) if k == "full_sky" else d[k] for k in d.files}
@@ -335,6 +342,11 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full
     out = _spectra_from_results(camb.get_results(pars), lmax, full_sky)
     if fn:
         tmp = f"{fn}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
-        np.savez(tmp, **out)
-        os.replace(tmp, fn)
+        try:
+            np.savez(tmp, **out)
+            os.replace(tmp, fn)
+        except OSError as e:
+            warnings.warn(f"the spectra are not cached: {e} (set QEBIAS_CACHE to a writable directory)", stacklevel=2)
+            if os.path.exists(tmp):
+                os.unlink(tmp)
     return out

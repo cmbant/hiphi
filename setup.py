@@ -1,5 +1,5 @@
-"""Builds the OpenMP kernels qebias.fullsky._smaps and qebias.flatsky._bispec when a C compiler is available; without
-one the package still installs and compiles the kernels at first use (qebias/fullsky/_clib.py)."""
+"""Builds the C kernels when a C compiler is available; without one the package still installs and compiles the kernels
+at first use (qebias/fullsky/_clib.py)."""
 import hashlib
 import os
 import sys
@@ -36,6 +36,5 @@ def ext(name, src):
                      libraries=["m"])
 
 
-exts = [ext("qebias.fullsky._smaps", "src/qebias/fullsky/_smaps.c"),
-        ext("qebias.flatsky._bispec", "src/qebias/flatsky/_bispec.c")]
-setup(ext_modules=exts, cmdclass={"build_ext": OptionalBuildExt})
+kernels = ("fullsky._smaps", "flatsky._bispec", "iterative._hodlr", "iterative._tiles", "iterative._flat")
+setup(ext_modules=[ext(f"qebias.{k}", f"src/qebias/{k.replace('.', '/')}.c") for k in kernels], cmdclass={"build_ext": OptionalBuildExt})

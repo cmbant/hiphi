@@ -1,0 +1,67 @@
+"""Run-time settings and checks of the input."""
+import multiprocessing
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+import qebias as qb
+
+
+@pytest.mark.parametrize("value, n", [("3", 3), ("4,2", 4), ("", None), ("-2", None), ("0", None), ("x", None), (None, None)])
+def test_omp_num_threads(value, n):
+    env = {k: v for k, v in os.environ.items() if k != "OMP_NUM_THREADS"} | ({} if value is None else {"OMP_NUM_THREADS": value})
+    out = subprocess.run([sys.executable, "-c", "import qebias; print(qebias.config.NTHREADS)"], env=env, capture_output=True,
+                         text=True, check=True).stdout
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    assert int(out) == (n or cpus)
+
+
+FORK = """
+import multiprocessing, numpy as np, qebias as qb
+qb.set_nthreads(2)
+l = np.arange(1001.0)
+C = 1 / (l + 10) ** 2
+spec = {f"{a}_{b}": 0 * C if b == "TE" else C for a in ("len", "grad", "unl") for b in ("TT", "EE", "BB", "TE")} | {"pp": 1e-7 / (l + 1) ** 4}
+rec = qb.Reconstruction(qb.Experiment(30.0, 5.0, lmax_T=200, lmax_P=200), "T", spec=spec, Lmax=50)
+def f(_=0):
+    return rec.N1()
+want = f()
+with multiprocessing.get_context("fork").Pool(1) as pool:
+    assert np.allclose(pool.map(f, [0])[0], want, rtol=1e-12)
+"""
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="no fork")
+def test_fork():
+    """The kernels run in a forked process after the parent has used OpenMP threads."""
+    subprocess.run([sys.executable, "-W", "ignore", "-c", FORK], check=True, timeout=100)
+
+
+def test_unwritable_cache(cmb, monkeypatch, tmp_path):
+    pytest.importorskip("camb")
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("QEBIAS_CACHE", str(tmp_path / "file" / "cache"))
+    monkeypatch.setattr(qb.spectra, "_camb_pars", lambda *a: None)
+    monkeypatch.setattr("camb.get_results", lambda pars: None)
+    monkeypatch.setattr(qb.spectra, "_spectra_from_results", lambda *a: "spectra")
+    with pytest.warns(UserWarning, match="not cached"):
+        assert qb.spectra.camb_spectra(100) == "spectra"
+
+
+def test_input_checks(cmb):
+    for kw in (dict(lmin=2.5), dict(lmax_T=300.5), dict(lmax_P=-3), dict(lmin_P=-1)):
+        with pytest.raises(ValueError, match="must be an integer"):
+            qb.Experiment(1.0, 1.0, **kw)
+    e = qb.Experiment(1.0, 1.0, lmax_T=300.0, lmax_P=300)
+    assert e.lmax_T == 300 and isinstance(e.lmax_T, int)
+    for Lmax in (100.5, -5, 0):
+        with pytest.raises(ValueError, match="Lmax must be"):
+            qb.Reconstruction(e, "T", spec=cmb, Lmax=Lmax)
+    for x, match in ((np.nan, "not finite at l = 40"), (-1.0, "negative at l = 40")):
+        C = np.array(cmb["len_TT"])
+        C[40] = x
+        with pytest.raises(ValueError, match=match):
+            qb.Reconstruction(e, "T", spec=dict(cmb) | {"len_TT": C}, Lmax=100)

@@ -20,6 +20,10 @@ Please cite the papers behind the parts you use, as well as `qebias`.
   Beck, G. Fabbian & J. Errard, PRD 98, 043512 (2018), [1806.01216](https://arxiv.org/abs/1806.01216), and G. Fabbian,
   A. Lewis & D. Beck, JCAP 10 (2019) 057, [1906.08760](https://arxiv.org/abs/1906.08760): N^(3/2), with post-Born
   lensing and for cross-correlations.
+- G. Pratten & A. Lewis, JCAP 08 (2016) 047, [1605.05662](https://arxiv.org/abs/1605.05662): the post-Born bispectrum of
+  `LensBispectrum`; R. Scoccimarro & H. M. P. Couchman, MNRAS 325, 1312 (2001),
+  [astro-ph/0009427](https://arxiv.org/abs/astro-ph/0009427) (`fit="SC"`), and H. Gil-Marin et al., JCAP 02 (2012) 047,
+  [1111.4477](https://arxiv.org/abs/1111.4477) (`fit="GM"`): its fits to the matter bispectrum.
 - T. Namikawa, D. Hanson & R. Takahashi, MNRAS 431, 609 (2013), [1209.0091](https://arxiv.org/abs/1209.0091): bias
   hardening; N. Sailer, E. Schaan & S. Ferraro, PRD 102, 063517 (2020), [2007.04325](https://arxiv.org/abs/2007.04325):
   sources with a profile.

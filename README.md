@@ -21,14 +21,15 @@ pip install -e .[examples]  # with camb, matplotlib and jupyter, for the example
 pip install -e .[test]      # with pytest and camb
 ```
 
-Python >= 3.10. The OpenMP C kernels are built at install time, or compiled at first use, so a C compiler (gcc or clang)
-is needed at one of the two (tested on Linux). The install-time build uses `-march=native`; with `QEBIAS_NATIVE=0` it
+Python >= 3.10. The C kernels are built at install time, or compiled at first use, so a C compiler (gcc or clang) is
+needed at one of the two (tested on Linux). Only the Wiener filters of `qebias.iterative` work without, more slowly. The install-time build uses `-march=native`; with `QEBIAS_NATIVE=0` it
 uses AVX2 on x86, for installs or wheels to be used on other CPUs. Where the CPU does not have the instructions of the
 installed build, the kernels are compiled at first use instead.
 
 The full-sky gradient spectra and the exact second-order response of N2 need CAMB 2.0.6 ([PR
 238](https://github.com/cmbant/CAMB/pull/238)), which may not yet be on PyPI. With an older CAMB the flat-sky gradient
-spectra are used, and N2 uses the lensed gradient spectra.
+spectra are used, and N2 and N^(3/2) use the lensed gradient spectra for the second-order response. The number of threads
+is `OMP_NUM_THREADS`, by default all, or `qebias.set_nthreads(n)`; processes started by `fork` use one.
 
 ## Quick start
 
@@ -48,7 +49,8 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 The full-sky N1 at all L <= 3000 takes about 0.5, 1.6 and 3.3 minutes for T, polarization and GMV on three threads, and
 `rec.N1(flat=True)` less than half of that with the same output.
 
-A MAP reconstruction of a simulated patch (7 s on four cores):
+A MAP reconstruction of a simulated patch (`run` takes 7 s on four cores; `normalized` calculates a model of the response,
+which takes several times longer with CAMB before 2.0.6):
 
 ```python
 import numpy as np
@@ -66,15 +68,15 @@ L, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))
 
 | | page | example notebook |
 |---|---|---|
-| Surveys, spectra, response, N0, N1, N2, N^(3/2), derivatives, model of iterative reconstruction | [docs/biases.md](docs/biases.md) | [biases](examples/biases.ipynb) |
-| Other fields, Hu-Okamoto pairs, bias hardening, different maps for the legs, shear, your own estimator | [docs/estimators.md](docs/estimators.md) | [estimators](examples/estimators.ipynb) |
-| Estimators on maps, RDN0, Monte Carlo N1, data splits, mean fields | [docs/simulations.md](docs/simulations.md) | [simulations](examples/simulations.ipynb) |
-| Bispectra of reconstructions and tracers | [docs/bispectra.md](docs/bispectra.md) | [bispectra](examples/bispectra.ipynb) |
-| Iterative (MAP) reconstruction and its debiasing | [docs/iterative.md](docs/iterative.md) | [iterative](examples/iterative.ipynb) |
-| Masks, anisotropic noise, small patches | [docs/iterative.md](docs/iterative.md#masks-and-anisotropic-noise) | [masks and patches](examples/masks_and_patches.ipynb) |
-| Wiener filter methods and preconditioners, with timings | [docs/wiener_filter.md](docs/wiener_filter.md) | |
-| Accuracy: comparisons with simulations and other codes | [docs/validation.md](docs/validation.md) | |
-| Papers to cite | [docs/references.md](docs/references.md) | |
+| Surveys, spectra, response, N0, N1, N2, N^(3/2), derivatives, model of iterative reconstruction | [docs/biases.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/biases.md) | [biases](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/examples/biases.ipynb) |
+| Other fields, Hu-Okamoto pairs, bias hardening, different maps for the legs, shear, your own estimator | [docs/estimators.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/estimators.md) | [estimators](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/examples/estimators.ipynb) |
+| Estimators on maps, RDN0, Monte Carlo N1, data splits, mean fields | [docs/simulations.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/simulations.md) | [simulations](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/examples/simulations.ipynb) |
+| Bispectra of reconstructions and tracers | [docs/bispectra.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/bispectra.md) | [bispectra](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/examples/bispectra.ipynb) |
+| Iterative (MAP) reconstruction and its debiasing | [docs/iterative.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/iterative.md) | [iterative](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/examples/iterative.ipynb) |
+| Masks, anisotropic noise, small patches | [docs/iterative.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/iterative.md#masks-and-anisotropic-noise) | [masks and patches](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/examples/masks_and_patches.ipynb) |
+| Wiener filter methods and preconditioners, with timings | [docs/wiener_filter.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/wiener_filter.md) | |
+| Accuracy: comparisons with simulations and other codes | [docs/validation.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/validation.md) | |
+| Papers to cite | [docs/references.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/references.md) | |
 
 The docstrings have the full lists of arguments. Notes on the development of the masked Wiener filters are in `dev/`.
 
@@ -95,8 +97,8 @@ The docstrings have the full lists of arguments. Notes on the development of the
 ## Tests
 
 `pytest -m "not slow"` runs the quick checks (a few minutes); `pytest` adds the slow ones. Comparisons with other codes
-are skipped where these are not installed; see [docs/validation.md](docs/validation.md).
+are skipped where these are not installed; see [docs/validation.md](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/validation.md).
 
 The spherical harmonic and non-uniform transforms are those of [ducc0](https://gitlab.mpcdf.mpg.de/mtr/ducc), and the
-spectra come from [CAMB](https://camb.info). Please cite the [papers](docs/references.md) behind the parts you use, as
+spectra come from [CAMB](https://camb.info). Please cite the [papers](https://github.com/cmbant/CosmologyProjects/blob/master/qebias/docs/references.md) behind the parts you use, as
 well as this package.

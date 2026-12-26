@@ -4,6 +4,10 @@
  * parallel region OpenMP threads can spin for milliseconds, which slows the ducc0 transforms that follow several times.)
  * The second part of the file is compiled twice (it includes itself), for double and single precision (type R, names _d and _s). */
 #ifndef R
+#ifdef QEBIAS_PYMODULE
+#include "../_module.h"
+QEBIAS_MODULE(_flat)
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

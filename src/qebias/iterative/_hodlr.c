@@ -8,6 +8,10 @@
  * and auto-vectorize cleanly.  For K > 1 (batched RHS, e.g. phi=0 mean-field simulations),
  * uses interleaved column buffers so each packed L_inv element is loaded once for all 2*K columns.
  */
+#ifdef QEBIAS_PYMODULE
+#include "../_module.h"
+QEBIAS_MODULE(_hodlr)
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>

@@ -1,5 +1,9 @@
 /* Kernels of the curved-sky tile preconditioner (curvedtiles.py): pixel covariance matrices, their pivoted Cholesky
  * factors, and the application of the tile factors.  The first two are serial (called from a thread pool). */
+#ifdef QEBIAS_PYMODULE
+#include "../_module.h"
+QEBIAS_MODULE(_tiles)
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>

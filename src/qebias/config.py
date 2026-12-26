@@ -1,13 +1,29 @@
 """Run-time settings: the number of threads used by ducc0 and by the OpenMP kernels."""
 import os
 
-NTHREADS = int(os.environ.get("OMP_NUM_THREADS", 0)) or os.cpu_count() or 1
+
+def _default_nthreads():
+    """The first (outermost) value of OMP_NUM_THREADS if that is a positive integer, or else the CPUs available."""
+    try:
+        n = int(os.environ.get("OMP_NUM_THREADS", "").split(",")[0])
+    except ValueError:
+        n = 0
+    if n > 0:
+        return n
+    return (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()) or 1
+
+
+NTHREADS = _default_nthreads()
 
 
 def set_nthreads(n):
     """Threads for the ducc0 transforms and the OpenMP kernels."""
     global NTHREADS
     NTHREADS = max(1, int(n))
+
+
+if hasattr(os, "register_at_fork"):         # OpenMP regions hang in a forked process if the parent has used OpenMP threads
+    os.register_at_fork(after_in_child=lambda: set_nthreads(1))
 
 
 def nthreads():

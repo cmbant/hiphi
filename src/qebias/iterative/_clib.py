@@ -1,32 +1,20 @@
-"""Loader of the iterative C kernels (_hodlr.c, _tiles.c, _flat.c): compiled at run time with $CC (default cc) into
-config.cache_dir(), returning None if compilation is unavailable so callers fall back cleanly to Python."""
+"""Loader of the iterative C kernels (_hodlr.c, _tiles.c, _flat.c): the extension modules built at install time, or else
+compiled at run time with $CC (default cc) into config.cache_dir(). Where neither is possible the loaders return None
+(with one warning) and the callers use slower Python code."""
 import ctypes
 import hashlib
 import os
-import platform
 import shlex
 import subprocess
 import sysconfig
 import threading
+import warnings
 
 from .. import config
+from ..fullsky._clib import _cpu_id, library
 
 _LIBS = {}
 _LOCK = threading.Lock()
-
-
-def _cpu_id():
-    out = platform.machine()
-    try:
-        with open("/proc/cpuinfo") as f:
-            for line in f:
-                if line.startswith(("flags", "model name", "Features")):
-                    out += line
-                    if line.startswith(("flags", "Features")):
-                        break
-    except OSError:
-        out += platform.processor()
-    return out
 
 
 def _compile(name):
@@ -61,11 +49,14 @@ def _get(name, setup):
     if name not in _LIBS:
         with _LOCK:
             if name not in _LIBS:
+                src = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"_{name}.c")
                 try:
-                    dll = ctypes.CDLL(_compile(name))
+                    dll = ctypes.CDLL(library(f"qebias.iterative._{name}", src, lambda: _compile(name)))
                     setup(dll)
-                except Exception:
+                except Exception as e:      # noqa: BLE001
                     dll = None
+                    if not any(v is None for v in _LIBS.values()):
+                        warnings.warn(f"the C kernels of the Wiener filters are not used, which is slower: {e}", stacklevel=3)
                 _LIBS[name] = dll
     return _LIBS[name]
 

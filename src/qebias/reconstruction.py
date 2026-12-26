@@ -83,8 +83,16 @@ def field_norm(L, norm, field):
     return np.sqrt(nf) if _lensing_field(field) else np.ones_like(nf)
 
 
-def _check_conventions(spec):
-    """Warn about input spectra that look like D_l = l(l+1)C_l/2pi, or a lensing spectrum that is not raw C^phiphi."""
+def _check_input_spectra(spec, lmax):
+    """Errors for spectra that are not finite, or auto-spectra that are negative, at 2 <= l <= lmax, and warnings for
+    those that look like D_l = l(l+1)C_l/2pi, or a lensing spectrum that is not raw C^phiphi."""
+    for k, C in spec.items():
+        if k.startswith(("len_", "grad_", "perp_", "unl_")) and np.ndim(C) == 1:
+            C = np.asarray(C)[2:lmax + 1]
+            if not np.all(np.isfinite(C)):
+                raise ValueError(f"spec[{k!r}] is not finite at l = {2 + np.flatnonzero(~np.isfinite(C))[0]}")
+            if k in ("len_TT", "len_EE", "len_BB") and np.any(C < 0):
+                raise ValueError(f"spec[{k!r}] is negative at l = {2 + np.flatnonzero(C < 0)[0]}")
     TT, pp = (np.asarray(spec[k]) if spec.get(k) is not None else np.zeros(0) for k in ("len_TT", "pp"))
     if len(TT) > 300 and 0 < TT[30] < 5 * TT[300]:                # C_30 / C_300 is about 20 for the CMB, D_30 / D_300 0.2
         warnings.warn("spec['len_TT'] falls too slowly with l for a CMB C_l: the spectra must be C_l, not "
@@ -200,11 +208,14 @@ class Reconstruction:
                        for e in self.exps)
         self.lmax, self.used = lmax, used
         self.Lmax = 2 * lmax if Lmax is None else Lmax
+        if self.Lmax != int(self.Lmax) or self.Lmax < 1:
+            raise ValueError(f"Lmax must be a positive integer, not {Lmax!r}")
+        self.Lmax = int(self.Lmax)
         if spec is None:
             ls = spec_lmax or max(self.Lmax, 2 * lmax, lmax + 2500)   # lmax + 2500: N2 and N2_M for every field
             spec = _spectra.camb_spectra(ls, pars=_camb_pars_for(camb_pars, ls), **camb_kw)
         else:
-            _check_conventions(spec)
+            _check_input_spectra(spec, lmax)
         self.spec = spec
         if lmax > len(spec["len_TT"]) - 1:
             raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < lmax = {lmax}")

@@ -125,6 +125,8 @@ you use them, with the authors' C++ code [capsht](https://github.com/carronj/cap
 
 ## Debiasing the power spectrum
 
+In these examples `mp`, `res` and the data are those of the first example, without a mask.
+
 **With simulations (recommended).** The noise bias of the MAP spectrum is calibrated on MAP reconstructions of
 simulations:
 
