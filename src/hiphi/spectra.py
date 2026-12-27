@@ -10,8 +10,7 @@ perpendicular to l for polarization (LCH App. C); with the convention
   i <X~(l) (d_a Y)~(-l)>' = l_a C_par^{XY}_l + (-l_y, l_x)_a C_perp^{XY}_l,
 
 the TEB matrix C_perp has only the elements EB = BE = -C^{PP perp}/2 and TB = BT = -C^{TP perp} relative to the
-LCH App. C / CAMB >= 2.0.6 definitions (keys perp_EB, perp_TB; CAMB <= 2.0.5 returned the opposite sign), the signs
-checked against lensed flat-sky maps.
+LCH App. C / CAMB definitions (keys perp_EB, perp_TB), the signs checked against lensed flat-sky maps.
 """
 import hashlib
 import os
@@ -177,19 +176,11 @@ def camb_accurate_lmax(pars):
     max_l - (lens_output_margin - 50) and zeros above."""
     if not pars.DoLensing:
         return int(pars.max_l)
-    return int(pars.max_l) - int(getattr(pars, "lens_output_margin", 200))
-
-
-def _camb_perp(grad, version):
-    """perp_EB, perp_TB (module convention) from the columns PP_perp, TP_perp of CAMB's get_lensed_gradient_cls.
-    CAMB up to 2.0.5 returns minus LCH Eqs. (95)-(96) for both, which is this convention;
-    from 2.0.6 CAMB follows Eqs. (95)-(96), with the sign of Eq. (99) corrected."""
-    sign = 1.0 if _version_tuple(version) < (2, 0, 6) else -1.0
-    return sign * grad[:, 3] / 2, sign * grad[:, 5]
+    return int(pars.max_l) - int(pars.lens_output_margin)
 
 
 def _version_tuple(v):
-    """(major, minor, patch) from the leading digits of each part ("2.0.6rc1" -> (2, 0, 6))."""
+    """(major, minor, patch) from the leading digits of each part ("2.1.0rc1" -> (2, 1, 0))."""
     out = []
     for part in str(v).split(".")[:3]:
         m = re.match(r"\d+", part)
@@ -206,27 +197,14 @@ def _import_camb():
             raise
         raise ModuleNotFoundError("camb is needed to compute spectra: pip install camb, or "
                                   "pass your own spectra (spec=)", name="camb") from e
-    if _version_tuple(camb.__version__) < (2,):
-        raise ImportError(f"CAMB 2 or later is needed to compute spectra (installed: {camb.__version__}): pip install -U camb")
+    if _version_tuple(camb.__version__) < (2, 1, 0):
+        raise ImportError(f"CAMB 2.1.0 or later is needed to compute spectra (installed: {camb.__version__}): pip install -U camb")
     return camb
 
 
-def _full_sky(full_sky, pars, kw):
-    """The full_sky argument of camb_spectra with its default, after checking the arguments"""
-    has_full = camb_full_sky_available()
-    if full_sky and not has_full:
-        import camb
-        raise ValueError(f"full_sky=True needs CAMB >= 2.0.6 (installed: {camb.__version__})")
+def _check_pars_kw(pars, kw):
     if pars is not None and kw:
         raise ValueError(f"cannot pass both pars and CAMB parameter keywords ({', '.join(sorted(kw))})")
-    return has_full if full_sky is None else bool(full_sky)
-
-
-def camb_full_sky_available():
-    """True if the installed CAMB computes full-sky lensed gradient spectra (get_lensed_gradient_cls(full_sky=...))."""
-    import inspect
-    import camb
-    return "full_sky" in inspect.signature(camb.CAMBdata.get_lensed_gradient_cls).parameters
 
 
 _FIDUCIAL = dict(H0=67.5, ombh2=0.022, omch2=0.122, mnu=0.06, tau=0.055, As=2.1e-9, ns=0.965)
@@ -238,7 +216,7 @@ def _camb_pars(lmax, pars, lens_potential_accuracy, full_sky, kw):
     if pars is None:
         pars = camb.set_params(**{"NonLinear": camb.model.NonLinear_both, **_FIDUCIAL, **kw}, lmax=max(lmax, CAMB_LMIN),
                                lens_potential_accuracy=lens_potential_accuracy, lens_output_margin=CAMB_MARGIN)
-        pars.Accuracy.AccurateBB = bool(full_sky)
+        pars.Accuracy.AccurateBB = full_sky
         return pars
     if not pars.DoLensing:
         raise ValueError("pars.DoLensing must be True to compute lensed and lensing-potential spectra")
@@ -253,12 +231,10 @@ def _camb_pars(lmax, pars, lens_potential_accuracy, full_sky, kw):
 def _spectra_from_results(res, lmax, full_sky, clpp_res=None, gradgrad=True):
     """The spectra dict of camb_spectra from CAMB results; clpp_res: C^phiphi_L of the lenses that remain in the CMB
     (lensed, gradient and gradient-gradient spectra lensed by it; the full C^phiphi beyond its length)."""
-    import camb
-    has_full = camb_full_sky_available()
     o = dict(lmax=lmax, CMB_unit="muK", raw_cl=True)
     pp = res.get_lens_potential_cls(lmax=lmax, raw_cl=True)[:, 0]
     unl = res.get_unlensed_scalar_cls(**o)
-    gk = {"full_sky": bool(full_sky)} if has_full else {}
+    gk = {"full_sky": full_sky}
     if clpp_res is None:
         lens = res.get_lensed_scalar_cls(**o)
     else:
@@ -275,11 +251,11 @@ def _spectra_from_results(res, lmax, full_sky, clpp_res=None, gradgrad=True):
     out = dict(unl_TT=unl[:, 0], unl_EE=unl[:, 1], unl_TE=unl[:, 3],
                len_TT=lens[:, 0], len_EE=lens[:, 1], len_BB=lens[:, 2], len_TE=lens[:, 3],
                grad_TT=grad[:, 0], grad_EE=grad[:, 1], grad_BB=grad[:, 2], grad_TE=grad[:, 4],
-               **dict(zip(("perp_EB", "perp_TB"), _camb_perp(grad, camb.__version__))),
-               pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4, full_sky=bool(full_sky))
+               perp_EB=-grad[:, 3] / 2, perp_TB=-grad[:, 5],                          # from PP_perp and TP_perp
+               pp=pp, kk=pp * (L * (L + 1)) ** 2 / 4, full_sky=full_sky)
     if clpp_res is not None:
         out["pp_res"] = cr[:lmax + 1]
-    if gradgrad and hasattr(res, "get_lensed_gradient_gradient_cls"):
+    if gradgrad:
         out["gradgrad"] = res.get_lensed_gradient_gradient_cls(**o, **gk)
     bad = [k for k, v in out.items() if isinstance(v, np.ndarray) and not np.all(np.isfinite(v))]
     if bad:
@@ -292,9 +268,10 @@ class CambLensing:
     spectra(clpp_res) is the dict of camb_spectra with the lensed, gradient and gradient-gradient spectra lensed by
     the residual C^phiphi clpp_res (pp stays the full C^phiphi; pp_res is added).  Arguments as camb_spectra."""
 
-    def __init__(self, lmax, pars=None, lens_potential_accuracy=None, full_sky=None, **kw):
+    def __init__(self, lmax, pars=None, lens_potential_accuracy=None, full_sky=True, **kw):
         camb = _import_camb()
-        self.full_sky = _full_sky(full_sky, pars, kw)
+        _check_pars_kw(pars, kw)
+        self.full_sky = bool(full_sky)
         self.lmax = lmax
         self.results = camb.get_results(_camb_pars(lmax, pars, lens_potential_accuracy, self.full_sky, kw))
 
@@ -314,11 +291,11 @@ def _camb_build_id():
         return ""
 
 
-def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full_sky=None, **kw):
-    """Spectra from CAMB (requires the camb package) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
-    len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L)
-    and kk (C^kappakappa_L), and, when CAMB provides them (get_lensed_gradient_gradient_cls), gradgrad: the
-    lensed gradient-gradient spectra ((lmax + 1, 12), the exact second-order response used by FlatN2).
+def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full_sky=True, **kw):
+    """Spectra from CAMB (requires camb 2.1.0 or later) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
+    len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L),
+    kk (C^kappakappa_L) and gradgrad: the lensed gradient-gradient spectra ((lmax + 1, 12), the exact second-order
+    response used by FlatN2).
 
     pars: a camb.CAMBparams (default: camb.set_params(**kw) with a Planck-like fiducial model, non-linear lensing).
     cache: store the result in config.cache_dir() keyed by lmax, the parameters given in kw (not with pars) and the
@@ -326,17 +303,17 @@ def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full
     The lensed spectra come from a CAMB calculation accurate to at least max(lmax, CAMB_LMIN = 2500), with a lensing
     margin of CAMB_MARGIN (and pars must allow that).
     lens_potential_accuracy: as for camb.set_params, by default automatic.
-    full_sky: full-sky gradient and gradient-gradient spectra (CAMB >= 2.0.6) rather than the flat-sky approximation;
-    default: when available.  The result has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
+    full_sky: full-sky gradient and gradient-gradient spectra, or (False) the flat-sky approximation.  The result
+    has full_sky=True/False.  With the default parameters and full_sky, AccurateBB is on: the
     full-sky perpendicular spectra at l < 30 change by up to 50% without it (they are small there)."""
     camb = _import_camb()
-    full_sky = _full_sky(full_sky, pars, kw)
+    _check_pars_kw(pars, kw)
+    full_sky = bool(full_sky)
     fn = None
     if cache and pars is None:
         key = "_".join(f"{k}{v}" for k, v in sorted({**_FIDUCIAL, **kw, "lpa": lens_potential_accuracy,
-                                                      "camb": camb.__version__, "fmt": 11, "lm": (CAMB_MARGIN, CAMB_LMIN),
-                                                      "gg": hasattr(camb.CAMBdata, "get_lensed_gradient_gradient_cls"),
-                                                      "full": bool(full_sky), "lib": _camb_build_id()}.items()))
+                                                      "camb": camb.__version__, "fmt": 12, "lm": (CAMB_MARGIN, CAMB_LMIN),
+                                                      "full": full_sky, "lib": _camb_build_id()}.items()))
         try:
             fn = os.path.join(config.cache_dir(), f"camb_{lmax}_{hashlib.sha1(key.encode()).hexdigest()[:12]}.npz")
         except OSError as e:

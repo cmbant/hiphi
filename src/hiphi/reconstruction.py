@@ -144,7 +144,8 @@ class Reconstruction:
     weights: the CMB spectra in the weights: "grad" (lensed gradient spectra, the default for lensing and curl), "len" (lensed,
     the default for other fields) or "unl"; or, for fields="T", a part of the lensing information: "shear" or "dilation", the
     angular moments m = 2 and 0 of the full-sky weights (moments.moment, with options weights_kw, e.g. dict(sources="src")),
-    or "squeezed-shear" or "squeezed-dilation", their approximation in the flat-sky limit L << l (estimators.squeezed).
+    or "squeezed-shear" or "squeezed-dilation", their approximation for lens multipoles much smaller than the CMB
+    multipoles (estimators.squeezed).
 
     exp_grad: the Experiment (noise and multipole cuts) of a second data map from which the gradient leg (for the other fields
     the weighted leg) is made, e.g. a map cleaned of foregrounds, or cut at a lower lmax; exp is then the map of the other
@@ -413,8 +414,8 @@ class Reconstruction:
         if f2 != "exact":
             raise ValueError(f"f2 must be 'exact' or 'grad', not {f2!r}")
         if "gradgrad" not in self.spec:
-            raise KeyError("f2='exact' needs the gradient-gradient spectra (spec['gradgrad'], from a CAMB with "
-                           "get_lensed_gradient_gradient_cls)")
+            raise KeyError("f2='exact' needs the gradient-gradient spectra (spec['gradgrad'], as from "
+                           "camb_spectra)")
         gg = np.asarray(self.spec["gradgrad"])
         if len(gg) - 1 < lr:
             raise ValueError(f"the gradient-gradient spectra end at {len(gg) - 1} < {lr}, the end of the response "
@@ -1408,8 +1409,7 @@ class IterativeLensing:
                 s = self.camb.spectra(clpp_res=cl[:self.Lmax_delens + 1])      # only gradgrad is taken from it
             else:
                 s = self.camb.spectra()
-            if "gradgrad" in s:
-                rec.spec = {**rec.spec, "gradgrad": s["gradgrad"]}
+            rec.spec = {**rec.spec, "gradgrad": s["gradgrad"]}
         return rec, cl
 
     def N2(self, Ls, norm="kappa", lenses="residual", f2=None, step=-1, **kw):

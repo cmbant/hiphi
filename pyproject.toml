@@ -22,9 +22,9 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "ducc0>=0.42"]
 Homepage = "https://github.com/cmbant/hiphi"
 
 [project.optional-dependencies]
-camb = ["camb>=2.0"]
-examples = ["camb>=2.0", "matplotlib", "jupyter"]
-test = ["pytest", "camb>=2.0"]
+camb = ["camb>=2.1.0"]
+examples = ["camb>=2.1.0", "matplotlib", "jupyter"]
+test = ["pytest", "camb>=2.1.0"]
 
 [tool.setuptools.dynamic]
 version = { attr = "hiphi.__version__" }

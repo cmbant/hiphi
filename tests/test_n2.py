@@ -146,8 +146,6 @@ def test_gradgrad_reduces_to_grad(exact_models):
 def test_gradgrad_ring_vs_direct(exact_models, cmb, fields, curl):
     """Exact f2 (CAMB gradient-gradient spectra): reduced and unreduced rings against the brute-force sum, f2
     symmetric in the lens modes, and a per-cent-level change from the gradient-spectrum form."""
-    if "gradgrad" not in cmb:
-        pytest.skip("CAMB without get_lensed_gradient_gradient_cls")
     make, _ = exact_models
     m = make(fields, curl, cmb["gradgrad"])
     q = np.array([120.0, 70.0])
@@ -240,10 +238,7 @@ def test_gradgrad_derivative_of_lensed_spectra():
     """The second-order response to a pair of opposite lens modes, from the full-sky gradient-gradient spectra, gives the derivative of
     CAMB's lensed spectra with respect to the lensing spectrum."""
     import hiphi
-    from hiphi.spectra import camb_full_sky_available
     from hiphi.flatsky.n2 import _rot, gradgrad_frame
-    if not camb_full_sky_available():
-        pytest.skip("needs CAMB >= 2.0.6")
     cam = hiphi.CambLensing(4000)
     s = cam.spectra()
     pp = cam.results.get_lens_potential_cls(raw_cl=True)[:, 0]

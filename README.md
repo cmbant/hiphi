@@ -27,10 +27,9 @@ install-time build uses `-march=native`; with `HIPHI_NATIVE=0` it uses AVX2 on x
 on other CPUs. Where the CPU does not have the instructions of the installed build, the kernels are compiled at first
 use instead.
 
-The full-sky gradient spectra and the exact second-order response of N2 need CAMB 2.0.6 ([PR
-238](https://github.com/cmbant/CAMB/pull/238)), which may not yet be on PyPI. With an older CAMB the flat-sky gradient
-spectra are used, and N2 and N^(3/2) use the lensed gradient spectra for the second-order response. The number of threads
-is `OMP_NUM_THREADS`, by default all, or `hiphi.set_nthreads(n)`; processes started by `fork` use one.
+[CAMB](https://github.com/cmbant/CAMB) 2.1.0 or later is needed to calculate spectra; without it you can pass your own
+(`spec=`). The number of threads is `OMP_NUM_THREADS`, by default all, or `hiphi.set_nthreads(n)`; processes started by
+`fork` use one.
 
 ## Quick start
 
@@ -50,8 +49,8 @@ x = rec.cross(pol)                        # GMV x polarization: x.N0(), x.N1(), 
 The full-sky N1 at all L <= 3000 takes about 20 s, 50 s and 1.6 minutes for T, polarization and GMV on three threads, and
 `rec.N1(flat=True)` about half of that with the same output.
 
-A MAP reconstruction of a simulated patch (`run` takes 7 s on four cores; `normalized` calculates a model of the response,
-which takes several times longer with CAMB before 2.0.6):
+A MAP reconstruction of a simulated patch (`run` takes 7 s on four cores; `normalized` calculates a model of the
+response):
 
 ```python
 import numpy as np

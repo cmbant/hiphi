@@ -82,10 +82,12 @@ are two kinds.
   l2`. At low L this is much less sensitive to errors in the assumed profile than `Reconstruction(exp, "T",
   weights="shear").hardened("src")`, which cancels only the total response but often has a lower noise. Use `lmin` of
   about 30 or more.
-- `weights="squeezed-shear"` or `"squeezed-dilation"`: the approximate weights of the flat-sky limit `L << l` (Schaan &
-  Ferraro 2019; Qu, Challinor & Sherwin 2023). They have 2 terms and 1, so they are faster, and at low L their noise is
-  similar. At higher L they are not orthogonal to isotropic signals, and the noise is infinite where the response goes
-  through zero.
+- `weights="squeezed-shear"` or `"squeezed-dilation"`: approximate weights, from the flat-sky limit where the lens
+  multipole L is much smaller than the CMB multipoles (Schaan & Ferraro 2019; Qu, Challinor & Sherwin 2023 for the shear
+  on the full sky). They are still applied to full-sky maps, and their response, N0 and N1 are computed without this
+  approximation. They have 2 terms and 1, so they are faster, and at low L their noise is similar. At higher L the
+  shear is not exactly orthogonal to isotropic signals, and the noise of both is infinite where the response goes through
+  zero.
 
 ## Your own estimator
 

@@ -52,14 +52,13 @@ def test_reconstruction_options(cmb):
         nogg.N2([50], f2="exact")
     with pytest.raises(ValueError, match="f2"):
         rT.N2([50], f2="Grad")
-    if "gradgrad" in cmb:
-        ve = rT.N2([50], dl=50.0, nq=(4, 8))
-        assert 1e-6 < abs(ve[0] / vg[0] - 1) < 0.05
+    ve = rT.N2([50], dl=50.0, nq=(4, 8))
+    assert 1e-6 < abs(ve[0] / vg[0] - 1) < 0.05
     with pytest.raises(ValueError):
         hiphi.norm_factor(10, "kap")
     with pytest.raises(ValueError):
         spectra.matrices(cmb, 10, response="unlensed")
-    assert spectra._version_tuple("2.0.5rc1") == (2, 0, 5) and spectra._version_tuple("2.1") == (2, 1, 0)
+    assert spectra._version_tuple("2.1.1rc1") == (2, 1, 1) and spectra._version_tuple("2.1") == (2, 1, 0)
     with pytest.raises(ValueError):
         hiphi.Reconstruction(exp, "EB", spec=cmb, weights="unl", perp_weights=True)
     with pytest.raises(ValueError):

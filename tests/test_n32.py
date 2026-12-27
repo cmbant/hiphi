@@ -20,8 +20,6 @@ def local(cl, a=1.0):
 def test_pair_direct(cmb, fields, curl, exact):
     """The FFT sums of the two regions of the pair term against sums over the lattice."""
     est = setup(cmb, 300)[3](fields, curl)
-    if exact and "gradgrad" not in cmb:
-        pytest.skip("needs the gradient-gradient spectra of CAMB 2.0.6")
     _, C, Cperp = spectra.matrices(cmb, 1500, perp=True)
     B = local(np.asarray(cmb["pp"]), 1e4)
     m = hiphi.FlatN32(est, est, C, B, bnorm="phi", dl=60.0, qmax=700.0, gradgrad=cmb["gradgrad"] if exact else None,

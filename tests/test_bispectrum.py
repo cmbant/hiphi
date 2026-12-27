@@ -172,8 +172,7 @@ def test_bugfixes_and_c_rounding(cmb):
     assert len(kd._Rc) == 1
 
     # 7. C kernels match direct NumPy reference to rounding (exact f2 + Cperp + 3 distinct estimators)
-    f2_mode = "exact" if "gradgrad" in cmb else "grad"
-    km = rCurl.bispectrum(rEB, rTEB, nr=20, nphi=16, f2=f2_mode)
+    km = rCurl.bispectrum(rEB, rTEB, nr=20, nphi=16, f2="exact")
     v1, v2, v3 = km.vectors(200, 150, 250)
     l = km.lv
     Gxw = km.G(km.x, l, v1 - l) * km.w[:, None, None]
@@ -191,14 +190,13 @@ def test_bugfixes_and_c_rounding(cmb):
 def test_R_batched(cmb):
     """Vectorized FlatKernels.R(L1, L2s, L3s) matches scalar R to round-off for lensing, curl, exact and grad f2."""
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=400, lmax_P=400)
-    f2_mode = "exact" if "gradgrad" in cmb else "grad"
     rk = hiphi.Reconstruction(exp, "TEB", spec=cmb, Lmax=600, perp=False)
     ro = hiphi.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=600, perp=False)
     L1 = 250.0
     L2s = np.array([150.0, 200.0, 250.0, 350.0])
     L3s = np.array([200.0, 300.0, 250.0, 200.0])
     for rec, kinds in ((rk, ("lens", "lens")), (rk, ("curl", "lens")), (ro, ("lens", "lens"))):
-        for f2 in (f2_mode, "grad"):
+        for f2 in ("exact", "grad"):
             k = rec.bispectrum(f2=f2, nr=48, nphi=32)
             batch = k.R(L1, L2s, L3s, kinds=kinds)
             scalar = np.array([k.R(L1, a, b, kinds=kinds) for a, b in zip(L2s, L3s)])
@@ -262,21 +260,20 @@ def test_N2_M(cmb):
     """Second-order mean-squared power bias N2_M: positivity, Cauchy-Schwarz, lens x curl parity, zero-response
     handling, and Reconstruction / CrossReconstruction wrappers."""
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
-    f2_mode = "exact" if "gradgrad" in cmb else "grad"
     rT = hiphi.Reconstruction(exp, "T", spec=cmb, Lmax=500, perp=False)
     rEB = hiphi.Reconstruction(exp, "EB", spec=cmb, Lmax=500, perp=False)
     rCurl = hiphi.Reconstruction(exp, "EB", curl=True, spec=cmb, Lmax=500, perp=False)
     rCurlT = hiphi.Reconstruction(exp, "T", curl=True, spec=cmb, Lmax=500, perp=False)
     Ls = [0, 150, 300]
-    mT = rT.N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
-    mEB = rEB.N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
-    mO = rCurl.N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
+    mT = rT.N2_M(Ls, f2="exact", nq=(16, 12), nr=48, nphi=32)
+    mEB = rEB.N2_M(Ls, f2="exact", nq=(16, 12), nr=48, nphi=32)
+    mO = rCurl.N2_M(Ls, f2="exact", nq=(16, 12), nr=48, nphi=32)
     assert mT[0] == 0.0 and mEB[0] == 0.0 and mO[0] == 0.0
     assert np.all(mT[1:] > 0) and np.all(mEB[1:] > 0) and np.all(mO[1:] > 0)
     # CrossReconstruction: T x EB obeys Cauchy-Schwarz; EB lens x EB curl vanishes by parity
-    mX = rT.cross(rEB).N2_M(Ls, f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
+    mX = rT.cross(rEB).N2_M(Ls, f2="exact", nq=(16, 12), nr=48, nphi=32)
     assert mX[0] == 0.0 and np.all(np.abs(mX[1:]) <= np.sqrt(mT[1:] * mEB[1:]) * (1 + 1e-12))
-    mLO = rEB.cross(rCurl).N2_M([150, 300], f2=f2_mode, nq=(16, 12), nr=48, nphi=32)
+    mLO = rEB.cross(rCurl).N2_M([150, 300], f2="exact", nq=(16, 12), nr=48, nphi=32)
     assert np.all(np.abs(mLO) < 1e-12 * np.sqrt(mEB[1:] * mO[1:]))
     # the reflection symmetry of the kernels (half of the lens modes) changes nothing, for lensing-like and curl-like
     # estimators, the general complex kernels and an estimator of mixed parity (where the other half is computed)
@@ -366,7 +363,6 @@ def test_N2_M_brute(cmb):
 def test_real_fast_path_matches_complex(cmb, case):
     """The real TEB-basis kernels agree with the general complex spin-basis kernels (FlatKernels.real_fast = False)."""
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=350)
-    f2 = "exact" if "gradgrad" in cmb else "grad"
     mk = lambda f, **kw: hiphi.Reconstruction(exp, f, spec=cmb, Lmax=600, **kw)  # noqa: E731
     if case == "T":
         recs = (mk("T", perp=False),)
@@ -376,7 +372,7 @@ def test_real_fast_path_matches_complex(cmb, case):
         recs = (mk("TEB"), mk("EB", curl=True), mk("T"))
     else:
         recs = (mk("TEB", field="amp"), mk("EB", field="rot"))
-    k = recs[0].bispectrum(*recs[1:], f2=f2, nr=40, nphi=28)
+    k = recs[0].bispectrum(*recs[1:], f2="exact", nr=40, nphi=28)
     L1, L2, L3 = 220.0, 170.0, 260.0
     v1, v2, v3 = k.vectors(L1, L2, L3)
     pp = cmb["pp"]
@@ -414,7 +410,7 @@ def test_real_fast_edge_cases(cmb):
     Ctot, Cresp, Cperp = hiphi.spectra.matrices(cmb, lmax, NT, NP, perp=True)
     Clen = hiphi.spectra.matrices(cmb, lmax, response="len")[1]
     Cresp_long = hiphi.spectra.matrices(cmb, 1000)[1]
-    gg = cmb["gradgrad"][:1001] if "gradgrad" in cmb else None
+    gg = cmb["gradgrad"][:1001]
 
     def check_match(k, expect_fast):
         v1, v2, v3 = k.vectors(120.0, 100.0, 140.0)
@@ -466,7 +462,7 @@ def test_real_fast_edge_cases(cmb):
 
     # 4. Non-lensing pair_loops kinds in real_fast vs complex
     rTEB = hiphi.Reconstruction(exp, "TEB", spec=cmb, Lmax=400)
-    k = rTEB.bispectrum(rEB, f2="exact" if gg is not None else "grad", nr=24, nphi=16)
+    k = rTEB.bispectrum(rEB, f2="exact", nr=24, nphi=16)
     v1, v2, _ = k.vectors(120.0, 100.0, 140.0)
     for kinds in (("amp", "rot"), ("tau", "src")):
         k.real_fast = True

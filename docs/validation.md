@@ -23,7 +23,7 @@ checkout).
 | [tempura](https://github.com/simonsobs/tempura) | normalizations and cross-responses of Hu-Okamoto lensing, curl, amplitude, rotation and source estimators | 1e-5 |
 | [falafel](https://github.com/simonsobs/falafel) | estimators on maps | round-off |
 | [lensitbiases](https://github.com/NextGenCMB/lensitbiases) | flat-sky response and N1 | `test_lensitbiases.py` |
-| qescov | temperature N1; full-sky Gaussian bispectrum against the flat-sky `T0` | 0.4% (`T0`, sides >= 100) |
+| [qescov](https://github.com/carronj/qescov) | temperature N1; full-sky Gaussian bispectrum against the flat-sky `T0` | 0.4% (`T0`, sides >= 100) |
 | [delensalot](https://github.com/NextGenCMB/delensalot) | MAP estimates on the full sky | [dev/delensalot_comparison.md](../dev/delensalot_comparison.md) |
 | [LensIt](https://github.com/carronj/lensit) | flat-sky lensing, Wiener filter and MAP with masks | [dev/lensit_comparison.md](../dev/lensit_comparison.md) |
 | Fabbian, Lewis & Beck (2019) | N^(3/2) of the cross-spectrum with the true lenses for a CMB-S4-like survey, TT and EB, LSS and post-Born separately | 3-5% at 40 <= L <= 1000 |

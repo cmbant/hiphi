@@ -120,8 +120,6 @@ def test_postborn_full_sky(model):
 def test_published_n32(parts, pars, pair):
     exp = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=2, lmax_T=4000, lmax_P=4000)
     rec = hiphi.Reconstruction(exp, pairs=pair, camb_pars=pars, weights="len", Lmax=1100, spec_lmax=6500)
-    if "gradgrad" not in rec.spec:
-        pytest.skip("needs the gradient-gradient spectra of CAMB 2.0.6")
     kk = rec.spec["kk"][LS]
     for B, want in zip(parts, FLB[pair]):
         got = 100 * np.real(rec.N32_cross(LS, B, nq=(24, 20))) / kk
