@@ -1,7 +1,8 @@
 # Bispectra of reconstructions
 
 `k = rec.bispectrum()` has the flat-sky terms of the bispectrum of three reconstructions (`FlatKernels`), for any
-estimators: `rec.bispectrum(y, z)` for three different ones, at the multipoles L1, L2, L3 respectively.
+estimators: `rec.bispectrum(y, z)` for three different ones, at the multipoles L1, L2, L3 respectively. They have to be of
+the same data map (not with different maps for the two legs), and not of a `Profile` field, for which there is no `rec.N2_M` either.
 
 ## All terms
 

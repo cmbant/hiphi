@@ -7,7 +7,7 @@ import ctypes
 
 import numpy as np
 
-from ..flatsky.maps import _interp
+from ..flatsky.maps import _interp_matrix
 from . import _clib
 from .operators import _alm_l, _cut
 
@@ -20,8 +20,9 @@ def _is_curved(op):
 
 class PerMode:
     """Isotropic linear map (lmax + 1, 3, 3) restricted to `fields`, on the coefficients of one space of an operator:
-    per multipole on the curved sky; on the flat sky interpolated linearly in |l| - shift (each spectrum zero outside
-    [l0 - 1/2, l1 + 1/2) of its nonzero values, as flatsky.maps), with matrix functions taken per mode."""
+    per multipole on the curved sky; on the flat sky interpolated linearly in |l| - shift (each field zero outside
+    [l0 - 1/2, l1 + 1/2) of its nonzero values: flatsky.maps._interp_matrix, which keeps covariances positive), with matrix
+    functions taken per mode."""
 
     def __init__(self, op, M, space, fields):
         idx = FIELDS[fields]
@@ -38,10 +39,7 @@ class PerMode:
         else:
             band = op.band_dat if space == "dat" else op.band_unl
             Mt = np.zeros(ell.shape + (nf, nf))
-            for i in range(nf):
-                for j in range(nf):
-                    a = M[:int(np.floor(lmax)) + 1, i, j]
-                    Mt[..., i, j] = np.where(band, _interp(a, ell), 0)
+            Mt[band] = _interp_matrix(M[:int(np.floor(lmax)) + 1], ell[band])
             self.table, self.idx = Mt.reshape(-1, nf, nf), np.arange(ell.size).reshape(ell.shape)
             self._curved_lmax = None
             self._band = op.B_dat if space == "dat" else op.B_unl

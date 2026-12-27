@@ -662,15 +662,16 @@ class FlatSkyBiases:
         dl_points, dl = (10.0, 5.0) if dl is None else (dl, dl)
 
         def noise(top):
-            """(N0_x N0_y)^(1/2), unnormalized, for data maps with the diagonal of the inverse filters as spectra: a positive smooth
-            function with the steep dependence of N1 on L"""
+            """(N0_x N0_y)^(1/2), unnormalized, for uncorrelated data maps with the inverse of the filters (of the norm of
+            their column of each field) as spectra: a smooth function with the steep dependence of N1 on L, zero only for an estimator that
+            vanishes"""
             from ..fullsky import FullSkyBiases
             out = 1.0
             for e in {id(e): e for e in (self.x, self.y)}.values():
                 F = np.reshape(e.F, (-1,) + np.shape(e.F)[-3:])
                 C = np.zeros((len(F),) + F.shape)
                 for k, f in enumerate(F):
-                    d = np.abs(np.einsum("lii->li", f))
+                    d = np.sqrt(np.sum(np.abs(f) ** 2, axis=1))
                     np.einsum("lii->li", C[k, k])[...] = np.divide(1.0, d, out=np.zeros_like(d), where=d > 0)
                 n0 = FullSkyBiases(e, e, C if len(F) > 1 else C[0, 0], C[0, 0], top).N0u().real
                 out = out * np.maximum(n0, 0.0)

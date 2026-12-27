@@ -68,7 +68,7 @@ import warnings
 import numpy as np
 
 from .. import config
-from ..estimators import COMPS, MODULATIONS, _U, _UI, cov_to_spin
+from ..estimators import COMPS, MODULATIONS, Estimator, Leg, Term, _U, _UI, cov_to_spin
 from ..lens_bispectrum import LensBispectrum
 from ..wigner import gl_unit
 from ._clib import EstDataRealC, SpecDataC, SpecDataRealC, call as _bispec_call
@@ -148,6 +148,13 @@ def _odd_negligible(off, d1, d2, row):
     return bool(np.all(np.abs(off) <= 1e-12 * np.sqrt(np.abs(d1 * d2)) + 1e-15 * row))
 
 
+def _conjugate(est):
+    """The estimator ybar with ybar(-v) = conj(y(v)) for the estimator y = est (y itself for a real field): conjugate weights of the
+    fields of opposite spin."""
+    legs = [[Leg(-g.s, {-c: np.conj(w) for c, w in g.w.items()}, g.data) for g in (t.A, t.B)] for t in est.terms]
+    return Estimator([Term(a, b, np.conj(t.h)) for (a, b), t in zip(legs, est.terms)], np.conj(est.F), est.field)
+
+
 class FlatKernels(PackedEstimators):
     """Kernels of reconstruction-bispectrum biases for the estimators x (at L1), y (at L2) and z (at L3), default
     y = x, z = y.  Ctot: (lmax + 1, 3, 3) TEB matrix of the observed spectra; Cresp: response (lensed gradient) spectra,
@@ -170,6 +177,8 @@ class FlatKernels(PackedEstimators):
     # estimator folds into real TEB weights (all the package's estimators); otherwise, or with real_fast = False (on
     # the class or an instance, e.g. for validation), the general complex spin-basis kernels.  Both agree to round-off.
     real_fast = True
+
+    _ybar = None
 
     def __init__(self, x, y=None, z=None, *, Ctot, Cresp, Cperp=None, Clen=None, gradgrad=None, shift=0.5, nr=None,
                  nphi=None, resp=None, grid="polar", dl=None, edge=None, nthreads=None):
@@ -1413,8 +1422,8 @@ class FlatKernels(PackedEstimators):
         return _real(n * t2 / denom)
 
     # ---- rings of three lens-induced covariances -------------------------------------------------------------------
-    def _ring_values(self, v, l, q, p, bisp):
-        """Sum over the placements of the second-order link of Tr[G f G f G f2], and Tr[G f G f G f] (if bisp), at the points
+    def _ring_values(self, v, l, q, p, bisp, phase=1.0):
+        """Real part of phase (that of the normalization of the estimators) times: sum over the placements of the second-order link of Tr[G f G f G f2], and Tr[G f G f G f] (if bisp), at the points
         l, q, p (arrays (n, 2)): one CMB mode, and the lens modes of the first two links (_bispec.c, ring_lensed_c)."""
         l, q, p, v = (np.ascontiguousarray(a, dtype=np.float64) for a in (l, q, p, v))
         ests = self.x, self.y, self.z
@@ -1430,8 +1439,13 @@ class FlatKernels(PackedEstimators):
         if any(e[0].nterms == 0 for e in eds):
             return g, b
         ptr = lambda a: ctypes.c_void_p(None if a is None else a.ctypes.data)  # noqa: E731
+        ph = (ctypes.c_double(phase.real), ctypes.c_double(phase.imag)) if name == "ring_lensed_c" else ()
         _bispec_call(name, ctypes.c_long(len(l)), ptr(l), ptr(q), ptr(p), ptr(v), (ctypes.c_void_p * 3)(*(ctypes.addressof(e[0]) for e in eds)),
-                     ctypes.byref(sd), ptr(g), ptr(b), ctypes.c_int(self.nt))
+                     ctypes.byref(sd), *ph, ptr(g), ptr(b), ctypes.c_int(self.nt))
+        if not ph:                                                       # (real kernels)
+            g *= phase.real
+            if bisp:
+                b *= phase.real
         return g, b
 
     def rings(self, L1, L2, L3, clpp, bispectrum=None, norm="kappa", bnorm="kappa", n=2 ** 16, nrep=8, qmin=2.0,
@@ -1466,6 +1480,9 @@ class FlatKernels(PackedEstimators):
         _check_table(bispectrum, qmax)
         v = self.vectors(L1, L2, L3)
         nrm = 8 * np.prod([self._mean_norm(i, e, L, norm) for i, (e, L) in enumerate(zip(ests, (L1, L2, L3)))])
+        if nrm == 0:
+            return np.zeros(2), np.zeros(2)
+        phase, nrm = complex(nrm / abs(nrm)), abs(nrm)
         if isinstance(bispectrum, LensBispectrum):
             bispectrum = tabulated(bispectrum, bnorm, (L1, L2, L3), qmin, qmax, self.shift)
         b = None if bispectrum is None else phi_bispectrum(bispectrum, bnorm, self.shift, qmin, qmax)
@@ -1482,7 +1499,7 @@ class FlatKernels(PackedEstimators):
                 w = w * r ** (2 if j else 1) / d[i]
                 a = 2 * np.pi * u[:, 2 * j + 1]
                 k.append(np.stack([r * np.cos(a), r * np.sin(a)], -1))
-            g, h = self._ring_values(v, *k, bisp)
+            g, h = self._ring_values(v, *k, bisp, phase)
             _, q, p = k
             g = g * w * _interp(clpp, self._t(q)) * _interp(clpp, self._t(p))
             if bisp:
@@ -1505,7 +1522,7 @@ class FlatKernels(PackedEstimators):
                 y = np.sqrt(np.convolve(np.pad(y, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid"))
                 maps.append((t, 0.9 * y / np.sum(y * np.diff(t)) + 0.1 / (t[-1] - t[0])))
         val = np.array([[np.mean(g), 0.0 if h is None else np.mean(h)] for _, g, h in (run(int(n), s, maps, b is not None) for s in rng[2:])])
-        val = np.real(nrm * val)
+        val = nrm * val
         return val.mean(0), val.std(0, ddof=1) / np.sqrt(len(val))
 
     # ---- all the terms of a reconstruction bispectrum ---------------------------------------------------------------
@@ -1604,7 +1621,7 @@ class FlatKernels(PackedEstimators):
             w = np.where(ok, 2 * p ** 4 / (q ** 4 + p ** 4) * wq * K, 0.0)               # (K is symmetric in the two modes)
             if b is not None:
                 o["P32"] += (r[m] * _fnorm(L[m], norm, "lens") if m < n else 1.0) * np.sum(
-                    w * b(q, p, np.full(len(q), L[m] + self.shift)))
+                    w[ok] * b(q[ok], p[ok], np.full(np.count_nonzero(ok), L[m] + self.shift)))
             if m < n:
                 lo = k._loops()
                 r2 = np.zeros(len(q), complex)
@@ -1738,15 +1755,21 @@ class FlatKernels(PackedEstimators):
         out, ind, Lp = self._outputs(Ls, (self.x, self.y), norm)
         if not len(ind):
             return out.real
-        self = self._loops()
+        y = ybar = self.y
+        if not (getattr(y, "standard", False) or getattr(y, "real_field", False)):     # the loops have y(-v), not conj(y(v))
+            if self._ybar is None or self._ybar[0] is not y:
+                self._ybar = (y, _conjugate(y))                  # (kept: the caches are by id)
+            ybar = self._ybar[1]
+        self = copy.copy(self._loops())
+        self.y = ybar
         qv, wq = self._lens_modes(cl, nq, qmin, qmax, None)
         mspec = self._mirror_spec(nq, len(qv), True)
         c = _interp(np.asarray(cl, float), self._t(qv))
         for i, L in zip(ind, Lp):
             v = np.array([L + self.shift, 0.0])
             Ku = self._mirrored(lambda q: self._pair_loops(v, -v, q, (field, field), second=False)[0], qv, mspec)
-            out[i] = np.sum(wq * Ku * c) * self._mean_norm(0, self.x, L, norm) * np.conj(self._mean_norm(1, self.y, L, norm))
-        return _real_arr(out)
+            out[i] = np.sum(wq * Ku * c) * self._mean_norm(0, self.x, L, norm) * np.conj(self._mean_norm(1, y, L, norm))
+        return out.real if y is self.x and self.resp is None else _real_arr(out)
 
     # ---- bispectrum of the lenses: N^(3/2) ------------------------------------------------------------------------
     def mean2u(self, Ls, b, est=None, nq=(40, 32), qmin=2.0, qmax=None, mirror=True):

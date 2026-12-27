@@ -6,16 +6,6 @@ import sys
 import sysconfig
 
 from setuptools import Extension, setup
-from setuptools.command.build_ext import build_ext
-
-
-class OptionalBuildExt(build_ext):
-    def build_extension(self, ext):
-        try:
-            super().build_extension(ext)
-        except Exception as e:      # noqa: BLE001
-            print(f"hiphi: building {ext.name} failed ({e}); it will be compiled at first use", file=sys.stderr)
-
 
 omp = [] if sys.platform == "darwin" else ["-fopenmp"]         # (the option for the vectorized loops needs no library)
 if os.environ.get("HIPHI_NATIVE", "1") == "1":
@@ -33,8 +23,8 @@ def ext(name, src):
         tag = hashlib.sha1(f.read()).hexdigest()
     return Extension(name, [src], define_macros=[("HIPHI_PYMODULE", "1"), ("HIPHI_SRC_HASH", f'"{tag}"')],
                      depends=["src/hiphi/_module.h"], extra_compile_args=["-O3"] + arch + (omp or ["-fopenmp-simd"]), extra_link_args=omp,
-                     libraries=["m"])
+                     libraries=["m"], optional=True)
 
 
 kernels = ("fullsky._smaps", "flatsky._bispec", "iterative._hodlr", "iterative._tiles", "iterative._flat")
-setup(ext_modules=[ext(f"hiphi.{k}", f"src/hiphi/{k.replace('.', '/')}.c") for k in kernels], cmdclass={"build_ext": OptionalBuildExt})
+setup(ext_modules=[ext(f"hiphi.{k}", f"src/hiphi/{k.replace('.', '/')}.c") for k in kernels])

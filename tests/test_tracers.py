@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 import hiphi
+from hiphi.flatsky.maps import _interp
 from hiphi.iterative import CurvedPixelNoise, MAPLensing
 
 LM = 800
@@ -134,7 +135,7 @@ def test_simulated_tracers(cmb, pair, sky):
         L = np.arange(50, 300)
         mean = lambda c: np.sum((2 * L + 1) * c[L]) / np.sum(2 * L + 1)          # noqa: E731
     w = 1 / np.sqrt(np.einsum("iil->il", pair.cltt))                              # whitened
-    pw = [mp._tracer_modes(x) for x in w]
+    pw = [np.where(mp.keep, x[mp._lidx] if sky == "full" else _interp(x, mp.op.t), 0.0) for x in w]
     n_mc = 1 if sky == "full" else 16                                             # (same mode count as full sky)
     vals, rhos = [], []
     for s in range(n_mc):

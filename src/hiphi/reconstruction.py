@@ -28,8 +28,8 @@ import numpy as np
 
 from . import spectra as _spectra
 from .spectra import _multipole
-from .estimators import (Estimator, Profile, Term, _check_field, _data_cov_maps, _is_source, _used_fields, field_pairs,
-                         harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
+from .estimators import (Estimator, Profile, Term, _check_field, _data_cov_maps, _is_source, _real_if_close, _real_per_L, _term_size, _used_fields,
+                         field_pairs, harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
 from .flatsky import FlatN2, FlatN32, FlatSkyBiases
 from .flatsky.biases import _check_Ls
 from .flatsky.n32 import _check_table, tabulated
@@ -88,15 +88,26 @@ def field_norm(L, norm, field):
 
 def _check_input_spectra(spec, lmax):
     """Errors for spectra that are not finite (for 2 <= l <= lmax, or 2 lmax for C^phiphi) or auto-spectra that are negative,
-    and warnings for those that look like D_l = l(l+1)C_l/2pi, or a lensing spectrum that is not raw C^phiphi."""
-    for k, C in spec.items():
+    and warnings for those that look like D_l = l(l+1)C_l/2pi, or a lensing spectrum that is not raw C^phiphi.  Returns spec, or
+    a copy with zeros in place of values at l < 2 that are not finite."""
+    given = spec
+    for k, C in given.items():
         if (k.startswith(("len_", "grad_", "perp_", "unl_")) or k == "pp") and np.ndim(C) == 1:
             top = 2 * lmax + 1 if k == "pp" else lmax + 1
+            if not np.all(np.isfinite(np.asarray(C)[:2])):
+                C = np.array(C, float)
+                spec = {**spec, k: C}
+                C[:2] = np.where(np.isfinite(C[:2]), C[:2], 0.0)
             C = np.asarray(C)[2:top]
             if not np.all(np.isfinite(C)):
                 raise ValueError(f"spec[{k!r}] is not finite at l = {2 + np.flatnonzero(~np.isfinite(C))[0]}")
-            if k in ("len_TT", "len_EE", "len_BB") and np.any(C < 0):
+            if k in ("len_TT", "len_EE", "len_BB", "unl_TT", "unl_EE", "unl_BB", "pp") and np.any(C < 0):
                 raise ValueError(f"spec[{k!r}] is negative at l = {2 + np.flatnonzero(C < 0)[0]}")
+    for p in ("len_", "unl_"):
+        tt, ee, te = (np.asarray(spec.get(p + k, 0.0)) for k in ("TT", "EE", "TE"))
+        n = min(lmax + 1, *(np.size(x) for x in (tt, ee, te)))
+        if n > 2 and np.any(bad := te[2:n] ** 2 > tt[2:n] * ee[2:n] * (1 + 1e-6)):
+            raise ValueError(f"spec['{p}TE']^2 is larger than TT EE at l = {2 + np.flatnonzero(bad)[0]}")
     TT, pp = (np.asarray(spec[k]) if spec.get(k) is not None else np.zeros(0) for k in ("len_TT", "pp"))
     if len(TT) > 300 and 0 < TT[30] < 5 * TT[300]:                # C_30 / C_300 is about 20 for the CMB, D_30 / D_300 0.2
         warnings.warn("spec['len_TT'] falls too slowly with l for a CMB C_l: the spectra must be C_l, not "
@@ -104,6 +115,7 @@ def _check_input_spectra(spec, lmax):
     if len(pp) > 100 and pp[100] > 1e-10:                         # about 3e-15, against 1e-7 for [L(L+1)]^2 C_L / 2pi
         warnings.warn(f"spec['pp'][100] = {pp[100]:.1e} is far too large for C^phiphi_L: it must be the raw spectrum, not "
                       "[L(L+1)]^2 C_L/2pi or that of the convergence", stacklevel=3)
+    return spec
 
 
 def _flat_normalize(Nu, Ra, Rb, L, norm, fa, fb, full):
@@ -114,7 +126,7 @@ def _flat_normalize(Nu, Ra, Rb, L, norm, fa, fb, full):
     nf = field_norm(L, norm, fa) * field_norm(L, norm, fb)
     with np.errstate(divide="ignore", invalid="ignore"):
         out = np.where(np.abs(RR) > 0, Nu * nf / np.where(np.abs(RR) > 0, RR, 1.0), 0.0)
-    return np.real_if_close(out)
+    return _real_if_close(out)
 
 
 def norm_factor(L, norm):
@@ -217,7 +229,7 @@ class Reconstruction:
             ls = spec_lmax or max(self.Lmax, 2 * lmax, lmax + 2500)   # lmax + 2500: N2 and N2_M for every field
             spec = _spectra.camb_spectra(ls, pars=_camb_pars_for(camb_pars, ls), **camb_kw)
         else:
-            _check_input_spectra(spec, lmax)
+            spec = _check_input_spectra(spec, lmax)
         self.spec = spec
         if lmax > len(spec["len_TT"]) - 1:
             raise ValueError(f"the spectra end at {len(spec['len_TT']) - 1} < lmax = {lmax}")
@@ -268,6 +280,13 @@ class Reconstruction:
         self._noise = np.array([[_common_noise(lmax, e, g, used, used, None if i == j else noise_cross) for j, g in enumerate(self.exps)]
                                 for i, e in enumerate(self.exps)])          # (map, map, T or P, l)
         self._uses = np.array([[est.filter(d)[:, :, i].any(axis=(1, 2)) for i in ([0], [1, 2])] for d in range(len(self.exps))])
+        if est is not None:
+            for e, u in zip(self.exps, self._uses):
+                for N, k in ((e.N_T, 0), (e.N_P, 1)):
+                    top = np.flatnonzero(u[k])
+                    if N is not None and len(top) and top[-1] >= len(N):
+                        raise ValueError(f"the filter of est uses multipoles to l = {top[-1]}, but N_{'TP'[k]} of the experiment ends "
+                                         f"at {len(N) - 1}")
         if exp_grad is not None:
             _check_noise(self._noise, self._uses)
         self.one_map = exp_grad is None or noise_cross is None            # one data map (with one set of cuts or two)
@@ -342,10 +361,14 @@ class Reconstruction:
         0..Lmax (real unless the estimator has a complex response); field: the (unnormalized) cross-response to
         another field (FullSkyBiases.response), e.g. "src" for the point-source response of a lensing estimator."""
         if field is not None and field != self.field:
-            return np.real_if_close(self.full.response(field=field))
+            return self._real(self.full.response(field=field))
         if self._R is None:
             self._R = self.full.response(field=self.field)
-        return np.real_if_close(self._R)
+        return self._real(self._R)
+
+    def _real(self, R):
+        """The response R_L as a real array if it is one"""
+        return _real_per_L(R, _term_size(self.est, len(R) - 1))
 
     def primary_lensing(self, norm="kappa"):
         """For an estimator of a field other than lensing: its first-order lensing bias from the response to the lenses,
@@ -436,14 +459,26 @@ class Reconstruction:
         if self.field in against:
             raise ValueError(f"cannot harden a {self.field!r} estimator against its own field")
         if self.symmetrize == "optimal":                # the weights with the smallest N0 after the hardening
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                w = self._order_weights(*(self._order(i).hardened(against, source_fields).est for i in (0, 1)))
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                parts = [self._order(i).hardened(against, source_fields) for i in (0, 1)]
+            for m, c in {str(c.message): c.category for c in caught}.items():
+                if not m.startswith("null target"):     # (one order is enough, see below)
+                    warnings.warn(m, c, stacklevel=2)
+            null = np.array([r._response() == 0 for r in parts])
+            w = self._order_weights(*(r.est for r in parts))
+            w = np.where(null.any(axis=0) & ~null.all(axis=0), ~null, w)                            # only the order that has a response
             rec = copy(self)
-            rec.est, rec.symmetrize = self._weight_orders(w), True
+            rec.est = copy(parts[0].est)                # (each half has no response to the fields, and so neither has any combination)
+            rec.est.terms = [Term(t.A, t.B, np.asarray(t.h) * wi[:len(t.h)]) for r, wi in zip(parts, w) for t in r.est.terms]
+            rec.est.real_field = all(r.est.real_field for r in parts)
+            rec.hardened_against = against
             rec._full = rec._lb = rec._R = None
-            rec = rec.hardened(against, source_fields)
-            rec.symmetrize = "optimal"
+            rec._response()
+            rec._R[null.all(axis=0)] = 0
+            lost = null.all(axis=0) & (self._response() != 0)
+            if np.any(lost):
+                warnings.warn(f"null target response after hardening at L={np.flatnonzero(lost)}", stacklevel=2)
             return rec
         srcs = []
         for f in against:
@@ -487,7 +522,7 @@ class Reconstruction:
         if bad:
             warnings.warn(f"hardening against {tuple(against)} is degenerate (dependent source responses) at "
                           f"{len(bad)} multipoles from L = {bad[0]}: left unhardened there", stacklevel=2)
-        a = np.real_if_close(a)
+        a = _real_if_close(a)
         est = harden(self.est, srcs, a)
         rec = copy(self)
         rec.est = est
@@ -523,7 +558,7 @@ class Reconstruction:
         R = self._response()[L]
         with np.errstate(divide="ignore", invalid="ignore"):
             out = np.where(np.abs(R) > 0, Nu / np.abs(R) ** 2, 0.0)
-        return np.real_if_close(out * field_norm(L, norm, self.field) ** 2)
+        return _real_if_close(out * field_norm(L, norm, self.field) ** 2)
 
     def N0(self, norm="kappa"):
         """Gaussian reconstruction noise of the normalized estimator, L = 0..Lmax (norm: for lensing and curl
@@ -569,7 +604,7 @@ class Reconstruction:
         R2 = np.abs(self._response()[L]) ** 2
         with np.errstate(divide="ignore", invalid="ignore"):
             f = np.where(R2 > 0, field_norm(L, norm, self.field) ** 2 / R2, 0.0)
-        return np.real_if_close(n1 * f), np.real_if_close(mat * f[:, None])
+        return _real_if_close(n1 * f), _real_if_close(mat * f[:, None])
 
     def N2(self, Ls, norm="kappa", dl=None, nq=(32, 16), f2=None, clpp=None, **kw):
         """Second-order pair bias N^(2)_P (flat sky, FlatN2) at the multipoles Ls, normalized with the flat-sky
@@ -890,7 +925,7 @@ def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, 
     def n1u(C):
         h = LensingBiases(*ests, rec.Ctot, C, Lmax, Cperp=m.Cperp, Clen=m.Clen)
         return (h.N1u_flat if flat else h.N1u)(m.clpp if clpp is None else clpp, **kw)
-    dN1 = {k: np.zeros((Lmax + 1, nb)) for k in spectra}
+    dN1 = {k: np.zeros((Lmax + 1, nb)) for k in spectra} if n1 else None
     for k in spectra:
         i, j = index[k]
         for b in range(nb):
@@ -908,20 +943,22 @@ def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, 
                 R = FullSkyBiases(r.est, r.est, r.Ctot, E[:n], Lmax, Clen=E[:n]).response(field=r.field)
                 R0 = r._response()[:Lmax + 1]
                 x.append(np.divide(R, R0, out=np.zeros(Lmax + 1, complex), where=np.abs(R0) > 0))
-            dlnR[k] = dlnR[k].astype(np.result_type(dlnR[k], np.real_if_close(x[0] + np.conj(x[-1]))))
-            dlnR[k][:, b] = np.real_if_close(x[0] + np.conj(x[-1]))
+            d = _real_if_close(x[0] + np.conj(x[-1]))
+            dlnR[k] = dlnR[k].astype(np.result_type(dlnR[k], d), copy=False)
+            dlnR[k][:, b] = d
             if n1:
                 # a step like the spectrum itself, against round-off: the central difference is exact for any step
-                step = max((np.max(np.abs(c[band]) / E[band, i, j]) for c in (m.Cresp[:, i, j], m.Cresp[:, 0, 0])
+                C = m.Cresp
+                step = max((np.max(np.abs(c[band]) / E[band, i, j]) for c in (C[:, i, j], np.sqrt(np.abs(C[:, i, i] * C[:, j, j])))
                             if np.any(c[band])), default=0.0)
                 if step == 0:
                     step = np.max(np.abs(m.Cresp)) / np.max(E)
                 d = (n1u(m.Cresp + step * E) - n1u(m.Cresp - step * E)) / (2 * step)
                 d = rec._normalize(d, np.arange(Lmax + 1), norm)
                 d = d[1] if cross else d
-                dN1[k] = dN1[k].astype(np.result_type(dN1[k], d))
+                dN1[k] = dN1[k].astype(np.result_type(dN1[k], d), copy=False)
                 dN1[k][:, b] = d
-    return dlnR, (dN1 if n1 else None)
+    return dlnR, dN1
 
 
 def lensing_derivatives(rec, edges, camb, norm="kappa", n1=True, step=0.05, **kw):
@@ -986,7 +1023,7 @@ def lensing_derivatives(rec, edges, camb, norm="kappa", n1=True, step=0.05, **kw
         for r, p, q in zip(recs, Rp, Rm):
             R0 = r._response()[:rec.Lmax + 1]
             x.append(np.divide(p - q, 2 * step * R0, out=np.zeros(len(L), complex), where=np.abs(R0) > 0))
-        dlnR.append(np.real_if_close(x[0] + np.conj(x[-1])))
+        dlnR.append(_real_if_close(x[0] + np.conj(x[-1])))
         if n1:
             d = rec._normalize((Np - Nm) / (2 * step), L, norm)
             dN1.append(d[1] if cross else d)
@@ -1007,7 +1044,7 @@ class CrossReconstruction:
 
     def __init__(self, a, b, noise_cross=None):
         _check_spectra(a, b)
-        self.a, self.b = a, b
+        self.a, self.b, self._n0 = a, b, None
         # different lmax: the estimator with the smaller one is padded with zeros (the same estimator), and the
         # spectra matrices are those of the larger; the cross-spectrum is to the smaller Lmax
         self.lmax, self.Lmax, self.spec = max(a.lmax, b.lmax), min(a.Lmax, b.Lmax), a.spec
@@ -1071,7 +1108,14 @@ class CrossReconstruction:
         with np.errstate(divide="ignore", invalid="ignore"):
             nf = field_norm(L, norm, self.a.field) * field_norm(L, norm, self.b.field)
             f = np.where(np.abs(RR) > 0, nf / np.where(np.abs(RR) > 0, RR, 1.0), 0.0)
-        return f, np.real_if_close(Nu * f if np.ndim(Nu) == 1 else Nu * f[:, None])
+        return f, _real_if_close(Nu * f, self._scale(L, norm))
+
+    def _scale(self, L, norm):
+        """sqrt(N0_a N0_b) at L, to which cross-spectra that vanish by parity are round-off"""
+        if self._n0 is None:
+            self._n0 = [np.abs(r.N0(norm="phi")) for r in (self.a, self.b)]
+        f = field_norm(L, norm, self.a.field) * field_norm(L, norm, self.b.field)
+        return np.sqrt(self._n0[0][L] * self._n0[1][L]) * f
 
     def N0(self, norm="kappa"):
         """Gaussian noise cross-spectrum of the two normalized estimators, L = 0..Lmax."""
@@ -1098,7 +1142,11 @@ class CrossReconstruction:
         if not matrix:
             return self._normalize(res, L, norm)[1]
         f, n1 = self._normalize(res[0], L, norm)
-        return n1, np.real_if_close(res[1] * f[:, None])
+        c = np.zeros(res[1].shape[1])
+        clpp = np.asarray(self.a.clpp if clpp is None else clpp)[:len(c)]
+        c[:len(clpp)] = clpp
+        c = np.where(c > 0, c, max(c.max(), np.finfo(float).tiny))
+        return n1, _real_if_close(res[1] * f[:, None], self._scale(L, norm)[:, None] / c)
 
     def N2(self, Ls, norm="kappa", dl=None, nq=(32, 16), f2=None, clpp=None, **kw):
         """N2 (pair bias N^(2)_P) of the cross-spectrum (flat sky, FlatN2) at the multipoles Ls; arguments as
@@ -1278,8 +1326,8 @@ class IterativeLensing:
         for k in ("est", "spec"):
             if k in kw:
                 raise ValueError(f"{k} cannot be given: each step builds its own from the partially delensed spectra")
-        if "exp_grad" in kw or "noise_cross" in kw:
-            raise ValueError("iterative lensing is for a single data map (no exp_grad or noise_cross)")
+        if set(kw) & {"exp_grad", "noise_cross", "symmetrize"}:
+            raise ValueError("iterative lensing is for a single data map (no exp_grad, noise_cross or symmetrize)")
         rec_keys = ("perp", "weights", "perp_weights", "joint", "pairs", "curl", "field", "weights_kw")
         rec_kw = {k: kw.pop(k) for k in rec_keys if k in kw}
         if camb is not None and (camb_pars is not None or kw):
@@ -1309,7 +1357,7 @@ class IterativeLensing:
         # inverse noise (phi normalization) of the tracers
         self._Next_inv = 0.0 if tracers is None else 1.0 / tracers.noise(clpp, Ld, norm="phi")
         self.steps, self.N0s, R = [], [], 0.0
-        self.Ws = [np.zeros(Ld + 1)]
+        self.Ws, self._camb_res = [np.zeros(Ld + 1)], [None]                  # (_camb_res: the lenses of the spectra of each step)
         for it in range(n_iter + 1):
             rec = Reconstruction(exp, fields, spec=spec, Lmax=Ld, **rec_kw)
             self.steps.append(rec)
@@ -1325,7 +1373,8 @@ class IterativeLensing:
             self.Ws.append(W)
             res = clpp[:Ld + 1] * (1 - W)
             # (CAMB takes the full C^phiphi beyond the length of clpp_res: zeros leave those lenses out)
-            spec = camb.spectra(clpp_res=res if solver_lmax_unl is None else np.append(res, np.zeros(50000)), gradgrad=False)
+            self._camb_res.append(res if solver_lmax_unl is None else np.append(res, np.zeros(50000)))
+            spec = camb.spectra(clpp_res=self._camb_res[-1], gradgrad=False)
             if self._unres is not None and solver_lmax_unl is None:
                 spec = {**spec, "len_BB": self._unres.add(spec["len_BB"], clpp[:Ld + 1] * W)}
             elif self._unres is not None:
@@ -1358,7 +1407,9 @@ class IterativeLensing:
     def rho2(self, step=-1, N1=True, flat=True, **kw):
         """Squared correlation coefficient C / (C + N) of the estimate of step `step` (default the last) with the lenses, L =
         0..Lmax, with N = N0 + N1 combined with the noise of the tracers, if any.  N1: False leaves it out, or a given N1 in
-        the kappa normalization; flat and kw as in N1()."""
+        the kappa normalization; flat and kw as in N1(), without Lmax and matrix."""
+        if set(kw) & {"Lmax", "matrix"}:
+            raise ValueError("rho2 is at L = 0..Lmax of the forecast: Lmax and matrix are for N1()")
         k = np.arange(self.Lmax + 1)
         n = np.real(self.N0(norm="phi", step=step))
         ok = n > 0
@@ -1405,10 +1456,7 @@ class IterativeLensing:
         """Return (rec, clpp_res) for `step`, populating rec.spec['gradgrad'] via CAMB when f2 != 'grad'."""
         rec, cl = self.steps[step], self._clpp_res(step)
         if f2 != "grad" and "gradgrad" not in rec.spec:
-            if np.any(self.Ws[step]):
-                s = self.camb.spectra(clpp_res=cl[:self.Lmax_delens + 1])      # only gradgrad is taken from it
-            else:
-                s = self.camb.spectra()
+            s = self.camb.spectra(clpp_res=self._camb_res[step])               # only gradgrad is taken from it
             rec.spec = {**rec.spec, "gradgrad": s["gradgrad"]}
         return rec, cl
 

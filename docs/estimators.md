@@ -1,6 +1,7 @@
 # Estimators
 
-Everything in [biases](biases.md) and [simulations](simulations.md) works in the same way for all of these.
+Almost everything in [biases](biases.md) and [simulations](simulations.md) works in the same way for all of these (not the
+mean-squared N2 term and what uses its kernels, for sources with a profile, and the bispectrum kernels for two data maps).
 
 ## Other fields
 
@@ -50,7 +51,8 @@ Sources with a common shape are hardened against with a profile, `rec.hardened(h
 beam-deconvolved point source has `u_l = 1`; for clusters `u_l` is, for example, the square root of their power
 spectrum. `Reconstruction(exp, "T", field=hiphi.Profile(u_l))` is the estimator of the source field itself.
 
-`rec.cross(other)` accepts estimators of any fields and with different lmax.
+`x = rec.cross(other)` accepts estimators of any fields and with different lmax; their responses are `x.a.response()` and
+`x.b.response()`.
 
 ## Different maps for the two legs
 
@@ -85,9 +87,47 @@ are two kinds.
 - `weights="squeezed-shear"` or `"squeezed-dilation"`: approximate weights, from the flat-sky limit where the lens
   multipole L is much smaller than the CMB multipoles (Schaan & Ferraro 2019; Qu, Challinor & Sherwin 2023 for the shear
   on the full sky). They are still applied to full-sky maps, and their response, N0 and N1 are computed without this
-  approximation. They have 2 terms and 1, so they are faster, and at low L their noise is similar. At higher L the
+  approximation. They use the lensed spectrum in the weights, as in these papers, where the others use the gradient
+  spectrum. They have 2 terms and 1, so they are faster, and at low L their noise is similar. At higher L the
   shear is not exactly orthogonal to isotropic signals, and the noise of both is infinite where the response goes through
   zero.
+
+## Separate cuts for E and B
+
+`Experiment` has one range of multipoles for E and B. For other cuts with isotropic noise, set the filter to zero for data
+that are not used, or for a MAP reconstruction the inverse noise. For example, with B modes only at `200 <= l <= 1000`:
+
+```python
+import numpy as np, hiphi
+from hiphi.iterative import FlatLensingOp, IsotropicNoise, MAPLensing
+
+exp = hiphi.Experiment(delta_T=3, fwhm=1.4, lmin=30, lmax_T=1500, lmax_P=1500)
+spec = hiphi.spectra.camb_spectra(3500)
+l = np.arange(1501)
+useB = (l >= 200) & (l <= 1000)
+
+rec = hiphi.Reconstruction(exp, "EB", spec=spec, Lmax=500)
+F = rec.est.F.copy()
+F[~useB, 2, 2] = 0
+cut = hiphi.Reconstruction(exp, "EB", spec=spec, Lmax=500, est=hiphi.lensing(rec.lmax, rec.Cresp, F, "EB", Lmax=500))
+N0, N1 = cut.N0(), cut.N1()
+
+NP = exp.noise()[1]
+Ninv = np.zeros((1501, 3, 3))
+Ninv[:, 1, 1] = np.where(l >= 30, 1 / NP, 0)
+Ninv[:, 2, 2] = np.where(useB, 1 / NP, 0)
+n, box = 192, np.radians(15.0)
+op = FlatLensingOp(n, box, lmax_dat=1500, lmax_unl=2000, band=5000)                  # CurvedLensingOp for the full sky
+mp = MAPLensing(noise=IsotropicNoise(op, Ninv, fields="EB"), spec=spec, Lmax=1500, sky="flat", n=n, box=box)
+```
+
+In a joint filter with temperature (`TEB`), a cut of E also changes the filter of T: calculate `F` again there from the total
+spectra without E. The inverse noise can also have a different noise for E and B. For the quadratic estimator that changes the
+total spectra as well as the filter, so use the [lower-level classes](biases.md#lower-level) with your own `Ctot`.
+
+This does not carry over to masked maps, where E and B are not separate: the noise models for pixels have weights for Q and
+U. A cut of B modes there needs a noise covariance that is not diagonal in pixels, which is not implemented. For quadratic
+estimators, E and B maps that were separated before can be used with any cuts, with the effect of the mask from simulations.
 
 ## Your own estimator
 

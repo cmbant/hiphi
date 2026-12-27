@@ -49,10 +49,10 @@ def j_small_orders(nmax, z):
     out = np.empty((nmax + 1,) + z.shape)
     out[0] = sps.j0(z)
     out[1] = sps.j1(z)
-    zs = np.where(z > 0, z, 1.0)
+    low = z <= 2 * nmax + 2
+    zs = np.where(low, np.inf, z)                                  # (these are replaced below)
     for n in range(1, nmax):
         out[n + 1] = 2 * n / zs * out[n] - out[n - 1]
-    low = z <= 2 * nmax + 2
     if low.any():
         for n in range(2, nmax + 1):
             out[n][low] = sps.jv(n, z[low])

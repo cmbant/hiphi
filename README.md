@@ -10,15 +10,18 @@ modulation or patchy tau, polarization rotation, point sources, bias-hardened, s
 * the second-order biases N2 (pair and mean-squared terms) and the N^(3/2) from the bispectrum of the lenses;
 * the biases of cross-spectra, of the bispectra of reconstructions, and of a model of iterative reconstruction.
 
+The mean-squared N2 term, the N^(3/2) and the bispectrum biases are not available for sources with a profile, and the last also
+not for two different data maps.
+
 `hiphi.iterative` finds the maximum a posteriori (MAP) lenses from full-sky, flat-sky or small-patch maps, with masks,
 anisotropic noise, mean fields and debiasing of the power spectrum.
 
 ## Install
 
 ```bash
-pip install -e .[camb]      # numpy, scipy, ducc0 and camb (used for the CMB spectra unless you give your own)
-pip install -e .[examples]  # with camb, matplotlib and jupyter, for the example notebooks
-pip install -e .[test]      # with pytest and camb
+pip install .[camb]         # numpy, scipy, ducc0 and camb (used for the CMB spectra unless you give your own)
+pip install .[examples]     # with camb, matplotlib and jupyter, for the example notebooks
+pip install -e .[test]      # editable, with pytest and camb, to work on the code
 ```
 
 Python >= 3.10. The C kernels are built at install time, or compiled at first use, so a C compiler (gcc or clang) is

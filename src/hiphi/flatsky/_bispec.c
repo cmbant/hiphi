@@ -2207,9 +2207,9 @@ static inline void mat_mul_c(int na, const double complex *A, const double compl
         }
 }
 
-/* The same in the complex spin basis, for any spectra and estimators (real part). */
+/* The same in the complex spin basis, for any spectra and estimators: the real part of (phr + i phi) times the ring. */
 int ring_lensed_c(long n, const double *l, const double *q, const double *p, const double *V, const EstData *const *E,
-                  const SpecData *S, double *g, double *b, int nthreads) {
+                  const SpecData *S, double phr, double phi, double *g, double *b, int nthreads) {
     int status = 0;
     int na = S->na, nn = na * na;
 
@@ -2252,13 +2252,13 @@ int ring_lensed_c(long n, const double *l, const double *q, const double *p, con
             for (int t = 0; t < na; t++)
                 for (int w = 0; w < na; w++)
                     a += O[w * na + t] * F[t * na + w] * cpow_int(conj(u[5]), S->b_vals[t]) * cpow_int(conj(u[0]), S->b_vals[w]);
-            sum += wt * creal(a);
+            sum += wt * (phr * creal(a) - phi * cimag(a));
             if (b && i == 0) {
                 eval_f_vals(S, x[5][0], x[5][1], u[5], Cg[5], Cp[5], NULL, x[0][0], x[0][1], u[0], Cg[0], Cp[0], NULL, FIELD_LENS, F);
                 double complex y = 0.0;
                 for (int t = 0; t < na; t++)
                     for (int w = 0; w < na; w++) y += O[w * na + t] * F[t * na + w];
-                sumb += wt * creal(y);
+                sumb += wt * (phr * creal(y) - phi * cimag(y));
             }
         }
         g[k] = sum;

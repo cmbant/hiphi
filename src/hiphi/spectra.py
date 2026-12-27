@@ -50,11 +50,11 @@ def _multipole(v, name):
 class Experiment:
     """Experiment: white noise of temperature depth delta_T (muK-arcmin, or the units of the spectra times arcmin) and
     polarization depth pol_factor * delta_T, deconvolved by a Gaussian beam of fwhm (arcmin), or given noise spectra
-    N_T, N_P (arrays from l = 0, deconvolved by the beam, e.g. with 1/f noise or residual foregrounds; each replaces
+    N_T, N_P (delta_T and fwhm are not needed if both are given; arrays from l = 0, deconvolved by the beam, e.g. with 1/f noise or residual foregrounds; each replaces
     the white noise of its field); and the multipole cuts of the reconstruction: T uses lmin..lmax_T, E and B
     lmin_P..lmax_P (lmin_P defaults to lmin; the monopole and dipole are never used)."""
-    delta_T: float
-    fwhm: float
+    delta_T: float = None
+    fwhm: float = None
     lmin: int = 2
     lmax_T: int = 3000
     lmax_P: int = 3000
@@ -64,14 +64,20 @@ class Experiment:
     N_P: tuple = None
 
     def __post_init__(self):
+        for k in ("delta_T", "fwhm"):
+            if getattr(self, k) is None:
+                if self.N_T is None or self.N_P is None:
+                    raise ValueError(f"{k} is needed unless both noise spectra N_T and N_P are given")
         for k in ("delta_T", "fwhm", "pol_factor"):
+            if getattr(self, k) is None:
+                continue
             if not (np.isfinite(getattr(self, k)) and getattr(self, k) >= 0):
                 raise ValueError(f"{k} must be a finite number >= 0, not {getattr(self, k)!r}")
         for k in ("lmin", "lmax_T", "lmax_P", "lmin_P"):
             v = getattr(self, k)
             if not (k == "lmin_P" and v is None):
                 object.__setattr__(self, k, _multipole(v, k))
-        if 0 < self.fwhm < 0.01:
+        if self.fwhm is not None and 0 < self.fwhm < 0.01:
             warnings.warn(f"fwhm = {self.fwhm:g} arcmin is a very small beam: fwhm is in arcmin, not radians", stacklevel=3)
         if self.lmin > self.lmax_T and self.lmin_pol > self.lmax_P:
             raise ValueError(f"no multipoles are left: lmin = {self.lmin} > lmax_T = {self.lmax_T} and lmin_P = "
@@ -89,7 +95,7 @@ class Experiment:
 
     @property
     def delta_P(self):
-        return self.delta_T * self.pol_factor
+        return None if self.delta_T is None else self.delta_T * self.pol_factor
 
     @property
     def lmax(self):
@@ -100,9 +106,9 @@ class Experiment:
         return self.lmin if self.lmin_P is None else self.lmin_P
 
     def noise(self, lmax=None, fields=None):
-        """(N_T, N_P) to lmax (default the largest multipole used).  When `fields` is given (a subset of "T", "E",
-        "B"), custom noise spectra need only cover the used field's own cut (lmax_T or lmax_P); unused multipoles
-        beyond it are padded with zeros."""
+        """(N_T, N_P) to lmax (default the largest multipole used).  Without lmax, or with `fields` (a subset of "T", "E",
+        "B"), custom noise spectra need only reach the cut of their own field (lmax_T or lmax_P).  Beyond their end the result is
+        zero, which is not the noise there: those multipoles have to be left out by the filter (inverse_filter)."""
         lmax_out = self.lmax if lmax is None else int(lmax)
         use_T = fields is None or "T" in fields
         use_P = fields is None or ("E" in fields or "B" in fields)
@@ -129,7 +135,7 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
     and of the response spectra (response="grad": lensed gradient, "unl": unlensed), from a dict with keys len_TT,
     len_EE, len_BB, len_TE and <response>_TT, ... (as returned by camb_spectra).  perp=True: also the matrix of the
     perpendicular gradient spectra (zero for response="unl"), (Ctot, Cresp, Cperp).  response="len" gives the lensed
-    spectra (e.g. for weights)."""
+    spectra (e.g. for weights).  Only parity-even spectra are read: TB and EB correlations have to be set in the matrices."""
     if response not in ("grad", "unl", "len"):
         raise ValueError(f"response must be 'grad', 'unl' or 'len', not {response!r}")
     NP = NT if NP is None else NP

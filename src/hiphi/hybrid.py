@@ -22,7 +22,7 @@ import time
 
 import numpy as np
 
-from .estimators import lens_lmax, n1_angles
+from .estimators import _real_per_L, _term_size, lens_lmax, n1_angles
 from .fullsky import FullSkyBiases
 from .flatsky import FlatSkyBiases, twocentre
 
@@ -36,6 +36,8 @@ def _check_keywords(kw, *funcs):
 
 def l_nodes(L0, L1, ratio=1.08, step=60):
     """Multipoles from L0 to L1 inclusive, spaced geometrically (ratio) with steps of at most `step`."""
+    if int(L0) != L0 or int(L1) != L1 or L0 < 0 or step < 1:
+        raise ValueError(f"need integer multipoles L0 = {L0} and L1 = {L1}, and step >= 1")
     out = [int(L0)]
     while out[-1] < L1:
         out.append(min(int(L1), max(out[-1] + 1, min(int(round(out[-1] * ratio)), out[-1] + step))))
@@ -148,12 +150,13 @@ class LensingBiases:
                 kw[b] = kw.pop(a)
         _check_keywords(kw, self.flat.N1u, twocentre.n1u)
         sw = int(Lswitch)
+        size = _term_size(self.full.x, Lmax) * _term_size(self.full.y, Lmax)
         t0 = time.time()
         if sw > 2 and Lmax <= sw:
             # Every multipole 0..Lmax is covered by exact full-sky rows; skip the flat-sky pass
             rlow = self.full.N1u_lowL(clpp, Lmax, Lpmax=Lp, matrix=matrix, Lmin=0)
             self.info = {"t_flat": 0.0, "t_low": time.time() - t0, "t_total": time.time() - t0}
-            return (np.real_if_close(rlow[0]), np.real_if_close(rlow[1])) if matrix else np.real_if_close(rlow)
+            return (_real_per_L(rlow[0], size), _real_per_L(rlow[1], size)) if matrix else _real_per_L(rlow, size)
         fkw = dict(kw)
         if sw >= 30:
             fkw["Lswitch"] = 0    # L <= 30 are replaced by exact full-sky rows below; skip flat N1u_points
@@ -171,12 +174,12 @@ class LensingBiases:
             a, b = mlow[sw] @ cl, mat[sw] @ cl
             mat = np.array(mat, dtype=np.result_type(mat, mlow))
             mat[:sw + 1] = mlow[:sw + 1]
-            out = (np.real_if_close(mat @ cl), np.real_if_close(mat))
+            out = (_real_per_L(mat @ cl, size), _real_per_L(mat, size))
         else:
             a, b = rlow[sw], res[sw]
             res = np.array(res, dtype=np.result_type(res, rlow))
             res[:sw + 1] = rlow[:sw + 1]
-            out = np.real_if_close(res)
+            out = _real_per_L(res, size)
         m = complex(b / a - 1) if a != 0 else complex("nan")
         info["mismatch"] = m.real if m.imag == 0 else m
         info["t_total"] = time.time() - t0

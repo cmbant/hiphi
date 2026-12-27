@@ -26,7 +26,7 @@ foregrounds). Temperature uses `lmin` to `lmax_T` and polarization `lmin_P` (def
 `Lmax`, the largest reconstruction multipole, is 2 lmax by default. The weights of lensing estimators use the lensed
 gradient spectra (`weights="unl"` or `"len"`: unlensed or lensed). The response includes the perpendicular gradient
 spectra (`perp=False` leaves them out), so the estimator is normalized by its actual response rather than by 1/N0;
-`perp_weights=True` also puts them in the weights, and then N0 = 1/R again. For other fields, pairs and weights see
+`perp_weights=True` also puts them in the weights, and then N0 = 1/R again (for phi, with the joint filter). For other fields, pairs and weights see
 [estimators](estimators.md).
 
 ## Your own spectra
@@ -49,7 +49,7 @@ lensing; keywords (`H0=70`, ...) or `camb_pars` change it.
 The biases are convolutions of the spectra, and spectra that stop too early raise an error rather than being truncated
 silently. N1 needs C^phiphi to 2 lmax (`Lpmax` truncates deliberately). N2 needs C^phiphi to its largest lens mode
 `qmax` (default lmax + 2000) and the response spectra to lmax + 2000. `Reconstruction` computes the CAMB spectra to
-max(Lmax, 2 lmax, lmax + 2500).
+max(Lmax, 2 lmax, lmax + 2500). They have scalar perturbations alone, so no primordial B modes.
 
 ## N1
 
@@ -143,7 +143,7 @@ import hiphi
 exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=3000, lmax_P=3000)
 lmax = exp.lmax
 spec = hiphi.spectra.camb_spectra(2 * lmax)            # needs camb; or supply your own spectra (C^phiphi to 2 lmax)
-NT, NP = exp.noise(lmax)
+NT, NP = exp.noise()
 Ctot, Cg, Cp = hiphi.spectra.matrices(spec, lmax, NT, NP, perp=True)  # observed, response and perpendicular matrices
 F = hiphi.inverse_filter(Ctot, exp.lmin, exp.lmax_T, exp.lmax_P, joint=True)
 gmv = hiphi.lensing(lmax, Cg, F, "TEB")                # GMV lensing estimator; curl=True for the curl estimator

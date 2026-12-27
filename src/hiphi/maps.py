@@ -129,8 +129,11 @@ def gaussian_alm(C, lmax=None, rng=None):
     l, m = packed_index(lmax)
     nf = sq.shape[-1]
     z = rng.standard_normal((nf, len(l))) + 1j * rng.standard_normal((nf, len(l)))
-    z = np.where(m == 0, np.sqrt(2.0) * z.real, z) / np.sqrt(2.0)
-    a = np.einsum("nab,bn->an", sq[l], z)
+    z[:, m > 0] /= np.sqrt(2.0)
+    z.imag[:, m == 0] = 0
+    a = np.zeros_like(z)
+    for i, j in zip(*np.nonzero(np.any(sq != 0, axis=0))):
+        a[i] += sq[l, i, j] * z[j]
     return tuple(tuple(a[i::3]) for i in range(3)) if n else (a[0], a[1], a[2])
 
 
@@ -530,8 +533,9 @@ def rotate_alm(alm, lon, lat, inverse=False, nthreads=None):
                                 nthreads=nthreads or config.NTHREADS)
 
 
-def _packed_input(a, lmax, name):
-    """Packed coefficients to lmax: None -> zeros, a larger lmax is truncated."""
+def _packed_input(a, lmax, name, lmin=None):
+    """Packed coefficients to lmax: None -> zeros, a larger lmax is truncated, and a smaller one zero-padded if it is at least lmin
+    (default: lmax)."""
     if a is None:
         return np.zeros((lmax + 1) * (lmax + 2) // 2, complex)
     a = np.asarray(a)
@@ -539,18 +543,34 @@ def _packed_input(a, lmax, name):
         lin = alm_lmax(a)
     except ValueError:
         raise ValueError(f"{name}: {len(a)} coefficients is not a packed layout with mmax = lmax") from None
+    if lin < (lmax if lmin is None else lmin):
+        raise ValueError(f"{name} has lmax = {lin} < the estimator lmax = {lmax if lmin is None else lmin}")
     if lin < lmax:
-        raise ValueError(f"{name} has lmax = {lin} < the estimator lmax = {lmax}")
+        out = np.zeros((lmax + 1) * (lmax + 2) // 2, complex)
+        for m in range(lin + 1):
+            i, j = m * (2 * lin + 1 - m) // 2, m * (2 * lmax + 1 - m) // 2
+            out[j + m:j + lin + 1] = a[i + m:i + lin + 1]
+        return out
     return truncate_alm(a, lmax) if lin > lmax else a
+
+
+def _filter_inputs(F, lmax, fields):
+    """The packed fields T, E, B (or None) to lmax, each reaching at least the last l at which the filter F uses it"""
+    out = []
+    for i, (a, n) in enumerate(zip(fields, ("tlm", "elm", "blm"))):
+        used = np.flatnonzero(np.any(F[:, :, i] != 0, axis=1))
+        out.append(None if a is None else _packed_input(a, lmax, n, lmin=used[-1] if len(used) else 0))
+    return out
 
 
 def spin_components(est, tlm, elm, blm, data=0):
     """Full coefficients {0, 2, -2} of the filtered spin components _aXbar (est.filter(data), TEB basis); fields may be
     None (zero) or have a larger lmax (truncated)."""
     lmax = est.lmax
-    X = np.stack([full_from_packed(_packed_input(a, lmax, n), lmax)
-                  for a, n in ((tlm, "tlm"), (elm, "elm"), (blm, "blm"))])   # (3, l, m)
-    Xb = np.einsum("lab,blm->alm", est.filter(data)[:lmax + 1], X)
+    F = est.filter(data)[:lmax + 1]
+    X = np.stack([full_from_packed(np.zeros(nalm(lmax, lmax), complex) if a is None else a, lmax)
+                  for a in _filter_inputs(F, lmax, (tlm, elm, blm))])                         # (3, l, m)
+    Xb = np.einsum("lab,blm->alm", F, X)
     return {0: Xb[0], 2: -(Xb[1] + 1j * Xb[2]), -2: -(Xb[1] - 1j * Xb[2])}
 
 
@@ -559,7 +579,7 @@ def _spin_components_packed(est, tlm, elm, blm, l_idx, data=0):
     without expanding to full (l, m) layout; None entries denote identically zero arrays."""
     lmax = est.lmax
     F = est.filter(data)[:lmax + 1]
-    raw = [None if a is None else _packed_input(a, lmax, n)[:len(l_idx)] for a, n in ((tlm, "tlm"), (elm, "elm"), (blm, "blm"))]
+    raw = [None if a is None else a[:len(l_idx)] for a in _filter_inputs(F, lmax, (tlm, elm, blm))]
     has_im = np.iscomplexobj(F) and np.any(F.imag)
     Fr = F.real
     Fi = F.imag if has_im else None
@@ -654,8 +674,8 @@ def _conj_partners(groups, leg_conj):
 
 def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None, _legs=None):
     """Unnormalized estimator xbar_LM of `est` (estimators.Estimator, or a Reconstruction) for real sky fields with
-    ducc0/healpy-layout coefficients tlm, elm, blm (to lmax >= est.lmax, truncated to est.lmax; fields that the
-    estimator does not use may be None).  They are the unfiltered fields (the estimator contains the filter), with the beam
+    ducc0/healpy-layout coefficients tlm, elm, blm (truncated to est.lmax; they must reach the largest l at which the estimator uses
+    the field, and fields that it does not use may be None).  They are the unfiltered fields (the estimator contains the filter), with the beam
     and pixel window divided out, in the units of the spectra (muK), as rec.Ctot describes them.  fields2 = (tlm2, elm2, blm2): the symmetrized estimator of two different skies X, Y (each term
     h [A(X) B(Y) + A(Y) B(X)] / 2, e.g. for realization-dependent N0 or Monte Carlo N1), which reduces to the usual
     one for Y = X.  Pass `grid` (a GLGrid for band 2 lmax + Lmax) to reuse the geometry over many calls (nthreads

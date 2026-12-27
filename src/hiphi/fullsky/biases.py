@@ -244,7 +244,7 @@ class FullSkyBiases:
             # That roundoff is made at separations far below 1 / L, where d^L_{SS'} -> delta_{SS'}: it is proportional
             # to L (L + 1), 2e-3 of the response at L = 2 for l = 300-4500, and is removed with its value at L = 1.
             R1 = self._response_L1(est, curl)
-            if all(abs(t.S) == 1 for t in est.terms):
+            if est.terms and all(abs(t.S) == 1 for t in est.terms):
                 h = np.array([_h(t, self.Lmax + 1) for t in est.terms])
                 on = np.any(h != 0, axis=0)                  # (h_L may be cut to a range of L)
                 if on[1] and np.allclose((h * aL[1])[:, on], (h[:, 1:2] * aL)[:, on], rtol=1e-12, atol=0):

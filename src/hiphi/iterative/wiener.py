@@ -715,13 +715,15 @@ class WienerFilter:
             self._check_pixel_data(d)
         method = self.default_method if method is None else method
         if method is None:
-            method = "data" if (noise.is_isotropic and self.P is not None) else "whitened"
+            method = "data" if (noise.is_isotropic and self.P is not None and not noise.singular) else "whitened"
         if not noise.is_isotropic and method in ("data", "delens", "dual_fcg"):
             return self._solve_pixel_dual(st, d, u0, tol, maxiter, method, t0)
         if method == "dual_fcg":
             raise ValueError("method='dual_fcg' is only for pixel noise; isotropic noise uses 'whitened', 'data' or 'delens'")
         if method not in ("data", "delens", "whitened"):
             raise ValueError("method must be 'data', 'delens', 'whitened' or 'dual_fcg'")
+        if method != "whitened" and noise.singular:
+            raise ValueError(f"method={method!r} needs the inverse of Ninv, which is singular between the fields: use 'whitened'")
         r_ninv_r = None
         if method == "whitened":
             u, it, res, r = self._solve_whitened(st, d, u0, tol, maxiter)

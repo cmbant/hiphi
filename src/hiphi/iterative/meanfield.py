@@ -490,6 +490,16 @@ def _iso_f0_obs(wf):
     return Ninv_obs._new(Ft)
 
 
+def _stream(seed, tag):
+    """The random numbers of one purpose (tag) for a seed, independent of those of the same seed for others (e.g. simulate, which has no
+    tag).  A Generator or BitGenerator is used as it is, and advanced."""
+    if isinstance(seed, np.random.SeedSequence):
+        seed = np.random.SeedSequence(seed.entropy, spawn_key=(*seed.spawn_key, tag), pool_size=seed.pool_size)
+    elif seed is not None and not isinstance(seed, (np.random.Generator, np.random.BitGenerator)):
+        seed = [*np.atleast_1d(seed), tag]
+    return np.random.default_rng(seed)
+
+
 class MCMeanField:
     """Monte Carlo mean-field evaluator with common random numbers across deflections.
 
@@ -514,9 +524,7 @@ class MCMeanField:
         self.method = method
         self.curl = bool(curl)
         self.curved = np.issubdtype(op.ells("dat").dtype, np.integer)
-        if isinstance(seed, (int, np.integer)):          # not the random numbers of simulate(seed), the data of many tests
-            seed = [int(seed), 0x6d66]
-        rng = np.random.default_rng(seed)
+        rng = _stream(seed, 0x6d66)
         nf = len(FIELDS[wf.fields])
         self.Xs = [wf.S(_draw_white_unl(op, nf, rng)) for _ in range(self.n_sims)] if method != "noi" else None
         self.ns = [wf.noise.simulate_noise(rng) for _ in range(self.n_sims)] if method in ("std", "noi") else None

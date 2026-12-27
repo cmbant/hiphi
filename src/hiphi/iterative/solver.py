@@ -36,15 +36,16 @@ import numpy as np
 
 from .. import config
 from .. import spectra as _spectra
+from ..estimators import _check_psd
 from ..flatsky import maps as _fm
-from ..flatsky.maps import _interp, annular_power
+from ..flatsky.maps import _interp, _interp_matrix, annular_power
 from ..maps import CapGrid, GLGrid, alm_power, gaussian_alm, packed_index, ring_adjoint, ring_synthesis, truncate_alm
-from ..reconstruction import norm_factor
+from ..reconstruction import _check_input_spectra, norm_factor
 from .flatband import Band
 from .operators import CapLensingOp, CurvedLensingOp, FlatLensingOp, _cut
 from .harmonic import FIELDS, PerMode
 from .wiener import WienerFilter
-from .meanfield import MCMeanField, MeanFieldError, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat
+from .meanfield import MCMeanField, MeanFieldError, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat, _stream
 from .noise import IsotropicNoise, PatchPixelNoise, enclosing_circle
 from .flatstrip import _depth_range, strip_axes, strip_footprint_ok
 
@@ -67,6 +68,19 @@ class _Tagged(np.ndarray):
         self._dual_fcg_bnorm = getattr(obj, "_dual_fcg_bnorm", None)
         self._dual_b_sig = getattr(obj, "_dual_b_sig", None)
         self._pert_eta = getattr(obj, "_pert_eta", None)
+
+
+def _is_default(seed):
+    return isinstance(seed, str) and seed == "default"
+
+
+def _same_seed(seed, old):
+    """Whether simulations with `seed` (or by default) are those with the seed `old` of an earlier run"""
+    if _is_default(seed):
+        return True
+    if any(s is None or isinstance(s, (np.random.Generator, np.random.BitGenerator, np.random.SeedSequence)) for s in (seed, old)):
+        return False                                               # (new random numbers, or not known)
+    return np.array_equal(seed, old)
 
 
 @dataclass
@@ -95,7 +109,15 @@ class MAPResult:
     omega: list = None
     mf0_split: tuple = None
     mf0_n: int = None
+    mf0_key: tuple = None                                          # (n_sims, seed, method, tolerance, cg_maxiter if it was reached) of the mean-field simulations
     converged: bool = None
+
+    def _estimate(self, step, curl=False):
+        """phi[step], or omega[step]"""
+        a = (self.omega if curl else self.phi)[step]
+        if a is None:
+            raise ValueError(f"the estimate of step {step} was not kept: run with keep_steps=True")
+        return a
 
     def normalized(self, W=None, step=-1, norm="kappa", field="lens"):
         """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, an object with W, or by default, for the
@@ -109,11 +131,11 @@ class MAPResult:
         norm: "kappa" (default: times L(L+1)/2, comparable to the defaults of IterativeLensing.N0 / N1), "phi" or
         "deflection" (times sqrt(L(L+1)))."""
         if field == "lens":
-            arr = self.phi[step]
+            arr = self._estimate(step)
         elif field == "curl":
             if self.omega is None:
                 raise ValueError("field='curl' requires a curl=True MAPLensing run (or use res.delensed_curl())")
-            arr = self.omega[step]
+            arr = self._estimate(step, curl=True)
         else:
             raise ValueError("field must be 'lens' or 'curl'")
         if W is None:
@@ -141,8 +163,8 @@ class MAPResult:
         if "E" not in mp.fields:
             raise ValueError("the B template needs polarization data (fields 'EB' or 'TEB')")
         e = mp.wf.unstack(self.xwf)[1]
-        om = None if self.omega is None else self.omega[step]
-        return mp.op.forward(mp.op.deflection(self.phi[step], om), None, e, None)[2]
+        om = None if self.omega is None else self._estimate(step, curl=True)
+        return mp.op.forward(mp.op.deflection(self._estimate(step), om), None, e, None)[2]
 
     def delensed_curl(self, step=-1, R_curl=None, norm="kappa", it=None):
         """Single-step delensed curl estimate g^QD_Omega(phi[step]; xbar, xwf) / R_curl at the final step only, with no extra Wiener-filter
@@ -186,6 +208,15 @@ def _warn_cg(what, n_bad, n, of="solves"):
         warnings.warn(f"{what} did not reach cg_tol in {n_bad} of {n} {of}: raise cg_maxiter, or try another "
                       "cg_method / prec if they were set by hand (docs/wiener_filter.md lists the regimes that do not "
                       "converge)", RuntimeWarning, stacklevel=3)
+
+
+def _lens_power(spec, Lmax):
+    """A copy of C^phiphi to Lmax, checked at all L >= 1"""
+    pp = np.array(spec["pp"], float)[:Lmax + 1]
+    bad = np.flatnonzero(~(np.isfinite(pp) & (pp >= 0))[1:])
+    if len(bad):
+        raise ValueError(f"spec['pp'] is negative or not finite at L = {1 + bad[0]}")
+    return pp
 
 
 def _observed_weight(noise):
@@ -298,16 +329,24 @@ class MAPLensing:
         if spec is None:
             ls_need = max(ld + 2500, 2 * ld, int(Lmax or 0), int(lmax_unl or 0))
             spec = _spectra.camb_spectra(ls_need)
-        self.spec = spec
-        nspec = min(len(spec["unl_TT"]), len(spec["pp"])) - 1
+        self.spec = spec = _check_input_spectra(spec, ld)
+        keys = [p + k for p in ("unl_", "len_") for k in ("TT", "EE", "TE")] + ["pp"]     # (for any fields, as Reconstruction)
+        if any(k not in spec for k in keys):
+            raise KeyError(f"the spectra have no {', '.join(k for k in keys if k not in spec)}")
+        ends = {k: np.size(spec[k]) - 1 for k in keys + [k for k in ("len_BB", "unl_BB") if k in spec]}
+        nspec = min(v for k, v in ends.items() if k.startswith("unl_"))
         self.lmax_unl = int(lmax_unl) if lmax_unl is not None else min(ld + 500, nspec)
         if lmax_unl is None and used_P and nspec < ld + 500:
             warnings.warn(f"the spectra end at {nspec}: lmax_unl is cut from lmax + 500 = {ld + 500} to that, which biases "
                           "polarization reconstructions at high L (give longer spectra)", UserWarning, stacklevel=2)
         self.Lmax = int(Lmax) if Lmax is not None else ld
         lu, Lmax = self.lmax_unl, self.Lmax
-        if lu < ld or lu > nspec or Lmax > nspec:
-            raise ValueError(f"need lmax <= lmax_unl <= {nspec} and Lmax <= {nspec}")
+        if lu < ld:
+            raise ValueError(f"need lmax_unl = {lu} >= lmax = {ld}")
+        for k, v in ends.items():
+            need, name = (Lmax, "Lmax") if k == "pp" else (lu, "lmax_unl") if k.startswith("unl_") else (ld, "lmax")
+            if v < need:
+                raise ValueError(f"spec[{k!r}] ends at {v} < {name} = {need}")
         self.exp, self.fields, self.sky = exp, fields, sky
         self._mf_cache = {}
         self.prec, self.chol_max = prec, int(chol_max)
@@ -318,11 +357,11 @@ class MAPLensing:
                                      np.asarray(spec["unl_EE"], float)[:lu + 1],
                                      np.asarray(spec["unl_BB"], float)[:lu + 1] if "unl_BB" in spec else np.zeros(lu + 1),
                                      np.asarray(spec["unl_TE"], float)[:lu + 1])
-        clpp = np.asarray(spec["pp"], float)[:Lmax + 1].copy()
+        _check_psd(self.C[2:])
+        clpp = _lens_power(spec, Lmax)
         clpp[0] = 0.0                                              # monopole has no deflection
         self.tracers = tracers
         rho2 = np.zeros(Lmax + 1) if tracers is None else tracers.rho2(clpp)
-        clpp_prior = clpp * (1 - rho2)                             # power of the lenses given the tracers
         if band is None:
             band = ld + lu + Lmax
         if cap is not None and cap is not False and sky != "full":
@@ -405,7 +444,11 @@ class MAPLensing:
             keep = self.op.band_phi(Lmax) & (t >= 0.5) & (cpp_t > 0)
             per = lambda a: np.where(keep, a, 0.0)                         # noqa: E731
         self.keep = keep
-        cpp_mode = per(clpp_prior) if sky == "full" else np.where(keep, _interp(clpp_prior, t, band=True), 0.0)
+        self._tracer_model = None if tracers is None else self._tracer_matrices(clpp)
+        if tracers is not None:                                    # power of the lenses given the tracers
+            cpp_mode = self._tracer_modes(self._tracer_model["var"])
+        else:
+            cpp_mode = per(clpp) if sky == "full" else np.where(keep, cpp_t, 0.0)
         self.prior = np.where(keep, 1.0 / np.where(keep, cpp_mode, 1.0), 0.0)
         self.RF = per(RF)
         # Where part of the sky is not observed (or depth is non-uniform), the analytic mean field is that of the observed part
@@ -570,8 +613,12 @@ class MAPLensing:
                     cg_method = "delens" if used_P else "data"
                 else:
                     cg_method = "whitened"
+                if noise.singular:
+                    cg_method = "whitened"
             if cg_method not in ("data", "delens", "whitened"):
                 raise ValueError("cg_method must be 'auto', 'data', 'delens' or 'whitened'")
+            if noise.singular and cg_method != "whitened":
+                raise ValueError("a combination of the fields is not measured: this needs cg_method 'auto' or 'whitened'")
             self.cg_method = cg_method
             N_unl = None
             if exp is not None and (
@@ -601,10 +648,12 @@ class MAPLensing:
 
     def _per_L_divide(self, phi, W):
         W = np.asarray(W, float)
+        if W.ndim != 1 or len(W) < self.Lmax + 1 or not np.all(np.isfinite(W[:self.Lmax + 1])):
+            raise ValueError(f"the response must be a one-dimensional array of finite values at all L = 0..Lmax = {self.Lmax} (zero where "
+                             "modes are left out)")
+        W = W[:self.Lmax + 1]
         if self.sky == "full":
-            w = np.zeros(self.Lmax + 1)
-            w[:min(len(W), self.Lmax + 1)] = W[:self.Lmax + 1]
-            w = w[self._lidx]
+            w = W[self._lidx]
         else:
             w = _interp(W, self.op.t, band=True)
         return np.where(w != 0, phi / np.where(w != 0, w, 1.0), 0)
@@ -643,8 +692,9 @@ class MAPLensing:
 
     def correlation(self, a, b, edges):
         """Cross-correlation coefficient C^ab / sqrt(C^aa C^bb) of two sets of lensing coefficients in the bands of
-        band_power, e.g. of an estimate with the input potential (independent of the normalization of either; its
-        square compares with C^pp / (C^pp + N0 + N1) of forecast()).  Returns (mean L, coefficient)."""
+        band_power, e.g. of an estimate with the input potential (its square compares with C^pp / (C^pp + N0 + N1) of forecast()).
+        A normalization that varies with L changes the weights of the multipoles in a band: compare maps in the same one (e.g. both of
+        phi, or both of kappa).  Returns (mean L, coefficient)."""
         Lc, pab = self.band_power(a, b, edges)
         paa, pbb = self.band_power(a, None, edges)[1], self.band_power(b, None, edges)[1]
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -1118,6 +1168,7 @@ class MAPLensing:
                 self._check_grid(self.op.n, self.op.box, lu, "the unlensed modes of lmax_sim")
             C = _spectra.teb_matrix(lu, *(np.asarray(sp[k], float)[:lu + 1] if k in sp else np.zeros(lu + 1)
                                           for k in ("unl_TT", "unl_EE", "unl_BB", "unl_TE")))
+            _check_psd(C[2:])
         if phi is None:
             lphi = self.Lmax if Lmax_sim is None else int(Lmax_sim)
             pp = np.asarray(self.spec["pp"], float)
@@ -1127,7 +1178,7 @@ class MAPLensing:
             if not full and lphi > self.Lmax:
                 self._check_grid(self.op.n, self.op.box, lphi, "the lenses of Lmax_sim")
             Cp = np.zeros((lphi + 1, 3, 3))
-            Cp[1:, 0, 0] = pp[1:lphi + 1]
+            Cp[1:, 0, 0] = _lens_power(self.spec, lphi)[1:]
             if full:
                 phi = gaussian_alm(Cp, rng=rng)[0]
             else:
@@ -1163,13 +1214,38 @@ class MAPLensing:
             phi = truncate_alm(phi, self.Lmax)
         return tuple(out), phi if Lmax_sim is None else np.where(self.keep, phi, 0)
 
+    def _tracer_matrices(self, clpp):
+        """The Gaussian model of the lenses and the tracers at each multipole (full sky) or |l| (flat sky) of the modes of phi, all from
+        the joint covariance there: idx (that of each mode), var (the power of the lenses given the tracers), w (n, :) (the weights of
+        the tracers in the mean mu), g (n, :) and chol (n, n, :) (of tracers = g phi + chol white noise)."""
+        tr, n = self.tracers, self.tracers.n
+        m = min(tr.lmax, self.Lmax) + 1
+        J = np.zeros((self.Lmax + 1, n + 1, n + 1))
+        J[:, 0, 0] = clpp
+        use = tr.use[:, :m] & (clpp[:m] > 0)
+        J[:m, 0, 1:] = J[:m, 1:, 0] = np.where(use, tr.clpt[:, :m], 0.0).T
+        J[:m, 1:, 1:] = np.moveaxis(np.where(use[:, None] & use[None], tr.cltt[:, :, :m], 0.0), -1, 0)
+        if self.sky == "full":
+            idx = self._lidx[self.keep]
+        else:                                                      # (before anything else: the parts are not linear in J)
+            t, idx = np.unique(self.op.t[self.keep], return_inverse=True)
+            J, idx = _interp_matrix(J, t), idx.ravel()
+        s = np.sqrt(np.einsum("lii->li", J))
+        on = s > 0
+        s1 = np.where(on, s, 1.0)
+        c = J / s1[:, :, None] / s1[:, None] + np.where(on, 0.0, 1.0)[:, :, None] * np.eye(n + 1)       # correlations
+        c0, ct = c[:, 0, 1:], c[:, 1:, 1:]
+        w = np.linalg.solve(ct, c0[..., None])[..., 0]
+        chol = np.linalg.cholesky(ct - c0[:, :, None] * c0[:, None])
+        st, both = s[:, 1:], on[:, 1:, None] & on[:, None, 1:]
+        return dict(idx=idx, var=J[:, 0, 0] * (1 - np.sum(w * c0, 1)), w=(w * s[:, :1] / s1[:, 1:]).T, g=(c0 * st / s1[:, :1]).T,
+                    chol=np.moveaxis(np.where(both, st[:, :, None] * chol, 0.0), 0, -1))
+
     def _tracer_modes(self, a):
-        """A spectrum of the tracers, L = 0.., on the modes of phi (zero beyond its end)."""
-        if self.sky == "flat":
-            return np.where(self.keep, _interp(a, self.op.t, band=True), 0.0)
-        out = np.zeros(self.Lmax + 1)
-        out[:min(len(a), self.Lmax + 1)] = a[:self.Lmax + 1]
-        return np.where(self.keep, out[self._lidx], 0.0)
+        """A quantity a of _tracer_matrices on the modes of phi"""
+        out = np.zeros(self.keep.shape)
+        out[self.keep] = a[self._tracer_model["idx"]]
+        return out
 
     def prior_mean(self, tracer_maps):
         """Mean mu of the lenses given the tracers (their Wiener filter), in the layout of phi.  tracer_maps: one array of harmonic
@@ -1183,7 +1259,7 @@ class MAPLensing:
         if len(tracer_maps) != n:
             raise ValueError(f"expected the maps of {n} tracers, not {len(tracer_maps)}")
         mu = self._zero_phi()
-        for i, (w, a) in enumerate(zip(self.tracers.weights, tracer_maps)):
+        for i, (w, a) in enumerate(zip(self._tracer_model["w"], tracer_maps)):
             a = np.asarray(a, complex)
             if self.sky == "full" and a.ndim == 1 and len(a) != len(mu):
                 from .operators import _lmax
@@ -1191,7 +1267,7 @@ class MAPLensing:
                     la = _lmax(len(a))
                 except ValueError as e:
                     raise ValueError(f"the tracer maps need the layout of phi, shape {mu.shape}, not {a.shape}") from e
-                nz = np.flatnonzero(w[:self.Lmax + 1])
+                nz = np.flatnonzero(w)
                 need = int(nz[-1]) if len(nz) else 0
                 if la < need:
                     raise ValueError(f"tracer map {i} ends at lmax = {la} < {need}, where its weights are nonzero")
@@ -1205,35 +1281,22 @@ class MAPLensing:
 
     def simulate_tracers(self, phi, rng=None):
         """Gaussian maps of the tracers for the lenses phi (as returned by simulate), a list to give to run(tracer_maps=...).
-        rng: a numpy Generator or seed; the same seed as in simulate gives independent noise."""
+        rng: a numpy Generator, seed or SeedSequence; the same seed as in simulate gives independent noise."""
         if self.tracers is None:
             raise ValueError("simulate_tracers needs a solver with tracers")
-        if rng is not None and not isinstance(rng, (np.random.Generator, np.random.BitGenerator, np.random.SeedSequence)):
-            rng = [0x7472, *np.atleast_1d(rng)]                    # not the random numbers of simulate with this seed
-        tr, rng = self.tracers, np.random.default_rng(rng)
+        rng = _stream(rng, 0x7472)                                 # not the random numbers of simulate with this seed
+        n, g, chol = self.tracers.n, self._tracer_model["g"], self._tracer_model["chol"]
         phi, _ = self._lens_band(phi, "phi")
         phi = np.where(self.keep, _cut(phi, self.Lmax) if self.sky == "full" else phi, 0)
-        m = min(tr.lmax, self.Lmax) + 1
-        C = np.asarray(self.spec["pp"], float)[:m]
-        g = np.divide(tr.clpt[:, :m], C, out=np.zeros((tr.n, m)), where=C > 0)       # regression on phi
-        active = tr.use[:, :m] & (C[None] > 0)
-        both = active[:, None] & active[None]
-        # Cholesky (unique, smooth with positive diagonal; avoids eigenvector sign flips when interpolating on the flat sky)
-        cov = np.moveaxis(np.where(both, tr.cltt[:, :, :m] - g[:, None] * tr.clpt[None, :, :m],
-                                   np.eye(tr.n)[:, :, None]), -1, 0)
-        d = np.sqrt(np.maximum(np.einsum("lii->li", cov), 0.0))
-        d1 = np.where(d > 0, d, 1.0)
-        L_chol = np.linalg.cholesky(cov / d1[:, :, None] / d1[:, None])
-        sq = np.where(both, np.einsum("li,lij->ijl", d, L_chol), 0.0)
         if self.sky == "full":
             one = np.zeros((self.Lmax + 1, 3, 3))
             one[:, 0, 0] = 1
-            white = [gaussian_alm(one, rng=rng)[0] for _ in range(tr.n)]
+            white = [gaussian_alm(one, rng=rng)[0] for _ in range(n)]
         else:
             from .meanfield import _draw_white_flat
-            white = _draw_white_flat(self.op, tr.n, rng)
-        return [self._tracer_modes(g[i]) * phi + sum(self._tracer_modes(sq[i, j]) * white[j] for j in range(i + 1))
-                for i in range(tr.n)]
+            white = _draw_white_flat(self.op, n, rng)
+        return [self._tracer_modes(g[i]) * phi + sum(self._tracer_modes(chol[i, j]) * white[j] for j in range(i + 1))
+                for i in range(n)]
 
     def _mf_modes(self, R, keep=None):
         """A response R_L, L = 0..Lmax, on the modes of phi (or Omega, given its own keep)."""
@@ -1404,9 +1467,9 @@ class MAPLensing:
         return J, (G, Gc), aux
 
     def run(self, t=None, e=None, b=None, n_iter=None, init="qe", cg_tol=1e-6, cg_maxiter=200, lbfgs_m=6,
-            grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=None, mf_seed=0,
-            mf_method="sig_cv", mf_cg_tol=None, mf0=None, mf_qe=None, callback=None, cg_tol_adapt=True, cg_tol_max=None,
-            ew_gamma=2e-2, tracer_maps=None):
+            grad_tol=1e-3, max_backtrack=8, verbose=False, *, q=None, u=None, mf_sims=None, mf_seed="default",
+            mf_method=None, mf_cg_tol=None, mf0=None, mf_qe=None, callback=None, cg_tol_adapt=True, cg_tol_max=None,
+            ew_gamma=2e-2, tracer_maps=None, keep_steps=True):
         """MAP estimate from the data (t, e, b) (isotropic harmonic) or (t, q, u) (pixel noise; unused fields may be
         None).  n_iter: largest number of L-BFGS iterations, which stop when the norm of the gradient is grad_tol times
         that of the CMB data at phi = 0 (MAPResult.converged).  The default is 60, with a warning when that is not enough: 3-10 suffice for
@@ -1414,9 +1477,10 @@ class MAPLensing:
         within 0.004 of its final value after 10-12, while phi itself is still 6-20% from the maximum).  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
         quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi (or `(phi, omega)` tuple when
         curl=True), e.g. res.phi[-1] of an earlier run, or that MAPResult itself (with its omega, mf0 and mf_qe), to
-        continue it (with a new mf0 if mf_sims differs).  "newton" saves the filter of "qe" and is often faster for masked maps.
+        continue it (with a new mf0 if options for it are given that differ).  "newton" saves the filter of "qe" and is often faster for masked maps.
         For Monte Carlo mean-field modes ("hybrid",
-        "mc0", "mc", and "linear" with pixel noise), `mf_sims` (default 20), `mf_seed` and `mf_method` control the simulation ensemble.
+        "mc0", "mc", and "linear" with pixel noise), `mf_sims` (20), `mf_seed` (0; None for new random numbers) and `mf_method` ("sig_cv") control the simulation ensemble
+        (when a MAPResult of this solver is continued their defaults, and that of mf_cg_tol, are those of its run, but the tolerance at most the default for the new cg_tol).
         Further runs of this solver with the same options use the same mean fields at phi = 0, whatever the data, and precomputed
         `mf0` / `mf_qe` may be passed in (20 simulations leave a noise of 10-25% of phi for a masked
         temperature map at lmax 1500; use a few hundred for a final result).  mf_cg_tol: Wiener-filter tolerance of the simulations at
@@ -1428,7 +1492,8 @@ class MAPLensing:
         info dict (e.g. to save a checkpoint to continue from with init=); returning True stops the iteration.  cg_tol, cg_maxiter: tolerance and iteration
         limit of each Wiener-filter solve (WienerFilter.solve; pixel-noise solves at phi = 0, which need no lensing
         transforms, may take up to min(1500, 15 cg_maxiter) iterations).  tracer_maps: the maps of the tracers of a solver with
-        tracers (see prior_mean).  Returns a MAPResult."""
+        tracers (see prior_mean).  keep_steps=False: None in place of all the estimates of the result but the last, to save memory for
+        many simulations.  Returns a MAPResult."""
         if self.tracers is not None and tracer_maps is None:
             raise ValueError("this solver has tracers: give their maps as tracer_maps=")
         mu = None if tracer_maps is None else self.prior_mean(tracer_maps)
@@ -1436,12 +1501,23 @@ class MAPLensing:
         self._check_amplitude(d)
         default_iter = n_iter is None
         n_iter = 60 if default_iter else int(n_iter)
-        mf0_split = mf0_n = None
+        mf0_split = mf0_n = mf0_key = None
         if isinstance(init, MAPResult):
             if init.solver is self:
-                if mf0 is None and (mf_sims is None or init.mf0_n in (None, int(mf_sims))):
-                    mf0, mf0_split, mf0_n = init.mf0, init.mf0_split, init.mf0_n
-                mf_qe = init.mf_qe if mf_qe is None else mf_qe
+                key = init.mf0_key
+                if key is None:                                    # its mf0 was given: new simulations only if they are asked for
+                    same = _is_default(mf_seed) and mf_sims is None and mf_method is None and mf_cg_tol is None
+                else:
+                    if mf_cg_tol is None:                          # (at least as accurate as that run, and as the default for cg_tol)
+                        mf_cg_tol = min(key[3], self._mf_tol(None, cg_tol, self.cg_method))
+                    same = _same_seed(mf_seed, key[1]) and mf_sims in (None, key[0]) and mf_method in (None, key[2])
+                    same = same and mf_cg_tol == key[3] and (key[4] is None or cg_maxiter <= key[4])     # (it had converged, or would not do better)
+                    mf_seed = key[1] if _is_default(mf_seed) else mf_seed
+                    mf_sims, mf_method = (k if x is None else x for x, k in ((mf_sims, key[0]), (mf_method, key[2])))
+                if mf0 is None and same:
+                    mf0, mf0_split, mf0_n, mf0_key = init.mf0, init.mf0_split, init.mf0_n, key
+                if mf_qe is None and same:
+                    mf_qe = init.mf_qe
             # The arrays below can still seed a compatible new solver; its mean fields
             # belong to that solver and are computed separately.
             init = (init.phi[-1], init.omega[-1]) if self.curl and init.omega is not None else init.phi[-1]
@@ -1452,14 +1528,19 @@ class MAPLensing:
             init = "newton"
         mc_mf = None
         mf_sims = 20 if mf_sims is None else int(mf_sims)
+        mf_seed = 0 if _is_default(mf_seed) else mf_seed
+        mf_method = "sig_cv" if mf_method is None else mf_method
+        if mf_method not in ("sig_cv", "sig", "std", "noi"):
+            raise ValueError("mf_method must be 'sig_cv', 'sig', 'std' or 'noi'")
+        mf_key = (mf_sims, mf_seed, mf_method, self._mf_tol(mf_cg_tol, cg_tol, self.cg_method))
         if self._mf_const:
             if mf0 is None:
-                mf0, minfo = self._mean_field_at_0("map", self.wf, mf_sims, mf_seed, mf_method,
-                                                   self._mf_tol(mf_cg_tol, cg_tol, self.cg_method), cg_maxiter, self.cg_method)
+                mf0, minfo = self._mean_field_at_0("map", self.wf, *mf_key, cg_maxiter, self.cg_method)
                 _warn_cg("MAPLensing.run: the Wiener filter of the phi = 0 mean-field simulations", minfo["cg_bad"],
                          minfo["n_sims"])
                 mf0_split = minfo.get("split")
                 mf0_n = minfo.get("n_sims")
+                mf0_key = (*mf_key, cg_maxiter if minfo["cg_bad"] else None)
             self._check_mf_layout(mf0, "mf0")
             if self.curl:
                 mf0 = (np.where(self.keep, mf0[0], 0), np.where(self.keep_curl, mf0[1], 0))
@@ -1468,6 +1549,7 @@ class MAPLensing:
         elif self.mf == "mc":
             mc_mf = MCMeanField(self.op, self.wf, self.Lmax, n_sims=mf_sims, seed=mf_seed, method=mf_method,
                                 curl=self.curl)
+            mf0_key = (*mf_key, None)
 
         has_exact_J = (self.mf != "mc")
         use_adapt = bool(cg_tol_adapt) and has_exact_J and int(n_iter) >= 1
@@ -1481,8 +1563,8 @@ class MAPLensing:
 
         x = (self._zero_phi(), self._zero_phi()) if self.curl else self._zero_phi()
         t0 = time.time()
-        is_qe_init = isinstance(init, str) and init == "qe"
-        tol_0 = min(tol_max, max(float(cg_tol), 1e-4)) if (use_adapt and is_qe_init and not self.noise.is_isotropic) else float(cg_tol)
+        only_norm = not isinstance(init, str) or init == "qe"         # (only the norm of the gradient at phi = 0 is used)
+        tol_0 = min(tol_max, max(float(cg_tol), 1e-4)) if (use_adapt and only_norm and not self.noise.is_isotropic) else float(cg_tol)
         J, G, aux = self.evaluate(x, d, cg_tol=tol_0, cg_maxiter=cg_maxiter, mf0=mf0, mc_mf=mc_mf, mu=mu)
         gn = np.sqrt(self._vdot(G, self._vprecond(G)))
         info = [dict(J=J, gnorm=gn, cg=aux["cg"]["iters"], cg_tol=tol_0, cg_converged=aux["cg"]["converged"], step=0.0,
@@ -1675,8 +1757,10 @@ class MAPLensing:
         if default_iter and not reached_gradient and len(info) > n_iter:
             warnings.warn(f"MAPLensing.run: |g| / |g(0)| = {gn / g0:.1e} > grad_tol = {grad_tol:g} after {n_iter} iterations; "
                           "continue with init=res, or raise n_iter", RuntimeWarning, stacklevel=2)
+        if not keep_steps:
+            phis, oms = ([None] * (len(a) - 1) + a[-1:] if a is not None else None for a in (phis, oms))
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe,
-                         omega=oms, mf0_split=mf0_split, mf0_n=mf0_n, converged=converged)
+                         omega=oms, mf0_split=mf0_split, mf0_n=mf0_n, mf0_key=mf0_key, converged=converged)
 
     # ---- power-spectrum debiasing methods (delegating to debias.py) ---------------------------------------------
     def grad_qd_pair(self, st, xbar1, xwf1, xbar2, xwf2, curl=False):

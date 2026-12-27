@@ -145,6 +145,9 @@ class LensingTracers:
             raise ValueError("clpp must be non-negative")
         out = np.zeros(len(clpp))
         m = min(len(out), self.lmax + 1)
+        bad = np.flatnonzero((clpp[2:m] == 0) & (self._var[2:m] > 0))
+        if len(bad):
+            raise ValueError(f"the tracers are correlated with lenses of zero power at L = {bad[0] + 2}")
         out[:m] = np.divide(self._var[:m], clpp[:m], out=np.zeros(m), where=clpp[:m] > 0)
         if np.any(out >= 1):
             L = int(np.flatnonzero(out >= 1)[0])

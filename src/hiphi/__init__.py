@@ -31,7 +31,7 @@ All low-level bias classes (FullSkyBiases, FlatSkyBiases, LensingBiases, FlatN2,
 estimators x, y with responses R^x, R^y (FullSkyBiases.response) the bias of the normalized cross spectrum is
 N_L / (R^x_L conj(R^y_L)).  Reconstruction, CrossReconstruction and IterativeLensing normalize by the true response.
 """
-from . import config, estimators, iterative, maps, spectra, wigner
+from . import config, estimators, flatsky, fullsky, iterative, maps, spectra, wigner
 from .config import set_nthreads
 from .estimators import FIELDS, Estimator, Leg, Profile, Term, inverse_filter, lensing, quadratic, squeezed, teb_matrix
 from .flatsky import FlatKernels, FlatN2, FlatN32, FlatSkyBiases, TabulatedBispectrum
@@ -49,4 +49,5 @@ __version__ = "0.1.0"
 __all__ = ["FIELDS", "Estimator", "Leg", "Term", "Profile", "lensing", "quadratic", "moment", "squeezed", "inverse_filter", "teb_matrix",
            "FullSkyBiases", "FlatSkyBiases", "LensingBiases", "FlatN2", "FlatN32", "TabulatedBispectrum", "LensBispectrum", "FlatKernels", "Reconstruction",
            "CrossReconstruction", "IterativeLensing", "LensingTracers", "iterative_N0", "cmb_derivatives", "lensing_derivatives", "Experiment",
-           "CambLensing", "norm_factor", "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "iterative", "maps", "spectra", "wigner"]
+           "CambLensing", "norm_factor", "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "flatsky", "fullsky", "iterative",
+           "maps", "spectra", "wigner"]

@@ -192,15 +192,21 @@ you use them, with the authors' C++ code [capsht](https://github.com/carronj/cap
 
 ## Debiasing the power spectrum
 
-In these examples `mp`, `res` and the data are those of the first example, without a mask.
+In these examples `mp` is that of the first example, without a mask, and the data have the full lensing power of a real sky:
+
+```python
+full = dict(lmax_sim=mp.lmax + 1500, Lmax_sim=2 * mp.lmax)
+(t, e, b), phi_in = mp.simulate(rng=1, **full)
+res = mp.run(t, e, b, n_iter=8)
+```
 
 **With simulations (recommended).** The noise bias of the MAP spectrum is calibrated on MAP reconstructions of
 simulations:
 
 ```python
 edges = np.array([60.0, 120.0, 200.0, 300.0, 450.0, 650.0, 900.0, 1200.0])
-sims = [mp.simulate(rng=i, lmax_sim=mp.lmax + 1500, Lmax_sim=2 * mp.lmax) for i in range(40)]    # (data, phi_in)
-cal = mp.calibrate_debias([mp.run(*d) for d, _ in sims], [p for _, p in sims], it=mp.forecast(), edges=edges)
+sims = [mp.simulate(rng=i, **full) for i in range(100, 140)]    # (data, phi_in)
+cal = mp.calibrate_debias([mp.run(*d, n_iter=8) for d, _ in sims], [p for _, p in sims], it=mp.forecast(), edges=edges)
 cl_kk_hat = cal.debiased_spectrum(res)                 # calibrated total noise and realization-dependent correction
 ```
 
@@ -208,14 +214,19 @@ cl_kk_hat = cal.debiased_spectrum(res)                 # calibrated total noise 
   give pairs of reconstructions that share `phi_in` (`phis_hat_b=`); the band-power response then replaces a scalar
   `fsky`, and `mode="paired"` measures the noise from their difference.
 - The noise `cal.N_mc` includes N1 and the Monte Carlo noise of the mean field: do not subtract them again. Run the
-  simulations with the `mf` mode of the data.
-- `cal.rdn0(res)` adds a realization-dependent shift from the delensed fields of the data, at no extra cost. It has zero
-  mean over the calibration simulations.
+  simulations with the `mf` mode, `n_iter` and tolerances of the data, and with other seeds than those of any simulated data
+  that it is applied to.
+- With `mode="paired"` on a mask there is also `cal.mean_power`, the power of the common mean of the estimates, which is not in
+  `N_mc` or `cal.rdn0(res)`. `cal.debiased_spectrum(res)` subtracts everything, so prefer it to combining the parts.
+- Bands must not include modes where the reference filter vanishes together with others.
+- `cal.rdn0(res)` is that total noise with a realization-dependent shift from the delensed fields of the data, at no extra
+  cost, and its error. The shift alone is `cal.delta_rdn0(res)`, with zero mean over the calibration simulations.
+- `mp.run(..., keep_steps=False)` keeps only the last estimate of each run, to save memory.
 - `cal.calibration_covariance(res)` and `cal.calibration_error(res)` are the uncertainty from the finite number of
   simulations.
 - The simulations need the full lensing power of the sky. `mp.simulate` stops the lenses at `mp.Lmax` and the unlensed
   CMB at `mp.lmax_unl` unless told otherwise as above, which makes N0 about 6% too low for EB at 3 muK-arcmin with lmax
-  = Lmax = 1000.
+  = Lmax = 1000. Simulated data that the calibration is applied to need the same bands.
 
 **Without MAP simulations.** For isotropic noise the model of
 [IterativeLensing](biases.md#model-of-iterative-reconstruction) gives the response, N0 and N1:

@@ -23,7 +23,8 @@ import numpy as np
 import ducc0
 
 from .. import config
-from ..estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _signed_groups, _sky_maps, _used_fields
+from ..estimators import (_check_fields, _check_psd, _joint_cov, _psd_sqrt, _real_if_close, _signed_groups, _sky_maps,
+                          _used_fields)
 from ..maps import (_conj_partners, _mean_err, _mean_field_pair, _mean_halves, _n1_samples, _rdn0_samples, _split_mean,
                     _split_power)
 from .biases import _refl2d
@@ -95,6 +96,48 @@ def _interp(a, t, band=True):
     if band:
         v = np.where((t >= i0 - 0.5) & (t < i1 + 0.5), v, 0)
     return v
+
+
+def _interp_matrix(M, t):
+    """Symmetric matrices M (n, nf, nf), index = multipole, at t = |l| - shift, positive semi-definite if all M are.  Each field has
+    its band, that of _interp for its diagonal element.  The fields with both neighbouring multipoles in their bands are interpolated
+    linearly with common weights.  A field with only one of them (at the edge of its band) keeps its diagonal, its regression
+    on those fields and its correlations with others at their edge from that multipole.  A field that is independent of the
+    others thus changes nothing for them.  Returns an array t.shape + (nf, nf)."""
+    M, t = np.asarray(M, float), np.asarray(t, float)
+    n, nf = M.shape[:2]
+    active = np.zeros((n, nf), bool)
+    for i in range(nf):
+        nz = np.flatnonzero(M[:, i, i])
+        if len(nz):
+            active[nz[0]:nz[-1] + 1, i] = True
+    l0 = np.clip(np.floor(t).astype(np.int64), 0, max(n - 2, 0))
+    l1 = np.minimum(l0 + 1, n - 1)
+    f = np.clip(t - l0, 0, 1)
+    near = np.where(f >= 0.5, l1, l0)
+    on = active[near] & ((t >= -0.5) & (t < n - 0.5))[..., None]
+    inner = on & active[l0] & active[l1]
+    out = np.empty(t.shape + (nf, nf))
+    for i in range(nf):
+        for j in range(nf):
+            m = M[:, i, j]
+            out[..., i, j] = np.where(inner[..., i] & inner[..., j], m[l0] * (1 - f) + m[l1] * f, 0.0)
+    e = np.any(on & ~inner, axis=-1)
+    if np.any(e):
+        X, a, b = M[near[e]], inner[e], (on & ~inner)[e]
+        d = np.sqrt(np.einsum("...ii->...i", X))
+        d = np.where(d > 0, d, 1.0)
+        X = X / d[:, :, None] / d[:, None]                          # correlations at the nearest multipole
+        A = out[e] / d[:, :, None] / d[:, None]
+        Xba = X * (b[:, :, None] & a[:, None])
+        B = Xba @ np.linalg.pinv(X * (a[:, :, None] & a[:, None]), rcond=1e-12, hermitian=True)
+        BA = B @ A
+        V = X * (b[:, :, None] & b[:, None]) + (BA - Xba) @ np.swapaxes(B, 1, 2)         # (its variance here)
+        v = np.einsum("...ii->...i", V)
+        s = np.where(b & (v > 0), np.sqrt(np.einsum("...ii->...i", X) / np.where(v > 0, v, 1.0)), 1.0)
+        BA, V = BA * s[:, :, None], V * s[:, :, None] * s[:, None]
+        out[e] = (A + BA + np.swapaxes(BA, 1, 2) + 0.5 * (V + np.swapaxes(V, 1, 2))) * d[:, :, None] * d[:, None]
+    return out
 
 
 def spin_components(T, E, B):
@@ -664,10 +707,10 @@ def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
                 extra.append(E - int(round(d)))
                 d = max(d * 1.1, d + 1)
             Ln = np.unique(np.concatenate([Ln, [L for L in extra if Lo + dense < L <= Hi]])).astype(int)
-            Rn = np.real_if_close(fb.response(Ln, field=rec.field, dl=dl))
+            Rn = _real_if_close(fb.response(Ln, field=rec.field, dl=dl))
             R0 = None
             if shift <= 0:
-                R0 = Rn[0] if Ln[0] == 0 else np.real_if_close(fb.response([0], field=rec.field, dl=dl))[0]
+                R0 = Rn[0] if Ln[0] == 0 else _real_if_close(fb.response([0], field=rec.field, dl=dl))[0]
             # below the end of the dense nodes the interpolant of the flat response itself; above it the
             # spherical response (linear between integer L) times the smooth flat/spherical ratio (1 to a few 1e-4
             # except near 2 lmax), which follows the structure that the sparse nodes would miss
@@ -680,7 +723,7 @@ def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
                 # terms with different h (e.g. bias hardening): each group's response interpolated with its own h
                 from ..estimators import Estimator
                 parts = [_response_interpolant(
-                    Ln[low], np.real_if_close(fb.response(Ln[low], est=Estimator(terms, rec.est.F, field=rec.field),
+                    Ln[low], _real_if_close(fb.response(Ln[low], est=Estimator(terms, rec.est.F, field=rec.field),
                                                           field=rec.field, dl=dl)), shift, h)
                          for terms, h in groups]
                 lowf = (lambda ps: (lambda tt: sum(p(tt) for p in ps)))(parts)

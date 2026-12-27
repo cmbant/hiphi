@@ -259,7 +259,8 @@ class Estimator:
         as the default for responses), or None for a general estimator."""
         self.terms = list(terms)
         self.field = field
-        self.F = np.asarray(F)
+        self.F = np.array(F)                                      # (its own copy: the spin-basis filters are made from it once)
+        self.F.setflags(write=False)
         if self.F.ndim not in (3, 4) or self.F.shape[-2:] != (3, 3):
             raise ValueError("F must have the shape (lmax + 1, 3, 3) or (nmaps, lmax + 1, 3, 3)")
         self.nmaps = len(self.F) if self.F.ndim == 4 else 1
@@ -393,6 +394,30 @@ def _source_profile(field, lmax):
     if len(field.u) < lmax + 1:
         raise ValueError(f"the profile ends at l = {len(field.u) - 1} < lmax = {lmax}")
     return field.u[:lmax + 1]
+
+
+def _real_if_close(z, scale=0.0):
+    """z, as a real array if its imaginary part is round-off: relative to each element, or for elements that nearly cancel
+    to the largest one, or to scale (the size of the terms, where all may cancel) (np.real_if_close has an absolute tolerance, and drops the phase of small numbers)."""
+    z = np.asarray(z)
+    if not np.iscomplexobj(z):
+        return z
+    a = np.abs(z)
+    top = np.max(a, initial=0.0, where=np.isfinite(a))
+    return z.real if np.all((np.abs(z.imag) <= 1e-8 * a + 1e-13 * top + 1e-10 * scale) | (z.imag == 0)) else z
+
+
+def _term_size(est, Lmax):
+    """Largest |h_L| of the terms of est at each L = 0..Lmax (1 where all vanish): the scale of its unnormalized results"""
+    h = np.max([np.pad(np.abs(t.h)[:Lmax + 1], (0, max(Lmax + 1 - len(t.h), 0))) for t in est.terms], axis=0, initial=0.0)
+    return np.where(h > 0, h, 1.0)
+
+
+def _real_per_L(z, size):
+    """_real_if_close of z[L] (or z[L, :]) relative to its scale size[L]: a weight h_L may change by any factor, and phase, with L"""
+    if not np.iscomplexobj(z):
+        return z
+    return z if np.iscomplexobj(_real_if_close((z.T / size).T)) else z.real
 
 
 def _real(v):
@@ -573,7 +598,9 @@ def squeezed(lmax, Cw, F, kind="shear", Lmax=None, symmetrize=False):
     leading order in L / l.  moments.moment has the exact spherical decomposition.  The
     normalization is that of quadratic(): N0 is close to the response at low L.  At L near l the weights are far from optimal, and
     the response goes through zero, where the noise of the normalized estimate is infinite.  The shear has no L < 2.
-    F of shape (2, lmax + 1, 3, 3) and symmetrize: as for quadratic, with g_l applied to map 1."""
+    F of shape (2, lmax + 1, 3, 3) and symmetrize: as for quadratic, with g_l applied to map 1, and F_l^2 the
+    product of the filters of the two maps (at an l where only map 1 is used, the square of its filter).  This is a good choice
+    for L well below l; at higher L, leave out the multipoles where a map is mostly noise (a cut, not a large noise)."""
     if kind not in ("shear", "dilation"):
         raise ValueError(f"kind must be 'shear' or 'dilation', not {kind!r}")
     F, Cw = np.asarray(F), np.asarray(Cw)
@@ -595,8 +622,10 @@ def squeezed(lmax, Cw, F, kind="shear", Lmax=None, symmetrize=False):
         g, h, spins = dC + 2 * C, L * (L + 1) / 4, (0,)
     terms = []
     for i, j in ([(0, 1), (1, 0)] if symmetrize else [(0, len(f) - 1)]):
-        plain = np.divide(1.0, f[i], out=np.zeros(lmax + 1), where=f[i] != 0)     # the unfiltered map, in the filter's range
-        terms += [Term(Leg(0, {0: plain}, i), Leg(s, {0: g * f[j]}, j), h * (0.5 if symmetrize else 1.0)) for s in spins]
+        # the unfiltered map i, in the range of its filter; F_l^2 is the product of the filters of the two maps, or that of map j
+        # alone where map i has no data (they are for the other mode of the pair, which is at a similar l)
+        plain = np.divide(1.0, f[i], out=np.zeros(lmax + 1), where=f[i] != 0)
+        terms += [Term(Leg(0, {0: plain}, i), Leg(s, {0: g * np.where(f[i] != 0, f[i], f[j])}, j), h * (0.5 if symmetrize else 1.0)) for s in spins]
     FT = [teb_matrix(lmax, TT=a) for a in f]
     est = Estimator(terms, np.array(FT) if two else FT[0], "lens")
     est.sky_top = _sky_top(est.F, {(0, 0)}, "lens")
@@ -606,22 +635,48 @@ def squeezed(lmax, Cw, F, kind="shear", Lmax=None, symmetrize=False):
 
 def inverse_filter(Ctot, lmin, lmax_T, lmax_P, joint=True, lmin_P=None):
     """Inverse-covariance filter (lmax + 1, 3, 3) with multipole cuts, T in lmin..lmax_T and E, B in lmin_P..lmax_P
-    (lmin_P defaults to lmin; l < 2 is never used): joint=True inverts the TEB matrix (GMV) where T and E are both
-    used, joint=False filters T, E, B separately (Hu-Okamoto)."""
+    (lmin_P defaults to lmin; l < 2 is never used): joint=True inverts the TEB matrix (GMV) of the fields used at each l,
+    joint=False filters T, E, B separately (Hu-Okamoto)."""
     Ctot = np.asarray(Ctot)
     n = len(Ctot)
     l = np.arange(n)
     lmin_P = lmin if lmin_P is None else lmin_P
     okT, okP = (l >= max(lmin, 2)) & (l <= lmax_T), (l >= max(lmin_P, 2)) & (l <= lmax_P)
     F = np.zeros((n, 3, 3))
+    dg = np.einsum("lii->li", Ctot)
+    use = np.stack([okT, okP, okP], 1) & ~np.isposinf(dg)                                      # (infinite noise: not observed)
+    both = use[:, :, None] & use[:, None]
+    d = np.where(use, np.sqrt(np.abs(dg)), 0.0)
+    d2, top = d[:, :, None] * d[:, None], np.max(d, axis=1)[:, None, None] ** 2
+    C = np.where(both, Ctot, 0.0)
+    bad = (np.isnan(C) | (np.abs(C - np.swapaxes(C, 1, 2)) > 1e-10 * np.where(d2 > 0, d2, top))
+           | ((d2 == 0) & (np.abs(C) > 1e-10 * top)))
+    bad = bad.any((1, 2))
+    if np.any(bad):
+        raise ValueError("the covariance is not a symmetric covariance matrix (it is not a number, not symmetric, or has a "
+                         f"correlation with a field of zero power) at l = {np.flatnonzero(bad)[0]}")
     tt, ee, bb, te = Ctot[:, 0, 0], Ctot[:, 1, 1], Ctot[:, 2, 2], Ctot[:, 0, 1]
     with np.errstate(divide="ignore", invalid="ignore"):
+        bad = okT & (tt < 0) | okP & ((ee < 0) | (bb < 0)) | okT & okP & (te ** 2 > tt * ee * (1 + 1e-10))
+        if np.any(bad):
+            raise ValueError("the covariance is not non-negative definite (a negative power, or TE^2 > TT EE) at l = "
+                             f"{np.flatnonzero(bad)[0]}")
+        bad = okT & okP & joint & (tt * ee > 0) & (te ** 2 >= tt * ee)
+        if np.any(bad):
+            raise ValueError(f"T and E are fully correlated at l = {np.flatnonzero(bad)[0]}: the covariance has no inverse")
         both = okT & okP & joint & np.isfinite(tt) & np.isfinite(ee) & (tt * ee - te ** 2 > 0)       # (infinite noise: not observed)
         det = np.where(both, tt * ee - te ** 2, 1.0)
         F[:, 0, 0] = np.where(both, ee / det, np.where(okT, 1 / tt, 0.0))
         F[:, 1, 1] = np.where(both, tt / det, np.where(okP, 1 / ee, 0.0))
         F[:, 0, 1] = F[:, 1, 0] = np.where(both, -te / det, 0.0)
         F[:, 2, 2] = np.where(okP, 1 / bb, 0.0)
+    if joint:                                                    # correlations of B (not in a parity-even sky): the general inverse
+        for i in np.flatnonzero(okP & np.isfinite(bb) & np.any(Ctot[:, :2, 2] != 0, axis=1)):
+            use = np.flatnonzero(np.array([okT[i], True, True]) & np.isfinite(np.diagonal(Ctot[i])) & (np.diagonal(Ctot[i]) > 0))
+            if np.linalg.eigvalsh(Ctot[i][np.ix_(use, use)])[0] <= 0:
+                raise ValueError(f"the covariance is not positive definite at l = {i}")
+            F[i] = 0
+            F[i][np.ix_(use, use)] = np.linalg.inv(Ctot[i][np.ix_(use, use)])
     return np.nan_to_num(F, nan=0.0, posinf=0.0, neginf=0.0)       # vanishing spectra: mode not used
 
 

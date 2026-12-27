@@ -32,8 +32,16 @@ Please cite the papers behind the parts you use, as well as `hiphi`.
   [2208.14988](https://arxiv.org/abs/2208.14988): the shear estimator on the full sky. `weights="squeezed-shear"` and
   `"squeezed-dilation"` use the simpler weights of these papers, from the limit of lens multipoles much smaller than
   those of the CMB (for the dilation on the full sky by analogy with the shear).
+- C. Dvorkin & K. M. Smith, PRD 79, 043003 (2009), [0812.1566](https://arxiv.org/abs/0812.1566): patchy screening
+  (`"tau"`) and the realization-dependent N0; M. Kamionkowski, PRL 102, 111302 (2009),
+  [0810.1286](https://arxiv.org/abs/0810.1286): polarization rotation (`"rot"`).
+- K. T. Story et al., ApJ 810, 50 (2015), [1412.4760](https://arxiv.org/abs/1412.4760): N1 from pairs of simulations
+  with the same lenses.
 - M. S. Madhavacheril et al., JCAP 05 (2021) 028, [2011.02475](https://arxiv.org/abs/2011.02475): power spectra without
   noise bias from data splits.
+- A. Kalaja et al., JCAP 04 (2023) 041, [2210.16203](https://arxiv.org/abs/2210.16203): biases of the bispectrum of
+  reconstructions; T. Namikawa, PRD 95, 103514 (2017), [1703.00169](https://arxiv.org/abs/1703.00169): its
+  realization-dependent subtraction (`maps.rd_bispectrum`).
 - A. Cooray, M. Kamionkowski & R. R. Caldwell, PRD 71, 123527 (2005),
   [astro-ph/0503002](https://arxiv.org/abs/astro-ph/0503002), and M. Robertson & A. Lewis, JCAP 08 (2023) 048,
   [2303.13313](https://arxiv.org/abs/2303.13313): the curl.

@@ -218,9 +218,18 @@ def _coarse_beam(beam, lc):
     return b if np.any(b) else np.full(lc + 1, 1e-30)
 
 
+def _singular(M):
+    """Whether any of the inverse noise matrices M (k, nf, nf) gives no weight to a combination of the fields it uses"""
+    d = np.einsum("kii->ki", M)
+    s = np.where(d > 0, 1.0 / np.sqrt(np.where(d > 0, d, 1.0)), 0.0)
+    cor = M * s[:, :, None] * s[:, None, :] + np.where(d > 0, 0.0, 1.0)[:, :, None] * np.eye(M.shape[-1])
+    return bool(len(M)) and float(np.linalg.eigvalsh(cor)[:, 0].min()) < 1e-10
+
+
 class IsotropicNoise:
     """Isotropic harmonic inverse noise Ninv ((lmax_dat + 1, 3, 3), zero outside multipole cuts and unused fields)
-    in the layout of `op` (CurvedLensingOp or FlatLensingOp)."""
+    in the layout of `op` (CurvedLensingOp or FlatLensingOp).  A combination of the fields that is not measured (Ninv singular
+    between fields that are used) is allowed with the Wiener-filter method "whitened"."""
 
     is_isotropic = True
     is_uniform = True
@@ -245,6 +254,7 @@ class IsotropicNoise:
             raise ValueError("Ninv must be positive semi-definite at every multipole")
         self.Ninv_pm = PerMode(op, self.Ninv, "dat", fields)
         self.N_pm = self.Ninv_pm.pinv()
+        self.singular = _singular(self.Ninv_pm.table)
         keep = (np.abs(np.einsum("kii->ki", self.Ninv_pm.table)) > 0).astype(float)
         self._mask = keep.T[:, self.Ninv_pm.idx]
 

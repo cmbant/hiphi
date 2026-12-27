@@ -227,6 +227,8 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=None, Lsplit=100, rk=None, os_=32, taper=0.
     # (2 lmax + Lmax) / 2 + extra over [0, pi]), with weights for beta dbeta
     bth, bw = wigner.gl_nodes((2 * lmax + Lmax) // 2 + 2 + extra)
     sel = bth <= beta_max
+    if not np.any(sel):
+        raise ValueError(f"no integration nodes below beta_max = {beta_max}")
     bth, bw = bth[sel], bw[sel] * bth[sel] / np.sin(bth[sel])
     bwt = _sin2((beta_max - bth) / (taper * beta_max))
     # Deduplicate quads using the exact real pair-product symmetry (depends only on {i1, i2} and f1 ^ f2):

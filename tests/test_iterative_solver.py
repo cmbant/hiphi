@@ -1,4 +1,6 @@
 """Iterative MAP lensing solver: objective/gradient consistency and a small flat-sky run."""
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -108,9 +110,9 @@ def test_flat_run_improves_on_qe(cmb):
     with pytest.raises(ValueError, match="final estimate"):
         res.normalized(step=1)
     with pytest.raises(ValueError, match="no MAP iterations"):
-        type(res).normalized(type("R", (), dict(phi=res.phi[:2], solver=mp, converged=False))())
+        dataclasses.replace(res, phi=res.phi[:2], converged=False).normalized()
     with pytest.raises(ValueError, match="curl"):
-        type(res).normalized(type("R", (), dict(omega=res.phi, solver=mp))(), field="curl")
+        dataclasses.replace(res, omega=res.phi).normalized(field="curl")
     with pytest.raises(ValueError):
         mp.run(*d, n_iter=1, init=res.phi[-1][:10])
 
