@@ -10,7 +10,8 @@ from hiphi.maps import GLGrid
 from hiphi.iterative import CurvedLensingOp, CurvedPixelNoise, WienerFilter
 from hiphi.iterative import _clib, curvedtiles
 from hiphi.iterative.operators import _pixel_angles
-from hiphi.iterative.wiener import _hole_pixels, _make_curved_ring_precond
+from hiphi.iterative.maskshape import _hole_pixels
+from hiphi.iterative.ringcombined import _make_curved_ring_precond
 
 
 @pytest.fixture(scope="module")

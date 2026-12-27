@@ -4,14 +4,13 @@ import ducc0
 import numpy as np
 
 from . import _clib
-
+from ._threads import _get_ring_pool
 
 NPAR = 400000                             # number of coefficients for which the loops over modes use threads
 
 
 def run_threads(f, args, nthreads):
     """[f(a) for a in args] on threads that sleep between uses.  f must not use this pool."""
-    from .wiener import _get_ring_pool
     return list(_get_ring_pool(nthreads, "kernels").map(f, args)) if nthreads > 1 and len(args) > 1 else [f(a) for a in args]
 
 

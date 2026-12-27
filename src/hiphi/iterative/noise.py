@@ -22,8 +22,8 @@ from ..flatsky import maps as _fm
 from ..maps import CapTransform, GLGrid, gaussian_alm, pad_m, ring_adjoint, ring_synthesis, rotate_alm, truncate_alm
 from ..spectra import ARCMIN
 from .flatband import Band
+from .harmonic import FIELDS, PerMode
 from .operators import _alm_l, _pixel_angles, rdot
-from .wiener import FIELDS, PerMode
 
 
 def gaussian_beam(fwhm, lmax, lmin=2):

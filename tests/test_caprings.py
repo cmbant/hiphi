@@ -385,7 +385,7 @@ def test_coarse_rings_and_shared_plane(spec):
 
 def test_failed_preconditioner_is_not_convergence(spec):
     # a preconditioner that returns zero or NaN for a residual that is not zero
-    from hiphi.iterative.wiener import _solve_dual_fcg, _solve_dual_pcg
+    from hiphi.iterative.cgsolvers import _solve_dual_fcg, _solve_dual_pcg
     N = patch("T", depth=10.0)
     b = (np.random.default_rng(1).standard_normal(N.npix),)
     diag = np.linspace(1.0, 10.0, N.npix)

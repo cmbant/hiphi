@@ -39,7 +39,8 @@ import numpy as np
 import ducc0
 
 from .. import wigner
-from .wiener import FIELDS, compact_warm_start
+from .harmonic import FIELDS, PerMode, _apply_D
+from .wiener import compact_warm_start
 
 # spin components (T, _2X, _-2X) = M (T, E, B):  _2X = -(E + iB)
 _M = np.array([[1, 0, 0], [0, -1, -1j], [0, -1, 1j]])
@@ -405,12 +406,11 @@ def corr_trace(op, P, Q, poly, curl=False):
 def mf_response_flat(op, C, F, fields="TEB", Ninv=None, curl=False):
     """(R^MF, T2, R^F) on the lattice of the flat operator `op` (n x n arrays over L, FFT ordering): C the unlensed
     covariance ((lmax_unl + 1, 3, 3)), F the inverse data covariance at phi = 0 ((lmax_dat + 1, 3, 3), or an (n, n, 3,
-    3) per-mode lattice array); spectra on the lattice as in wiener.PerMode.  When `Ninv` ((lmax_dat + 1, 3, 3)) is
+    3) per-mode lattice array); spectra on the lattice as in harmonic.PerMode.  When `Ninv` ((lmax_dat + 1, 3, 3)) is
     given, the per-mode inverse covariance F on the lattice is formed directly from the interpolated C and Ninv
     (matching WienerFilter exactly even across step discontinuities where lmin_P != lmin or lmax_T != lmax_P).  Exact
     for the lattice sums (no interpolation in L), symmetrized over +-L.  curl=True computes the curl potential Omega
     counterpart."""
-    from .wiener import PerMode
     idx = list(FIELDS[fields])
     def full(M, space):
         pm = PerMode(op, M, space, fields)
@@ -477,7 +477,6 @@ def _draw_white_flat(op, nf, rng):
 
 def _iso_f0_obs(wf):
     """Isotropic phi = 0 inverse covariance PerMode at the observed-sky noise density of wf.noise."""
-    from .wiener import PerMode
     op, fields = wf.op, wf.fields
     Ninv_obs = PerMode(op, wf.noise.mean_Ninv_spec("obs"), "dat", fields)
     # Extract C on dat space from wf.C
@@ -550,7 +549,6 @@ class MCMeanField:
         """Return (g_mf, info) at deflection state `st` (pass st=None for phi = 0).  When curl=True, g_mf is the
         tuple (g_mf_phi, g_mf_omega); info['split'] carries the means of two equal halves (the first 2 (n_sims // 2) simulations) when n_sims >= 2."""
         import time
-        from .wiener import _apply_D
         t0 = time.time()
         op, wf, noise = self.op, self.wf, self.wf.noise
         is_zero = (st is None) or bool(st.get("is_zero", False))

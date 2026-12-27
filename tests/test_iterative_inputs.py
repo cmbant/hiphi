@@ -30,7 +30,7 @@ def test_flat_whitened_deep(cmb, prec):
     xwf, xbar, u, info = mp.wf.solve(st, mp.data(q=d[1], u=d[2]), tol=1e-6, maxiter=250)
     assert info["converged"] and info["iters"] < 200
     # the solution: X_WF = S S D^T N^-1 (d - D X_WF)
-    from hiphi.iterative.wiener import _apply_D
+    from hiphi.iterative.harmonic import _apply_D
     r = noise.data_to_harm(mp.data(q=d[1], u=d[2])) - noise.apply_Ninv(_apply_D(mp.op, st, xwf, "EB"))
     y = mp.wf.C(_apply_D(mp.op, st, r, "EB", adjoint=True))
     assert np.linalg.norm(y - xwf) < 1e-3 * np.linalg.norm(xwf)
@@ -183,7 +183,7 @@ def test_flat_tiles_cover_odd_grids(n):
 
 
 def test_ring_lmax_keys():
-    from hiphi.iterative.wiener import _parse_l_mb_caps
+    from hiphi.iterative.harmonic import _parse_l_mb_caps
     assert _parse_l_mb_caps({"T": 10, "P": 20}) == {"T": 10, "E": 20, "B": 20}
     with pytest.raises(ValueError, match="keys of ring_lmax"):
         _parse_l_mb_caps({"t": 10})

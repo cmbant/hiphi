@@ -5,7 +5,7 @@ import scipy.linalg as sl
 
 import hiphi
 from hiphi.iterative import MAPLensing, mc_mean_field
-from hiphi.iterative.wiener import PerMode
+from hiphi.iterative.harmonic import PerMode
 
 
 class Dense:

@@ -42,7 +42,8 @@ from ..maps import CapGrid, GLGrid, alm_power, gaussian_alm, packed_index, ring_
 from ..reconstruction import norm_factor
 from .flatband import Band
 from .operators import CapLensingOp, CurvedLensingOp, FlatLensingOp, _cut
-from .wiener import PerMode, WienerFilter, FIELDS
+from .harmonic import FIELDS, PerMode
+from .wiener import WienerFilter
 from .meanfield import MCMeanField, MeanFieldError, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise, PatchPixelNoise, enclosing_circle
 from .flatstrip import _depth_range, strip_axes, strip_footprint_ok

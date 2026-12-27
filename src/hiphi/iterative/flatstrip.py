@@ -21,9 +21,9 @@ tiles, carry the part that is global across the box."""
 import numpy as np
 
 from . import _clib
+from ._threads import _blas_single_thread, _get_ring_pool
 from .flatband import run_threads
-
-FIELDS = {"T": [0], "EB": [1, 2], "TEB": [0, 1, 2]}
+from .harmonic import FIELDS
 
 
 class _StripBlockPrecond:
@@ -46,7 +46,6 @@ class _StripBlockPrecond:
     SNR_MIN, SNR_SINGLE = 0.1, 1e2
 
     def __init__(self, op, noise, S, fields, axis, wT=None, wP=None):
-        from .wiener import _blas_single_thread, _get_ring_pool
         n = int(op.n)
         self.n, self.axis, self.fields = n, int(axis), fields
         self.shear = sh = {0: 0, 1: 0, 2: 1, 3: -1}[self.axis]
@@ -158,7 +157,6 @@ class _StripBlockPrecond:
             if any(run_threads(lambda _: _clib.flat().strips_apply(*args), range(nt), nt)):
                 raise MemoryError("strips_apply")
             return out
-        from .wiener import _blas_single_thread, _get_ring_pool
         x, o = X.reshape(K, -1), out.reshape(K, -1)
 
         def run(blocks):
@@ -262,7 +260,6 @@ class _TileSchwarz:
 
     def __init__(self, op, noise, S, fields, sizes, drop=0.3, depth_ratio=0.3):
         from .noise import _sqrt_ninv_P
-        from .wiener import _blas_single_thread, _get_ring_pool
         n = self.n = int(op.n)
         self.noise, self.S, self.fields = noise, S, fields
         self._nt = nt = max(1, int(getattr(noise, "nthreads", 1) or 1))
@@ -420,7 +417,6 @@ class _TileSchwarz:
         return self.S(self.noise.adj_beam(tuple(m), nthreads))
 
     def apply_dat_batch(self, R, M_iso_dat=None):
-        from .wiener import _get_ring_pool
         K, npix = len(R), len(self._diag)
         pool = _get_ring_pool(self._nt) if self._nt > 1 else None
 
@@ -467,7 +463,6 @@ class _TileSchwarz:
 
     def _apply_tiles(self, m, y, pool):
         """y += V V^T m summed over the tiles, without a compiler."""
-        from .wiener import _blas_single_thread
         K, npix = m.shape
         mf = m.astype(self._dtype, copy=False)
 
@@ -647,7 +642,6 @@ def make_flat_strip_precond(op, noise, S, fields, axes=None, tiles=None):
     nt = max(1, int(getattr(noise, "nthreads", 1) or 1))
 
     def A0_batch(X):
-        from .wiener import _get_ring_pool
         if nt > 1 and len(X) >= 2:
             NS = list(_get_ring_pool(nt).map(lambda x: noise.apply_Ninv(S(x), nthreads=1), X))
         else:

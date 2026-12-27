@@ -8,7 +8,7 @@ import pytest
 from hiphi import estimators as es
 from hiphi.iterative import FlatLensingOp, FlatPixelNoise, WienerFilter, _clib, flatband, gaussian_beam
 from hiphi.iterative.flatstrip import make_flat_strip_precond
-from hiphi.iterative.wiener import FIELDS, PerMode
+from hiphi.iterative.harmonic import FIELDS, PerMode
 
 pytestmark = pytest.mark.skipif(_clib.flat() is None, reason="needs a C compiler")
 

@@ -16,7 +16,8 @@ import pytest
 from hiphi import estimators as es
 from hiphi.iterative import FlatLensingOp, FlatPixelNoise, WienerFilter, gaussian_beam
 from hiphi.iterative.flatstrip import _StripBlockPrecond, _StripSweepPrecond, make_flat_strip_precond, strip_axes
-from hiphi.iterative.wiener import FIELDS, PerMode, _dot, _solve_harm_pcg_energy, _solve_harm_pcg_energy_batch
+from hiphi.iterative.cgsolvers import _solve_harm_pcg_energy, _solve_harm_pcg_energy_batch
+from hiphi.iterative.harmonic import _dot, FIELDS, PerMode
 
 
 def _spec(lmax, snr=1.0, cbb=0.2):

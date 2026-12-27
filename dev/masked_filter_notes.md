@@ -113,6 +113,20 @@ below `lmin`.
 
 ## 3. Wiener Filter, Variational Objective, and Preconditioners (`wiener.py`)
 
+`wiener.py` has the class `WienerFilter`; its parts are in separate modules, each importing only from those above it:
+
+| module | contents |
+|---|---|
+| `_threads.py` | thread pools, `_blas_single_thread` |
+| `harmonic.py` | `PerMode`, `_apply_D`, `_dot`, the caps `_auto_l_mb_fields`, the base class `_CurvedPrecond` |
+| `cgsolvers.py` | conjugate-gradient solvers for harmonic vectors and for pixel maps |
+| `perturbation.py` | flexible GMRES about the $\phi = 0$ solution (`_PhiPerturbation`) |
+| `coarse.py` | `_TwoLevelPrecond`, `_MultigridPrecond`, `_DualLowLSqrt` and the static and delensing dual preconditioners |
+| `legendre.py`, `hodlr.py`, `maskshape.py` | Legendre functions, hierarchical factors, shape of the mask (axes, caps, corners, holes) |
+| `holes.py` | the Woodbury correction for holes (`_HoleWoodbury`) |
+| `ringblocks.py` | `_RingBlockPrecond` |
+| `ringcombined.py` | `_MultiAxisRingPrecond`, `_DisjointCapPrecond`, `_CongruenceRingPrecond`, and the choice for a mask |
+
 ### 3.1 Whitened System and Variational Objective
 With $\mathcal{M}(\phi) = P B \mathcal{D}(\phi)$ and $X_{\rm WF} = C^{1/2} u$ ($S = C^{1/2}$ symmetric PSD square root):
 $$\underbrace{\left(I + S \mathcal{D}(\phi)^\dagger \mathcal{N}_{\rm eff}^{-1} \mathcal{D}(\phi) S\right)}_{A(\phi)} u = S \mathcal{D}(\phi)^\dagger \tilde d, \qquad \tilde d = B^\dagger P^\dagger N_{\rm pix}^{-1} d.$$
@@ -358,7 +372,7 @@ and exact per-$m$ ring-block Cholesky:
        merged into contiguous clusters with **fully coupled SPD capacitance** $K_C = I - U_C^\dagger M_{\rm ring} U_C$
        assembled via BLAS `dsyrk`, preserving cross-hole coupling for holes sharing rings; any spurious negative HODLR-error
        mode is zeroed rather than floored so $K^+$ never overshoots.
-     - Spin-2 hole Woodbury is restricted to pure-$E$ (`mode="GRAD_ONLY"`, `chols_E` only) so $U_E U_E^\dagger \preceq
+     - Spin-2 hole Woodbury is restricted to pure-$E$ (`mode="GRAD_ONLY"`, the block of $E$ only) so $U_E U_E^\dagger \preceq
        A_{EE} - I \implies K_P \succ 0$ unconditionally even when $C_\ell^{BB} > 0$ (avoiding the indefiniteness caused by
        omitting $A_{EB}$ in `_RingBlockPrecond`). It activates automatically whenever peak $E$-mode $\mathrm{SNR} > 200$,
        holes are resolved ($\ell_{{\rm mb},E} r_{\rm eff} \ge 5.0$), and $N_{\rm comp} \le 500$. At `nside=512, ld=1000` on

@@ -41,6 +41,9 @@ from scipy.special import erf
 
 from .. import wigner
 from . import _clib
+from ._threads import _blas_single_thread
+from .harmonic import FIELDS, _auto_l_mb_fields, _CurvedPrecond, _te_mixing
+from .operators import _alm_l
 
 CHUNK = 64              # tiles set up together
 L_DENSE = 48            # band of the dense coarsest level
@@ -53,10 +56,6 @@ TAPER = 0.7             # the coarse level is tapered as exp(-(l / (TAPER lmax_c
 SOFT = 1.0              # softening of the interior term at low l
 ROLL, LEAK = 0.8, 300.0  # with S/N > LEAK at lmax, the tile functions are tapered from ROLL lmax
 HIGHPASS = 0.3          # the interior term is high-passed at HIGHPASS lmax: the coarse levels do the rest
-
-
-def _alm_l(lmax):
-    return np.concatenate([np.arange(m, lmax + 1, dtype=np.int32) for m in range(lmax + 1)])
 
 
 def _alm_m(lmax):
@@ -737,7 +736,7 @@ def _reference_depth(noise, spin):
     return _typical_peak(w / noise.wpix)
 
 
-class TilePrecond:
+class TilePrecond(_CurvedPrecond):
     """Tile preconditioner of the whitened phi = 0 operator 1 + S B Y^T N^-1 Y B S (S = C^(1/2)) for masks of any shape.
 
     Polarization uses the mean of the weights of Q and U.  T and polarization are treated separately after the congruence
@@ -746,7 +745,6 @@ class TilePrecond:
     spectra allow it."""
 
     is_multi_axis = True
-    is_disjoint = False
     REQUIRES = ("it needs beams and spectra without zeros from l = 2 to 256 and to the highest multipole with "
                 "C_l/N_l > 2 (or to ring_lmax), no signal in T at l < 2, and no T-B or E-B correlation")
 
@@ -766,7 +764,6 @@ class TilePrecond:
     @classmethod
     def supported(cls, noise, C, fields, l_mb_max=None):
         """The kernels are compact only if S b has no zeros at 2 <= l <= cap; T and E need signal, T none at l < 2."""
-        from .wiener import _auto_l_mb_fields
         C = np.asarray(C, float)
         amps = cls._amplitudes(noise, C, fields, _auto_l_mb_fields(noise, C, fields, noise.lmax_dat, l_mb_max))
         if "E" in fields and (np.any(C[:, 1, 2] != 0) or ("T" in fields and np.any(C[:, 0, 2] != 0))):
@@ -774,32 +771,15 @@ class TilePrecond:
         return bool(amps) and all(np.all(s[:, 2:] > 0) and (spin or not np.any(s[:, :2])) for spin, s in amps)
 
     def __init__(self, op, noise, C, fields, M_iso=None, l_mb_max=None):
-        from .wiener import FIELDS, PerMode, _auto_l_mb_fields, _blas_single_thread, _CurvedDatOp
-        ld, lu = int(op.lmax_dat), int(op.lmax_unl)
-        C = np.asarray(C, float)
-        self.ld, self.lu, self.fields = ld, lu, fields
-        S = PerMode(op, C[:lu + 1], "unl", fields).sqrt()
-        self.M_iso = M_iso if M_iso is not None else S.one_plus_inv(
-            PerMode(op, noise.mean_Ninv_spec("full"), "unl", fields))
-        self.S_d = PerMode(_CurvedDatOp(op), C[:ld + 1], "dat", fields).sqrt()
-        self.M_iso_d = self.S_d.one_plus_inv(PerMode(_CurvedDatOp(op), noise.mean_Ninv_spec("full"), "dat", fields))
-        self.l_mb_fields = _auto_l_mb_fields(noise, C, fields, ld, l_mb_max)
+        C = self._setup(op, noise, C, fields, M_iso)
+        self._setup_dat(C)
+        self.l_mb_fields = _auto_l_mb_fields(noise, C, fields, self.ld, l_mb_max)
         amps = self._amplitudes(noise, C, fields, self.l_mb_fields)
-        self.l_mb = max(self.l_mb_fields.values())
+        self.l_mb = self.l_low = max(self.l_mb_fields.values())
         self.active = bool(amps)
-        l_d = _alm_l(ld)
-        self.low = l_d <= self.l_mb
-        lb = l_d[self.low]
-        # T_l = S^-1 diag(C)^(1/2) of (T, E)
-        self.T = None
-        if fields == "TEB" and np.any(C[:self.l_mb + 1, 0, 1] != 0):
-            t = np.tile(np.eye(2), (self.l_mb + 1, 1, 1))
-            for l in range(2, self.l_mb + 1):
-                S2, c = self.S_d.table[l][:2, :2], C[l]
-                if c[0, 0] > 0 and c[1, 1] > 0 and np.linalg.det(S2) > 1e-24 * np.trace(S2) ** 2:
-                    t[l] = np.linalg.solve(S2, np.diag(np.sqrt([c[0, 0], c[1, 1]])))
-            self.T = t[lb]
-        nf = len(FIELDS[fields])
+        lb = _alm_l(self.l_mb)
+        mixed = fields == "TEB" and np.any(C[:self.l_mb + 1, 0, 1] != 0)
+        self._te = _te_mixing(self.S_d.table, C, self.l_mb)[lb] if mixed else None
         Ninv = noise.mean_Ninv_spec("full")
         self.tail = np.array([(1 / (1 + C[:self.l_mb + 1, i, i] * Ninv[:self.l_mb + 1, i, i]))[lb] for i in FIELDS[fields]])
         self.parts = []
@@ -807,7 +787,7 @@ class TilePrecond:
             warnings.warn("the tile preconditioner runs without its C kernels (no compiler found), which is much slower",
                           RuntimeWarning, stacklevel=2)
         for spin, s in amps:
-            first = 0 if spin == 0 else nf - 2
+            first = 0 if spin == 0 else self.nf - 2
             w0 = _reference_depth(noise, spin)
             if not w0 > 0:                                                  # no data: A = 1
                 continue
@@ -815,38 +795,20 @@ class TilePrecond:
                 M = _ScalarOrSpin2(noise, s, spin, w0)
             self.parts.append((slice(first, first + len(s)), lb < s.shape[1], M))
 
-    def apply_dat(self, r_dat, M_iso_dat=None):
-        out = (M_iso_dat if M_iso_dat is not None else self.M_iso_d)(r_dat)
-        if not self.active:
-            return out
-        r = r_dat[:, self.low]
-        T = self.T
+    def _solve(self, R):
+        return np.stack([self._solve_one(r) for r in R])
+
+    def _solve_one(self, r):
+        T = self._te
         if T is not None:
+            r = np.array(r)
             r[0], r[1] = T[:, 0, 0] * r[0] + T[:, 1, 0] * r[1], T[:, 0, 1] * r[0] + T[:, 1, 1] * r[1]
         y = self.tail * r
         for c, k, M in self.parts:
             y[c, k] = M(r[c][:, k])
         if T is not None:
             y[0], y[1] = T[:, 0, 0] * y[0] + T[:, 0, 1] * y[1], T[:, 1, 0] * y[0] + T[:, 1, 1] * y[1]
-        out[:, self.low] = y
-        return out
-
-    def apply_dat_batch(self, R_dat, M_iso_dat=None):
-        return np.stack([self.apply_dat(r, M_iso_dat=M_iso_dat) for r in R_dat])
-
-    def _embed(self, R, apply):
-        if self.lu == self.ld:
-            return apply(R, M_iso_dat=self.M_iso)
-        keep = _alm_l(self.lu) <= self.ld
-        out = np.stack([self.M_iso(r) for r in R]) if R.ndim == 3 else self.M_iso(R)
-        out[..., keep] = apply(R[..., keep])
-        return out
-
-    def apply_batch(self, R_batch):
-        return self._embed(R_batch, self.apply_dat_batch)
-
-    def __call__(self, r):
-        return self._embed(r, self.apply_dat)
+        return y
 
     def factor_nbytes(self):
         """Memory of the tile matrices and dense blocks."""

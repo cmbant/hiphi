@@ -40,7 +40,8 @@ from .. import spectra as _spectra
 from ..flatsky import maps as fm
 from ..fullsky.biases import FullSkyBiases
 from ..reconstruction import _rdn0u, norm_factor
-from .wiener import FIELDS, PerMode, WienerFilter, _apply_D
+from .harmonic import FIELDS, PerMode, _apply_D
+from .wiener import WienerFilter
 
 
 def _bin_curved(cl, edges):

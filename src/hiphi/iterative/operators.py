@@ -114,7 +114,7 @@ def _cut(a, lmax):
         return a
     idx_in, idx_out, n_out = _cut_indices(lin, lmax)
     if lmax < lin:
-        return a[..., idx_in]
+        return np.take(a, idx_in, axis=-1)                    # (contiguous)
     out = np.zeros(a.shape[:-1] + (n_out,), complex)
     out[..., idx_out] = a
     return out

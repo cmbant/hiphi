@@ -10,7 +10,7 @@ from hiphi.iterative import (
     CurvedLensingOp, CurvedPixelNoise, FlatLensingOp, FlatPixelNoise,
     MAPLensing, MAPDebiasCalibration, band_centers, gaussian_beam, map_power, mf_response_curved, mf_response_flat,
 )
-from hiphi.iterative.wiener import FIELDS
+from hiphi.iterative.harmonic import FIELDS
 
 
 def _exp(ld, delta=2.0, fwhm=2.0, lmin=2):
@@ -77,7 +77,7 @@ def _dense_curl_d2(op, C, Ninv, fields, omega_dir, h=1e-4):
             M = D @ C_sub @ D.T + np.diag(N_diag)
             return 0.5 * np.linalg.slogdet(M)[1]
     else:
-        from hiphi.iterative.wiener import PerMode
+        from hiphi.iterative.harmonic import PerMode
         n = op.n
         box = op.box
         C_pm = PerMode(op, C, "unl", fields)

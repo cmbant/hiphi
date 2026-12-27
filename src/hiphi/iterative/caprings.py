@@ -10,9 +10,10 @@ from scipy.linalg import blas, cho_factor, cho_solve, lapack
 import ducc0
 
 from ..maps import cap_mmax, gaussian_alm, nalm, packed_index
+from ._threads import _blas_single_thread, _get_ring_pool
 from .capflat import CapFlatPrecond, suits_plane
+from .harmonic import PerMode, _CurvedDatOp, _extrapolate_noise
 from .noise import _apply_ninv_P, _sqrt_ninv_P, rdot
-from .wiener import PerMode, _blas_single_thread, _CurvedDatOp, _extrapolate_noise, _get_ring_pool
 
 
 def _jacobi_sum(x, a, b, coef):
