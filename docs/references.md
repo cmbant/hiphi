@@ -78,7 +78,7 @@ Please cite the papers behind the parts you use, as well as `hiphi`.
 
 All spherical harmonic and non-uniform transforms are those of [ducc0](https://gitlab.mpcdf.mpg.de/mtr/ducc) (M.
 Reinecke), and the spectra come from [CAMB](https://camb.info)
-([astro-ph/9911177](https://arxiv.org/abs/astro-ph/9911177)). Results were checked against
+([astro-ph/9911177](https://arxiv.org/abs/astro-ph/9911177), [2607.14854](https://arxiv.org/abs/2607.14854)). Results were checked against
 [plancklens](https://github.com/carronj/plancklens), [lensitbiases](https://github.com/NextGenCMB/lensitbiases),
 [LensIt](https://github.com/carronj/lensit), [lenspyx](https://github.com/carronj/lenspyx),
 [delensalot](https://github.com/NextGenCMB/delensalot), [qescov](https://github.com/carronj/qescov),
