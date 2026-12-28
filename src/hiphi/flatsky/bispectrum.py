@@ -1431,10 +1431,10 @@ class FlatKernels(PackedEstimators):
         act = self._active(*ests)
         if not act:
             return g, b
-        name, (sd, keep) = "ring_lensed_real_c", self._spec_real_c(act)
+        name, (sd, _keep) = "ring_lensed_real_c", self._spec_real_c(act)
         eds = [self._pack_est_real(e, x, act) for e, x in zip(ests, v)] if sd is not None else [(None, None)]
         if any(e[0] is None for e in eds):
-            name, (sd, keep) = "ring_lensed_c", self._spec_c(act)
+            name, (sd, _keep) = "ring_lensed_c", self._spec_c(act)
             eds = [self._pack_est(e, x, act) for e, x in zip(ests, v)]
         if any(e[0].nterms == 0 for e in eds):
             return g, b

@@ -770,6 +770,7 @@ def test_delta_rdn0_feedback_and_quadratic_scaling(cmb):
     assert np.allclose(cal_t._rd_cache["feedback_gain"], 1.0, atol=1e-2)
 
 
+@pytest.mark.medium
 def test_calibration_jackknife_covariance_matches_refit(cmb):
     """Fast algebraic delete-one jackknife covariance matches brute-force leave-one-out refits of calibrate_debias
     to machine precision (rd=False) and a few percent (rd=True), in isotropic cross and masked paired modes."""
@@ -912,6 +913,7 @@ def test_slow_masked_flat_paired_debias_unbiased():
     assert np.all(np.abs(z) < 3.5), f"Masked paired debias z={z}, n_ratio={n_ratio}"
 
 
+@pytest.mark.medium
 def test_debias_guards():
     """Data outside the cuts do not enter the semi-analytic RD-N0; simulations and MC N1 with lenses beyond Lmax; the
     mean-field noise of matched calibrations is subtracted once."""

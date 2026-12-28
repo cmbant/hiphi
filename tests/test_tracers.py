@@ -150,6 +150,7 @@ def test_simulated_tracers(cmb, pair, sky):
     np.testing.assert_allclose(np.mean(rhos, 0), want, atol=0.02 if sky == "full" else 0.03)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("sky,mask", [("flat", False), ("full", False), ("full", True)])
 def test_objective_gradient(cmb, pair, sky, mask):
     """The gradient with a prior mean is that of the objective, and the mean enters as it should."""
@@ -181,6 +182,7 @@ def test_objective_gradient(cmb, pair, sky, mask):
     np.testing.assert_allclose(G1 - G0, -mp.prior * mu, atol=1e-9 * np.max(np.abs(mp.prior * mu)))
 
 
+@pytest.mark.medium
 def test_run_with_tracer(cmb):
     """EB with a tracer: the correlation with the lenses is higher than that of either, by about what the model says, and the default
     normalization gives a unit response."""
@@ -231,6 +233,7 @@ def test_information_limits(cmb):
             assert power(mp, x - best) < tol ** 2 * power(mp, best - mu)
 
 
+@pytest.mark.medium
 def test_forecast(cmb):
     """No tracer information leaves the model unchanged; tracers lower the residual lensing, N0 and N1; rho2 combines the two."""
     exp = hiphi.Experiment(delta_T=2.0, fwhm=1.0, lmin=30, lmax_T=1000, lmax_P=1000)

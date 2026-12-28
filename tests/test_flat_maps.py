@@ -240,6 +240,7 @@ def test_qe_flat_conjugate_groups(cmb):
         assert all(np.allclose(b, a, rtol=1e-12, atol=1e-13 * np.max(np.abs(a))) for a, b in zip(x0, x1))
 
 
+@pytest.mark.medium
 def test_mc_n1_flat(cmb):
     """Monte Carlo N1 (mc_n1_flat) of deep polarization, where N1 is 10-20% of N0, agrees with the analytic N1
     within the simulation noise and detects it; lenses to 2 lmax, the modes that source N1."""

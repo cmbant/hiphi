@@ -22,7 +22,6 @@ Formulas (Gaussian x at fixed phi with covariance C(phi) = C + sum_alpha p_alpha
   O(C^phiphi) secondary-contraction term: 2 sum_alpha C^phiphi_L'(alpha) Tr(Q_x R_alpha conj(Q_y) R_alpha) -> N1u_L.
 (The other O(C^phiphi) terms are the primary R_L^2 C^phiphi_L and the second-order covariance with C, not N1.)
 """
-import os
 import sys
 import time
 
@@ -456,7 +455,6 @@ def run(lmax=5, extra=3, seed=7):
         Rd = m_stats(dense.response(est[name], curl=True)[0], Lmax)[0]
         Rn = Biases(est[name], est[name], Ctot, Cresp).response(curl=True)
         Ls = range(1, min(Lmax, Lp) + 1)
-        sc = max(abs(Rd[L]) for L in Ls)
         if name in curl:     # includes L = 1: a curl dipole rotates the polarization, so it is not zero here
             r = max(rel(Rn[L], Rd[L]) for L in Ls)
             print(f"  {name:>14s}  {r:.1e}")

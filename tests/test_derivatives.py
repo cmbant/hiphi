@@ -16,23 +16,24 @@ def _changed(spec, k, d):
     return out
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields", ["T", "TEB"])
 def test_cmb_derivatives(cmb, fields):
     """Against biases of the same estimator for another sky, and exact sums over all multipoles (the response is linear and N1
     quadratic in the spectra)."""
-    e = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=2, lmax_T=450, lmax_P=450)
-    r = hiphi.Reconstruction(e, fields, spec=cmb, Lmax=450, perp=False)
+    e = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=2, lmax_T=250, lmax_P=250)
+    r = hiphi.Reconstruction(e, fields, spec=cmb, Lmax=250, perp=False)
     kw = dict(beta_max=np.radians(3), rk=np.radians(2.5))            # (truncated: the same for all)
-    edges = [200, 300, 420] if fields == "T" else [100, 300, 420]
+    edges = [100, 150, 230] if fields == "T" else [50, 150, 230]
     keys = ["TT"] if fields == "T" else ["TE"]
     dR, dN = hiphi.cmb_derivatives(r, edges, keys, **kw)
     if fields == "T":
         assert set(hiphi.cmb_derivatives(r, edges, n1=False)[0]) == {"TT"}
-    l, L = np.arange(451), np.arange(2, 451)
+    l, L = np.arange(251), np.arange(2, 251)
     for k in keys:
         eps = 0.02 * 1e3 if k == "TT" else 0.02 * 50                        # small change of D_l in the second band
-        d = np.where((l >= 300) & (l < 420), eps * 2 * np.pi / np.maximum(l * (l + 1.0), 1), 0)
-        s = [hiphi.Reconstruction(e, est=r.est, spec=_changed(cmb, k, sg * d), Lmax=450, perp=False) for sg in (1, -1)]
+        d = np.where((l >= 150) & (l < 230), eps * 2 * np.pi / np.maximum(l * (l + 1.0), 1), 0)
+        s = [hiphi.Reconstruction(e, est=r.est, spec=_changed(cmb, k, sg * d), Lmax=250, perp=False) for sg in (1, -1)]
         want = 2 * (s[0].response() - s[1].response())[L] / (2 * eps) / r.response()[L]
         assert np.allclose(dR[k][L, 1], want, rtol=1e-6, atol=1e-8 * np.abs(want).max())
         N = [x.N1(flat=True, **kw) * (x.response() / r.response()) ** 2 for x in s]

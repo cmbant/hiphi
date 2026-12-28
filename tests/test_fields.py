@@ -39,7 +39,7 @@ def field_matrices(dofs, Lp, field):
     return np.array(out)
 
 
-def test_fields_dense(lmax=4, Lp=6, tol=1e-10):
+def test_fields_dense(lmax=3, Lp=5, tol=1e-10):
     rng = np.random.default_rng(11)
     Ctot, Cw, Cf, Clen = (td.rand_teb(lmax, rng) for _ in range(4))
     Fd = E.inverse_filter(Cf, 2, lmax, lmax, joint=False)

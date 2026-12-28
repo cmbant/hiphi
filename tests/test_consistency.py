@@ -445,6 +445,7 @@ def test_noise_spectra_only():
         dataclasses.replace(e, N_P=None)
 
 
+@pytest.mark.medium
 def test_continue_mean_field(spec):
     """Continuing a run uses its mean field only for the same simulations"""
     from hiphi.iterative import FlatPixelNoise

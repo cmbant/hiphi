@@ -39,4 +39,8 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: long-running tests (deselect with -m 'not slow')"]
+markers = ["slow: long-running tests (deselect with -m 'not slow')",
+           "medium: tests of more than about 10 s on one core, left out in continuous integration (-m 'not slow and not medium')"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "PLE"]             # errors rather than style: syntax, undefined and unused names

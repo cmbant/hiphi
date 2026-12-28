@@ -435,6 +435,7 @@ def test_mc_mean_field_matches_analytic_isotropic(sky):
         assert abs(proj - 1.0) < 0.15                                                           # 0.05 rms over seeds
 
 
+@pytest.mark.medium
 def test_mc_mean_field_masked_dense_slogdet():
     """On a masked sphere, mc_mean_field agrees with the exact dense slogdet gradient and sig_cv beats std."""
     ld, lu, Lmax, fields = 6, 8, 4, "EB"
@@ -465,7 +466,6 @@ def test_mc_mean_field_masked_dense_slogdet():
         return 0.5 * np.linalg.slogdet(np.eye(len(basis)) + 0.5 * (M + M.T))[1]
 
     lp, mp = maps.packed_index(Lmax)
-    phi0 = np.zeros(len(lp), complex)
     h = 1e-5
     g_exact = np.zeros(len(lp), complex)
     for k in range(len(lp)):
@@ -539,6 +539,7 @@ def test_masked_objective_gradient_fd(cmb, sky, mf_mode):
 # ---------------------------------------------------------------------------
 # 6. End-to-end masked + anisotropic reconstruction improving on masked QE
 # ---------------------------------------------------------------------------
+@pytest.mark.medium
 def test_end_to_end_masked_flat_improves_on_qe(cmb):
     """Masked + anisotropic flat-sky EB reconstruction (lmax=500) improves kappa cross-correlation
     with the input inside the observed region over the masked QE starting point."""
@@ -604,6 +605,7 @@ def test_end_to_end_masked_flat_improves_on_qe(cmb):
     assert float(np.corrcoef(k_in, k_mc)[0, 1]) > rho_qe + 0.01
 
 
+@pytest.mark.medium
 @pytest.mark.filterwarnings("ignore:qe_start:RuntimeWarning")  # loose cg_maxiter on the QE starting point
 def test_end_to_end_masked_curved_improves_on_qe(cmb):
     """Masked + anisotropic curved-sky HEALPix EB reconstruction (lmax=380) improves kappa cross-correlation
@@ -800,6 +802,7 @@ def test_flat_pixel_noise_stokes_sign():
 # ---------------------------------------------------------------------------
 # 7. Fast curved-sky T and TEB Wiener filtering (ring-block + CG-Woodbury dual_fcg)
 # ---------------------------------------------------------------------------
+@pytest.mark.medium
 @pytest.mark.parametrize("geom_kind", ["healpix", "gl"])
 @pytest.mark.parametrize("fields", ["T", "TEB"])
 @pytest.mark.parametrize("apod", [False, True])
@@ -1020,20 +1023,20 @@ def test_end_to_end_masked_curved_t_map_run(cmb):
     assert np.all(np.diff(J) <= 1e-6 * abs(J[0]))
 
 
+@pytest.mark.medium
 def test_curved_multiaxis_mask_detection_and_solver(cmb):
     """Non-axisymmetric intersecting masks (twoband, survey: tilted dec band x Galactic cut + anisotropy):
     automatic axis/corner detection, strict SPD symmetry of _MultiAxisRingPrecond, fast convergence at phi = 0
     and lensed phi != 0 (cold and warm) for T, EB and TEB, and clean zero-warning MAPLensing.run()."""
     import warnings
     from hiphi.iterative.maskshape import _detect_disjoint_caps, _detect_mask_axes, _detect_mask_corners
-    from hiphi.iterative.ringblocks import _RingBlockPrecond
     from hiphi.iterative.ringcombined import _MultiAxisRingPrecond
     rng = np.random.default_rng(711)
     nside, ld, lu, Lmax = 32, 64, 80, 64
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
     npix = hb.npix()
     th, ph = hb.pix2ang(np.arange(npix)).T
-    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    x, z = np.sin(th) * np.cos(ph), np.cos(th)
     wp = 4.0 * np.pi / npix
     aniso = 0.6 + 0.8 * np.sin(ph) ** 2
     beam = gaussian_beam(45.0, ld)
@@ -1132,6 +1135,7 @@ def test_curved_multiaxis_mask_detection_and_solver(cmb):
     assert np.all(np.diff(J) <= 1e-5 * abs(J[0]))
 
 
+@pytest.mark.medium
 def test_curved_disjoint_caps_dual_bj(cmb):
     """Disconnected non-coaxial axisymmetric survey caps select _DisjointCapPrecond and converge in ~10-20
     outer iterations at phi = 0 and lensed phi != 0 (cold and warm) with anisotropic depth."""
@@ -1393,7 +1397,6 @@ def test_curved_hodlr_ring_block_and_holes(cmb):
         c /= np.linalg.norm(c)
         mask *= ((x * c[0] + y * c[1] + z * c[2]) < np.cos(np.radians(3.0))).astype(float)
     nT = mask * (0.6 + 0.8 * np.sin(ph) ** 2) * wp / (5.0 * spectra.ARCMIN) ** 2
-    nP = nT / 2.0
     noise_T = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT, beam_T=beam, fields="T", nthreads=2)
     M_dense = _RingBlockPrecond(op, noise_T, C, "T", hodlr_n0=1000, hole_cache_mb=64.0)
     M_hodlr_d = _RingBlockPrecond(op, noise_T, C, "T", hodlr_n0=12, hole_cache_mb=64.0)
@@ -1426,6 +1429,7 @@ def test_curved_hodlr_ring_block_and_holes(cmb):
     assert np.sqrt(_dot(op, yt_h - yt_d, yt_h - yt_d) / _dot(op, yt_d, yt_d)) < 5e-3
 
 
+@pytest.mark.medium
 def test_curved_phi0_pert_fgmres_and_variational_J(cmb):
     """Zero-cancellation phi = 0 perturbation FGMRES matches tight reference in X_WF, Xbar and variational J_data
     (including TEB with C_unl^BB = 0), caches (u_0, Xbar_0) across phi, warm-starts via _pert_eta (returning 0 iters
@@ -1437,7 +1441,7 @@ def test_curved_phi0_pert_fgmres_and_variational_J(cmb):
     npix = hb.npix()
     th, ph = hb.pix2ang(np.arange(npix)).T
     wp = 4.0 * np.pi / npix
-    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    x, z = np.sin(th) * np.cos(ph), np.cos(th)
     a60 = np.radians(60.0)
     zd = z * np.cos(a60) + x * np.sin(a60)
     ap = np.radians(3.0)
@@ -1511,7 +1515,7 @@ def test_curved_corner_galerkin_matfree_and_gl_proj(cmb):
     npix = hb.npix()
     th, ph = hb.pix2ang(np.arange(npix)).T
     wp = 4.0 * np.pi / npix
-    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    x, z = np.sin(th) * np.cos(ph), np.cos(th)
     a60 = np.radians(60.0)
     zd = z * np.cos(a60) + x * np.sin(a60)
     mask = ((np.abs(z) > np.sin(np.radians(20.0))) & (zd > np.sin(np.radians(-60.0)))
@@ -1531,6 +1535,7 @@ def test_curved_corner_galerkin_matfree_and_gl_proj(cmb):
     assert abs(sm1 - sm2) < 1e-12 * max(abs(sm1), 1.0) and _dot(op, v1, M(v1)) > 0.0
 
 
+@pytest.mark.medium
 def test_curved_deep_pol_delens_pert_and_eb_auto(cmb):
     """Deep curved-sky TEB and EB trigger delensing-enhanced perturbation FGMRES (C_unl^BB=0, snr_B_obs > 0.3),
     curved pure EB auto-selects dual_fcg/multigrid on deep single-axis masks (and data on shallow masks),
@@ -1989,6 +1994,7 @@ def test_per_hole_kl_lowrank_woodbury_T_and_P(cmb):
         assert inf_kl["converged"] and inf_kl["iters"] <= max(15, inf_no["iters"] // 2)
 
 
+@pytest.mark.medium
 def test_curved_holes_common_colatitude_and_cbb(cmb):
     """Regression test:
     1. Many holes at a common colatitude (strong ring coupling) stay coupled and converge fast for T, TEB and EB
@@ -2190,6 +2196,7 @@ def test_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_path):
     assert list(cache_sub.glob("*.so")) == []
 
 
+@pytest.mark.medium
 def test_deep_pol_adaptive_inner_tol(cmb):
     """Regression test: ultra-deep polarization (dP=1.5 uK', snr_B_obs > 5) scales
     perturbation-FGMRES inner tolerances inversely with (1 + snr_B_obs) and disables float32 inner SHTs when
@@ -2239,7 +2246,7 @@ def test_curved_deep_eb_multiaxis_auto(cmb):
     nside, ld, lu, Lmax = 32, 64, 80, 64
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
     th, ph = hb.pix2ang(np.arange(hb.npix())).T
-    x, y, z = np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)
+    x, z = np.sin(th) * np.cos(ph), np.cos(th)
     wp = 4.0 * np.pi / hb.npix()
     a60 = np.radians(60.0)
     zd = z * np.cos(a60) + x * np.sin(a60)

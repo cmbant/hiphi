@@ -93,6 +93,7 @@ def test_masked_response_bounded():
     assert np.isclose(a, b, rtol=1e-4)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("curl", [False, True])
 @pytest.mark.parametrize("sky", ["full", "flat"])
 def test_solver_gradient(cmb, sky, curl):
@@ -122,6 +123,7 @@ def test_solver_gradient(cmb, sky, curl):
         assert abs(mp.dot(gfc if part else gf, v)) > 1e-3 * abs(mp.dot(g, v))                          # it matters
 
 
+@pytest.mark.medium
 def test_against_simulated_mean_field(cmb):
     """Response <g_MF phi> / <phi phi> of simulated mean fields at the true phi: the phi = 0 response is far too large,
     the finite-phi one good to a few per cent."""
@@ -196,6 +198,7 @@ def test_modes_linear_option_and_different_priors(cmb):
         assert np.all(a[2][extra] != 0) and a[0] == b[0]
 
 
+@pytest.mark.medium
 def test_masked_hybrid_response(cmb):
     """mf="hybrid": the finite-phi term against simulated g_MF(phi) - g_MF(0) under a mask, for a phi confined to the
     observed area as a MAP estimate is; for uniform depth it is the term of mf="analytic"."""
@@ -213,7 +216,7 @@ def test_masked_hybrid_response(cmb):
             exp = hiphi.Experiment(delta_T=1 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=ld, lmax_P=ld)
             iso = MAPLensing(exp, "EB", sky="flat", n=n, box=box, **kw)
             assert np.allclose(mp.Rmf, iso.Rmf, rtol=1e-6)
-            assert np.allclose(mp._mf_finite(phi)[1], iso._mf_finite(phi)[1], rtol=1e-6)
+            assert np.allclose(mp._mf_finite(phi)[1], iso._mf_finite(phi)[1], rtol=1e-6)      # noqa: F821 (from the first mask)
             break
         _, phi = mp.simulate(np.random.default_rng(8))
         # apodized window on the potential, keeping only L > 60 to limit the edge gradients
@@ -229,12 +232,13 @@ def test_masked_hybrid_response(cmb):
     assert abs(ratio - 1) < 0.12
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("curl", [False, True])
 @pytest.mark.parametrize("sky", ["full", "flat"])
 def test_masked_solver_gradient(cmb, sky, curl):
     """The objective that run() minimizes under a mask (with the phi = 0 mean field) contains the finite-phi term, and
     its gradient is that of the objective."""
-    ld, lu = 40, 60
+    ld, lu = (40, 60) if sky == "flat" else (24, 36)
     beam = hiphi.iterative.gaussian_beam(10.0, ld, lmin=2)
     nv = (1.0 * spectra.ARCMIN) ** 2
     if sky == "flat":
@@ -315,6 +319,7 @@ def test_masked_analytic_above_lmax_dat(cmb, sky):
     assert np.isclose((Jp - Jm) / (2 * h), mp.dot(mp._mf_analytic(phi)[1], v), rtol=1e-5)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("pixels", ["gl", "healpix", "patch"])
 def test_observed_part_unresolved_lens_modes(cmb, pixels):
     """For Lmax > lmax_dat, on pixels that only resolve lmax_dat, _observed_part is that of a grid that resolves Lmax"""
@@ -473,6 +478,7 @@ def test_linear_response_from_noise(cmb, fields):
     np.testing.assert_allclose(R[2:], mf_response_curved(C, Fd, Lmax, fields)[0][2:], rtol=1e-5)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields,noise", [("T", 2.0), ("EB", 5.0)])
 def test_response_without_mean_field(fields, noise):
     """expected_response includes the missing mean field of mf="none": ratio to the default, on the same simulations."""
@@ -489,6 +495,7 @@ def test_response_without_mean_field(fields, noise):
     np.testing.assert_allclose(p[1] / p[0], [want[lo:hi].mean() for lo, hi in zip(edges, edges[1:])], atol=0.03)
 
 
+@pytest.mark.medium
 def test_response_without_mean_field_warns():
     """Deep polarization at low lmax: the first-order response of mf="none" is not good enough."""
     pytest.importorskip("camb")

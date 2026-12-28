@@ -99,6 +99,7 @@ def test_no_strip_without_edge():
     assert strip_axes(noise) == [] and make_flat_strip_precond(op, noise, S, "T") is None
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields", ["T", "TEB"])
 @pytest.mark.parametrize("shape", ["rectangle", "disc"])
 def test_flat_dual_fcg_matches_data(fields, shape):
@@ -231,6 +232,7 @@ def test_strip_block_without_weak_modes(fields):
         assert e[0] > 0.6 and e[-1] < 1.56, (snr, e[0], e[-1])
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields,case", [("T", "disc"), ("EB", "QU"), ("TEB", "QU"), ("TEB", "no T")])
 def test_tiles_spectrum(fields, case):
     """Dense check of the spectrum of M A for the tiles alone and between the strips: SPD, well conditioned (the

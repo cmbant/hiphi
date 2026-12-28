@@ -26,6 +26,7 @@ def _setup(cmb, field, fields, perp):
     return Ctot, Cg, Cp, ests
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("field, fields, perp", [("lens", ("T",), False), ("lens", ("EB",), True),
                                                  ("curl", ("TEB",), True), ("tau", ("T",), False),
                                                  ("lens", ("T", "EB"), True)])
@@ -51,6 +52,7 @@ def test_flat_all_L(cmb, field, fields, perp):
     assert np.all(np.abs(n1[LS] - ref) < 2e-3 * np.abs(ref) + 1e-4 * np.abs(ref).max()), dict(zip(Lb, err))
 
 
+@pytest.mark.medium
 def test_flat_matrix_columns(cmb):
     """Matrix rows dN1_L / dC^phiphi_L' against the per-multipole calculation at every L', also in narrow bands of
     L', and N1 with C^phiphi cut deliberately below 2 lmax and with shift = 0."""
@@ -100,6 +102,7 @@ def test_flat_twocentre_guards(cmb):
         config.set_nthreads(old_nt)
 
 
+@pytest.mark.medium
 def test_flat_response_N0_quadrature():
     """The flat-sky response and N0 resolve the lowest CMB multipoles, which dominate the temperature amplitude
     estimator, and the band edges (here different in T and P, and in the two estimators), at the default spacing."""

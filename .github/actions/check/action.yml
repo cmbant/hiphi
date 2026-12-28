@@ -1,0 +1,69 @@
+name: Check hiphi
+description: Lint, build with the C kernels, and run the fast tests
+
+inputs:
+  directory:
+    description: Directory of the package
+    default: "."
+  python-version:
+    description: Python version
+    default: "3.13"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Lint
+      shell: bash
+      working-directory: ${{ inputs.directory }}
+      run: |
+        pip install -q ruff==0.17.8
+        ruff check --output-format github .
+
+    # CAMB 2.1.0 is not on PyPI yet: build a wheel once and keep it. For any CPU with AVX2 (not -march=native), as the
+    # cached wheel is used on other machines. When it is released, remove these two steps and the wheel below.
+    - name: Cached CAMB wheel
+      id: camb
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/camb
+        key: camb-${{ runner.os }}-${{ runner.arch }}-7f7368006c3573e153fcf202235a04c96e6be95f
+
+    - name: Build CAMB
+      if: steps.camb.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        CAMB_AVX2: "1"
+      run: >
+        pip wheel -q --no-deps -w "$RUNNER_TEMP/camb"
+        "camb @ git+https://github.com/cmbant/CAMB@7f7368006c3573e153fcf202235a04c96e6be95f"
+
+    - name: Install
+      shell: bash
+      working-directory: ${{ inputs.directory }}
+      run: |
+        pip install -q "$RUNNER_TEMP"/camb/*.whl
+        pip install -q ".[test]" pytest-xdist pytest-timeout sympy
+        # the kernels are optional extensions, so a failed compilation does not stop the installation
+        cd "$RUNNER_TEMP"
+        python - <<'PY'
+        import importlib
+        for k in ("fullsky._smaps", "flatsky._bispec", "iterative._hodlr", "iterative._tiles", "iterative._flat"):
+            print(importlib.import_module(f"hiphi.{k}").__file__)
+        PY
+
+    - name: CMB spectra
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP"
+        python -c "from hiphi import spectra; spectra.camb_spectra(3000)"          # kept for the tests, which use one thread
+
+    - name: Fast tests
+      shell: bash
+      working-directory: ${{ inputs.directory }}
+      env:
+        OMP_NUM_THREADS: "1"
+      run: pytest -q -m "not slow and not medium" -n auto --timeout 120 --durations 15

@@ -34,12 +34,10 @@ Run (outputs and checkpoints under --out, one npz per quad; rerunning resumes):
 import argparse
 import glob
 import os
-import sys
 import time
 
 os.environ.setdefault("OMP_NUM_THREADS", "2")
 import numpy as np  # noqa: E402
-import ducc0  # noqa: E402
 
 from hiphi import FullSkyBiases as Biases, config  # noqa: E402
 from hiphi import maps as qe_maps  # noqa: E402
@@ -118,7 +116,7 @@ def gauss_alm(C, rng):
 def trunc(alm, lmax_in, lmax):
     if lmax_in == lmax:
         return alm
-    ls, ms = lvals(lmax_in), mvals(lmax_in)
+    ls = lvals(lmax_in)
     return alm[..., ls <= lmax]
 
 
@@ -240,7 +238,7 @@ def run(args):
     os.makedirs(outdir, exist_ok=True)
     s, NT, NP, Ctot, Cg, ests = setup(fields, args.lmin, lmax, Lmax=Lmax)
     t0 = time.time()
-    an = analytic(fields, ests, Ctot, Cg, s, Lmax, os.path.join(outdir, "analytic.npz"))
+    analytic(fields, ests, Ctot, Cg, s, Lmax, os.path.join(outdir, "analytic.npz"))
     qe = QE(ests, Lmax)
     lenser = Lenser(lmax_unl, lmax, pol)
     Cunl = teb_matrix(lmax_unl, s["unl_TT"], s["unl_EE"] * pol, None, s["unl_TE"] * pol)

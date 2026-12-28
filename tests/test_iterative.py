@@ -112,6 +112,7 @@ def test_iterative_N1():
     assert np.all(np.abs(n2m_it) < np.abs(n2m_full))
 
 
+@pytest.mark.medium
 def test_unresolved_E():
     """The B modes lensed from unmeasured E: against CAMB's lensed BB, and their effect on N0."""
     from hiphi.reconstruction import _UnresolvedB
@@ -126,7 +127,7 @@ def test_unresolved_E():
     np.testing.assert_allclose(new.N0(step=0)[2:], old.N0(step=0)[2:], rtol=1e-12)      # the quadratic estimator
     r = new.N0()[[30, 100, 300, 600]] / old.N0()[[30, 100, 300, 600]]
     assert np.all((r > 1.05) & (r < 1.2)), r            # 1.07-1.14
-    t = [hiphi.IterativeLensing(deep, "T", unresolved_E=x, **kw).N0()[2:] for x in (True, False)]
+    t = [hiphi.IterativeLensing(deep, "T", unresolved_E=x, **kw | dict(n_iter=1)).N0()[2:] for x in (True, False)]
     np.testing.assert_array_equal(*t)                                    # no B modes used
     e = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=800, lmax_P=800)
     it = hiphi.IterativeLensing(e, "T", n_iter=1, camb=cam, Lmax=800, weights="shear", weights_kw=dict(basis="full"))

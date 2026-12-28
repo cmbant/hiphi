@@ -7,6 +7,7 @@ import test_dense as td
 from hiphi import estimators as E
 
 
+@pytest.mark.medium
 def test_dense(lmax=5, Lp=4, tol=1e-9):
     """Response, N0 and N1 against brute-force matrices."""
     rng = np.random.default_rng(3)
@@ -23,6 +24,7 @@ def test_dense(lmax=5, Lp=4, tol=1e-9):
             assert np.abs(a - b).max() < tol * np.abs(b).max()
 
 
+@pytest.mark.medium
 def test_flat_weights(cmb):
     """The response on the flat sky against a direct integral of the weights over l, and the full sky."""
     e = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=100, lmax_T=1500, lmax_P=1500)

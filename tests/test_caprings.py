@@ -52,6 +52,7 @@ def spec():
     return spectra.camb_spectra(900)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
 def test_inverse(fields, spec):
     # S/N >> 1, and HEALPix rings that alias orders near the pole
@@ -137,6 +138,7 @@ def test_choice_and_solution(spec):
         assert "between the rings" in MAPLensing(noise=N, spec=spec, **KW).describe()
 
 
+@pytest.mark.medium
 def test_square_patch(spec):
     shape = lambda t, p: np.maximum(np.abs(np.cos(p)), np.abs(np.sin(p))) * t < 8 * DEG                    # noqa: E731
     for f, depth, its in ("EB", 5.0, 30), ("TEB", 30.0, 50):
@@ -164,6 +166,7 @@ def test_plane_with_curl(spec):
     assert err[0] < 0.3 * err[1], err
 
 
+@pytest.mark.medium
 def test_patch_away_from_the_pole(spec):
     hb = ducc0.healpix.Healpix_Base(64, "RING")
     v = hb.pix2vec(np.arange(hb.npix()))

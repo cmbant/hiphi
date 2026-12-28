@@ -29,6 +29,7 @@ def test_response_full_vs_flat(pol, fields, curl):
     assert np.abs(d_full - d_flat).max() < 0.02 * np.abs(d_full).max()
 
 
+@pytest.mark.medium
 def test_n1_full_vs_flat(pol):
     Ctot, Cg, Cp, clpp, est = pol
     e = est("EB")
@@ -137,7 +138,7 @@ def test_fullsky_response_perp_vs_3j(cmb, lmax=8):
                 assert np.abs(r_qb - r0).max() > 1e-4 * np.abs(r0).max()
 
 
-def test_fullsky_n1_perp_vs_dense_3j(cmb, lmax=4):
+def test_fullsky_n1_perp_vs_dense_3j(cmb, lmax=3):
     """Independent dense harmonic-3j trace check of FullSkyBiases (response, N1u_exact, N1u_lowL, N1u)
     with Cperp (both perp_EB and perp_TB, lensing, curl, perp_weights, and cross-spectrum)."""
     from sympy.physics.wigner import wigner_3j

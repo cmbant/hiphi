@@ -1,6 +1,7 @@
 """MAPLensing against the exact posterior on a small flat patch, where Cov(phi) of the data modes is a dense matrix: the data term and its
 gradient, the determinant and mean field, and the maximum."""
 import numpy as np
+import pytest
 import scipy.linalg as sl
 
 import hiphi
@@ -63,6 +64,7 @@ class Dense:
         return 0.5 * self.d @ x, np.sum(np.log(np.diag(R))), self.g_qd(st, x), g
 
 
+@pytest.mark.medium
 def test_against_exact_posterior(cmb):
     exp = hiphi.Experiment(delta_T=3.0, fwhm=1.0, lmin=30, lmax_T=300, lmax_P=300)
     mp = MAPLensing(exp, "TEB", spec=cmb, sky="flat", n=36, box=np.radians(9.0), lmax_unl=600)

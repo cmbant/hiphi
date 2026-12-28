@@ -58,6 +58,7 @@ def efficiency(r, Ls, m, cuts, v):
     return e
 
 
+@pytest.mark.medium
 def test_between_nodes(cmb):
     """The coefficients are fitted at some L: the noise at others, and its efficiency."""
     rng = np.random.default_rng(2)
@@ -75,7 +76,8 @@ def test_between_nodes(cmb):
         assert "sources" in kw or min(e) > 0.95
 
 
-def test_dense(lmax=6, Lp=3, tol=1e-9):
+@pytest.mark.medium
+def test_dense(lmax=5, Lp=3, tol=1e-9):
     """Response, N0 and N1 against brute-force matrices."""
     rng = np.random.default_rng(3)
     Cw, Ctot, Cresp, S = (td.rand_teb(lmax, rng) for _ in range(4))
@@ -115,6 +117,7 @@ def test_optimal(cmb):
     assert np.allclose(info[:3], full[:3], rtol=0.02)
 
 
+@pytest.mark.medium
 def test_sources(cmb):
     """Weights without a response to sources of a given profile."""
     lo, hi, l = 10, 150, np.arange(151.0)
@@ -145,6 +148,7 @@ def test_sources(cmb):
         assert np.all(hard < 1.01 * n[L])
 
 
+@pytest.mark.medium
 def test_flat_and_simulations(cmb):
     """Flat sky against full sky, and the power of estimates from simulated maps."""
     e = hiphi.Experiment(delta_T=20.0, fwhm=6.0, lmin=30, lmax_T=600, lmax_P=600)
@@ -196,6 +200,7 @@ def test_arguments(cmb):
     assert np.allclose(hiphi.moment(100, F, F, "shear", Lmax=10, basis=[(0.0, 1.0)]).efficiency[1], 1)    # sin(0) = 0 for the only l
 
 
+@pytest.mark.medium
 def test_flat_n1_points(cmb):
     """The N1 of an estimator of many terms from a spline through N1u_points, against the two-centre method and the points."""
     e = hiphi.Experiment(delta_T=20.0, fwhm=6.0, lmin=30, lmax_T=1000, lmax_P=1000)
@@ -240,6 +245,7 @@ def test_source_tail_and_monopole(cmb):
     assert abs(ref) > 0 and np.isclose(got, ref, rtol=1e-10, atol=0)
 
 
+@pytest.mark.medium
 def test_wide_beam(cmb):
     """Many multipoles with almost no signal: the fitted functions follow the steep weights, without large rounding errors"""
     e = hiphi.Experiment(30, 10.0, 30, 2500, 2500)

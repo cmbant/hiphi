@@ -314,7 +314,7 @@ class LenCov(ffs_cov.ffs_lencov_alm):
 def lensit_cov(budget, cond):
     """(b D C D^T b + N)^-1 of the data in harmonic space, for uniform noise: history as lensit_wf."""
     from lensit.ffs_covs import ffs_specmat
-    from lensit.qcinv import cd_monitors, cd_solve
+    from lensit.qcinv import cd_solve
     nl = {k: np.full(lu + 1, (opt["depth"] * am) ** 2 * (1 if k == "t" else 2)) for k in "tqu"}
     k = dict(tt=(0, 0), ee=(1, 1), bb=(2, 2), te=(0, 1))
     cl = {a: np.pad(mp._Clen_dat[:, i, j], (0, lu - ld)) for a, (i, j) in k.items()}

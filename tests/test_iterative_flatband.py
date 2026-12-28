@@ -111,6 +111,7 @@ def test_band_needs_filled_symmetric_mask():
             flatband.Band(bad)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
 @pytest.mark.parametrize("qu", [False, True])
 def test_preconditioner_and_operators(fields, qu, monkeypatch):

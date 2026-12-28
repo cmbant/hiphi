@@ -38,6 +38,7 @@ def test_rd_bispectrum_wick():
     assert np.isclose(W @ rd, moment(C - F, 2), rtol=1e-9) and np.isclose(W @ raw, moment(C, 2), rtol=1e-9)
 
 
+@pytest.mark.medium
 def test_terms():
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=500, lmax_P=500)
     rec = hiphi.Reconstruction(exp, "T", spec_lmax=1700)

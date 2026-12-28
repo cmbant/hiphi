@@ -177,7 +177,6 @@ if "q" not in args.skip:
     mp = MAPLensing(exp, "EB", spec=spec, Lmax=Lmax, lmax_unl=lu, mf={"none": "none", "pert": "linear", "mc": "mc", "finite": "analytic"}[args.mf],
                     nthreads=nth)
     if args.q_mf_len:
-        import lenspyx.wigners.wigners as _lw0
         from plancklens import qresp as _qr
         _cu = lambda a: np.where(a > 0, 1 / np.where(a > 0, a, 1), 0.0)    # noqa: E731
         _N = np.where(transf > 0, (args.nlev * arcmin) ** 2 * _cu(transf ** 2), 0.0)
@@ -328,7 +327,7 @@ if len(results) == 2:
     n = min(len(results["hiphi"]), len(results["delensalot"]))
     for i in range(n):
         print(f"  {i:2d}  " + " ".join(f"{r:6.3f}" for r in frac_diff(results["hiphi"][i], results["delensalot"][i])))
-    print(f"  hiphi last vs delensalot last, rho: "
+    print("  hiphi last vs delensalot last, rho: "
           + " ".join(f"{r:6.3f}" for r in binned_rho(results["hiphi"][-1], results["delensalot"][-1])))
 if args.save:
     sel = (lambda v: [v[0], v[-1]]) if args.save_last else (lambda v: v)

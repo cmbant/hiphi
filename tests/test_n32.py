@@ -204,11 +204,12 @@ def test_phi_bispectrum():
         phi_bispectrum(lambda *L: np.ones(3))(np.arange(5.0) + 2, 3.0, 3.0)
 
 
+@pytest.mark.medium
 def test_reconstruction(cmb):
     """Consistency of the methods: parts, normalizations, cross-spectra, linearity and the correlation with the lenses."""
     e = hiphi.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=300, lmax_P=300)
     t, p = (hiphi.Reconstruction(e, f, spec=cmb, Lmax=320) for f in ("T", "EB"))
-    kk, pp = np.asarray(cmb["kk"]), np.asarray(cmb["pp"])
+    kk = np.asarray(cmb["kk"])
     B, Ls = local(kk), [40, 200]
     kw = dict(dl=15.0, nq=(10, 8), nq_mean=(24, 16))
     mean, pair = p.N32(Ls, B, parts=True, **kw)

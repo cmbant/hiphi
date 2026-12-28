@@ -138,6 +138,7 @@ def counted(model, monkeypatch):
 TABLE = 48 * 40 * 17                                       # triangles of a table
 
 
+@pytest.mark.medium
 def test_n32_tabulates_by_default(counted, cmb):
     """N32 interpolates a LensBispectrum from a table unless tabulate=False, and other functions only on request."""
     exp = hiphi.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=200, lmax_P=200)
@@ -157,6 +158,7 @@ def test_n32_tabulates_by_default(counted, cmb):
     assert np.allclose(default, direct, rtol=2e-3)
 
 
+@pytest.mark.medium
 def test_kept_tables(counted):
     """Tables are kept for each range, normalization, part and fit, but not for a subclass."""
     from hiphi.flatsky.n32 import tabulated

@@ -100,7 +100,8 @@ The docstrings have the full lists of arguments. Notes on the development of the
 
 ## Tests
 
-`pytest -m "not slow"` runs the quick checks (a few minutes); `pytest` adds the slow ones. Comparisons with other codes
+`pytest -m "not slow and not medium"` runs the fast checks, as the continuous integration does (a few minutes);
+`pytest -m "not slow"` adds longer ones, and `pytest` the slow ones. Comparisons with other codes
 are skipped where these are not installed; see [docs/validation.md](https://github.com/cmbant/hiphi/blob/main/docs/validation.md).
 
 The spherical harmonic and non-uniform transforms are those of [ducc0](https://gitlab.mpcdf.mpg.de/mtr/ducc), and the

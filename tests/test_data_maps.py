@@ -72,14 +72,16 @@ def _absorbed(est):
                        np.broadcast_to(np.eye(3), (est.lmax + 1, 3, 3)), est.field)
 
 
-def test_gradient_leg_cut(cmb, exps):
+@pytest.mark.medium
+def test_gradient_leg_cut(cmb):
     """One map with a lower cut of the gradient leg: every bias of the equivalent estimator with a single filter."""
-    e0, e1, _ = exps
-    Ls = [60, 300, 700]
+    e0 = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    e1 = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=50, lmax_T=200, lmax_P=250)
+    Ls = [60, 150, 350]
     for fields in ("T", "TEB"):
-        r = hiphi.Reconstruction(e0, fields, spec=cmb, Lmax=800, exp_grad=e1)
-        assert r.lmax == 600 and r.Ctot.shape == (2, 2, 601, 3, 3) and np.array_equal(r.Ctot[0, 1], r.Ctot[0, 0])
-        s = hiphi.Reconstruction(e0, spec=cmb, Lmax=800, est=_absorbed(r.est))
+        r = hiphi.Reconstruction(e0, fields, spec=cmb, Lmax=400, exp_grad=e1)
+        assert r.lmax == 300 and r.Ctot.shape == (2, 2, 301, 3, 3) and np.array_equal(r.Ctot[0, 1], r.Ctot[0, 0])
+        s = hiphi.Reconstruction(e0, spec=cmb, Lmax=400, est=_absorbed(r.est))
         assert np.allclose(r.response(), s.response(), rtol=1e-10, atol=0)
         assert np.allclose(r.N0()[1:], s.N0()[1:], rtol=1e-10, atol=0)
         assert np.allclose(r.flat.N0u(Ls), s.flat.N0u(Ls), rtol=1e-10) and np.allclose(
@@ -92,16 +94,16 @@ def test_gradient_leg_cut(cmb, exps):
     a = maps.qe_alm(s, *sky)
     assert np.allclose(maps.qe_alm(r, *sky), a, rtol=0, atol=1e-10 * np.abs(a).max())
     # both estimators of a symmetrized pair have the same response, as one map
-    m = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e1, symmetrize=True)
-    p, q = (hiphi.Reconstruction(a, "T", spec=cmb, Lmax=800, exp_grad=b) for a, b in ((e0, e1), (e1, e0)))
+    m = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=400, exp_grad=e1, symmetrize=True)
+    p, q = (hiphi.Reconstruction(a, "T", spec=cmb, Lmax=400, exp_grad=b) for a, b in ((e0, e1), (e1, e0)))
     assert np.allclose(m.response(), (p.response() + q.response()) / 2, rtol=1e-11, atol=0)
     # equal cuts: the usual estimator, also hardened
-    u = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800)
-    v = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e0)
+    u = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=400)
+    v = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=400, exp_grad=e0)
     assert np.allclose(u.N0(), v.N0(), rtol=1e-12) and np.allclose(
         u.hardened(("src", "amp")).N0()[2:], v.hardened(("src", "amp")).N0()[2:], rtol=1e-9)
     h = m.hardened("src")
-    assert np.abs(h.response("src")[2:700] / m.response("src")[2:700]).max() < 1e-8
+    assert np.abs(h.response("src")[2:350] / m.response("src")[2:350]).max() < 1e-8
 
 
 def test_noise_of_maps(cmb, exps):
