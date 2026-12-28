@@ -15,6 +15,9 @@ mean-squared N2 term and what uses its kernels, for sources with a profile, and 
 | `"rot"` | rotation, Q + iU -> exp(2 i alpha)(Q + iU), alpha in radians |
 | `"src"` | unresolved point sources, delta <T(n) T(n')> = S(n) delta(n, n'), temperature only, S in muK^2 sr |
 
+The curl potential Omega is that of the deflection `grad phi + (-d_y Omega, d_x Omega)`, as in healpy and lenspyx; some
+papers use the opposite sign (see [bispectra.md](bispectra.md#bispectrum-of-the-field-rotation)).
+
 ```python
 tau = hiphi.Reconstruction(exp, "TEB", field="tau", spec=rec.spec)
 N0_tau, N1_tau = tau.N0(), tau.N1()        # norm applies only to lensing and curl: tau is not rescaled

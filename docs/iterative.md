@@ -54,8 +54,8 @@ error of the noise power has similar effects. Unlensed spectra 2% too high chang
   polarization at low lmax tens of per cent higher. `mp.expected_response()` and `res.normalized()` include this to first
   order and warn where that is not enough. They do not model the response with `mf="linear"`, and `mp.map_wiener` is
   always for the default mean field: use simulations (`mp.empirical_response`, `mp.calibrate_debias`) for the others.
-- **Simulations.** `mp.simulate(rng, phi=None, lmax_sim=None, Lmax_sim=None, omega=None)` draws the unlensed CMB and the
-  lenses, and adds the beam, pixels and noise of the noise model. `omega` adds a curl potential. With `phi` given, calls
+- **Simulations.** `mp.simulate(rng, phi=None, lmax_sim=None, Lmax_sim=None, Omega=None)` draws the unlensed CMB and the
+  lenses, and adds the beam, pixels and noise of the noise model. `Omega` adds a curl potential. With `phi` given, calls
   with the same seed share the CMB and the noise.
 - **Response.** `mp.expected_response()`, the default of `res.normalized()`, is the model for the sky that the solver
   assumes. For `EB` at `lmax=1000` and 1.4-4.2 muK-arcmin simulations agree with it to 6% for L < 700 and 10% up to L =
@@ -246,5 +246,6 @@ or varying depth use the calibration.
 field, and `res.split_half_mf(data)` runs two MAP solves with independent halves of it.
 
 **Curl.** `res.delensed_curl()` is a curl null test at no extra cost, from the gradient with respect to the curl
-potential. `MAPLensing(..., curl=True, cloo=...)` reconstructs phi and the curl potential jointly (`res.omega`,
-`res.normalized(W_curl, field="curl")`).
+potential. `MAPLensing(..., curl=True, cloo=...)` reconstructs phi and the curl potential jointly (`res.Omega`,
+`res.normalized(W_curl, field="curl")`), with the [sign convention](bispectra.md#bispectrum-of-the-field-rotation) of
+healpy and lenspyx.

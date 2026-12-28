@@ -260,4 +260,4 @@ def test_tracers_curl_and_continue(cmb, pair):
     maps = mp.simulate_tracers(phi, rng=5)
     r1 = mp.run(*data, tracer_maps=maps, n_iter=2)
     r2 = mp.run(*data, tracer_maps=maps, init=r1, n_iter=15)
-    assert r2.converged and r2.omega is not None and len(r2.phi) >= 2
+    assert r2.converged and r2.Omega is not None and len(r2.phi) >= 2

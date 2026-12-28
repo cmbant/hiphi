@@ -94,7 +94,7 @@ class MAPResult:
         mean-field simulation solves with mf="mc");
       mf0, mf_qe: phi = 0 MAP and QE mean-field estimates used (when applicable; may be passed to subsequent runs
         to avoid recomputing them);
-      omega: list of curl potential estimates per iteration when solver.curl=True (None otherwise);
+      Omega: list of curl potential estimates per iteration when solver.curl=True (None otherwise);
       mf0_split: half-ensemble split (mf0_a, mf0_b) of the phi = 0 MC mean field when computed with mf_sims >= 2
         (enables zero-extra-solve mean-field noise bias subtraction in power spectra);
       mf0_n: number of simulations in mf0 when computed here (the halves of mf0_split use 2 (mf0_n // 2));
@@ -106,21 +106,21 @@ class MAPResult:
     solver: object = None
     mf0: np.ndarray = None
     mf_qe: np.ndarray = None
-    omega: list = None
+    Omega: list = None
     mf0_split: tuple = None
     mf0_n: int = None
     mf0_key: tuple = None                                          # (n_sims, seed, method, tolerance, cg_maxiter if it was reached) of the mean-field simulations
     converged: bool = None
 
     def _estimate(self, step, curl=False):
-        """phi[step], or omega[step]"""
-        a = (self.omega if curl else self.phi)[step]
+        """phi[step], or Omega[step]"""
+        a = (self.Omega if curl else self.phi)[step]
         if a is None:
             raise ValueError(f"the estimate of step {step} was not kept: run with keep_steps=True")
         return a
 
     def normalized(self, W=None, step=-1, norm="kappa", field="lens"):
-        """phi[step] / W (or omega[step] / W when field='curl'; W per multipole L, an object with W, or by default, for the
+        """phi[step] / W (or Omega[step] / W when field='curl'; W per multipole L, an object with W, or by default, for the
         last step only, MAPLensing.expected_response; zero where W = 0): an estimate with unit response, whose error power is the
         reconstruction noise.  The default is within a few per cent of the response measured in simulations for
         lmax >= 1500.  For EB at lmax 1000 with 1.4-4.2 muK-arcmin polarization noise the response is within 6% of it for
@@ -133,7 +133,7 @@ class MAPResult:
         if field == "lens":
             arr = self._estimate(step)
         elif field == "curl":
-            if self.omega is None:
+            if self.Omega is None:
                 raise ValueError("field='curl' requires a curl=True MAPLensing run (or use res.delensed_curl())")
             arr = self._estimate(step, curl=True)
         else:
@@ -163,7 +163,7 @@ class MAPResult:
         if "E" not in mp.fields:
             raise ValueError("the B template needs polarization data (fields 'EB' or 'TEB')")
         e = mp.wf.unstack(self.xwf)[1]
-        om = None if self.omega is None else self._estimate(step, curl=True)
+        om = None if self.Omega is None else self._estimate(step, curl=True)
         return mp.op.forward(mp.op.deflection(self._estimate(step), om), None, e, None)[2]
 
     def delensed_curl(self, step=-1, R_curl=None, norm="kappa", it=None):
@@ -174,7 +174,7 @@ class MAPResult:
         if self.phi[step] is not self.phi[-1]:
             raise ValueError("only the final Wiener solution is retained, so use the final step")
         mp = self.solver
-        om = None if self.omega is None else self.omega[step]
+        om = None if self.Omega is None else self.Omega[step]
         st = mp.op.deflection(self.phi[step], om)
         _, gc = mp.op.grad_qd(st, mp.wf.unstack(self.xbar), mp.wf.unstack(self.xwf), mp.Lmax)
         if R_curl is None:
@@ -269,7 +269,8 @@ class MAPLensing:
     coarse low-l block cap (WienerFilter; on the flat sky prec does not change "dual_fcg", apart from "iso");
     ring_lmax: highest multipole of the curved-sky ring blocks or tiles
     (WienerFilter; default all multipoles with peak C_l/N_l > 2);
-    curl: if True, jointly reconstruct the gradient and curl potentials (phi, Omega);
+    curl: if True, jointly reconstruct the gradient and curl potentials (phi, Omega), for the deflection
+      grad phi + (-d_y Omega, d_x Omega) (the sign convention of healpy and lenspyx: see estimators.quadratic);
     cloo: curl prior spectrum C^OmegaOmega_L when curl=True (1D array to Lmax, or scalar multiple of C^phiphi;
       default spec["oo"] if present and nonzero, else C^phiphi);
     cap: for a small patch around the north pole (full sky and a pixel noise model): True, or the radius (radians) of a cap that
@@ -701,7 +702,7 @@ class MAPLensing:
             return Lc, pab / np.sqrt(paa * pbb)
 
     def _check_mf_layout(self, mf, name):
-        """A precomputed mean field must match the solver: a (phi, omega) pair when curl=True, else one array."""
+        """A precomputed mean field must match the solver: a (phi, Omega) pair when curl=True, else one array."""
         shape = self.keep.shape
         if self.curl:
             ok = isinstance(mf, (tuple, list)) and len(mf) == 2 and all(np.shape(m) == shape for m in mf)
@@ -709,9 +710,9 @@ class MAPLensing:
             ok = np.shape(mf) == shape
         if not ok:
             raise ValueError(f"{name} does not match this solver (curl={self.curl}): expected "
-                             + (f"a (phi, omega) pair of arrays of shape {shape}" if self.curl else f"shape {shape}"))
+                             + (f"a (phi, Omega) pair of arrays of shape {shape}" if self.curl else f"shape {shape}"))
 
-    # Vector algebra over either phi (curl=False) or (phi, omega) (curl=True)
+    # Vector algebra over either phi (curl=False) or (phi, Omega) (curl=True)
     def _vdot(self, a, b):
         if self.curl:
             return self.dot(a[0], b[0]) + self.dot(a[1], b[1])
@@ -861,7 +862,7 @@ class MAPLensing:
 
     def qe_start(self, t=None, e=None, b=None, *, q=None, u=None, mf_qe=None, mf_sims=20, mf_seed=0,
                  mf_method="sig_cv", mf_cg_tol=None, cg_tol=1e-6, cg_maxiter=200, return_mf=False, mu=None):
-        """Wiener-filtered quadratic estimate of the lensing potential in the layout of phi (or (phi, omega) when
+        """Wiener-filtered quadratic estimate of the lensing potential in the layout of phi (or (phi, Omega) when
         curl=True), combined with the prior mean mu of the tracers, if given (prior_mean).  For isotropic noise this is
         W_L xbar_LM / R_L of `rec0`; for masked/anisotropic pixel noise it solves the phi = 0 lensed-covariance Wiener filter, subtracts the masked QE mean field (computed by MC unless
         `mf_qe` is provided or mf='none'), and normalizes with the observed-sky response.  mf_cg_tol: as run()."""
@@ -1141,7 +1142,7 @@ class MAPLensing:
                           f"mean-field response do not allow for (use n >= {2 * int(np.ceil(top * box / (2 * np.pi))) + 1}, or "
                           "lower multipoles)", UserWarning, stacklevel=3)
 
-    def simulate(self, rng=None, phi=None, lmax_sim=None, omega=None, Lmax_sim=None):
+    def simulate(self, rng=None, phi=None, lmax_sim=None, Omega=None, Lmax_sim=None):
         """Simulated data for this solver: a Gaussian unlensed CMB of the solver's spectra to lmax_sim (default
         lmax_unl; larger values include the power lensed in from beyond the solver's unlensed band, within the
         spectra and, on the flat sky, the grid), lensed by `phi` (default: a Gaussian realization of C^phiphi to
@@ -1149,8 +1150,9 @@ class MAPLensing:
         calibrate; or packed alm / an n x n Fourier grid) on a grid fine enough for the remapping (band at least
         lmax + lmax_sim + the band of phi), observed with the noise model (beam and pixels) plus a
         noise realization (pixels of zero weight keep the noiseless signal; the solver does not use them).  rng: a numpy Generator or seed.
-        omega: an optional curl potential in the layout of phi, added to the deflection (for null tests and the
-        response of curl estimators; phi = zeros for a curl deflection alone).  With the same seed and phi given,
+        Omega: an optional curl potential in the layout of phi, for the deflection
+        grad phi + (-d_y Omega, d_x Omega) (for null tests and the response of curl estimators; phi = zeros for a
+        curl deflection alone).  With the same seed and phi given,
         calls with different lenses share the unlensed CMB and the noise.
 
         Returns (data, phi): data = (t, e, b) harmonic coefficients for isotropic noise or (t, q, u) pixel maps for
@@ -1193,9 +1195,9 @@ class MAPLensing:
             if Lmax_sim is not None:
                 raise ValueError("Lmax_sim applies to lenses drawn here, not to a given phi")
             phi, lphi = self._lens_band(phi, "phi")
-        if omega is not None:
-            omega, lomega = self._lens_band(omega, "omega")
-            lphi = max(lphi, lomega)
+        if Omega is not None:
+            Omega, lOmega = self._lens_band(Omega, "Omega")
+            lphi = max(lphi, lOmega)
         op = self._sim_op(lu, lphi)
         if full:
             cmb = gaussian_alm(C, rng=rng)
@@ -1204,7 +1206,7 @@ class MAPLensing:
             cmb = PerMode(op, C, "unl", "TEB").sqrt()(_draw_white_unl(op, 3, rng))
         used = FIELDS[self.fields]
         cmb = [cmb[i] if i in used else None for i in range(3)]
-        lensed = op.forward(op.deflection(phi) if omega is None else op.deflection(phi, omega), *cmb)
+        lensed = op.forward(op.deflection(phi) if Omega is None else op.deflection(phi, Omega), *cmb)
         sig = self.noise.signal_to_data(np.stack([lensed[i] for i in used]))
         nz = self.noise.simulate_noise(rng)
         out = [None, None, None]
@@ -1383,11 +1385,11 @@ class MAPLensing:
         f = fs if self.sky == "full" else fs * self.op.box ** 2 / (4 * np.pi)
         return f * P, self._mf_modes(dR) * phi, 0.0 if om is None else self._mf_modes(dRc, self.keep_curl) * om
 
-    def evaluate(self, phi, d, u0=None, cg_tol=1e-6, cg_maxiter=200, mf0=None, mc_mf=None, maxiter=None, omega=None, mu=None):
+    def evaluate(self, phi, d, u0=None, cg_tol=1e-6, cg_maxiter=200, mf0=None, mc_mf=None, maxiter=None, Omega=None, mu=None):
         """Objective J, its gradient (= -g_tot) and the Wiener-filter solution at phi, for data d = self.data(...);
         u0: warm start of the Wiener filter (aux["u"] of an earlier call); cg_tol, cg_maxiter: as run() (maxiter is
-        accepted as another name of cg_maxiter).  With curl=True, omega is the curl potential (default zero), phi
-        may also be a tuple (phi, omega), and the gradient is the tuple (G_phi, G_omega).  Returns (J, gradient,
+        accepted as another name of cg_maxiter).  With curl=True, Omega is the curl potential (default zero), phi
+        may also be a tuple (phi, Omega), and the gradient is the tuple (G_phi, G_Omega).  Returns (J, gradient,
         aux) with aux a dict of xwf, xbar, u and the conjugate-gradient report cg. For mf="mc", J excludes
         the log determinant while the gradient includes its MC estimate. For hybrid and mc0 (and linear with pixel noise)
         supply mf0, the mean field at phi = 0 (MAPResult.mf0), which is otherwise left out.  mu: the prior mean of a solver with
@@ -1396,10 +1398,10 @@ class MAPLensing:
         if self.mf == "mc" and mc_mf is None:
             raise ValueError("mf='mc' requires an MCMeanField instance `mc_mf`")
         if self.curl and isinstance(phi, tuple):
-            phi, omega = phi
+            phi, Omega = phi
         phi = np.where(self.keep, phi, 0)
         if self.curl:
-            om = self._zero_phi() if omega is None else np.where(self.keep_curl, omega, 0)
+            om = self._zero_phi() if Omega is None else np.where(self.keep_curl, Omega, 0)
             is_zero = (not np.any(phi)) and (not np.any(om))
         else:
             om = None
@@ -1475,8 +1477,8 @@ class MAPLensing:
         that of the CMB data at phi = 0 (MAPResult.converged).  The default is 60, with a warning when that is not enough: 3-10 suffice for
         most data, but polarization at 1 muK-arcmin and lmax 1000 takes 20-40 (there the correlation with the input is
         within 0.004 of its final value after 10-12, while phi itself is still 6-20% from the maximum).  init: "qe" starts from the Wiener-filtered quadratic estimate (qe_start), "newton" from the first
-        quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi (or `(phi, omega)` tuple when
-        curl=True), e.g. res.phi[-1] of an earlier run, or that MAPResult itself (with its omega, mf0 and mf_qe), to
+        quasi-Newton step H0 g(0), "zero" at phi = 0, or an array in the layout of phi (or `(phi, Omega)` tuple when
+        curl=True), e.g. res.phi[-1] of an earlier run, or that MAPResult itself (with its Omega, mf0 and mf_qe), to
         continue it (with a new mf0 if options for it are given that differ).  "newton" saves the filter of "qe" and is often faster for masked maps.
         For Monte Carlo mean-field modes ("hybrid",
         "mc0", "mc", and "linear" with pixel noise), `mf_sims` (20), `mf_seed` (0; None for new random numbers) and `mf_method` ("sig_cv") control the simulation ensemble
@@ -1488,7 +1490,7 @@ class MAPLensing:
         per cent of the noise of 10 simulations (lower it for thousands of them; "mc" uses cg_tol).  With `cg_tol_adapt=True` (default), uses an
         Eisenstat-Walker adaptive Wiener-filter tolerance (loose early, tightened monotonically to `cg_tol` as the
         gradient norm drops, and always solving the final accepted iterate at exact `cg_tol`).  callback(phi, info):
-        called after each accepted L-BFGS iteration with the estimate (the tuple (phi, omega) when curl=True) and its
+        called after each accepted L-BFGS iteration with the estimate (the tuple (phi, Omega) when curl=True) and its
         info dict (e.g. to save a checkpoint to continue from with init=); returning True stops the iteration.  cg_tol, cg_maxiter: tolerance and iteration
         limit of each Wiener-filter solve (WienerFilter.solve; pixel-noise solves at phi = 0, which need no lensing
         transforms, may take up to min(1500, 15 cg_maxiter) iterations).  tracer_maps: the maps of the tracers of a solver with
@@ -1520,7 +1522,7 @@ class MAPLensing:
                     mf_qe = init.mf_qe
             # The arrays below can still seed a compatible new solver; its mean fields
             # belong to that solver and are computed separately.
-            init = (init.phi[-1], init.omega[-1]) if self.curl and init.omega is not None else init.phi[-1]
+            init = (init.phi[-1], init.Omega[-1]) if self.curl and init.Omega is not None else init.phi[-1]
             if self.curl and not isinstance(init, tuple):
                 init = (init, self._zero_phi())
         if isinstance(init, str) and init == "qe" and self.noise.is_isotropic and not self._noise_from_exp:
@@ -1580,7 +1582,7 @@ class MAPLensing:
         if start:
             if self.curl:
                 if not (isinstance(init, (tuple, list)) and len(init) == 2):
-                    raise ValueError("with curl=True, init must be a tuple (phi, omega) or a MAPResult")
+                    raise ValueError("with curl=True, init must be a tuple (phi, Omega) or a MAPResult")
                 p0, o0 = np.asarray(init[0]), np.asarray(init[1])
                 if p0.shape != phis[0].shape or o0.shape != phis[0].shape:
                     raise ValueError(f"init has shape ({p0.shape}, {o0.shape}), not {phis[0].shape}")
@@ -1760,7 +1762,7 @@ class MAPLensing:
         if not keep_steps:
             phis, oms = ([None] * (len(a) - 1) + a[-1:] if a is not None else None for a in (phis, oms))
         return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe,
-                         omega=oms, mf0_split=mf0_split, mf0_n=mf0_n, mf0_key=mf0_key, converged=converged)
+                         Omega=oms, mf0_split=mf0_split, mf0_n=mf0_n, mf0_key=mf0_key, converged=converged)
 
     # ---- power-spectrum debiasing methods (delegating to debias.py) ---------------------------------------------
     def grad_qd_pair(self, st, xbar1, xwf1, xbar2, xwf2, curl=False):

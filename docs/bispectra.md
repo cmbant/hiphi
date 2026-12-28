@@ -77,13 +77,18 @@ L3)` to `signal`, `raw` and `rd` if the curl is the first, `B.curl(L2, L3, L1)` 
 it is the third. The biases from the rotation bispectrum, like `P32` for the convergence, are not included, and `B.curl`
 cannot be passed as `bispectrum`, because it is not symmetric.
 
-**Sign.** The deflection is `alpha = grad phi + (-d_y Omega, d_x Omega)` everywhere in this package, and the rotation
-is the curl potential in the normalization `"kappa"`,
+**Sign.** Omega is the curl potential and omega the rotation. The deflection is `alpha = grad phi + (-d_y Omega, d_x
+Omega)` everywhere in this package, with x and y the directions of theta and phi on the sphere, where `alpha_theta + i
+alpha_phi = -eth(phi + i Omega)`. This is the convention of healpy and lenspyx: `sqrt(L(L+1)) (phi_LM, Omega_LM)` are
+the gradient and curl coefficients of the deflection as a spin-1 field, so curl maps and simulations can be exchanged
+with them without changing signs. The rotation is related to Omega as kappa is to phi, and is what a curl estimator with
+`norm="kappa"` measures:
 
-    omega = L(L+1)/2 Omega = -(d_x alpha_y - d_y alpha_x)/2.
+    omega = -(1/2) lap Omega = L(L+1)/2 Omega = -(d_x alpha_y - d_y alpha_x)/2.
 
-Pratten & Lewis and Robertson & Lewis use `(d_y Omega, -d_x Omega)`, so their Omega and omega are minus those here. The
-rotation spectrum does not depend on this. The `omega` of `hiphi.iterative` (`simulate`, `res.omega`) is the potential Omega.
+Pratten & Lewis and Robertson & Lewis use `alpha_a = d_a phi + eps_ab d_b Omega`, i.e. `(d_y Omega, -d_x Omega)`, with the
+same relation of omega to Omega. Their Omega and omega are therefore minus those here, and so are quantities with an odd
+number of them, such as this bispectrum; the rotation spectrum is the same.
 
 **Orientation.** The bispectrum has odd parity, so its sign depends on the orientation of the triangle. It is given for
 wavevectors `l1 + l2 + l3 = 0` with `l2 x l3 = l2_x l3_y - l2_y l3_x > 0`, as those of `k.vectors(L1, L2, L3)`. It

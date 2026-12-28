@@ -150,8 +150,8 @@ class CurvedLensingOp:
 
     # ---- deflection ---------------------------------------------------------------------------------------------
     def deflection(self, plm, olm=None):
-        """State for the lensing potential plm (packed, any lmax) and optionally the curl potential olm: the deflected
-        (theta, phi) of the grid points and the spin-2 rotation angle."""
+        """State for the lensing potential plm (packed, any lmax) and optionally the curl potential olm (the sign of lenspyx, see
+        the top of this module): the deflected (theta, phi) of the grid points and the spin-2 rotation angle."""
         plm = np.asarray(plm, complex)
         lphi = _lmax(len(plm))
         if olm is not None:
@@ -586,37 +586,37 @@ class FlatLensingOp:
         return (band or self._all).fourier(v.reshape(self.m, self.m), factor=(self.box / self.m) ** 2)
 
     # ---- deflection ---------------------------------------------------------------------------------------------
-    def deflection(self, phi, omega=None):
-        """State for the potential phi (n x n coefficients) and optionally the curl potential omega: the deflected
+    def deflection(self, phi, Omega=None):
+        """State for the potential phi (n x n coefficients) and optionally the curl potential Omega: the deflected
         points of the m x m grid (wrapped into the box).  Modes at the Nyquist frequency are left out."""
         ax = 1j * self.lx * phi
         ay = 1j * self.ly * phi
-        if omega is not None:
-            ax = ax - 1j * self.ly * omega
-            ay = ay + 1j * self.lx * omega
-        is_zero = (not np.any(phi)) and (omega is None or not np.any(omega))
+        if Omega is not None:
+            ax = ax - 1j * self.ly * Omega
+            ay = ay + 1j * self.lx * Omega
+        is_zero = (not np.any(phi)) and (Omega is None or not np.any(Omega))
         a = np.stack([self._real(ax).ravel(), self._real(ay).ravel()], -1)
         return dict(coord=np.ascontiguousarray(np.mod(self._grid + a, self.box)), alpha=a,
-                    is_zero=is_zero, _phi=phi, _omega=omega, _plans={})
+                    is_zero=is_zero, _phi=phi, _Omega=Omega, _plans={})
 
     def jacobian(self, st):
         """Magnification Jacobian det(I + grad alpha) on the m x m grid (cached on st, clamped to [0.2, 5.0])."""
         if "_J" in st:
             return st["_J"]
-        phi, omega = st.get("_phi"), st.get("_omega")
-        if phi is None or (not np.any(phi) and (omega is None or not np.any(omega))):
+        phi, Omega = st.get("_phi"), st.get("_Omega")
+        if phi is None or (not np.any(phi) and (Omega is None or not np.any(Omega))):
             J = np.ones(self.m * self.m)
         else:
             axx = self._real(-self.lx * self.lx * phi).ravel()
             axy = self._real(-self.lx * self.ly * phi).ravel()
             ayy = self._real(-self.ly * self.ly * phi).ravel()
             ayx = axy
-            if omega is not None and np.any(omega):
-                oxy = self._real(self.lx * self.ly * omega).ravel()
+            if Omega is not None and np.any(Omega):
+                oxy = self._real(self.lx * self.ly * Omega).ravel()
                 axx = axx + oxy
                 ayy = ayy - oxy
-                axy = axy + self._real(self.ly * self.ly * omega).ravel()
-                ayx = ayx - self._real(self.lx * self.lx * omega).ravel()
+                axy = axy + self._real(self.ly * self.ly * Omega).ravel()
+                ayx = ayx - self._real(self.lx * self.lx * Omega).ravel()
             J = np.clip((1.0 + axx) * (1.0 + ayy) - axy * ayx, 0.2, 5.0)
         st["_J"] = J
         return J

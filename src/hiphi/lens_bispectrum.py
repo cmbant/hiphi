@@ -290,8 +290,9 @@ class LensBispectrum:
         On large scales it depends on the definition (below).
 
         Sign: omega = L(L + 1) Omega / 2 for the curl potential Omega of this package, i.e. the field that a curl estimator measures
-        with norm="kappa".  The deflection is grad phi + (-d_y Omega, d_x Omega), so omega = -(d_x alpha_y - d_y alpha_x) / 2, minus the
-        omega of Pratten & Lewis (arXiv:1605.05662) and Robertson & Lewis (arXiv:2303.13313).  The wavevectors, l1 + l2 + l3 = 0, are
+        with norm="kappa".  The deflection is grad phi + (-d_y Omega, d_x Omega), as in healpy and lenspyx, so
+        omega = -(d_x alpha_y - d_y alpha_x) / 2.  Pratten & Lewis (arXiv:1605.05662) and Robertson & Lewis (arXiv:2303.13313) have the
+        opposite sign of Omega, and so of omega and b.  The wavevectors, l1 + l2 + l3 = 0, are
         oriented as FlatKernels.vectors(L1, L2, L3): l2 x l3 = l2_x l3_y - l2_y l3_x > 0.  b changes sign for the opposite
         orientation, which is the same as exchanging L2 and L3.
 

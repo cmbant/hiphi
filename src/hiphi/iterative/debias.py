@@ -87,7 +87,7 @@ def map_power(mp, a, b=None, edges=None):
 
 def grad_qd_pair(mp, st, xbar1, xwf1, xbar2, xwf2, curl=False):
     """Symmetrized quadratic gradient g^QD(phi; d_1, d_2) = 0.5 * [g^QD(xbar1, xwf2) + g^QD(xbar2, xwf1)] at fixed
-    deflection state `st`, masked to active modes.  Returns g_phi (or (g_phi, g_omega) when curl=True)."""
+    deflection state `st`, masked to active modes.  Returns g_phi (or (g_phi, g_Omega) when curl=True)."""
     xb1, xw1 = mp.wf.unstack(xbar1), mp.wf.unstack(xwf1)
     xb2, xw2 = mp.wf.unstack(xbar2), mp.wf.unstack(xwf2)
     g1p, g1c = mp.op.grad_qd(st, xb1, xw2, mp.Lmax)
@@ -1376,7 +1376,7 @@ def split_half_mf(mp, res, data, n_iter=20, cg_tol=1e-6, grad_tol=1e-4, **run_kw
         raise ValueError("res.mf0_split is None (mean field must be computed with mf='hybrid' or 'mc0' and mf_sims >= 2)")
     mf_a, mf_b = split
     dkw = _data_kwargs_for_run(mp, data)
-    init = (res.phi[-1], res.omega[-1]) if mp.curl else res.phi[-1]
+    init = (res.phi[-1], res.Omega[-1]) if mp.curl else res.phi[-1]
     res_a = mp.run(init=init, n_iter=n_iter, cg_tol=cg_tol, grad_tol=grad_tol, mf0=mf_a, **dkw, **run_kw)
     res_b = mp.run(init=init, n_iter=n_iter, cg_tol=cg_tol, grad_tol=grad_tol, mf0=mf_b, **dkw, **run_kw)
     return res_a, res_b

@@ -153,9 +153,9 @@ def test_plane_with_curl(spec):
     rng = np.random.default_rng(3)
     big = np.zeros((81, 3, 3))
     big[2:, 0, 0] = 30 * spec["pp"][2:81]
-    phi, omega = (maps.gaussian_alm(big, rng=rng)[0] for i in range(2))
+    phi, Omega = (maps.gaussian_alm(big, rng=rng)[0] for i in range(2))
     r = tuple(rng.standard_normal((2, N.npix)) * (N.ninv_P[0] > 0))
-    exact = [CapDual(a.wf, a.wf._get_cap_prec(), a.op.deflection(phi, o)) for o in (omega, 0 * omega)]
+    exact = [CapDual(a.wf, a.wf._get_cap_prec(), a.op.deflection(phi, o)) for o in (Omega, 0 * Omega)]
     size = lambda x: np.linalg.norm(np.stack(x))                                                            # noqa: E731
     err = []
     for D in exact:
@@ -346,7 +346,7 @@ def test_cap_parallel_batch_and_curl(spec):
             assert all(x[3]["converged"] and np.allclose(x[0], y[0], atol=1e-4 * np.abs(y[0]).max()) for x, y in zip(xw, batched))
             mp = MAPLensing(noise=noise, spec=spec, Lmax=80, lmax_unl=110, mf="hybrid", curl=True, nthreads=2, cap=True)
             res = mp.run(*mp.simulate(np.random.default_rng(9))[0], n_iter=2, mf_sims=4, cg_tol=1e-5)
-            assert res.omega is not None and len(res.omega) == len(res.phi)
+            assert res.Omega is not None and len(res.Omega) == len(res.phi)
             assert res.b_template().shape == mp.wf.unstack(res.xbar)[1].shape
             assert res.delensed_curl().shape == res.phi[-1].shape
 

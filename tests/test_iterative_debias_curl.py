@@ -21,8 +21,8 @@ def _exp(ld, delta=2.0, fwhm=2.0, lmin=2):
 # 1. Analytic curl mean-field response vs exact dense slogdet second derivatives
 # ---------------------------------------------------------------------------
 
-def _dense_curl_d2(op, C, Ninv, fields, omega_dir, h=1e-4):
-    """Exact d^2/dt^2 [0.5 log det (D(t*omega_dir) C D^T + N)] at t = 0 via finite differences."""
+def _dense_curl_d2(op, C, Ninv, fields, Omega_dir, h=1e-4):
+    """Exact d^2/dt^2 [0.5 log det (D(t*Omega_dir) C D^T + N)] at t = 0 via finite differences."""
     idx = FIELDS[fields]
     nf = len(idx)
     if isinstance(op, CurvedLensingOp):
@@ -54,7 +54,7 @@ def _dense_curl_d2(op, C, Ninv, fields, omega_dir, h=1e-4):
         N_diag = np.array([1.0 / Ninv[l_d[j], idx[fi], idx[fi]] for fi, j, _ in b_d])
 
         def _slogdet(t):
-            st = op.deflection(np.zeros_like(omega_dir), t * omega_dir)
+            st = op.deflection(np.zeros_like(Omega_dir), t * Omega_dir)
             D = np.zeros((len(b_d), len(b_u)))
             for col, (fi, j, ph) in enumerate(b_u):
                 inp = [None, None, None]
@@ -115,7 +115,7 @@ def _dense_curl_d2(op, C, Ninv, fields, omega_dir, h=1e-4):
         N_diag = np.array([1.0 / N_tab[m[0], m[1], fi, fi] for fi, m in b_d])
 
         def _slogdet(t):
-            st = op.deflection(np.zeros_like(omega_dir), t * omega_dir)
+            st = op.deflection(np.zeros_like(Omega_dir), t * Omega_dir)
             D = np.zeros((len(b_d), len(b_u)))
             for col, (fi, (ix, iy, jx, jy, selfc, part)) in enumerate(b_u):
                 inp = [None, None, None]
@@ -203,12 +203,12 @@ def test_curl_mf_response_flat_vs_dense(cmb, fields):
 
 
 # ---------------------------------------------------------------------------
-# 2. Joint (phi, omega) MAP objective / gradient FD check & curl recovery
+# 2. Joint (phi, Omega) MAP objective / gradient FD check & curl recovery
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("sky,fields", [("full", "EB"), ("full", "TEB"), ("flat", "EB"), ("flat", "TEB")])
 def test_joint_curl_objective_gradient(cmb, sky, fields):
-    """Joint (phi, omega) posterior gradient matches central finite differences on curved and flat sky."""
+    """Joint (phi, Omega) posterior gradient matches central finite differences on curved and flat sky."""
     rng = np.random.default_rng(17)
     if sky == "full":
         ld, lu, Lmax = 32, 48, 32
@@ -298,14 +298,14 @@ def test_joint_curl_injection_and_delensed_curl(cmb, sky):
             return hiphi.iterative.alm_dot(a * sc, b_ * sc) / np.sqrt(
                 hiphi.iterative.alm_dot(a * sc, a * sc) * hiphi.iterative.alm_dot(b_ * sc, b_ * sc))
 
-    assert res_b.omega is not None and len(res_b.omega) == len(res_b.phi)
-    assert res_g.omega is None
+    assert res_b.Omega is not None and len(res_b.Omega) == len(res_b.phi)
+    assert res_g.Omega is None
     assert rho(res_b.phi[-1], p_in) > 0.35
-    assert rho(res_b.omega[-1], o_in) > 0.35
+    assert rho(res_b.Omega[-1], o_in) > 0.35
     # Normalized curl field works
     W_c = mp_both.map_wiener(curl=True)
     om_norm = res_b.normalized(W_c, norm="kappa", field="curl")
-    assert om_norm.shape == res_b.omega[-1].shape
+    assert om_norm.shape == res_b.Omega[-1].shape
     # Zero-cost delensed_curl on gradient-only run detects injected curl
     dc = res_g.delensed_curl(norm="phi")
     assert rho(dc, o_in) > 0.35
@@ -696,7 +696,7 @@ def test_slow_joint_curl_null_test(cmb):
         lensed = mp.op.forward(mp.op.deflection(p_in), *X0)
         noi = fm.gaussian_teb(Nm, n, box, rng=rng, nthreads=2)
         res = mp.run(e=lensed[1] + noi[1], b=lensed[2] + noi[2], n_iter=6, cg_tol=1e-6)
-        cross.append(map_power(mp, res.omega[-1], p_in, edges=edges))
+        cross.append(map_power(mp, res.Omega[-1], p_in, edges=edges))
     arr = np.array(cross)
     z = arr.mean(0) / (arr.std(0, ddof=1) / np.sqrt(len(arr)))
     assert np.all(np.abs(z) < 3.5), f"Curl null test z-scores: {z}"
@@ -704,7 +704,7 @@ def test_slow_joint_curl_null_test(cmb):
 
 def test_debias_input_checks_and_curl_callback(cmb):
     """Flat-sky band powers need edges (as band_power); a precomputed mean field must match curl=; the callback of a
-    curl run gets (phi, omega), which init= accepts to continue the run."""
+    curl run gets (phi, Omega), which init= accepts to continue the run."""
     mp = MAPLensing(_exp(600, delta=3.0), "T", spec=cmb, Lmax=600, lmax_unl=800, sky="flat", n=48,
                     box=np.radians(6.0), curl=True, nthreads=2)
     phi = mp._zero_phi()
@@ -717,9 +717,9 @@ def test_debias_input_checks_and_curl_callback(cmb):
     seen = []
     res = mp.run(*data, n_iter=2, callback=lambda x, info: seen.append(x) or True)
     assert len(seen) == 1 and isinstance(seen[0], tuple) and len(seen[0]) == 2
-    assert seen[0][0] is res.phi[-1] and seen[0][1] is res.omega[-1]
+    assert seen[0][0] is res.phi[-1] and seen[0][1] is res.Omega[-1]
     res2 = mp.run(*data, n_iter=1, init=seen[0])
-    assert len(res2.phi) == len(res2.omega)
+    assert len(res2.phi) == len(res2.Omega)
 
 
 def test_delta_rdn0_feedback_and_quadratic_scaling(cmb):

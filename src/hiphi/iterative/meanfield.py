@@ -555,7 +555,7 @@ class MCMeanField:
 
     def evaluate(self, st=None, cg_tol=1e-6, cg_maxiter=200, cg_method=None, warm_start=True):
         """Return (g_mf, info) at deflection state `st` (pass st=None for phi = 0).  When curl=True, g_mf is the
-        tuple (g_mf_phi, g_mf_omega); info['split'] carries the means of two equal halves (the first 2 (n_sims // 2) simulations) when n_sims >= 2."""
+        tuple (g_mf_phi, g_mf_Omega); info['split'] carries the means of two equal halves (the first 2 (n_sims // 2) simulations) when n_sims >= 2."""
         import time
         t0 = time.time()
         op, wf, noise = self.op, self.wf, self.wf.noise
@@ -699,7 +699,7 @@ class MCMeanField:
 def mc_mean_field(op, wf, st, Lmax, n_sims=20, seed=0, method="sig_cv", cg_tol=1e-6, cg_maxiter=200, cg_method=None,
                   curl=False):
     """Monte Carlo estimate of the mean-field gradient g^MF(phi) at deflection state `st` (pass st=None for phi = 0).
-    Returns (g_mf, info); when curl=True, g_mf is (g_mf_phi, g_mf_omega).  See MCMeanField for variance-reduction
+    Returns (g_mf, info); when curl=True, g_mf is (g_mf_phi, g_mf_Omega).  See MCMeanField for variance-reduction
     methods."""
     return MCMeanField(op, wf, Lmax, n_sims=n_sims, seed=seed, method=method, curl=curl).evaluate(
         st, cg_tol=cg_tol, cg_maxiter=cg_maxiter, cg_method=cg_method, warm_start=False

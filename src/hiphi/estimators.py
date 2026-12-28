@@ -465,12 +465,16 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
         for a Profile, of the filtered map convolved with it, u_l Tbar_lm),
 
     with <Xbar, Y> = Tbar Y_T + (1/2)[conj(_2 Pbar) _2 Y + conj(_-2 Pbar) _-2 Y] = Tbar Y_T + Qbar Q_Y + Ubar U_Y and
-    X^w = Cw Xbar, both restricted to the selected pairs.  A curl potential Omega deflects by (-d_y Omega, d_x Omega)
-    in the flat-sky limit (minus the convention of Robertson & Lewis 2023, whose curl estimator therefore has the
-    opposite sign).  These are the maximum-likelihood (optimal) separable forms
+    X^w = Cw Xbar, both restricted to the selected pairs.  These are the maximum-likelihood (optimal) separable forms
     when Cw is the response spectrum (the lensed gradient spectra for lensing, the lensed spectra otherwise) and F
     the inverse covariance.  Cperp (lensing and curl): perpendicular gradient spectra added to the weights as in
     FullSkyBiases (eth^+ and eth^- act on X^w with Cw + i Cperp and Cw - i Cperp, spin basis).
+
+    Sign of the curl: the deflection is grad phi + curl Omega = grad phi + (-d_y Omega, d_x Omega), with (x, y) the
+    directions of (theta, phi) on the sphere, where it is -eth(phi + i Omega).  This is the convention of healpy and
+    lenspyx: sqrt(L(L+1)) (phi_LM, Omega_LM) are the gradient and curl coefficients of the spin-1 deflection.  Pratten &
+    Lewis (2016) and Robertson & Lewis (2023) use the opposite sign, so their curl estimator is minus this one.  With
+    norm="kappa" the estimator measures the rotation omega = -(1/2) lap Omega = L(L+1) Omega / 2, as kappa = -(1/2) lap phi.
 
     F of shape (2, lmax + 1, 3, 3): an estimator of two data maps with these filters, Xbar from map 0 and X^w (the
     gradient leg) from map 1; symmetrize=True: the mean of this and of the one with the maps exchanged."""
@@ -568,7 +572,7 @@ def lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False, Cperp=None, pairs=
 
     i.e. xbar = -div(sum_fields Xbar grad X^w) in harmonic space; with F the inverse covariance this is the GMV
     estimator, with diagonal F and fields restricted it is a Hu-Okamoto one.  For the curl potential the
-    combination is -i (a_L / 2) ([_1 V_+]_LM + [_-1 V_-]_LM).
+    combination is -i (a_L / 2) ([_1 V_+]_LM + [_-1 V_-]_LM) (see quadratic for its sign convention).
 
     Cperp: TEB matrix of perpendicular gradient spectra (spectra.matrices) to include in the weights, so that the
     weights match the non-perturbative response of FullSkyBiases(..., Cperp=Cperp): eth^+ and eth^- then act on
