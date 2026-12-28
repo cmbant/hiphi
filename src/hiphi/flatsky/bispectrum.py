@@ -1747,7 +1747,8 @@ class FlatKernels(PackedEstimators):
     def N1(self, Ls, cl, field="lens", norm="kappa", nq=(48, 32), qmin=2.0, qmax=None):
         """N1 of the estimators x and y at the multipoles Ls from the power of any field that changes the CMB at first order:
         the lenses ("lens", cl = C^phiphi: close to Reconstruction.N1, which is faster and has the full sky), or another
-        ("curl": field rotation from post-Born lensing or gravitational waves, cl = C^omegaomega of the curl potential;
+        ("curl": field rotation from post-Born lensing or gravitational waves, cl = C^OmegaOmega of the curl potential,
+        4 / [L(L + 1)]^2 times the spectrum C^omegaomega of the rotation;
         "rot": anisotropic birefringence; "tau", "amp", or "src": modulations and sources), e.g. the bias of a lensing power
         spectrum by rotation, or of a birefringence estimate by itself.  cl: the power spectrum indexed by multipole, to qmax
         (default 2 lmax, where the kernel vanishes beyond; pass a smaller qmax to truncate the lens modes).  norm: of the

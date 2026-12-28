@@ -26,6 +26,8 @@ checkout).
 | [qescov](https://github.com/carronj/qescov) | temperature N1; full-sky Gaussian bispectrum against the flat-sky `T0` | 0.4% (`T0`, sides >= 100) |
 | [delensalot](https://github.com/NextGenCMB/delensalot) | MAP estimates on the full sky | [dev/delensalot_comparison.md](../dev/delensalot_comparison.md) |
 | [LensIt](https://github.com/carronj/lensit) | flat-sky lensing, Wiener filter and MAP with masks | [dev/lensit_comparison.md](../dev/lensit_comparison.md) |
+| CAMB 2.1 | full-sky rotation spectrum from the rotation bispectrum `LensBispectrum.curl` with lenses at single distances, both definitions, with the factors of l + 1/2 of CAMB | 0.05% at L = 3 (0.5% with L(L+1) as in `curl`) |
+| Robertson & Lewis (2023) | S/N of the bispectrum of the rotation and two convergences, with their noise curves: 0.4, 1.8 and 1.5 for SO, CMB-S4 and its deep survey, and 0.5, 2.0 and 3.2 with iterative reconstruction | within rounding |
 | Fabbian, Lewis & Beck (2019) | N^(3/2) of the cross-spectrum with the true lenses for a CMB-S4-like survey, TT and EB, LSS and post-Born separately | 3-5% at 40 <= L <= 1000 |
 
 ## Simulations of the biases

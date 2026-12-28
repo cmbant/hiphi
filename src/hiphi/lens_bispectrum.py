@@ -9,6 +9,8 @@ import numpy as np
 FITS = {"GM": (0.484, 3.740, -0.849, 0.392, 1.013, -0.575, 0.128, -0.722, -0.926),   # Gil-Marin et al. (arXiv:1111.4477)
         "SC": (0.25, 3.5, 2.0, 1.0, 2.0, -0.2, 1.0, 0.0, 0.0)}                       # Scoccimarro & Couchman (astro-ph/0009427)
 
+ROTATIONS = "curl", "magnification"                                                     # definitions of the field rotation
+
 
 def _spline_table(lnk, y):
     """Uniform-grid 1D cubic spline coefficients (c0, c1, c2, c3) of shape (nchi, nk - 1) scaled to t in [0, 1],
@@ -40,6 +42,7 @@ class LensBispectrum:
     B(L1, L2, L3) is the sum of parts, ("lss", "postborn") or one of them; the two have opposite signs for most shapes.
     B.lss(L1, L2, L3, fit=None), B.postborn(...) and B.terms(...) give the terms separately, for any fit, from the
     same instance; B.select(parts, fit) is a copy with another choice that shares the tables, to pass to N32 or N32_cross.
+    B.curl(L1, L2, L3) is the post-Born bispectrum of the field rotation (L1) and two convergences.
     pars: camb.CAMBparams (default the fiducial model of spectra.camb_spectra, with changes in kw).
     kmax: of the calculated matter power, in 1/Mpc (above it a power law).  The result is zero if one of the sides is; the triangle
     inequality is not checked.
@@ -96,7 +99,7 @@ class LensBispectrum:
             y = np.sqrt(abs(K))
             return (np.sin(y * x) if K > 0 else np.sinh(y * x)) / y
         self.r = r = fK(chi)
-        kern = 1.5 * pars.omegam * (pars.H0 / 299792.458) ** 2 * (1 + z) * r           # W(chi, chi_s) = kern r(chi_s - chi) / r(chi_s)
+        self._kern = kern = 1.5 * pars.omegam * (pars.H0 / 299792.458) ** 2 * (1 + z) * r     # W(chi, chi_s) = kern r(chi_s - chi) / r(chi_s)
         self.W = kern * fK(self.chistar - chi) / fK(self.chistar)
         self._Ws = kern[None] * fK(np.clip(chi[:, None] - chi[None], 0, None)) / r[:, None]      # [source, lens]
         self._Pnl, self._Plin = (RectBivariateSpline(zs, self._lnk, np.log(p)) for p in (p_nl, p_lin))
@@ -185,11 +188,13 @@ class LensBispectrum:
         return P, f, C
 
     def _eval_chunk(self, Ls, parts, fit):
-        """Evaluate requested parts ('lss', 'postborn') on one chunk of 1D arrays Ls, sharing P across parts."""
+        """Evaluate requested parts ('lss', 'postborn', or one of ROTATIONS) on one chunk of 1D arrays Ls, sharing P across parts."""
         need_lss = "lss" in parts
         need_pb = "postborn" in parts
+        rotation = parts[0] if parts[0] in ROTATIONS else None
         need_abc = need_lss and fit not in ("tree", "linear")
-        legs = [self._leg_data(L, fit, need_abc, need_pb) for L in Ls]
+        legs = [self._leg_data(L, fit, need_abc, need_pb or rotation is not None) if i or not rotation else (None,) * 3
+                for i, L in enumerate(Ls)]                                                          # (not needed for the rotation)
         P = [x[0] for x in legs]
         qs = [L + 0.5 for L in Ls]
         res = {}
@@ -209,21 +214,40 @@ class LensBispectrum:
                     Ic = (f[j][2] * f[m][2] * P[j] * P[m]) @ w
                     out.append(2.0 * (5.0 / 7.0 * Ia + 0.5 * mu * ratio * Ib + 2.0 / 7.0 * mu ** 2 * Ic))
             res["lss"] = np.array(out)
-        if need_pb:
+        if need_pb or rotation:
             C = [x[2] for x in legs]
             ww = self.W ** 2 / self.r ** 2 * self.dchi
             M = lambda a, b: (P[a] * C[b]) @ ww                                                     # noqa: E731
-            out = []
             s = [L * (L + 1) for L in Ls]
+        if need_pb:
+            out = []
             for i, j, m in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
                 d = (s[i] - s[j] - s[m]) / 2
                 out.append(-2 * d / (s[j] * s[m]) * ((s[j] + d) * M(j, m) + (s[m] + d) * M(m, j)))
             res["postborn"] = np.array(out)
+        if rotation:
+            d = (s[0] - s[1] - s[2]) / 2                                                            # l2.l3
+            cross = np.sqrt(np.maximum(s[1] * s[2] - d ** 2, 0.0))
+            out = [np.zeros_like(d)]                                                                # (no term with the rotation as a lens)
+            for j, m, sign in ((1, 2, 1), (2, 1, -1)):                                              # j: the more distant lens
+                if rotation == "curl":
+                    # 1 / r^2 in place of the factors W of the two deflections (_kern / r: gamma); half of the same slice is in front
+                    near = P[m] * (self.W * self._kern / self.r * self.dchi)
+                    x = d * M(j, m) - (P[j] * (np.cumsum(near, axis=1) - near / 2)) @ (self.W * self._kern / self.r ** 3 * self.dchi)
+                else:
+                    x = (d + 1) * M(j, m)
+                out.append(sign * 2 * cross / (s[1] * s[2]) * x)
+            res[rotation] = np.array(out)
         return res
 
     def _eval_parts(self, parts, Ls, fit):
         """Evaluate the requested parts on broadcastable arrays Ls, returning dict(part -> array of shape (3, ...))."""
-        parts, fit = self._check(parts, self.fit if fit is None else fit)
+        fit = self.fit if fit is None else fit
+        if parts in ROTATIONS:
+            self._check("postborn", fit)
+            parts = (parts,)
+        else:
+            parts, fit = self._check(parts, fit)
         Ls = np.broadcast_arrays(*(np.asarray(L, float) for L in Ls))
         shape, flat = Ls[0].shape, [L.ravel() for L in Ls]
         n = len(flat[0])
@@ -256,6 +280,30 @@ class LensBispectrum:
         """dict(lss=, postborn=) of arrays of shape (3, ...): each part divided into the three terms with the second-order density
         or convergence on the side L1, L2 and L3."""
         return self._eval_parts(("lss", "postborn"), (L1, L2, L3), fit)
+
+    def curl(self, L1, L2, L3, fit=None, definition="curl"):
+        """The post-Born bispectrum <omega kappa kappa> of the field rotation (L1) and two convergences (L2 and L3), to leading order in 1/L
+
+            b = 2 (l2.l3) |l2 x l3| / (L2 L3)^2 [M(L2, L3) - M(L3, L2)],
+
+        with M and the products (L(L + 1) in place of L^2) as in the post-Born part of the convergence, and fit as there.
+        On large scales it depends on the definition (below).
+
+        Sign: omega = L(L + 1) Omega / 2 for the curl potential Omega of this package, i.e. the field that a curl estimator measures
+        with norm="kappa".  The deflection is grad phi + (-d_y Omega, d_x Omega), so omega = -(d_x alpha_y - d_y alpha_x) / 2, minus the
+        omega of Pratten & Lewis (arXiv:1605.05662) and Robertson & Lewis (arXiv:2303.13313).  The wavevectors, l1 + l2 + l3 = 0, are
+        oriented as FlatKernels.vectors(L1, L2, L3): l2 x l3 = l2_x l3_y - l2_y l3_x > 0.  b changes sign for the opposite
+        orientation, which is the same as exchanging L2 and L3.
+
+        definition: as in camb.postborn.get_field_rotation_power, whose spectrum goes with this bispectrum,
+            "curl"           half the curl of the deflection angle on the sphere: (l2.l3) M(L, L') - R(L, L') in place of (l2.l3) M(L, L'),
+                             where R is the deflection by the radial gradient of the potential (docs/bispectra.md)
+            "magnification"  the rotation in the magnification matrix: l2.l3 + 1 in place of l2.l3.
+        On the full sky, B_{L1 L2 L3} vanishes for even L1 + L2 + L3 (odd parity): see docs/bispectra.md for its relation to b.
+        It is not symmetric, so N32, FlatKernels.terms and TabulatedBispectrum do not take B.curl as the bispectrum."""
+        if definition not in ROTATIONS:
+            raise ValueError(f"definition must be 'curl' or 'magnification', not {definition!r}")
+        return self._eval_parts(definition, (L1, L2, L3), fit)[definition].sum(axis=0)
 
     def __call__(self, L1, L2, L3):
         res = self._eval_parts(self.parts, (L1, L2, L3), None)

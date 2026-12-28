@@ -54,9 +54,68 @@ bispectrum `B` also take `bnorm="kappa"` for the normalization of its lensing le
 - `R` needs the response spectra and `gradgrad` to `lmax + max(L2, L3)` (`spec_lmax` of `Reconstruction`), and the loops
   need `clpp` to their largest lens mode `qmax`.
 - `k.vectors(L1, L2, L3)` returns the wavevectors, with `v1` along x and `v2` in the upper half-plane. For parity-odd
-  combinations (e.g. one or three curl or rotation legs) an odd permutation of the sides flips the sign. The curl
-  potential is minus that of Robertson & Lewis (2023).
+  combinations (e.g. one or three curl or rotation legs) an odd permutation of the sides flips the sign. For the sign of
+  the curl potential see the next section.
 - The default polar grids are accurate to about 1% (`nr`, `nphi` to refine), and less as a multipole approaches 2 lmax;
   `grid="cart", dl=...` converges as `dl^2`.
 - `pair_loops`, `T2loop` and `N2_Mu` are the unnormalized versions for wavevectors: divide by the responses and apply
   `hiphi.field_norm` for each leg.
+
+## Bispectrum of the field rotation
+
+Post-Born lensing also rotates the image, so that a curl reconstruction has a bispectrum with two lensing
+reconstructions (Pratten & Lewis 2016; Robertson & Lewis 2023):
+
+```python
+B = hiphi.LensBispectrum()
+b = B.curl(L1, L2, L3)                            # <omega kappa kappa>, the rotation at L1
+```
+
+It is not part of `B(L1, L2, L3)`. The `signal` of `k.terms(..., bispectrum=B)` is the bispectrum of the convergence, which
+does not contribute for a curl estimator. With one curl and two lensing estimators (`norm="kappa"`) add `B.curl(L1, L2,
+L3)` to `signal`, `raw` and `rd` if the curl is the first, `B.curl(L2, L3, L1)` if it is the second and `B.curl(L3, L1, L2)` if
+it is the third. The biases from the rotation bispectrum, like `P32` for the convergence, are not included, and `B.curl`
+cannot be passed as `bispectrum`, because it is not symmetric.
+
+**Sign.** The deflection is `alpha = grad phi + (-d_y Omega, d_x Omega)` everywhere in this package, and the rotation
+is the curl potential in the normalization `"kappa"`,
+
+    omega = L(L+1)/2 Omega = -(d_x alpha_y - d_y alpha_x)/2.
+
+Pratten & Lewis and Robertson & Lewis use `(d_y Omega, -d_x Omega)`, so their Omega and omega are minus those here. The
+rotation spectrum does not depend on this. The `omega` of `hiphi.iterative` (`simulate`, `res.omega`) is the potential Omega.
+
+**Orientation.** The bispectrum has odd parity, so its sign depends on the orientation of the triangle. It is given for
+wavevectors `l1 + l2 + l3 = 0` with `l2 x l3 = l2_x l3_y - l2_y l3_x > 0`, as those of `k.vectors(L1, L2, L3)`. It
+changes sign for the mirror image or if L2 and L3 are exchanged, and is zero for L2 = L3.
+
+**Formula.** In the Limber approximation, with W the lensing kernel of the convergence, and to leading order in 1/L,
+
+    b = 2 (l2.l3) |l2 x l3| / (l2^2 l3^2) [M(L2, L3) - M(L3, L2)],
+    M(L, L') = int dchi W(chi)^2 / chi^2 P((L+1/2)/chi) C^kappakappa_L'(chi, chi*),
+
+which is minus Eq. (4.11) of Robertson & Lewis. As for the convergence, the products are those of the full sky:
+`l^2 = L(L+1)`, `l2.l3 = [L1(L1+1) - L2(L2+1) - L3(L3+1)]/2` and `|l2 x l3|^2 = l2^2 l3^2 - (l2.l3)^2`.
+
+**Full sky.** The bispectrum of the harmonic coefficients, with 3j symbols (a b c; m m' m''), is
+
+    <omega_{L1 m1} kappa_{L2 m2} kappa_{L3 m3}> = B (L2 L3 L1; m2 m3 m1),
+    B = i sqrt((2L1+1)(2L2+1)(2L3+1)/4pi) (L2 L3 L1; 1 -1 0) sqrt(l2^2 l3^2) b / |l2 x l3|
+
+for odd `L1 + L2 + L3`, and zero otherwise (x is the direction of theta and y of phi). `|l2 x l3|` is as above, with
+L(L+1), so that it cancels the same factor of b.
+
+**Definitions on large scales.** `B.curl` and `camb.postborn.get_field_rotation_power` (the spectrum C^omegaomega; full
+sky from CAMB 2.1) have the same argument `definition`:
+
+- `"curl"` (default) is half the curl of the deflection angle, which is what an estimator measures. It includes the
+  deflection by the radial gradient of the potential once a ray is no longer radial: `(l2.l3) M(L, L')` in the formula
+  becomes `(l2.l3) M(L, L') - R(L, L')`, where in a flat universe, with gamma = 3 Omega_m H0^2 (1+z)/2,
+
+      R(L, L') = int dchi W(chi) gamma(chi)/chi^2 P((L+1/2)/chi) int_0^chi dchi' W(chi') gamma(chi') P((L'+1/2)/chi').
+
+- `"magnification"` is the rotation in the magnification matrix, with `l2.l3 + 1` in place of `l2.l3`.
+
+They differ by 20% for the sides (2, 2, 3), 4% for (2, 5, 6), 0.5% for (10, 20, 21) and 0.01% for (100, 150, 200); the
+Limber approximation is also poor for the first two. The post-Born part of the convergence does not include the radial
+gradient, nor other terms of relative order 1/L^2, which partly depend on the gauge.

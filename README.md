@@ -93,7 +93,7 @@ The docstrings have the full lists of arguments. Notes on the development of the
 | `estimators`, `moments` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic`, `lensing`, `squeezed`, `Profile`, `inverse_filter`; shear and dilation from angular moments |
 | `hybrid`, `fullsky` | `LensingBiases`: full-sky N1 at all L; `FullSkyBiases`: full-sky response, N0, N1 |
 | `flatsky` | `FlatSkyBiases` (response, N0, RDN0, N1), `FlatN2`, `FlatN32`, `FlatKernels` (bispectrum kernels, N2_M), and estimators on a periodic box |
-| `lens_bispectrum` | `LensBispectrum`: non-linear structure and post-Born lensing |
+| `lens_bispectrum` | `LensBispectrum`: non-linear structure and post-Born lensing, and the bispectrum of the field rotation |
 | `maps` | estimators on the sphere, simulations, RDN0, Monte Carlo N1, splits; `CapGrid`, `CapTransform`, `rotate_alm` for small patches |
 | `iterative` | `MAPLensing`, lensing operators, pixel noise models, Wiener filters, mean fields, debiasing |
 | `wigner` | one-dimensional Wigner transforms |

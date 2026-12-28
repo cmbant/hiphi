@@ -61,7 +61,10 @@ high without the normalization, and 19-39% low with that of the flat-sky respons
 lensing spectrum in the trispectrum.
 
 `rec.bispectrum().N1(Ls, cl, field)` is the flat-sky N1 from the power of any field, e.g. the bias of a lensing or curl
-power spectrum by field rotation (`"curl"`, with `cl` the spectrum of the curl potential) or birefringence (`"rot"`).
+power spectrum by field rotation (`"curl"`, with `cl` the spectrum of the curl potential) or birefringence (`"rot"`). For
+post-Born lensing the first is `4 C^omegaomega / [L(L+1)]^2` with C^omegaomega from
+`camb.postborn.get_field_rotation_power`; see [bispectra.md](bispectra.md#bispectrum-of-the-field-rotation) for the
+conventions and the bispectrum of the rotation with two convergences.
 
 ## N2
 
