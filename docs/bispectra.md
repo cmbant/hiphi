@@ -78,17 +78,23 @@ it is the third. The biases from the rotation bispectrum, like `P32` for the con
 cannot be passed as `bispectrum`, because it is not symmetric.
 
 **Sign.** Omega is the curl potential and omega the rotation. The deflection is `alpha = grad phi + (-d_y Omega, d_x
-Omega)` everywhere in this package, with x and y the directions of theta and phi on the sphere, where `alpha_theta + i
-alpha_phi = -eth(phi + i Omega)`. This is the convention of healpy and lenspyx: `sqrt(L(L+1)) (phi_LM, Omega_LM)` are
-the gradient and curl coefficients of the deflection as a spin-1 field, so curl maps and simulations can be exchanged
-with them without changing signs. The rotation is related to Omega as kappa is to phi, and is what a curl estimator with
-`norm="kappa"` measures:
+Omega)` everywhere in this package, on the flat and the full sky. The rotation is related to Omega as kappa is to phi,
+and is what a curl estimator with `norm="kappa"` measures:
 
     omega = -(1/2) lap Omega = L(L+1)/2 Omega = -(d_x alpha_y - d_y alpha_x)/2.
 
-Pratten & Lewis and Robertson & Lewis use `alpha_a = d_a phi + eps_ab d_b Omega`, i.e. `(d_y Omega, -d_x Omega)`, with the
-same relation of omega to Omega. Their Omega and omega are therefore minus those here, and so are quantities with an odd
-number of them, such as this bispectrum; the rotation spectrum is the same.
+Other work uses both signs:
+
+- The same as here: Hirata & Seljak (2003) on the flat sky, also for omega; Namikawa et al. (2012); and healpy and
+  lenspyx, where `sqrt(L(L+1)) (phi_LM, Omega_LM)` are the gradient and curl coefficients of the deflection as a spin-1
+  field, so that curl maps and simulations can be exchanged with them. On the sphere x and y are the directions of theta
+  and phi, and `alpha_theta + i alpha_phi = -eth(phi + i Omega)`.
+- The opposite: Cooray et al. (2005), Pratten & Lewis (2016), Robertson & Lewis (2023) and symlens, with `alpha_a = d_a
+  phi + eps_ab d_b Omega`, i.e. `(d_y Omega, -d_x Omega)`. The relation of omega to Omega is the same, so both are minus
+  those here, and so are quantities with an odd number of them, such as this bispectrum. The rotation spectrum is the same.
+
+For flat maps of the sky, x to the east and y to the north has the orientation of (theta, phi). If x increases to the west
+the map is a mirror image, which changes the sign of Omega and omega.
 
 **Orientation.** The bispectrum has odd parity, so its sign depends on the orientation of the triangle. It is given for
 wavevectors `l1 + l2 + l3 = 0` with `l2 x l3 = l2_x l3_y - l2_y l3_x > 0`, as those of `k.vectors(L1, L2, L3)`. It

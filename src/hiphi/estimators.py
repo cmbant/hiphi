@@ -470,11 +470,12 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
     the inverse covariance.  Cperp (lensing and curl): perpendicular gradient spectra added to the weights as in
     FullSkyBiases (eth^+ and eth^- act on X^w with Cw + i Cperp and Cw - i Cperp, spin basis).
 
-    Sign of the curl: the deflection is grad phi + curl Omega = grad phi + (-d_y Omega, d_x Omega), with (x, y) the
-    directions of (theta, phi) on the sphere, where it is -eth(phi + i Omega).  This is the convention of healpy and
-    lenspyx: sqrt(L(L+1)) (phi_LM, Omega_LM) are the gradient and curl coefficients of the spin-1 deflection.  Pratten &
-    Lewis (2016) and Robertson & Lewis (2023) use the opposite sign, so their curl estimator is minus this one.  With
-    norm="kappa" the estimator measures the rotation omega = -(1/2) lap Omega = L(L+1) Omega / 2, as kappa = -(1/2) lap phi.
+    Sign of the curl: the deflection is grad phi + curl Omega = grad phi + (-d_y Omega, d_x Omega) on the flat and the
+    full sky, with (x, y) the directions of (theta, phi) on the sphere, where it is -eth(phi + i Omega).  This is the
+    convention of Hirata & Seljak (2003), and of healpy and lenspyx: sqrt(L(L+1)) (phi_LM, Omega_LM) are the gradient and
+    curl coefficients of the spin-1 deflection.  Cooray et al. (2005), Pratten & Lewis (2016) and Robertson & Lewis (2023)
+    use the opposite sign, so their curl estimator is minus this one.  With norm="kappa" the estimator measures the
+    rotation omega = -(1/2) lap Omega = L(L+1) Omega / 2, as kappa = -(1/2) lap phi.
 
     F of shape (2, lmax + 1, 3, 3): an estimator of two data maps with these filters, Xbar from map 0 and X^w (the
     gradient leg) from map 1; symmetrize=True: the mean of this and of the one with the maps exchanged."""
