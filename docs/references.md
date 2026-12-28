@@ -44,7 +44,7 @@ Please cite the papers behind the parts you use, as well as `hiphi`.
   realization-dependent subtraction (`maps.rd_bispectrum`).
 - A. Cooray, M. Kamionkowski & R. R. Caldwell, PRD 71, 123527 (2005),
   [astro-ph/0503002](https://arxiv.org/abs/astro-ph/0503002), and M. Robertson & A. Lewis, JCAP 08 (2023) 048,
-  [2303.13313](https://arxiv.org/abs/2303.13313): the curl, and its post-Born bispectra (`LensBispectrum.curl`), both
+  [2303.13313](https://arxiv.org/abs/2303.13313) (use v4, which corrects signs of the published version): the curl, and its post-Born bispectra (`LensBispectrum.curl`), both
   of the opposite sign; T. Namikawa, D. Yamauchi & A. Taruya, JCAP 01 (2012) 007,
   [1110.1718](https://arxiv.org/abs/1110.1718): the curl on the full sky, of the sign used here.
 

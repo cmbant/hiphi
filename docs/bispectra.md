@@ -105,7 +105,8 @@ changes sign for the mirror image or if L2 and L3 are exchanged, and is zero for
     b = 2 (l2.l3) |l2 x l3| / (l2^2 l3^2) [M(L2, L3) - M(L3, L2)],
     M(L, L') = int dchi W(chi)^2 / chi^2 P((L+1/2)/chi) C^kappakappa_L'(chi, chi*),
 
-which is minus Eq. (4.11) of Robertson & Lewis. As for the convergence, the products are those of the full sky:
+which is minus Eq. (4.11) of Robertson & Lewis in its corrected form (arXiv v4; the equation in JCAP and in earlier arXiv
+versions has the wrong sign for their definition of omega). As for the convergence, the products are those of the full sky:
 `l^2 = L(L+1)`, `l2.l3 = [L1(L1+1) - L2(L2+1) - L3(L3+1)]/2` and `|l2 x l3|^2 = l2^2 l3^2 - (l2.l3)^2`.
 
 **Full sky.** The bispectrum of the harmonic coefficients, with 3j symbols (a b c; m m' m''), is
