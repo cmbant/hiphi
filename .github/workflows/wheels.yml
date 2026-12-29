@@ -4,6 +4,7 @@ name: Wheels
 on:
   push:
     tags: ["v*"]
+    branches: [ci-tests]          # (temporary)
   workflow_dispatch:
 
 permissions:
