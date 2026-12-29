@@ -15,9 +15,9 @@ import pytest
 
 from hiphi import estimators as es
 from hiphi.iterative import FlatLensingOp, FlatPixelNoise, WienerFilter, gaussian_beam
-from hiphi.iterative.flatstrip import _StripBlockPrecond, _StripSweepPrecond, make_flat_strip_precond, strip_axes
 from hiphi.iterative.cgsolvers import _solve_harm_pcg_energy, _solve_harm_pcg_energy_batch
-from hiphi.iterative.harmonic import _dot, FIELDS, PerMode
+from hiphi.iterative.flatstrip import _StripBlockPrecond, _StripSweepPrecond, make_flat_strip_precond, strip_axes
+from hiphi.iterative.harmonic import FIELDS, PerMode, _dot
 
 
 def _spec(lmax, snr=1.0, cbb=0.2):
@@ -99,6 +99,7 @@ def test_no_strip_without_edge():
     assert strip_axes(noise) == [] and make_flat_strip_precond(op, noise, S, "T") is None
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields", ["T", "TEB"])
 @pytest.mark.parametrize("shape", ["rectangle", "disc"])
 def test_flat_dual_fcg_matches_data(fields, shape):
@@ -231,6 +232,7 @@ def test_strip_block_without_weak_modes(fields):
         assert e[0] > 0.6 and e[-1] < 1.56, (snr, e[0], e[-1])
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields,case", [("T", "disc"), ("EB", "QU"), ("TEB", "QU"), ("TEB", "no T")])
 def test_tiles_spectrum(fields, case):
     """Dense check of the spectrum of M A for the tiles alone and between the strips: SPD, well conditioned (the
@@ -382,7 +384,7 @@ def test_unequal_qu_weights_and_shared_preconditioner():
 def test_nan_preconditioner_is_not_converged():
     op, noise, S, _ = _setup(16, "T", np.ones((16, 16)))
     b = _rand(op, np.random.default_rng(1), 1)
-    nan = lambda x: x * np.nan                                    # noqa: E731
+    nan = lambda x: x * np.nan
     assert _solve_harm_pcg_energy(op, lambda x: x, nan, b)[2][-1] == np.inf
     assert _solve_harm_pcg_energy_batch(op, lambda x: x, nan, b[None])[2][0][-1] == np.inf
 

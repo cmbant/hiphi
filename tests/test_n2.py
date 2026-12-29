@@ -1,11 +1,10 @@
 """Flat-sky N2: the FFT lattice correlation against the brute-force lattice double sum, and the f2 symmetries."""
 import numpy as np
 import pytest
+from conftest import setup
 
 from hiphi import lensing
 from hiphi.flatsky import FlatN2
-
-from conftest import setup
 
 
 @pytest.fixture(scope="module")
@@ -47,7 +46,7 @@ def ests(cmb):
     from hiphi import Estimator, Leg, Term, spectra
     _, Cg_ext = spectra.matrices(cmb, 1500)
     rng = np.random.default_rng(5)
-    w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)  # noqa: E731
+    w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)
     gen = Estimator([Term(Leg(1, {0: w(), 2: w()}), Leg(-1, {-2: w(), 0: w()}), w())], est("TEB").F)
     return dict(T=est("T"), EB=est("EB"), TEB=est("TEB"), Tc=est("T", True), TEBc=est("TEB", True), gen=gen,
                 Tu=lensing(lmax, Cg * 1.1, est("T").F, "T", Lmax=2 * lmax)), Cg_ext, cmb["pp"]

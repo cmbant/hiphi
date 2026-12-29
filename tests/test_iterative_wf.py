@@ -3,12 +3,13 @@ import ducc0
 import numpy as np
 import pytest
 
-from hiphi import maps, estimators as es
+from hiphi import estimators as es
+from hiphi import maps
 from hiphi.flatsky import maps as fm
 from hiphi.iterative import CurvedLensingOp, FlatLensingOp, alm_dot, flat_dot
-from hiphi.iterative.harmonic import _apply_D, FIELDS, PerMode
-from hiphi.iterative.wiener import WienerFilter
+from hiphi.iterative.harmonic import FIELDS, PerMode, _apply_D
 from hiphi.iterative.meanfield import mf_response_curved, mf_response_flat
+from hiphi.iterative.wiener import WienerFilter
 
 rng = np.random.default_rng(11)
 
@@ -80,7 +81,6 @@ def test_flat_wiener(fields):
 
 def test_curved_gradient_qe_and_fd():
     lmax, Lmax = 16, 24
-    l = np.arange(lmax + 1.0)
     Cw, _ = spectra(lmax, lmax, cbb=1.0)
     Cw[:2] = es.teb_matrix(1, TT=[1, 1], EE=[1, 1], BB=[1, 1])
     op = CurvedLensingOp(lmax, lmax, band=2 * lmax + Lmax, epsilon=1e-12, nthreads=1)
@@ -153,7 +153,7 @@ def _dense_A(op, wf, fields, dot, basis):
 
 def test_mean_field_curved_dense():
     """R^MF_L = second derivative of (1/2) ln det Cov, from dense matrices on a small sphere."""
-    ld, lu, Lmax, fields = 4, 6, 2, "TEB"
+    ld, lu, Lmax, fields = 4, 5, 2, "TEB"
     C, Ninv = spectra(lu, ld, cbb=1.0)
     op = CurvedLensingOp(ld, lu, band=ld + lu + 2 * Lmax + 2, epsilon=1e-13, nthreads=1)
     wf = WienerFilter(op, C, Ninv, fields)

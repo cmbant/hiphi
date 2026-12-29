@@ -1732,9 +1732,9 @@ static inline int in_band(const EstDataReal *E, double x, double y) {
 /* Up to VL points with nv numbers each; vb_add returns 1 when the batch is full, and vb_pad fills the unused lanes with
    the first point and zero for the last number (the weight, where there is one). */
 #define VB_MAX 6
-typedef struct { int n; long id[VL]; double v[VB_MAX][VL]; } VBatch;
+typedef struct { int n; int64_t id[VL]; double v[VB_MAX][VL]; } VBatch;
 
-static inline int vb_add(VBatch *b, long id, int nv, const double *v) {
+static inline int vb_add(VBatch *b, int64_t id, int nv, const double *v) {
     for (int j = 0; j < nv; j++) b->v[j][b->n] = v[j];
     b->id[b->n] = id;
     return ++b->n == VL;
@@ -1884,7 +1884,7 @@ int t0u_real_c(int nl, const double *lv, const double *w, double L1x, double L1y
 
 /* The points of r2u_real_c: rotated weights h (as v_rot) and wavevectors in arrays buf[0 ... 7][a], and the terms of f2 with the CMB
    modes l and l - L1, which are v1_a v2_b M_ab for all lens modes: sums of the tensor (Mxx, Mxy, Myy) */
-AINL void r2u_batch(int na, long a, int n, const double *lv, const double *Gw, double L1x, double L1y, const SpecDataReal *S,
+AINL void r2u_batch(int na, int64_t a, int n, const double *lv, const double *Gw, double L1x, double L1y, const SpecDataReal *S,
                     double *const *buf, double *M) {
     double x[VL] = {0}, y[VL] = {0}, g[9][VL] = {{0}};
     for (int k = 0; k < n; k++) {
@@ -2122,7 +2122,7 @@ static inline double ring_legs(const double *l, const double *q, const double *p
 }
 
 /* x: the six legs of each point (12 numbers), the lens modes and the weights */
-typedef struct { int n; long id[VL]; double x[6][2][VL], q[2][VL], p[2][VL], w[VL]; } RingBatch;
+typedef struct { int n; int64_t id[VL]; double x[6][2][VL], q[2][VL], p[2][VL], w[VL]; } RingBatch;
 
 AINL void ring_batch(int na, RingBatch *b, const EstDataReal *const *E, const SpecDataReal *S, double *g, double *bs) {
     VLeg x[6], y;
@@ -2156,21 +2156,21 @@ AINL void ring_batch(int na, RingBatch *b, const EstDataReal *const *E, const Sp
     b->n = 0;
 }
 
-int ring_lensed_real_c(long n, const double *l, const double *q, const double *p, const double *V, const EstDataReal *const *E,
+int ring_lensed_real_c(int64_t n, const double *l, const double *q, const double *p, const double *V, const EstDataReal *const *E,
                        const SpecDataReal *S, double *g, double *b, int nthreads) {
     const int na = S->na;
     #pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads)
-    for (long ib = 0; ib < n; ib += NBLOCK) {
-        long end = (ib + NBLOCK < n) ? ib + NBLOCK : n;
+    for (int64_t ib = 0; ib < n; ib += NBLOCK) {
+        int64_t end = (ib + NBLOCK < n) ? ib + NBLOCK : n;
         RingBatch B = {.n = 0};
-        for (long k = ib; k < end; k++) { g[k] = 0.0; if (b) b[k] = 0.0; }
+        for (int64_t k = ib; k < end; k++) { g[k] = 0.0; if (b) b[k] = 0.0; }
         for (int i = 0; i < 3; i++) {
             const EstDataReal *e[3] = {E[i], E[(i + 1) % 3], E[(i + 2) % 3]};
             const double *v[3] = {V + 2 * i, V + 2 * ((i + 1) % 3), V + 2 * ((i + 2) % 3)};
             const double lo[3] = {e[0]->rmin2, e[1]->rmin2, e[2]->rmin2}, hi[3] = {e[0]->rmax2, e[1]->rmax2, e[2]->rmax2};
             double *bs = i ? NULL : b;
-            for (long ic = 6 * ib; ic < 6 * end; ic++) {
-                long k = ic / 6;
+            for (int64_t ic = 6 * ib; ic < 6 * end; ic++) {
+                int64_t k = ic / 6;
                 double x[6][2], wt = ring_legs(l + 2 * k, q + 2 * k, p + 2 * k, v, ic % 6, lo, hi, x);
                 if (wt > 0.0) {
                     int j = B.n++;
@@ -2208,13 +2208,13 @@ static inline void mat_mul_c(int na, const double complex *A, const double compl
 }
 
 /* The same in the complex spin basis, for any spectra and estimators: the real part of (phr + i phi) times the ring. */
-int ring_lensed_c(long n, const double *l, const double *q, const double *p, const double *V, const EstData *const *E,
+int ring_lensed_c(int64_t n, const double *l, const double *q, const double *p, const double *V, const EstData *const *E,
                   const SpecData *S, double phr, double phi, double *g, double *b, int nthreads) {
     int status = 0;
     int na = S->na, nn = na * na;
 
     #pragma omp parallel for schedule(dynamic, 256) num_threads(nthreads) reduction(|:status)
-    for (long k = 0; k < n; k++) {
+    for (int64_t k = 0; k < n; k++) {
         double qx = q[2 * k], qy = q[2 * k + 1], px = p[2 * k], py = p[2 * k + 1];
         double sum = 0.0, sumb = 0.0;
         for (int ic = 0; ic < 18; ic++) {
@@ -2303,14 +2303,14 @@ static inline void n2_u_spin(double c, double s, int na, const int *ca, zc u[N2_
    is_grad: H is the gradient spectra (top + 1, na, na), H_ab = p_a p_b C, and H12 (np, 2, na * na) is C in the spin basis;
    otherwise H (top + 1, 3, na, na) is the tensor in the frame of p (columns xx, xy, yy, over p^2) and
    H12 (np, 2, 3 * na * na) its components in the fixed frame. */
-int n2_prep_h_c(long np, int na, const int *ca, const double *l1, const double *l2,
-                double shift, long top, const zc *H, int is_grad, zc *H12)
+int n2_prep_h_c(int64_t np, int na, const int *ca, const double *l1, const double *l2,
+                double shift, int64_t top, const zc *H, int is_grad, zc *H12)
 {
     if (na > N2_MAX) return 1;
     const int nn = na * na;
     const int hstride = is_grad ? nn : 3 * nn;
     const int ns = l2 != NULL ? 2 : 1;
-    for (long n = 0; n < np; n++) {
+    for (int64_t n = 0; n < np; n++) {
         const double xs[2] = {l1[n], l2 != NULL ? l2[n] : 0.0};
         const double ys[2] = {l1[np + n], l2 != NULL ? l2[np + n] : 0.0};
         for (int s = 0; s < ns; s++) {
@@ -2322,7 +2322,7 @@ int n2_prep_h_c(long np, int na, const int *ca, const double *l1, const double *
                 continue;
             }
             const double tc = t > 0.0 ? t : 0.0;
-            long i0 = (long)tc;
+            int64_t i0 = (int64_t)tc;
             if (i0 > top - 1) i0 = top > 0 ? top - 1 : 0;
             const double f = tc - i0, f1 = 1.0 - f;
             const double inv = 1.0 / r, c = px * inv, sn = py * inv;
@@ -2367,13 +2367,13 @@ int n2_prep_h_c(long np, int na, const int *ca, const double *l1, const double *
 }
 
 /* v[b][i][j] += sgn q_a H_ab^{ij}(p) in the spin basis (FlatN2._QH), with H as in n2_prep_h_c. */
-static inline void n2_qh(double px, double py, const double *q, double shift, long top, const zc *H, int is_grad,
+static inline void n2_qh(double px, double py, const double *q, double shift, int64_t top, const zc *H, int is_grad,
                               int na, const int *ca, double sgn, zc v[2][N2_MAX][N2_MAX])
 {
     const double r = sqrt(px * px + py * py), t = r - shift;
     if (t > top || r == 0.0) return;
     const double tc = t > 0.0 ? t : 0.0;
-    long i0 = (long)tc;
+    int64_t i0 = (int64_t)tc;
     if (i0 > top - 1) i0 = top > 0 ? top - 1 : 0;
     const double f = tc - i0, f1 = 1.0 - f;
     const int nn = na * na;
@@ -2430,8 +2430,8 @@ static inline void n2_qh(double px, double py, const double *q, double shift, lo
    the functions of l1 (the links F_A and F_B of FlatN2._sides); 1: those of l3 (H_A and H_B, and the conjugate phases).
    H12: from n2_prep_h_c.  out_self (n_self, 7, np): the real (sig_self = 1) or imaginary (-1) parts for the spin pairs
    (pi_s, pj_s);  out_can (n_can, 7, np): complex, for the pairs (pi_c, pj_c);  both in single precision if single. */
-int n2_links_c(long np, int na, const int *ca, const double *l1, const double *l2, const zc *u1, const zc *u2, const zc *g,
-               const double *q, double shift, long top, const zc *H, int is_grad, const zc *H12, int yside,
+int n2_links_c(int64_t np, int na, const int *ca, const double *l1, const double *l2, const zc *u1, const zc *u2, const zc *g,
+               const double *q, double shift, int64_t top, const zc *H, int is_grad, const zc *H12, int yside,
                int n_self, const int *pi_s, const int *pj_s, int sig_self, void *out_self,
                int n_can, const int *pi_c, const int *pj_c, void *out_can, int single)
 {
@@ -2439,7 +2439,7 @@ int n2_links_c(long np, int na, const int *ca, const double *l1, const double *l
     const int s2 = yside ? 5 : 3, s3 = yside ? 3 : 5;
     if (na > N2_MAX) return 1;
     const int nn = na * na, hstride = is_grad ? nn : 3 * nn;
-    for (long n = 0; n < np; n++) {
+    for (int64_t n = 0; n < np; n++) {
         zc V[2][2][N2_MAX][N2_MAX], F[2][2][N2_MAX][N2_MAX], G[2][N2_MAX][N2_MAX], K[2][N2_MAX][N2_MAX];
         zc gn[N2_MAX][N2_MAX], w[2][N2_MAX];
         const double x[2] = {l1[n], l2[n]}, y[2] = {l1[np + n], l2[np + n]};
@@ -2497,7 +2497,7 @@ int n2_links_c(long np, int na, const int *ca, const double *l1, const double *l
                 v[s3 + d] = K[d][i][j] * w[0][i];
             }
             for (int m = 0; m < 7; m++) {
-                const long o = (7L * r + m) * np + n;
+                const int64_t o = (7 * (int64_t)r + m) * np + n;
                 if (self) {
                     const double t = sig_self == 1 ? creal(v[m]) : cimag(v[m]);
                     if (single) ((float *)out_self)[o] = (float)t;
@@ -2519,21 +2519,21 @@ int n2_links_c(long np, int na, const int *ca, const double *l1, const double *l
    out4[t] = sum_bd W_bd (X2_b Y2_d + X3_d Y3_b) for X4[t], Y4[t] = (X2_x, X2_y, X3_x, X3_y) (4, nx, ny), with conj(Y(-k)) in
    place of Y(k) if refl[t].  Complex arrays as pairs of real numbers. */
 #define N2_SUM(name, real)                                                                                             \
-int name(long nx, long ny, const real *W, int n1, const real *const *X1, const real *const *Y1, double *out1,          \
+int name(int64_t nx, int64_t ny, const real *W, int n1, const real *const *X1, const real *const *Y1, double *out1,          \
          int n4, const real *const *X4, const real *const *Y4, const int *refl, double *out4)                          \
 {                                                                                                                      \
-    const long pl = 2 * nx * ny, nr = 2 * ny;                                                                          \
+    const int64_t pl = 2 * nx * ny, nr = 2 * ny;                                                                          \
     real yb[4 * nr];                                                                                                   \
     for (int t = 0; t < 2 * n1; t++) out1[t] = 0;                                                                      \
     for (int t = 0; t < 2 * n4; t++) out4[t] = 0;                                                                      \
-    for (long r = 0; r < nx; r++) {                                                                                    \
-        const long o = r * nr;                                                                                         \
+    for (int64_t r = 0; r < nx; r++) {                                                                                    \
+        const int64_t o = r * nr;                                                                                         \
         const real *w0 = W + o, *w1 = w0 + pl, *w2 = w1 + pl;                                                          \
         for (int t = 0; t < n1; t++) {                                                                                 \
             const real *x0 = X1[t] + o, *x1 = x0 + pl, *x2 = x1 + pl, *y = Y1[t] + o;                                  \
             double sr = 0, si = 0;                                                                                     \
             _Pragma("omp simd reduction(+:sr,si)")                                                                     \
-            for (long k = 0; k < nr; k += 2) {                                                                         \
+            for (int64_t k = 0; k < nr; k += 2) {                                                                         \
                 real vr = w0[k] * x0[k] - w0[k + 1] * x0[k + 1] + w1[k] * x1[k] - w1[k + 1] * x1[k + 1]                \
                           + w2[k] * x2[k] - w2[k + 1] * x2[k + 1];                                                     \
                 real vi = w0[k] * x0[k + 1] + w0[k + 1] * x0[k] + w1[k] * x1[k + 1] + w1[k + 1] * x1[k]                \
@@ -2553,7 +2553,7 @@ int name(long nx, long ny, const real *W, int n1, const real *const *X1, const r
                     real *b = yb + m * nr;                                                                             \
                     b[0] = y[0];                                                                                       \
                     b[1] = -y[1];                                                                                      \
-                    for (long k = 1; k < ny; k++) {                                                                    \
+                    for (int64_t k = 1; k < ny; k++) {                                                                    \
                         b[2 * k] = y[2 * (ny - k)];                                                                    \
                         b[2 * k + 1] = -y[2 * (ny - k) + 1];                                                           \
                     }                                                                                                  \
@@ -2562,7 +2562,7 @@ int name(long nx, long ny, const real *W, int n1, const real *const *X1, const r
             }                                                                                                          \
             double sr = 0, si = 0;                                                                                     \
             _Pragma("omp simd reduction(+:sr,si)")                                                                     \
-            for (long k = 0; k < nr; k += 2) {                                                                         \
+            for (int64_t k = 0; k < nr; k += 2) {                                                                         \
                 real x0r = x0[k], x0i = x0[k + 1], x1r = x1[k], x1i = x1[k + 1];                                       \
                 real x2r = x2[k], x2i = x2[k + 1], x3r = x3[k], x3i = x3[k + 1];                                       \
                 real y0r = y0[k], y0i = y0[k + 1], y1r = y1[k], y1i = y1[k + 1];                                       \
@@ -2608,7 +2608,7 @@ static inline int bspline3_nak(double f, int n, double w[4])
     return i;
 }
 
-int tab_bispec_eval_c(long npts, const double *L1, const double *L2, const double *L3,
+int tab_bispec_eval_c(int64_t npts, const double *L1, const double *L2, const double *L3,
                       int nb, int ns, int nu, double Lmin, double Lmax, double slope, double shift,
                       const double *coef, double *out, int nthreads)
 {
@@ -2618,9 +2618,9 @@ int tab_bispec_eval_c(long npts, const double *L1, const double *L2, const doubl
     const double a_lo = Lmin * (1.0 - 1e-12);
     const double c_hi = Lmax * (1.0 + 1e-12);
     const double ns1 = (double)(ns - 1), nu1 = (double)(nu - 1);
-    const long nu2 = (long)(nu + 2), sn = (long)(ns + 2) * nu2;
+    const int64_t nu2 = (int64_t)(nu + 2), sn = (int64_t)(ns + 2) * nu2;
     #pragma omp parallel for schedule(static) num_threads(nthreads) if(nthreads > 1 && npts >= 4096)
-    for (long k = 0; k < npts; k++) {
+    for (int64_t k = 0; k < npts; k++) {
         double a = L1[k], b = L2[k], c = L3[k];
         if (a > b) { double t = a; a = b; b = t; }
         if (b > c) { double t = b; b = c; c = t; }
@@ -2643,10 +2643,10 @@ int tab_bispec_eval_c(long npts, const double *L1, const double *L2, const doubl
         int i2 = bspline3_nak(f2, nu, w2);
         double val = 0.0;
         for (int p0 = 0; p0 < 4; p0++) {
-            const double *c0 = coef + (long)(i0 + p0) * sn;
+            const double *c0 = coef + (int64_t)(i0 + p0) * sn;
             double s0 = 0.0;
             for (int p1 = 0; p1 < 4; p1++) {
-                const double *c1 = c0 + (long)(i1 + p1) * nu2 + i2;
+                const double *c1 = c0 + (int64_t)(i1 + p1) * nu2 + i2;
                 s0 += w1[p1] * (w2[0] * c1[0] + w2[1] * c1[1] + w2[2] * c1[2] + w2[3] * c1[3]);
             }
             val += w0[p0] * s0;
@@ -2665,17 +2665,17 @@ int tab_bispec_eval_c(long npts, const double *L1, const double *L2, const doubl
    X3_0, X3_1] and 6 y-side fields [Y4_00, Y4_01, Y4_10, Y4_11, Y2_0, Y2_1] for each spin pair (self_pairs as real/imag
    scalars for r2c FFTs, canon/general pairs as complex).  When gy == NULL (auto-spectrum with Hermitian spectra),
    gyn = conj(gxn) and y4n = -conj(gan) are computed directly without loading gy or Y4a.  H2 has stride 1 * hstride. */
-int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, const zc *u2,
+int n32_links_c(int64_t np, int na, const int *ca, const double *l2, const zc *u1, const zc *u2,
                 const zc *gx, const zc *gy, const zc *GA, const zc *Y4a,
-                const double *q, double shift, long top, const zc *H, int is_grad, const zc *H2,
+                const double *q, double shift, int64_t top, const zc *H, int is_grad, const zc *H2,
                 int n_self, const int *pi_s, const int *pj_s, int sig_x, int sig_y, void *out_xs, void *out_ys,
                 int n_can, const int *pi_c, const int *pj_c, void *out_xc, void *out_yc, int single)
 {
     if (na > N2_MAX) return 1;
     const int nn = na * na, hstride = is_grad ? nn : 3 * nn;
     const int is_auto = (gy == NULL);
-    for (long n = 0; n < np; n++) {
-        zc V0[2][N2_MAX][N2_MAX], VF[2][N2_MAX][N2_MAX], VH[2][N2_MAX][N2_MAX];
+    for (int64_t n = 0; n < np; n++) {
+        zc V0[2][N2_MAX][N2_MAX] = {0}, VF[2][N2_MAX][N2_MAX], VH[2][N2_MAX][N2_MAX];
         zc FB[2][N2_MAX][N2_MAX], HB[2][N2_MAX][N2_MAX];
         zc ux[N2_MAX], cu1[N2_MAX], u2n[N2_MAX], cu2[N2_MAX];
         zc gxn[N2_MAX][N2_MAX], gyn[N2_MAX][N2_MAX];
@@ -2707,7 +2707,7 @@ int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, 
             u2n[i] = u2[i * np + n];
             cu2[i] = conj(u2n[i]);
             for (int j = 0; j < na; j++) {
-                const long idx = (i * na + j) * np + n;
+                const int64_t idx = (i * na + j) * np + n;
                 gxn[i][j] = gx[idx];
                 gan[0][i][j] = GA[idx];
                 gan[1][i][j] = GA[nn * np + idx];
@@ -2753,7 +2753,7 @@ int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, 
             vy[4] *= cu1[pi];
             vy[5] *= cu1[pi];
             for (int m = 0; m < 6; m++) {
-                const long o = (6L * r + m) * np + n;
+                const int64_t o = (6 * (int64_t)r + m) * np + n;
                 if (self) {
                     const double tx = sig_x == 1 ? creal(vx[m]) : cimag(vx[m]);
                     const double ty = sig_y == 1 ? creal(vy[m]) : cimag(vy[m]);
@@ -2781,7 +2781,7 @@ int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, 
    X2 = (X2_0, X2_1), Y3 = (Y3_0, Y3_1).  When Y1 == NULL (auto-spectrum), Y1 = conj(X4) and Y3 = -conj(X2). */
 #define N32_SUM_INNER(real, Y1_LOAD, Y3_LOAD)                                                                          \
     _Pragma("omp simd reduction(+:sr,si)")                                                                             \
-    for (long k = 0; k < nr; k += 2) {                                                                                 \
+    for (int64_t k = 0; k < nr; k += 2) {                                                                                 \
         real x4r = x4[k], x4i = x4[k + 1];                                                                             \
         real x20r = x20[k], x20i = x20[k + 1], x21r = x21[k], x21i = x21[k + 1];                                       \
         Y1_LOAD                                                                                                        \
@@ -2811,15 +2811,15 @@ int n32_links_c(long np, int na, const int *ca, const double *l2, const zc *u1, 
     }
 
 #define N32_SUM(name, real)                                                                                            \
-int name(long nx, long ny, const real *W, int npairs,                                                                  \
+int name(int64_t nx, int64_t ny, const real *W, int npairs,                                                                  \
          const real *const *X16, const real *const *Y1, const real *const *X4, const real *const *Y46,                 \
          const real *const *X2, const real *const *Y3, double *out)                                                    \
 {                                                                                                                      \
-    const long pl = 2 * nx * ny, nr = 2 * ny;                                                                          \
+    const int64_t pl = 2 * nx * ny, nr = 2 * ny;                                                                          \
     const int is_auto = (Y1 == NULL);                                                                                  \
     for (int t = 0; t < 2 * npairs; t++) out[t] = 0;                                                                   \
-    for (long r = 0; r < nx; r++) {                                                                                    \
-        const long o = r * nr;                                                                                         \
+    for (int64_t r = 0; r < nx; r++) {                                                                                    \
+        const int64_t o = r * nr;                                                                                         \
         const real *w0 = W + o, *w1 = w0 + pl, *w2 = w1 + pl, *w3 = w2 + pl;                                           \
         for (int t = 0; t < npairs; t++) {                                                                             \
             const real *x10 = X16[t] + o, *x11 = x10 + pl, *x12 = x11 + pl, *x13 = x12 + pl;                           \
@@ -2853,7 +2853,7 @@ N32_SUM(n32_sum_d, double)
 /* Region where P is smallest (FlatN32.ring_P): evaluates symmetrized G_x(l1, l2), conj(G_y(l3, l4)), f1(l1, l3) (with
    Cresp and optional Cperp), and contracts with J[n, j, k] over the lattice points l2, l4. */
 static inline void n32_pv(double lx, double ly, double r, double complex e, double Px, double Py,
-                          double shift, int na, const int *ca, long lr_g, const zc *Cg, long lr_p, const zc *Cp,
+                          double shift, int na, const int *ca, int64_t lr_g, const zc *Cg, int64_t lr_p, const zc *Cp,
                           zc u[N2_MAX], zc pv[N2_MAX][N2_MAX])
 {
     const double t = r - shift;
@@ -2865,7 +2865,7 @@ static inline void n32_pv(double lx, double ly, double r, double complex e, doub
         for (int j = 0; j < na; j++) pv[i][j] = 0.0;
     if (t <= (double)lr_g) {
         const double tc = t > 0.0 ? t : 0.0;
-        long i0 = (long)tc;
+        int64_t i0 = (int64_t)tc;
         if (i0 > lr_g - 1) i0 = lr_g > 0 ? lr_g - 1 : 0;
         const double f = tc - i0, f1 = 1.0 - f;
         const zc *c0 = Cg + i0 * nn, *c1 = Cg + (i0 < lr_g ? i0 + 1 : i0) * nn;
@@ -2877,7 +2877,7 @@ static inline void n32_pv(double lx, double ly, double r, double complex e, doub
     }
     if (Cp != NULL) {
         const double tc = t < 0.0 ? 0.0 : (t > (double)lr_p ? (double)lr_p : t);
-        long i0 = (long)tc;
+        int64_t i0 = (int64_t)tc;
         if (i0 > lr_p - 1) i0 = lr_p > 0 ? lr_p - 1 : 0;
         const double f = tc - i0, f1 = 1.0 - f;
         const zc *c0 = Cp + i0 * nn, *c1 = Cp + (i0 < lr_p ? i0 + 1 : i0) * nn;
@@ -2892,10 +2892,10 @@ static inline void n32_pv(double lx, double ly, double r, double complex e, doub
             if (i != j) pv[i][j] *= conj(u[i]) * u[j];
 }
 
-int n32_ring_P_c(long npts, const double *l2x, const double *l2y, const double *l4x, const double *l4y,
+int n32_ring_P_c(int64_t npts, const double *l2x, const double *l2y, const double *l4x, const double *l4y,
                  double Lx, double Px, double Py, double shift, double dl,
                  const EstData *Ex, const EstData *Ey,
-                 int na, const int *ca, long lr_g, const zc *Cg, long lr_p, const zc *Cp,
+                 int na, const int *ca, int64_t lr_g, const zc *Cg, int64_t lr_p, const zc *Cp,
                  const zc *J, double *out_re, double *out_im)
 {
     if (na > N2_MAX) return 1;
@@ -2905,7 +2905,7 @@ int n32_ring_P_c(long npts, const double *l2x, const double *l2y, const double *
         *out_re = 0.0; *out_im = 0.0;
         return 0;
     }
-    for (long n = 0; n < npts; n++) {
+    for (int64_t n = 0; n < npts; n++) {
         const double x2 = l2x[n], y2 = l2y[n], x4 = l4x[n], y4 = l4y[n];
         const double x1 = Lx - x2, y1 = -y2, x3 = Lx - x4, y3 = -y4;
         double r1, r3;

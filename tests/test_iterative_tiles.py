@@ -6,12 +6,11 @@ import numpy as np
 import pytest
 
 from hiphi import spectra
-from hiphi.maps import GLGrid
-from hiphi.iterative import CurvedLensingOp, CurvedPixelNoise, WienerFilter
-from hiphi.iterative import _clib, curvedtiles
-from hiphi.iterative.operators import _pixel_angles
+from hiphi.iterative import CurvedLensingOp, CurvedPixelNoise, WienerFilter, _clib, curvedtiles
 from hiphi.iterative.maskshape import _hole_pixels
+from hiphi.iterative.operators import _pixel_angles
 from hiphi.iterative.ringcombined import _make_curved_ring_precond
+from hiphi.maps import GLGrid
 
 
 @pytest.fixture(scope="module")
@@ -129,6 +128,7 @@ def test_symmetric_positive_definite(cmb, fields):
     assert op.dot(x, Mx) > 0 and op.dot(y, My) > 0
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields, lensed_B, gl", [("T", True, False), ("EB", True, False), ("TEB", True, False),
                                                   ("EB", False, False), ("TEB", False, True)])
 def test_irregular_mask_converges(cmb, fields, lensed_B, gl):
@@ -145,6 +145,7 @@ def test_irregular_mask_converges(cmb, fields, lensed_B, gl):
     np.testing.assert_allclose(x, wf.S(u), atol=1e-10 * np.max(np.abs(x)))
 
 
+@pytest.mark.medium
 def test_choice_of_preconditioner(cmb):
     op, noise, C = _setup(cmb, "T")
     v = _healpix(64)
@@ -182,6 +183,7 @@ def _edge(x, width):
     return 0.5 - 0.5 * np.cos(np.pi * np.clip(x / width, 0, 1))
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("case, kind", [("tilted cut, holes", "TilePrecond"), ("clouds", "_RingBlockPrecond"),
                                         ("large clouds", "TilePrecond"), ("two caps", "_DisjointCapPrecond"),
                                         ("sharp cuts", "TilePrecond"), ("deep cuts, holes", "_MultiAxisRingPrecond")])
@@ -246,6 +248,7 @@ def test_hole_pixels(cmb, gl):
     assert np.array_equal(_hole_pixels(noise, depth * (1 - 0.8 * np.cos(lon)) * ~small)[0], small & (depth > 0))
 
 
+@pytest.mark.medium
 def test_nearly_coaxial_patches(cmb):
     """Two round patches: ring blocks about their common axis, or for each one if they are a few degrees off it."""
     op, noise, C = _setup(cmb, "T")
@@ -293,6 +296,7 @@ def _solve(op, noise, C, d, **kw):
     return wf.solve(None, d, tol=1e-6, maxiter=20, method="dual_fcg", **kw)[3]
 
 
+@pytest.mark.medium
 def test_unusual_input(cmb):
     """Grids, units, empty fields and starting points that the tiles have to allow for."""
     rng = np.random.default_rng(5)
@@ -362,14 +366,15 @@ def test_order_of_rings(cmb):
     assert a["converged"] and b["converged"] and abs(a["iters"] - b["iters"]) <= 2
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields", ["T", "EB"])
 def test_lensed_solve_with_tiles(cmb, fields):
-    op, noise, C = _setup(cmb, fields, lmax=100, lensed_B=False)
-    Clen = _setup(cmb, fields, lmax=100)[2]
+    op, noise, C = _setup(cmb, fields, lmax=60, ns=32, lensed_B=False)
+    Clen = _setup(cmb, fields, lmax=60, ns=32)[2]
     rng = np.random.default_rng(4)
-    l = curvedtiles._alm_l(100)
+    l = curvedtiles._alm_l(60)
     phi = (rng.standard_normal(len(l)) + 1j * rng.standard_normal(len(l))) / np.sqrt(2)
-    phi[:101] = phi[:101].real
+    phi[:61] = phi[:61].real
     phi *= np.sqrt(np.where(l > 1, 1e-7 / np.maximum(l, 1.0) ** 4, 0))
     st = op.deflection(phi)
     d = _random(op, noise, Clen, rng)

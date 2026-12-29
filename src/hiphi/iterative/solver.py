@@ -42,12 +42,12 @@ from ..flatsky.maps import _interp, _interp_matrix, annular_power
 from ..maps import CapGrid, GLGrid, alm_power, gaussian_alm, packed_index, ring_adjoint, ring_synthesis, truncate_alm
 from ..reconstruction import _check_input_spectra, norm_factor
 from .flatband import Band
-from .operators import CapLensingOp, CurvedLensingOp, FlatLensingOp, _cut
-from .harmonic import FIELDS, PerMode
-from .wiener import WienerFilter
-from .meanfield import MCMeanField, MeanFieldError, MeanFieldFunctional, mc_mean_field, mf_response_curved, mf_response_flat, _stream
-from .noise import IsotropicNoise, PatchPixelNoise, enclosing_circle
 from .flatstrip import _depth_range, strip_axes, strip_footprint_ok
+from .harmonic import FIELDS, PerMode
+from .meanfield import MCMeanField, MeanFieldError, MeanFieldFunctional, _stream, mc_mean_field, mf_response_curved, mf_response_flat
+from .noise import IsotropicNoise, PatchPixelNoise, enclosing_circle
+from .operators import CapLensingOp, CurvedLensingOp, FlatLensingOp, _cut
+from .wiener import WienerFilter
 
 
 class _Tagged(np.ndarray):
@@ -435,7 +435,7 @@ class MAPLensing:
             RF = RF_full if noise.is_isotropic else mf_response_curved(self.C, F0_obs, Lmax, fields)[2]
             lidx = packed_index(Lmax)[0]
             keep = (lidx >= 1) & (clpp[lidx] > 0)
-            per = lambda a: np.where(keep, np.asarray(a)[lidx], 0.0)     # noqa: E731
+            per = lambda a: np.where(keep, np.asarray(a)[lidx], 0.0)
             self._lidx = lidx
         else:
             Rmf, _, RF_full = mf_response_flat(self.op, self.C, F0_mf, fields, Ninv=Ninv_mf)
@@ -443,7 +443,7 @@ class MAPLensing:
             t = self.op.t
             cpp_t = _interp(clpp, t, band=True)
             keep = self.op.band_phi(Lmax) & (t >= 0.5) & (cpp_t > 0)
-            per = lambda a: np.where(keep, a, 0.0)                         # noqa: E731
+            per = lambda a: np.where(keep, a, 0.0)
         self.keep = keep
         self._tracer_model = None if tracers is None else self._tracer_matrices(clpp)
         if tracers is not None:                                    # power of the lenses given the tracers
@@ -508,7 +508,7 @@ class MAPLensing:
                 RF_c = RF_c_full if noise.is_isotropic else mf_response_curved(self.C, F0_obs, Lmax, fields, curl=True)[2]
                 RF_c_mode = np.asarray(RF_c)[lidx]
                 keep_c = (lidx >= 1) & (cloo_arr[lidx] > 0) & (RF_c_mode > 0)
-                per_c = lambda a: np.where(keep_c, np.asarray(a)[lidx], 0.0)  # noqa: E731
+                per_c = lambda a: np.where(keep_c, np.asarray(a)[lidx], 0.0)
                 coo_mode = per_c(cloo_arr)
             else:
                 Rmf_c, _, RF_c_full = mf_response_flat(self.op, self.C, F0_mf, fields, Ninv=Ninv_mf, curl=True)
@@ -516,7 +516,7 @@ class MAPLensing:
                     self.op, self.C, F0_obs, fields, Ninv=Ninv_obs, curl=True)[2]
                 coo_t = _interp(cloo_arr, self.op.t, band=True)
                 keep_c = self.op.band_phi(Lmax) & (self.op.t >= 0.5) & (coo_t > 0) & (RF_c > 0)
-                per_c = lambda a: np.where(keep_c, a, 0.0)                    # noqa: E731
+                per_c = lambda a: np.where(keep_c, a, 0.0)
                 coo_mode = np.where(keep_c, coo_t, 0.0)
             self.keep_curl = keep_c
             self.prior_curl = np.where(keep_c, 1.0 / np.where(keep_c, coo_mode, 1.0), 0.0)
@@ -1073,7 +1073,7 @@ class MAPLensing:
         if self.sky == "full":
             if x.ndim != 1:
                 raise ValueError(f"{name} must be packed alm on the full sky")
-            return x, int(round((np.sqrt(8 * len(x) + 1) - 3) / 2))
+            return x, round((np.sqrt(8 * len(x) + 1) - 3) / 2)
         if x.shape != (self.op.n, self.op.n):
             raise ValueError(f"{name} must be an ({self.op.n}, {self.op.n}) Fourier grid on the flat sky")
         nz = np.abs(x) > 0

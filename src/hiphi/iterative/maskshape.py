@@ -379,7 +379,7 @@ def _hole_pixels(noise, ninv, edge=0.3, empty=0.03):
     for i, (a, n) in enumerate(zip(rs, nphi)):
         w = ninv[a:a + n]
         on = w > 0
-        if not np.any(on) or np.all(on) and w.min() == w.max():
+        if not np.any(on) or (np.all(on) and w.min() == w.max()):
             continue
         med = np.median(w[on])
         lo = w < edge * med
@@ -484,4 +484,3 @@ def _ring_blocks_fail(noise, caps, axes=None, comps=None, limit=1.0):
         if len(p) and np.max(radius(p, miss)) > limit * unit:
             return True
     return False
-

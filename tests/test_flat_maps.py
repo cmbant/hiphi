@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from hiphi import estimators as es
-from hiphi.flatsky.maps import qe_flat, lgrid, _interp, spin_components
+from hiphi.flatsky.maps import _interp, lgrid, qe_flat, spin_components
 
 
 def _direct(est, T, E, B, box, Ls, shift=0.5):
@@ -142,6 +142,7 @@ def test_flat_no_reference_cycles():
     """FlatSkyBiases.N0u and response leave no reference cycles, which would keep their large work arrays alive
     until a garbage-collection pass (a recursive closure once grew the memory by ~200 MB per multipole)."""
     import gc
+
     import hiphi
     lmax = 200
     l = np.arange(lmax + 1.0)
@@ -240,6 +241,7 @@ def test_qe_flat_conjugate_groups(cmb):
         assert all(np.allclose(b, a, rtol=1e-12, atol=1e-13 * np.max(np.abs(a))) for a, b in zip(x0, x1))
 
 
+@pytest.mark.medium
 def test_mc_n1_flat(cmb):
     """Monte Carlo N1 (mc_n1_flat) of deep polarization, where N1 is 10-20% of N0, agrees with the analytic N1
     within the simulation noise and detects it; lenses to 2 lmax, the modes that source N1."""
@@ -276,7 +278,6 @@ def test_mc_n1_flat(cmb):
         mc_n1_flat(rec, [], [], box, edges)
     with pytest.raises(ValueError, match="group"):
         mc_n1_flat(rec, same, diff, box, edges, group=0)
-
 
 
 def test_flat_response_lattice(cmb):
@@ -360,6 +361,7 @@ def test_flat_response_shared(cmb, monkeypatch):
     reconstruction."""
     import gc
     import weakref
+
     import hiphi
     from hiphi.flatsky import biases, flat_response, normalize_flat
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)

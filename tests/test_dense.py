@@ -22,16 +22,15 @@ Formulas (Gaussian x at fixed phi with covariance C(phi) = C + sum_alpha p_alpha
   O(C^phiphi) secondary-contraction term: 2 sum_alpha C^phiphi_L'(alpha) Tr(Q_x R_alpha conj(Q_y) R_alpha) -> N1u_L.
 (The other O(C^phiphi) terms are the primary R_L^2 C^phiphi_L and the second-order covariance with C, not N1.)
 """
-import os
 import sys
 import time
 
 import numpy as np
 import pytest
 
+from hiphi import FullSkyBiases as Biases
 from hiphi import estimators as legs
 from hiphi import maps as qm
-from hiphi import FullSkyBiases as Biases
 
 FIELDS = "TEB"
 
@@ -147,7 +146,7 @@ def D_matrices(dofs, Lp, curl=False):
     l = np.arange(lmax + 1)
     T, E, B = (dofs.full_basis(i) for i in range(3))
     X = {0: T, 2: -(E + 1j * B), -2: -(E - 1j * B)}
-    flat = lambda a: a.reshape((lmax + 1) * (2 * lmax + 1), -1)  # noqa: E731
+    flat = lambda a: a.reshape((lmax + 1) * (2 * lmax + 1), -1)
     eX = {s: Y[s + 1] @ flat(up(l, s)[:, None, None] * X[s]) for s in X}
     ebX = {s: Y[s - 1] @ flat(dn(l, s)[:, None, None] * X[s]) for s in X}
     ana = {s: (np.conj(Y[s]) * grid.wpix[:, None]).T for s in X}
@@ -299,7 +298,7 @@ class Dense:
         out = np.full((Lmax + 1, 2 * Lmax + 1), np.nan + 0j)
         na, n = self.R.shape[:2]
         Rcat = self.R.transpose(1, 0, 2).reshape(n, na * n)     # [R_1 R_2 ...] side by side: one gemm per (L, M)
-        blocks = lambda P: (P @ Rcat).reshape(n, na, n).transpose(1, 0, 2)  # noqa: E731
+        blocks = lambda P: (P @ Rcat).reshape(n, na, n).transpose(1, 0, 2)
         for L in range(Lmax + 1):
             for M in (range(-L, L + 1) if Ms is None else sorted({m for m in Ms(L)})):
                 A = blocks(Qx[L, Lmax + M])
@@ -346,7 +345,7 @@ def random_estimator(lmax, F, rng, nterms=3, smax=3):
     Lmax = 2 * lmax
     l, L = np.arange(lmax + 1.0), np.arange(Lmax + 1.0)
     smooth = lambda x, n: (rng.normal() + 1j * rng.normal()) * np.cos(rng.uniform(0.1, 0.7) * x + rng.uniform(0, 6)) \
-        + (rng.normal() + 1j * rng.normal()) * (1 + x) ** rng.uniform(-1, 1)  # noqa: E731
+        + (rng.normal() + 1j * rng.normal()) * (1 + x) ** rng.uniform(-1, 1)
 
     def leg():
         comps = rng.choice(legs.COMPS, size=int(rng.integers(1, 4)), replace=False)
@@ -456,7 +455,6 @@ def run(lmax=5, extra=3, seed=7):
         Rd = m_stats(dense.response(est[name], curl=True)[0], Lmax)[0]
         Rn = Biases(est[name], est[name], Ctot, Cresp).response(curl=True)
         Ls = range(1, min(Lmax, Lp) + 1)
-        sc = max(abs(Rd[L]) for L in Ls)
         if name in curl:     # includes L = 1: a curl dipole rotates the polarization, so it is not zero here
             r = max(rel(Rn[L], Rd[L]) for L in Ls)
             print(f"  {name:>14s}  {r:.1e}")

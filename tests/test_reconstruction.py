@@ -10,8 +10,8 @@ def test_reconstruction(cmb):
     rec = hiphi.Reconstruction(exp, "TEB", spec=cmb)
     rec0 = hiphi.Reconstruction(exp, "TEB", spec=cmb, perp=False)
     L = np.arange(2, 600)
-    # without perp the weights are the response: N0 = 1 / R (kappa normalization)
-    assert np.abs(rec0.N0()[L] / (hiphi.norm_factor(L, "kappa") / rec0.response()[L].real) - 1).max() < 1e-10
+    # without perp the weights are the response: N0 = 1 / R (kappa normalization), with rounding errors as R is small at L = 600
+    assert np.abs(rec0.N0()[L] / (hiphi.norm_factor(L, "kappa") / rec0.response()[L].real) - 1).max() < 1e-9
     # with perp the response, not N0u, normalizes; the difference is small
     d = rec.response()[L].real / rec0.response()[L].real - 1
     assert 1e-6 < np.abs(d).max() < 1e-2
@@ -22,6 +22,7 @@ def test_reconstruction(cmb):
 
 def test_reconstruction_options(cmb):
     import pytest
+
     from hiphi import spectra
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=100, lmax_P=400)
     rT = hiphi.Reconstruction(exp, "T", spec=cmb)
@@ -444,7 +445,6 @@ def test_mc_n1(cmb):
         maps.mc_n1(rT, [], [])
     with pytest.raises(ValueError, match="group"):
         maps.mc_n1(rT, same, diff, group=0)
-
 
 
 def test_input_guards_and_hardened_rows(cmb):

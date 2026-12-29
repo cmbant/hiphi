@@ -2,8 +2,8 @@
 temperature, polarization, the GMV curl estimator and a cross spectrum, with the N1 matrix; lmax 12."""
 import numpy as np
 import pytest
-
 from conftest import setup
+
 from hiphi import FullSkyBiases
 
 
@@ -26,7 +26,7 @@ def test_lowL_general_vanishing_rows(cmb, lmax=8):
     from hiphi import Estimator, Leg, Term
     Ctot, Cg, clpp, est = setup(cmb, lmax)
     rng = np.random.default_rng(3)
-    w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)  # noqa: E731
+    w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)
     h = w()
     h[:3] = 0
     e = Estimator([Term(Leg(1, {0: w(), 2: w()}), Leg(1, {-2: w()}), h)], est("T").F)

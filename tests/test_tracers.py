@@ -127,13 +127,13 @@ def test_simulated_tracers(cmb, pair, sky):
         mp = MAPLensing(exp, "T", spec=cmb, Lmax=250, lmax_unl=300, tracers=pair)
         edges = np.array([30, 250])
         L = np.arange(30, 250)
-        mean = lambda c: np.sum((2 * L + 1) * c[L]) / np.sum(2 * L + 1)          # noqa: E731
+        mean = lambda c: np.sum((2 * L + 1) * c[L]) / np.sum(2 * L + 1)
     else:
         exp = hiphi.Experiment(delta_T=20.0, fwhm=2.0, lmin=30, lmax_T=300, lmax_P=300)
         mp = MAPLensing(exp, "T", spec=cmb, Lmax=300, lmax_unl=350, sky="flat", n=128, box=np.radians(20.0), tracers=pair)
         edges = np.array([50, 300])
         L = np.arange(50, 300)
-        mean = lambda c: np.sum((2 * L + 1) * c[L]) / np.sum(2 * L + 1)          # noqa: E731
+        mean = lambda c: np.sum((2 * L + 1) * c[L]) / np.sum(2 * L + 1)
     w = 1 / np.sqrt(np.einsum("iil->il", pair.cltt))                              # whitened
     pw = [np.where(mp.keep, x[mp._lidx] if sky == "full" else _interp(x, mp.op.t), 0.0) for x in w]
     n_mc = 1 if sky == "full" else 16                                             # (same mode count as full sky)
@@ -150,6 +150,7 @@ def test_simulated_tracers(cmb, pair, sky):
     np.testing.assert_allclose(np.mean(rhos, 0), want, atol=0.02 if sky == "full" else 0.03)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("sky,mask", [("flat", False), ("full", False), ("full", True)])
 def test_objective_gradient(cmb, pair, sky, mask):
     """The gradient with a prior mean is that of the objective, and the mean enters as it should."""
@@ -181,6 +182,7 @@ def test_objective_gradient(cmb, pair, sky, mask):
     np.testing.assert_allclose(G1 - G0, -mp.prior * mu, atol=1e-9 * np.max(np.abs(mp.prior * mu)))
 
 
+@pytest.mark.medium
 def test_run_with_tracer(cmb):
     """EB with a tracer: the correlation with the lenses is higher than that of either, by about what the model says, and the default
     normalization gives a unit response."""
@@ -217,8 +219,8 @@ def test_information_limits(cmb):
     """Without information in the CMB the estimate is mu; a tracer of high correlation is not declared converged too early."""
     pp = np.asarray(cmb["pp"])
     kw = dict(spec=cmb, sky="flat", n=48, box=np.radians(15.0), lmax_unl=400)
-    ex = lambda d: hiphi.Experiment(delta_T=d, fwhm=1.0, lmin=30, lmax_T=300, lmax_P=300)      # noqa: E731
-    power = lambda mp, a: mp.dot(a, mp.prior * a)                                             # noqa: E731
+    ex = lambda d: hiphi.Experiment(delta_T=d, fwhm=1.0, lmin=30, lmax_T=300, lmax_P=300)
+    power = lambda mp, a: mp.dot(a, mp.prior * a)
     for delta, rho, tol in ((1e4, 0.7, 1e-3), (3.0, 0.98, 1e-2)):
         mp = MAPLensing(ex(delta), "EB", tracers=hiphi.LensingTracers.from_correlation(pp, rho), **kw)
         data, phi = mp.simulate(rng=1)
@@ -231,6 +233,7 @@ def test_information_limits(cmb):
             assert power(mp, x - best) < tol ** 2 * power(mp, best - mu)
 
 
+@pytest.mark.medium
 def test_forecast(cmb):
     """No tracer information leaves the model unchanged; tracers lower the residual lensing, N0 and N1; rho2 combines the two."""
     exp = hiphi.Experiment(delta_T=2.0, fwhm=1.0, lmin=30, lmax_T=1000, lmax_P=1000)

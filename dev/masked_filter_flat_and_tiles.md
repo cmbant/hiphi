@@ -312,7 +312,7 @@ lmax deep inside the mask, which the taper of the interior term leaves out; with
 | cap of the block memory | `ring_lmax` | none (up to 0.7 GB for `TEB` on 15 degrees at n = 512, lmax 3000; 3.4 GB for `EB` on 45 degrees; half of this with the compiled kernels) |
 
 Before this work the flat sky had none of the blocks: it failed on the patch edge (over 2000 iterations at 3 muK-arcmin), and
-separately on depth variation (about 1900). 
+separately on depth variation (about 1900).
 
 ## 2. Depth variation
 

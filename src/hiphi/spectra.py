@@ -65,9 +65,8 @@ class Experiment:
 
     def __post_init__(self):
         for k in ("delta_T", "fwhm"):
-            if getattr(self, k) is None:
-                if self.N_T is None or self.N_P is None:
-                    raise ValueError(f"{k} is needed unless both noise spectra N_T and N_P are given")
+            if getattr(self, k) is None and (self.N_T is None or self.N_P is None):
+                raise ValueError(f"{k} is needed unless both noise spectra N_T and N_P are given")
         for k in ("delta_T", "fwhm", "pol_factor"):
             if getattr(self, k) is None:
                 continue
@@ -139,11 +138,13 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
     if response not in ("grad", "unl", "len"):
         raise ValueError(f"response must be 'grad', 'unl' or 'len', not {response!r}")
     NP = NT if NP is None else NP
+
     def k(n):
         a = np.asarray(spec[n])
         if len(a) < lmax + 1:
             raise ValueError(f"spec[{n!r}] ends at {len(a) - 1} < lmax = {lmax}")
         return a[:lmax + 1]
+
     def _noise(N, name):
         if np.ndim(N) == 0:
             return np.broadcast_to(float(N), (lmax + 1,))
@@ -156,7 +157,7 @@ def matrices(spec, lmax, NT=0.0, NP=None, response="grad", perp=False):
     missing = [f"{response}_{n}" for n in ("TT", "EE", "TE") if f"{response}_{n}" not in spec]
     if missing:          # must not silently count as zero (BB may be absent: none for the unlensed CMB)
         raise KeyError(f"the spectra have no {', '.join(missing)} (needed for response={response!r})")
-    r = lambda n: k(f"{response}_{n}") if f"{response}_{n}" in spec else np.zeros(lmax + 1)  # noqa: E731
+    r = lambda n: k(f"{response}_{n}") if f"{response}_{n}" in spec else np.zeros(lmax + 1)
     Cresp = teb_matrix(lmax, r("TT"), r("EE"), r("BB"), r("TE"))
     if not perp:
         return Ctot, Cresp

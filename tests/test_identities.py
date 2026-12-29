@@ -2,8 +2,8 @@
 full and the flat sky; the curl response of a gradient estimator vanishes; flat-sky response and N0 approach the
 full-sky ones at high L."""
 import numpy as np
-
 from conftest import setup
+
 from hiphi import FlatSkyBiases, FullSkyBiases
 
 

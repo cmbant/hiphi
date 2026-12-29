@@ -217,7 +217,7 @@ class LensBispectrum:
         if need_pb or rotation:
             C = [x[2] for x in legs]
             ww = self.W ** 2 / self.r ** 2 * self.dchi
-            M = lambda a, b: (P[a] * C[b]) @ ww                                                     # noqa: E731
+            M = lambda a, b: (P[a] * C[b]) @ ww
             s = [L * (L + 1) for L in Ls]
         if need_pb:
             out = []

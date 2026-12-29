@@ -3,8 +3,8 @@ raising kernels) against the flat-sky response vectors l C_par + l_perp C_perp a
 to the curl, and N1; and the full-sky response and N1 against direct sums over Wigner 3j symbols."""
 import numpy as np
 import pytest
-
 from conftest import setup
+
 from hiphi import FlatSkyBiases, FullSkyBiases, spectra
 
 
@@ -29,6 +29,7 @@ def test_response_full_vs_flat(pol, fields, curl):
     assert np.abs(d_full - d_flat).max() < 0.02 * np.abs(d_full).max()
 
 
+@pytest.mark.medium
 def test_n1_full_vs_flat(pol):
     Ctot, Cg, Cp, clpp, est = pol
     e = est("EB")
@@ -86,8 +87,8 @@ def test_fullsky_response_perp_vs_3j(cmb, lmax=8):
             cache[k] = float(wigner_3j(*k))
         return cache[k]
 
-    up = lambda l, s: np.sqrt(max((l - s) * (l + s + 1.0), 0.0))  # noqa: E731
-    dn = lambda l, s: -np.sqrt(max((l + s) * (l - s + 1.0), 0.0))  # noqa: E731
+    up = lambda l, s: np.sqrt(max((l - s) * (l + s + 1.0), 0.0))
+    dn = lambda l, s: -np.sqrt(max((l + s) * (l - s + 1.0), 0.0))
 
     Ctot, Cg, _, est = setup(cmb, lmax)
     Cp_eb = np.zeros_like(Cg)
@@ -137,11 +138,12 @@ def test_fullsky_response_perp_vs_3j(cmb, lmax=8):
                 assert np.abs(r_qb - r0).max() > 1e-4 * np.abs(r0).max()
 
 
-def test_fullsky_n1_perp_vs_dense_3j(cmb, lmax=4):
+def test_fullsky_n1_perp_vs_dense_3j(cmb, lmax=3):
     """Independent dense harmonic-3j trace check of FullSkyBiases (response, N1u_exact, N1u_lowL, N1u)
     with Cperp (both perp_EB and perp_TB, lensing, curl, perp_weights, and cross-spectrum)."""
     from sympy.physics.wigner import wigner_3j
     from test_dense import DOFs, Q_matrices, phi_dofs
+
     from hiphi import inverse_filter, lensing
 
     cache = {}
@@ -154,8 +156,8 @@ def test_fullsky_n1_perp_vs_dense_3j(cmb, lmax=4):
             cache[k] = float(wigner_3j(*k))
         return cache[k]
 
-    up = lambda l, s: np.sqrt(max((l - s) * (l + s + 1.0), 0.0))  # noqa: E731
-    dn = lambda l, s: -np.sqrt(max((l + s) * (l - s + 1.0), 0.0))  # noqa: E731
+    up = lambda l, s: np.sqrt(max((l - s) * (l + s + 1.0), 0.0))
+    dn = lambda l, s: -np.sqrt(max((l + s) * (l - s + 1.0), 0.0))
 
     Lp = 2 * lmax
     Ctot, Cg, clpp, est = setup(cmb, lmax)

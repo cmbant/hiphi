@@ -43,8 +43,8 @@ def test_curved_identity_and_adjoint(curved):
 
 def test_curved_vs_lenspyx(curved):
     pytest.importorskip("lenspyx")
-    from lenspyx.remapping.utils_geom import Geom
     from lenspyx.remapping.deflection import deflection
+    from lenspyx.remapping.utils_geom import Geom
     op = curved
     g = op.grid.geom
     w = np.ascontiguousarray(op.grid.wpix[g["ringstart"].astype(int)])

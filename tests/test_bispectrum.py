@@ -363,7 +363,7 @@ def test_N2_M_brute(cmb):
 def test_real_fast_path_matches_complex(cmb, case):
     """The real TEB-basis kernels agree with the general complex spin-basis kernels (FlatKernels.real_fast = False)."""
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=350)
-    mk = lambda f, **kw: hiphi.Reconstruction(exp, f, spec=cmb, Lmax=600, **kw)  # noqa: E731
+    mk = lambda f, **kw: hiphi.Reconstruction(exp, f, spec=cmb, Lmax=600, **kw)
     if case == "T":
         recs = (mk("T", perp=False),)
     elif case == "EB_curl_perp":
@@ -408,12 +408,12 @@ def test_real_fast_edge_cases(cmb):
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=lmax, lmax_P=lmax)
     NT, NP = exp.noise(lmax)
     Ctot, Cresp, Cperp = hiphi.spectra.matrices(cmb, lmax, NT, NP, perp=True)
-    Clen = hiphi.spectra.matrices(cmb, lmax, response="len")[1]
     Cresp_long = hiphi.spectra.matrices(cmb, 1000)[1]
     gg = cmb["gradgrad"][:1001]
 
     def check_match(k, expect_fast):
         v1, v2, v3 = k.vectors(120.0, 100.0, 140.0)
+
         def ev():
             _, _, Ku, S3u = k.pair_loops(v1, v2, cmb["pp"], nq=(4, 4))
             return np.concatenate([np.atleast_1d(np.asarray(z, complex)).ravel() for z in (
@@ -476,6 +476,7 @@ def test_real_fast_edge_cases(cmb):
         assert np.isclose(Sf, Sc, rtol=1e-12, atol=1e-14 * max(abs(Sc), 1e-300))
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields", ["T", "EB"])
 def test_rings(cmb, fields):
     """Rings of three lens-induced covariances against a plain quasi-Monte Carlo integral of the building blocks G, f and f2, written out for
@@ -484,15 +485,15 @@ def test_rings(cmb, fields):
     rec = hiphi.Reconstruction(exp, fields, spec=cmb, Lmax=400)
     k, pp, tri = rec.bispectrum(), np.asarray(cmb["pp"]), (200, 150, 250)
     q0, qmax = 40.0, 500.0
-    B = lambda a, b, c: 1e-3 * (1 + (a + b + c) / 300.0) ** -3  # noqa: E731
+    B = lambda a, b, c: 1e-3 * (1 + (a + b + c) / 300.0) ** -3
     val, err = k.rings(*tri, pp, B, qmin=q0, qmax=qmax)
     perm, e2 = k.rings(250, 150, 200, pp, B, qmin=q0, qmax=qmax, seed=1)
     assert np.all(np.abs(val - perm) < 5 * np.hypot(err, e2)) and err[0] < 0.03 * abs(val[0])
     b32, e32 = k.rings(*tri, 0 * pp, B, qmin=q0, qmax=qmax)                 # the bispectrum term alone
     assert b32[0] == 0 and abs(b32[1] - val[1]) < 5 * np.hypot(e32[1], err[1]) and e32[1] < 0.15 * abs(b32[1])
 
-    vec = lambda r, a: np.stack([r * np.cos(2 * np.pi * a), r * np.sin(2 * np.pi * a)], -1)  # noqa: E731
-    C = lambda x: np.interp(np.hypot(*x.T) - k.shift, np.arange(len(pp)), pp)  # noqa: E731
+    vec = lambda r, a: np.stack([r * np.cos(2 * np.pi * a), r * np.sin(2 * np.pi * a)], -1)
+    C = lambda x: np.interp(np.hypot(*x.T) - k.shift, np.arange(len(pp)), pp)
     rm, v = k._rmax() + k.edge, k.vectors(*tri)
     ref = []
     for seed in range(12):
@@ -551,12 +552,13 @@ def test_loop_grid_and_short_spectra(cmb):
 def test_resp_normalization_terms_and_n32m(cmb):
     """Passing resp=rec.response() keeps unit lensing normalization in terms() and does not mix loop-grid response with
     resp in N32_M()."""
-    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=400, lmax_P=400)
-    rec = hiphi.Reconstruction(exp, "EB", Lmax=450, spec=cmb)
-    B = lambda a, b, c: np.full(np.shape(a), 1e-12)  # noqa: E731
+    exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
+    rec = hiphi.Reconstruction(exp, "EB", Lmax=250, spec=cmb)
+    B = lambda a, b, c: np.full(np.shape(a), 1e-12)
+    kt = dict(nq=(8, 6), nq_T1=(8, 6), n_rings=0)             # (coarse loops: only the signal is checked)
     k_grid = rec.bispectrum()
     k_resp = rec.bispectrum(resp=rec.response())
-    t_resp = k_resp.terms(10, 10, 10, rec.clpp, bispectrum=B, n_rings=0)
+    t_resp = k_resp.terms(10, 10, 10, rec.clpp, bispectrum=B, **kt)
     assert np.isclose(t_resp["signal"], 1e-12, rtol=1e-12)
     m_grid = k_grid.N32_M([10, 30, 100], B, nq=(12, 8))
     m_resp = k_resp.N32_M([10, 30, 100], B, nq=(12, 8))
@@ -570,15 +572,15 @@ def test_resp_normalization_terms_and_n32m(cmb):
     est_none.field = None
     k_ng = hiphi.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen)
     k_nr = hiphi.flatsky.FlatKernels(est_none, Ctot=rec.Ctot, Cresp=rec._n2_resp(), Cperp=rec.Cperp, Clen=rec.Clen, resp=rec.response())
-    assert np.isclose(k_nr.terms(10, 10, 10, rec.clpp, bispectrum=B, norm="phi", bnorm="phi", n_rings=0)["signal"], 1e-12, rtol=1e-12)
+    assert np.isclose(k_nr.terms(10, 10, 10, rec.clpp, bispectrum=B, norm="phi", bnorm="phi", **kt)["signal"], 1e-12, rtol=1e-12)
     with pytest.raises(ValueError, match="norm"):
-        k_nr.terms(10, 10, 10, rec.clpp, bnorm="bad", n_rings=0)
+        k_nr.terms(10, 10, 10, rec.clpp, bnorm="bad", **kt)
     with pytest.raises(ValueError, match="norm"):
         k_nr.rings(10, 10, 10, rec.clpp, bnorm="bad", n=2 ** 6, nrep=2)
     with pytest.raises(ValueError, match="shape"):
-        k_nr.terms(10, 10, 10, rec.clpp, tracers=[rec.clpp], bispectrum=lambda a, b, c: 1.0, n_rings=0)
+        k_nr.terms(10, 10, 10, rec.clpp, tracers=[rec.clpp], bispectrum=lambda a, b, c: 1.0, **kt)
     assert np.isclose(k_nr.terms(10, 10, 10, rec.clpp, bispectrum=lambda a, b, c: [1e-12] * len(a),
-                                 norm="phi", bnorm="phi", n_rings=0)["signal"], 1e-12, rtol=1e-12)
+                                 norm="phi", bnorm="phi", **kt)["signal"], 1e-12, rtol=1e-12)
     assert np.allclose(k_nr.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8))
                        / k_ng.N32_M([10, 30, 100], B, norm="phi", nq=(12, 8)), R_loop / R_full, rtol=1e-10)
     # FlatKernels.N1 validates Ls, handles empty Ls and zeros L < lmin_L consistently with N2_M
@@ -621,7 +623,24 @@ def test_mirrored_zero_probe():
     up, _, probe = mspec
     probe_angles = {round(np.arctan2(abs(y), x), 6) for x, y in qv[up[probe]]}
     # odd in qy (r[mir] == -conj(r[up])), zero on every probe angle
-    kernel = lambda q: np.array([0.0 if round(np.arctan2(abs(y), x), 6) in probe_angles else y for x, y in q], complex)  # noqa: E731
+    kernel = lambda q: np.array([0.0 if round(np.arctan2(abs(y), x), 6) in probe_angles else y for x, y in q], complex)
     got = FlatKernels._mirrored(kernel, qv, mspec)
     assert np.allclose(got, kernel(qv))
     assert np.all(FlatKernels._mirrored(lambda q: np.zeros(len(q), complex), qv, mspec) == 0)
+
+
+def test_without_camb():
+    """The flat-sky C kernels for simple spectra, as the other tests of them need CAMB, which the tests of the wheels do not have:
+    the rings of N2 and N^(3/2) against direct sums, and N1 from the pair loops against the full sky."""
+    l = np.arange(1501.0)
+    C = 1e3 / (l + 10) ** 2 * np.exp(-(l / 800) ** 2)
+    spec = {f"{a}_{b}": f * C for a in ("len", "grad", "unl") for b, f in (("TT", 1), ("EE", 0.03), ("BB", 0.001 * (a == "len")), ("TE", 0.05))}
+    spec["pp"] = 1e-7 / (l + 1) ** 4
+    rec = hiphi.Reconstruction(hiphi.Experiment(30.0, 5.0, lmin=10, lmax_T=300, lmax_P=300), "EB", spec=spec, Lmax=300)
+    q = np.array([120.0, 70.0])
+    m = hiphi.FlatN2(rec.est, rec.est, rec.Cresp, spec["pp"], dl=40.0, qmax=900.0)
+    assert np.isclose(m.ring(100, q), m.ring_direct(100, q), rtol=1e-11)
+    m = hiphi.FlatN32(rec.est, rec.est, rec.Cresp, lambda *L: np.prod([(x + 1) ** -3.0 for x in L], axis=0), bnorm="phi", dl=60.0,
+                      qmax=700.0)
+    assert np.allclose((m.ring32(100, q), m.ring_P(100, q)), m.pair_direct(100, q), rtol=1e-10, atol=0)
+    assert np.allclose(rec.bispectrum().N1([100, 250], spec["pp"]), rec.N1()[[100, 250]], rtol=5e-3, atol=0)

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,16 +7,20 @@ name = "hiphi"
 dynamic = ["version"]
 description = "High-fidelity CMB lensing reconstruction with quadratic and iterative estimators, and their responses and biases, on the full and flat sky"
 readme = "README.md"
-requires-python = ">=3.10"
+license = "LGPL-3.0-or-later"
+license-files = ["COPYING", "COPYING.LESSER"]
+requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: C",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Astronomy",
 ]
-dependencies = ["numpy>=1.24", "scipy>=1.10", "ducc0>=0.42"]
+dependencies = ["numpy>=1.24", "scipy>=1.10", "ducc0>=0.42", "threadpoolctl; sys_platform != 'linux'"]
 
 [project.urls]
 Homepage = "https://github.com/cmbant/hiphi"
@@ -24,7 +28,7 @@ Homepage = "https://github.com/cmbant/hiphi"
 [project.optional-dependencies]
 camb = ["camb>=2.1.0"]
 examples = ["camb>=2.1.0", "matplotlib", "jupyter"]
-test = ["pytest", "camb>=2.1.0"]
+test = ["pytest", "pytest-xdist", "camb>=2.1.0"]
 
 [tool.setuptools.dynamic]
 version = { attr = "hiphi.__version__" }
@@ -39,4 +43,31 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: long-running tests (deselect with -m 'not slow')"]
+markers = ["slow: long-running tests (deselect with -m 'not slow')",
+           "medium: tests of more than about 10 s on one core, left out in continuous integration (-m 'not slow and not medium')"]
+
+[tool.ruff]
+line-length = 140                       # for wrapping imports only: the formatter is not used (see AGENTS.md)
+
+[tool.ruff.lint]
+# the default rules (errors, pyupgrade, simplifications), sorted imports, and the layout rules of pycodestyle
+extend-select = ["I", "W", "E111", "E112", "E113", "E115", "E116", "E117", "E201", "E202", "E203", "E204", "E211", "E221",
+                 "E222", "E223", "E224", "E225", "E226", "E227", "E228", "E231", "E241", "E242", "E251", "E252", "E261",
+                 "E262", "E265", "E266", "E271", "E272", "E273", "E274", "E275", "E301", "E302", "E303", "E304", "E305",
+                 "E306", "W391"]
+ignore = ["B008",                       # function calls as default arguments, e.g. np.radians(4)
+          "B023",                       # closures over loop variables (used within the iteration)
+          "C408",                       # dict(a=1)
+          "PLW0642",                    # self = another object of the class
+          "RUF022",                     # order of __all__ (by topic)
+          "PLC3002",                    # (lambda a: ...)(b), to bind b
+          "RUF059",                     # unused names of an unpacked tuple
+          "SIM102"]                     # nested if
+preview = true                          # needed for the layout rules
+explicit-preview-rules = true           # and only for those listed
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["PLC0206", "PLW0108", "PT012", "PT031", "RUF043"]
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false

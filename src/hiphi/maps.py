@@ -21,8 +21,8 @@ products exactly, so qe_alm is exact up to round-off for band-limited inputs.
 import itertools
 import threading
 
-import numpy as np
 import ducc0
+import numpy as np
 
 from . import config
 from .estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _signed_groups, _sky_maps
@@ -54,7 +54,7 @@ def full_from_packed(alm, lmax):
 def alm_lmax(alm):
     """lmax of packed real-field (ducc0/healpy layout) coefficients, from their number (lmax + 1)(lmax + 2) / 2."""
     n = len(alm)
-    lmax = int(round((np.sqrt(8 * n + 1) - 3) / 2))
+    lmax = round((np.sqrt(8 * n + 1) - 3) / 2)
     if (lmax + 1) * (lmax + 2) // 2 != n:
         raise ValueError(f"{n} coefficients is not a packed real-field layout with mmax = lmax")
     return lmax
@@ -71,7 +71,7 @@ def truncate_alm(alm, lmax):
     a = b = 0
     for m in range(lmax + 1):
         n = lmax + 1 - m
-        out[b:b+n] = alm[a:a+n]
+        out[b:b + n] = alm[a:a + n]
         a += lin + 1 - m
         b += n
     return out

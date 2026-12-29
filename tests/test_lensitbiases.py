@@ -5,8 +5,8 @@ import sys
 
 import numpy as np
 import pytest
-
 from conftest import setup
+
 from hiphi import FlatSkyBiases
 
 if not os.environ.get("LENSITBIASES"):

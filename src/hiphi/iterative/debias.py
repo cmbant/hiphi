@@ -29,8 +29,8 @@ Two-tier debiasing scheme (keeping normalization and N0/N1 strictly matched):
      * Nonlinear split-half MAP solves (`split_half_mf`) giving the MF noise bias 0.25 C[phi_a - phi_b] or the
        MF-noise-free cross-spectrum C[phi_a, phi_b].
 """
-from dataclasses import dataclass
 import warnings
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -492,6 +492,7 @@ def _measure_res_spec_1d(mp, res, ell_edges=None):
             picked[i] = xb[i]
     return _measure_dat_spec_1d(mp, tuple(picked), ell_edges=ell_edges)
 
+
 def _rd_eval_n0_band(mp, Cxb, C_xbar_fid, x_ref, Ctot_ref, Cresp_ref, R_ref, norm, edges):
     """Evaluate the full quadratic N0 bandpower of `C_eff` formed by rescaling `Ctot_ref` by `Cxb / C_xbar_fid`."""
     # A diagonal congruence preserves PSD even for a model with TB or EB.
@@ -767,9 +768,9 @@ class MAPDebiasCalibration:
         cov = ((n - 1.0) / n) * (diff.T @ diff)
         if np.any(bad):
             if np.any(bad & full_ok):
-                warnings.warn("calibration_covariance: non-positive leave-one-out normalization in bands %s "
-                              "(too few or too noisy calibration simulations); returning NaN for those bands"
-                              % np.flatnonzero(bad & full_ok), UserWarning, stacklevel=2)
+                warnings.warn("calibration_covariance: non-positive leave-one-out normalization in bands "
+                              f"{np.flatnonzero(bad & full_ok)} (too few or too noisy calibration simulations); returning NaN "
+                              "for those bands", UserWarning, stacklevel=2)
             cov[bad, :] = np.nan
             cov[:, bad] = np.nan
         return cov
@@ -1146,12 +1147,12 @@ def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_re
 
     if mode_use == "paired":
         if np.any(R_pair <= 0):
-            warnings.warn("calibrate_debias: non-positive R_pow_pair in bands %s (too few or too noisy paired "
-                          "simulations); those bands are not debiased reliably" % np.flatnonzero(R_pair <= 0),
+            warnings.warn(f"calibrate_debias: non-positive R_pow_pair in bands {np.flatnonzero(R_pair <= 0)} (too few or too "
+                          "noisy paired simulations); those bands are not debiased reliably",
                           UserWarning, stacklevel=2)
     elif np.any(~(cal_band > 0)):
-        warnings.warn("calibrate_debias: non-positive measured transfer function in bands %s (interpolated from "
-                      "neighbouring bands); add simulations" % np.flatnonzero(~(cal_band > 0)),
+        warnings.warn("calibrate_debias: non-positive measured transfer function in bands "
+                      f"{np.flatnonzero(~(cal_band > 0))} (interpolated from neighbouring bands); add simulations",
                       UserWarning, stacklevel=2)
 
     # Collect delensed field reference spectrum C_xbar_fid from MAPResult instances (when final step)
@@ -1167,7 +1168,7 @@ def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_re
         C_xbar_fid = None
     if C_xbar_fid is None and any(getattr(r, "xbar", None) is not None for r in all_sims):
         warnings.warn("calibrate_debias: the delensed fields are stored for the final step only, so the "
-                      "realization-dependent shift delta_rdn0 is unavailable for step=%d" % step,
+                      f"realization-dependent shift delta_rdn0 is unavailable for step={step}",
                       UserWarning, stacklevel=2)
 
     rd_cache = None

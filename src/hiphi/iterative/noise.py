@@ -14,8 +14,8 @@ Gauss-Legendre grid (band >= 2 lmax_dat) or a flat periodic box.
 import copy
 import warnings
 
-import numpy as np
 import ducc0
+import numpy as np
 
 from .. import config
 from ..flatsky import maps as _fm
@@ -477,9 +477,7 @@ class CurvedPixelNoise:
                 w_full = float(np.sum(tr)) / (4.0 * np.pi)
                 w_obs = float(np.sum(tr[nz])) / float(np.sum(self.wpix[nz]))
                 fskys.append(w_full / w_obs)
-                if (qu is not None and np.any(qu != 0)) or np.any(qq != uu):
-                    uniform = False
-                elif not np.all(nz) or (np.max(dens) - np.min(dens)) > 1e-10 * np.max(dens):
+                if (qu is not None and np.any(qu != 0)) or np.any(qq != uu) or not np.all(nz) or (np.max(dens) - np.min(dens)) > 1e-10 * np.max(dens):
                     uniform = False
             else:
                 fskys.append(0.0)
@@ -938,7 +936,7 @@ class CurvedPixelNoise:
             nside_c *= 2
         if self.nside is not None and nside_c > self.nside:
             nside_c = self.nside
-        pow2 = lambda k: k & (k - 1) == 0  # noqa: E731
+        pow2 = lambda k: k & (k - 1) == 0
         if self.nside is not None and nside_c < self.nside and pow2(self.nside) and pow2(nside_c):  # NESTED sums
             hb_old = ducc0.healpix.Healpix_Base(self.nside, "RING")
             hb_new = ducc0.healpix.Healpix_Base(nside_c, "RING")
@@ -1234,9 +1232,7 @@ class FlatPixelNoise:
                 w_full = float(np.sum(tr)) / self.box ** 2
                 w_obs = float(np.sum(tr[nz])) / (self.dx2 * float(np.sum(nz)))
                 fskys.append(w_full / w_obs)
-                if (qu is not None and np.any(qu != 0)) or np.any(qq != uu):
-                    uniform = False
-                elif not np.all(nz) or (np.max(tr) - np.min(tr)) > 1e-10 * np.max(tr):
+                if (qu is not None and np.any(qu != 0)) or np.any(qq != uu) or not np.all(nz) or (np.max(tr) - np.min(tr)) > 1e-10 * np.max(tr):
                     uniform = False
             else:
                 fskys.append(0.0)

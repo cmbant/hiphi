@@ -34,17 +34,18 @@ Run (outputs and checkpoints under --out, one npz per quad; rerunning resumes):
 import argparse
 import glob
 import os
-import sys
 import time
 
 os.environ.setdefault("OMP_NUM_THREADS", "2")
-import numpy as np  # noqa: E402
-import ducc0  # noqa: E402
+import itertools
 
-from hiphi import FullSkyBiases as Biases, config  # noqa: E402
-from hiphi import maps as qe_maps  # noqa: E402
-from hiphi.estimators import lensing, teb_matrix, inverse_filter  # noqa: E402
-from hiphi.spectra import camb_spectra, white_noise  # noqa: E402
+import numpy as np
+
+from hiphi import FullSkyBiases as Biases
+from hiphi import config
+from hiphi import maps as qe_maps
+from hiphi.estimators import inverse_filter, lensing, teb_matrix
+from hiphi.spectra import camb_spectra, white_noise
 
 NTH = 2
 config.set_nthreads(NTH)
@@ -59,7 +60,7 @@ def cmb_spectra():
 def setup(fields, lmin=30, lmax=1000, dT=6.0, fwhm=1.4, Lmax=1000):
     s = cmb_spectra()
     NT, NP = white_noise(dT, fwhm, lmax), white_noise(dT * np.sqrt(2), fwhm, lmax)
-    k = lambda n: s[n][:lmax + 1]  # noqa: E731
+    k = lambda n: s[n][:lmax + 1]
     Ctot = teb_matrix(lmax, k("len_TT") + NT, k("len_EE") + NP, k("len_BB") + NP, k("len_TE"))
     Cg = teb_matrix(lmax, k("grad_TT"), k("grad_EE"), k("grad_BB"), k("grad_TE"))
     F = inverse_filter(Ctot, lmin, lmax, lmax, joint=(fields == "TEB"))
@@ -118,7 +119,7 @@ def gauss_alm(C, rng):
 def trunc(alm, lmax_in, lmax):
     if lmax_in == lmax:
         return alm
-    ls, ms = lvals(lmax_in), mvals(lmax_in)
+    ls = lvals(lmax_in)
     return alm[..., ls <= lmax]
 
 
@@ -132,9 +133,10 @@ class Lenser:
 
     def __call__(self, teb, plm):
         """teb: (3, nalm(lmax_unl)); plm: phi alms (lmax_unl). Returns lensed (3, nalm(lmax_out))."""
-        import lenspyx
-        from contextlib import redirect_stdout
         import io
+        from contextlib import redirect_stdout
+
+        import lenspyx
         L = np.arange(self.lmax_unl + 1.0)
         dlm = plm * np.sqrt(L * (L + 1))[lvals(self.lmax_unl)]
         geo = ("gl", {"lmax": self.lmax_geom})
@@ -240,7 +242,7 @@ def run(args):
     os.makedirs(outdir, exist_ok=True)
     s, NT, NP, Ctot, Cg, ests = setup(fields, args.lmin, lmax, Lmax=Lmax)
     t0 = time.time()
-    an = analytic(fields, ests, Ctot, Cg, s, Lmax, os.path.join(outdir, "analytic.npz"))
+    analytic(fields, ests, Ctot, Cg, s, Lmax, os.path.join(outdir, "analytic.npz"))
     qe = QE(ests, Lmax)
     lenser = Lenser(lmax_unl, lmax, pol)
     Cunl = teb_matrix(lmax_unl, s["unl_TT"], s["unl_EE"] * pol, None, s["unl_TE"] * pol)
@@ -280,7 +282,7 @@ def run(args):
         phif = [full(trunc(p, lmax_unl, Lmax), Lmax) for p in phis]
         for a in range(2):
             res[f"Cpp_{a}"] = cross_L(phif[a], phif[a])
-        for ak, x in X.items():   # lensed-power diagnostic
+        for ak in X:   # lensed-power diagnostic
             res[f"ClTT_{ak[0]}{ak[1]}"] = alm_cl(lensed[ak][0], lmax)
             if pol:
                 res[f"ClEE_{ak[0]}{ak[1]}"] = alm_cl(lensed[ak][1], lmax)
@@ -353,7 +355,7 @@ def run(args):
         npair = K * (K - 1) // 2
         for k in range(K):
             for k2 in range(k + 1, K):
-                same, diff = {n: 0 for n in names}, {n: 0 for n in names}
+                same, diff = dict.fromkeys(names, 0), dict.fromkeys(names, 0)
                 for a in range(P):
                     for b in range(P):
                         Q = qe32.bilinear(m[a, k], m[b, k2])
@@ -386,7 +388,7 @@ def bins_default(Lmax):
 
 def binned(arr, edges):
     """arr (..., L): uniform mean within bins [e_i, e_{i+1})."""
-    return np.stack([arr[..., a:b].mean(-1) for a, b in zip(edges[:-1], edges[1:])], -1)
+    return np.stack([arr[..., a:b].mean(-1) for a, b in itertools.pairwise(edges)], -1)
 
 
 def table(title, edges, sets, ana, fmt="{:.4e}"):
@@ -433,7 +435,8 @@ def report(args):
     print(f"fields {fields}: {len(Q)} quads (2 lenses x 2 CMB: 4 lensed + 2 unlensed skies each), "
           + ", ".join(f"{len(v)} {k} (P x K lenses x CMB)" for k, v in G.items()) + f", {len(N)} Gaussian N0 sims")
     if Q:
-        print("time per quad: %.1f s (lensing %.1f s)" % tuple(np.mean([q["time"] for q in Q], 0)))
+        t, t_lens = np.mean([q["time"] for q in Q], 0)
+        print(f"time per quad: {t:.1f} s (lensing {t_lens:.1f} s)")
     for k, v in G.items():
         print(f"time per {k}: %.1f s (lensing %.1f s)" % tuple(np.mean([q["time"] for q in v], 0)))
     for key in ("time_phi", "time_curl"):

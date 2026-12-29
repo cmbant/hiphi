@@ -71,7 +71,9 @@ conventions and the bispectrum of the rotation with two convergences.
 N2 is calculated on the flat sky, at a few seconds per multipole. It uses the exact second-order lensing response (the
 lens-averaged second-derivative tensor of the CMB correlations) when the spectra have `gradgrad`, as those of
 `camb_spectra` do; N^(3/2) and the bispectrum of reconstructions use it too. `f2="grad"` uses the lensed gradient spectra
-instead, which changes N2 by up to 4% at 100 <= L <= 2000 for an SO-like survey, and N^(3/2) by about 5%. The default
+instead, which for 40 <= L <= 1000 changes the pair term `rec.N2` by up to 2.5% and the mean term `rec.N2_M` by 1-7% for
+temperature, GMV and low-noise polarization (up to 13% for polarization at higher noise, where it is negligible), and N^(3/2)
+by about 5%. The default
 accuracy is about 2e-4 at lmax 2000 and 2e-3 at lmax 3000 (`qmax=lmax + 3000, nq=(64, 16)`: 2e-4 there).
 
 ## Lens bispectrum: N^(3/2)

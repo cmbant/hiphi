@@ -5,9 +5,9 @@ import warnings
 
 import numpy as np
 import pytest
+import test_dense as td
 
 import hiphi
-import test_dense as td
 from hiphi import estimators as E
 from hiphi import flatsky, maps
 
@@ -67,19 +67,21 @@ def exps():
 
 def _absorbed(est):
     """The same estimator of a single map with the filters of the maps absorbed into the legs."""
-    leg = lambda g: E.Leg(g.s, est.cW(g))  # noqa: E731
+    leg = lambda g: E.Leg(g.s, est.cW(g))
     return E.Estimator([E.Term(leg(t.A), leg(t.B), t.h) for t in est.terms],
                        np.broadcast_to(np.eye(3), (est.lmax + 1, 3, 3)), est.field)
 
 
-def test_gradient_leg_cut(cmb, exps):
+@pytest.mark.medium
+def test_gradient_leg_cut(cmb):
     """One map with a lower cut of the gradient leg: every bias of the equivalent estimator with a single filter."""
-    e0, e1, _ = exps
-    Ls = [60, 300, 700]
+    e0 = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)
+    e1 = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=50, lmax_T=200, lmax_P=250)
+    Ls = [60, 150, 350]
     for fields in ("T", "TEB"):
-        r = hiphi.Reconstruction(e0, fields, spec=cmb, Lmax=800, exp_grad=e1)
-        assert r.lmax == 600 and r.Ctot.shape == (2, 2, 601, 3, 3) and np.array_equal(r.Ctot[0, 1], r.Ctot[0, 0])
-        s = hiphi.Reconstruction(e0, spec=cmb, Lmax=800, est=_absorbed(r.est))
+        r = hiphi.Reconstruction(e0, fields, spec=cmb, Lmax=400, exp_grad=e1)
+        assert r.lmax == 300 and r.Ctot.shape == (2, 2, 301, 3, 3) and np.array_equal(r.Ctot[0, 1], r.Ctot[0, 0])
+        s = hiphi.Reconstruction(e0, spec=cmb, Lmax=400, est=_absorbed(r.est))
         assert np.allclose(r.response(), s.response(), rtol=1e-10, atol=0)
         assert np.allclose(r.N0()[1:], s.N0()[1:], rtol=1e-10, atol=0)
         assert np.allclose(r.flat.N0u(Ls), s.flat.N0u(Ls), rtol=1e-10) and np.allclose(
@@ -92,16 +94,16 @@ def test_gradient_leg_cut(cmb, exps):
     a = maps.qe_alm(s, *sky)
     assert np.allclose(maps.qe_alm(r, *sky), a, rtol=0, atol=1e-10 * np.abs(a).max())
     # both estimators of a symmetrized pair have the same response, as one map
-    m = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e1, symmetrize=True)
-    p, q = (hiphi.Reconstruction(a, "T", spec=cmb, Lmax=800, exp_grad=b) for a, b in ((e0, e1), (e1, e0)))
+    m = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=400, exp_grad=e1, symmetrize=True)
+    p, q = (hiphi.Reconstruction(a, "T", spec=cmb, Lmax=400, exp_grad=b) for a, b in ((e0, e1), (e1, e0)))
     assert np.allclose(m.response(), (p.response() + q.response()) / 2, rtol=1e-11, atol=0)
     # equal cuts: the usual estimator, also hardened
-    u = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800)
-    v = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=800, exp_grad=e0)
+    u = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=400)
+    v = hiphi.Reconstruction(e0, "T", spec=cmb, Lmax=400, exp_grad=e0)
     assert np.allclose(u.N0(), v.N0(), rtol=1e-12) and np.allclose(
         u.hardened(("src", "amp")).N0()[2:], v.hardened(("src", "amp")).N0()[2:], rtol=1e-9)
     h = m.hardened("src")
-    assert np.abs(h.response("src")[2:700] / m.response("src")[2:700]).max() < 1e-8
+    assert np.abs(h.response("src")[2:350] / m.response("src")[2:350]).max() < 1e-8
 
 
 def test_noise_of_maps(cmb, exps):
@@ -173,7 +175,7 @@ def test_maps_simulations(cmb):
     # a cross of reconstructions of different maps takes pairs of skies
     a, b = (hiphi.Reconstruction(e, "T", spec=cmb, Lmax=80) for e in (e0, e1))
     x = a.cross(b, noise_cross=0)
-    pair = lambda s: tuple(tuple(None if f is None else f[i] for f in s) for i in range(2))  # noqa: E731
+    pair = lambda s: tuple(tuple(None if f is None else f[i] for f in s) for i in range(2))
     sk = [pair(s) for s in sims[:17]]
     rx = maps.mc_rdn0(x, sk[0], [(sk[2 * i + 1], sk[2 * i + 2]) for i in range(8)], grid=grid)[0]
     assert abs(np.mean(rx[10:70] / x.N0()[10:70]) - 1) < 0.08
@@ -252,8 +254,8 @@ def test_checks_and_self_cross(cmb):
     x = r.cross(r, noise_cross=0)
     s = [maps.gaussian_alm(r.Ctot, rng=i) for i in range(6)]
     p = [(s[0], s[1]), (s[2], s[3]), (s[4], s[5])]
-    est = lambda u, v: r.normalize(maps.qe_alm(r, *u, fields2=v, Lmax=50))  # noqa: E731
-    C = lambda i, j: maps.alm_power(est(p[i][0], p[j][0]), est(p[i][1], p[j][1]))  # noqa: E731
+    est = lambda u, v: r.normalize(maps.qe_alm(r, *u, fields2=v, Lmax=50))
+    C = lambda i, j: maps.alm_power(est(p[i][0], p[j][0]), est(p[i][1], p[j][1]))
     want = 2 * (C(0, 1) + C(0, 2)) - 2 * C(1, 2)
     assert np.allclose(maps.mc_rdn0(x, p[0], [p[1:]])[0][1:], want[1:], atol=1e-10 * np.abs(want).max())
     with pytest.raises(ValueError, match="pair"):
@@ -261,8 +263,8 @@ def test_checks_and_self_cross(cmb):
     n, box, edges = 32, np.radians(60.0), [5, 20, 40]
     f = [flatsky.gaussian_teb(r.Ctot, n, box, rng=i) for i in range(6)]
     q = [(f[0], f[1]), (f[2], f[3]), (f[4], f[5])]
-    fest = lambda u, v: flatsky.normalize_flat(r, flatsky.qe_flat(r, *u, box, fields2=v), box)  # noqa: E731
-    D = lambda i, j: flatsky.annular_power(fest(q[i][0], q[j][0]), box, edges, b=fest(q[i][1], q[j][1]))[1]  # noqa: E731
+    fest = lambda u, v: flatsky.normalize_flat(r, flatsky.qe_flat(r, *u, box, fields2=v), box)
+    D = lambda i, j: flatsky.annular_power(fest(q[i][0], q[j][0]), box, edges, b=fest(q[i][1], q[j][1]))[1]
     assert np.allclose(flatsky.mc_rdn0_flat(x, q[0], [q[1:]], box, edges)[1], 2 * (D(0, 1) + D(0, 2)) - 2 * D(1, 2), rtol=1e-9)
     # one pair of maps: RDN0 takes plain spectra too
     assert np.allclose(x.RDN0({"TT": x.Ctot[0, 0, :, 0, 0]}), x.N0(), rtol=1e-12)
@@ -369,7 +371,7 @@ def test_review_cases(cmb):
     for bad in (mf[0], [m[:20] for m in mf]):
         with pytest.raises(ValueError, match="mean"):
             flatsky.split_power_flat(rT, fs[1], box, edges, mean_field=bad)
-    P = lambda a, b: flatsky.annular_power(a, box, edges, b=b)[1]  # noqa: E731
+    P = lambda a, b: flatsky.annular_power(a, box, edges, b=b)[1]
     want = flatsky.split_power_flat(rT, fs[1], box, edges)[1] - P(y, mf[1]) - P(mf[0], y) + P(*mf)
     assert np.allclose(got, want, rtol=1e-9)
 

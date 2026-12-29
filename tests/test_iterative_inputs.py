@@ -6,8 +6,16 @@ import pytest
 import hiphi
 from hiphi import spectra
 from hiphi.flatsky import maps as fm
-from hiphi.iterative import (CurvedLensingOp, CurvedPixelNoise, FlatLensingOp, FlatPixelNoise, IsotropicNoise, MAPLensing,
-                             WienerFilter, gaussian_beam)
+from hiphi.iterative import (
+    CurvedLensingOp,
+    CurvedPixelNoise,
+    FlatLensingOp,
+    FlatPixelNoise,
+    IsotropicNoise,
+    MAPLensing,
+    WienerFilter,
+    gaussian_beam,
+)
 
 
 def flat_noise(n, box, ld, depth, fields="EB", m=1.0, **kw):
@@ -114,7 +122,7 @@ def test_mean_fields_of_further_runs(cmb, monkeypatch):
     m[10:20, 5:25] = 0
     mp = MAPLensing(spec=cmb, Lmax=ld, lmax_unl=ld, noise=flat_noise(n, box, ld, 3.0, m=m), nthreads=2)
     d = [mp.simulate(i)[0] for i in range(2)]
-    run = lambda i, **kw: mp.run(q=d[i][1], u=d[i][2], n_iter=1, **kw)                                      # noqa: E731
+    run = lambda i, **kw: mp.run(q=d[i][1], u=d[i][2], n_iter=1, **kw)
     from hiphi.iterative import solver
     calls, mc = [], solver.mc_mean_field
     monkeypatch.setattr(solver, "mc_mean_field", lambda *a, **kw: calls.append(kw["seed"]) or mc(*a, **kw))

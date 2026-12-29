@@ -366,7 +366,7 @@ def test_squeezed_two_maps(spec):
 def test_squeezed_two_cuts(spec):
     """Multipoles that only one of the maps has are used: more of them do not make the estimate worse"""
     e = [hiphi.Experiment(6, 1.4, lmin=lo, lmax_T=hi) for lo, hi in ((30, 400), (30, 600), (420, 600))]
-    N = lambda a, b, **kw: hiphi.Reconstruction(e[a], "T", spec=spec, Lmax=400, weights="squeezed-shear",  # noqa: E731
+    N = lambda a, b, **kw: hiphi.Reconstruction(e[a], "T", spec=spec, Lmax=400, weights="squeezed-shear",
                                                 exp_grad=e[b], **kw).N0()
     ref = hiphi.Reconstruction(e[0], "T", spec=spec, Lmax=400, weights="squeezed-shear").N0()
     assert np.all(N(0, 1, symmetrize="optimal")[300:380] < 0.8 * ref[300:380])
@@ -445,6 +445,7 @@ def test_noise_spectra_only():
         dataclasses.replace(e, N_P=None)
 
 
+@pytest.mark.medium
 def test_continue_mean_field(spec):
     """Continuing a run uses its mean field only for the same simulations"""
     from hiphi.iterative import FlatPixelNoise

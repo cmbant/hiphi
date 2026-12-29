@@ -9,13 +9,22 @@ from ..maps import GLGrid, packed_index
 from ._threads import _get_ring_pool
 from .cgsolvers import _solve_harm_pcg_energy
 from .curvedtiles import TilePrecond
-from .harmonic import (FIELDS, PerMode, _active_fields, _auto_l_mb_fields, _CurvedPrecond, _dot, _on_low_l, _peak_snr,
-                       _whitened)
+from .harmonic import FIELDS, PerMode, _active_fields, _auto_l_mb_fields, _CurvedPrecond, _dot, _on_low_l, _peak_snr, _whitened
 from .hodlr import _apply_2x2
 from .holes import _ring_index
 from .legendre import _cap_slepian_modes_z
-from .maskshape import (_axis_angles, _depth, _detect_disjoint_caps, _detect_mask_axes, _detect_mask_corners, _find_mask_axis,
-                        _is_mask_sharp, _mean_ninv_P, _pixel_vectors, _ring_blocks_fail)
+from .maskshape import (
+    _axis_angles,
+    _depth,
+    _detect_disjoint_caps,
+    _detect_mask_axes,
+    _detect_mask_corners,
+    _find_mask_axis,
+    _is_mask_sharp,
+    _mean_ninv_P,
+    _pixel_vectors,
+    _ring_blocks_fail,
+)
 from .noise import CurvedPixelNoise, _map_P
 from .operators import _alm_l, _cut, _lmax
 from .ringblocks import _binned_rings, _gl_rings_about, _m_layout, _RingBlockPrecond

@@ -29,8 +29,8 @@ for env in ("LENSPYX", "QESCOV"):
     if os.environ.get(env):
         sys.path.insert(0, os.environ[env])
 
-from hiphi import LensingBiases, inverse_filter, lensing, spectra, teb_matrix  # noqa: E402
-from hiphi.flatsky import FlatKernels  # noqa: E402
+from hiphi import LensingBiases, inverse_filter, lensing, spectra, teb_matrix
+from hiphi.flatsky import FlatKernels
 
 CONFIGS = {
     "litebird13": dict(lmin=2, lmax=2000, nlev=2.5 / np.sqrt(2), fwhm=13.0, tol=1e-4,
@@ -46,7 +46,7 @@ def run(name):
     c = CONFIGS[name]
     lmin, lmax = c["lmin"], c["lmax"]
     s = spectra.camb_spectra(max(3000, 2 * lmax))
-    k = lambda n: np.asarray(s[n][:2 * lmax + 1], dtype=float)  # noqa: E731
+    k = lambda n: np.asarray(s[n][:2 * lmax + 1], dtype=float)
     l = np.arange(lmax + 1.0)
     sig = np.radians(c["fwhm"] / 60) / np.sqrt(8 * np.log(2))
     NT = np.radians(c["nlev"] / 60) ** 2 * np.exp(l * (l + 1) * sig ** 2)

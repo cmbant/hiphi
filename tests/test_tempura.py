@@ -6,9 +6,8 @@ weights by default, as done here."""
 import numpy as np
 import pytest
 
-from hiphi import FullSkyBiases
+from hiphi import FullSkyBiases, spectra
 from hiphi import estimators as E
-from hiphi import spectra
 
 tg = pytest.importorskip("pytempura.norm_general")
 
@@ -54,7 +53,7 @@ def test_vs_tempura(cmb, lmax=1000, lmin=2, tol=2e-4):
     ns = pytest.importorskip("pytempura.noise_spec")
     f = [1 / (OT * (1 + 0.3 * k * np.arange(lmax + 1) / lmax)) for k in range(4)]
     cv = np.array([[OT * (1 + 0.2 * i - 0.1 * j) for j in range(2)] for i in range(2)])
-    teb = lambda a: E.teb_matrix(lmax, a)  # noqa: E731
+    teb = lambda a: E.teb_matrix(lmax, a)
     x, y = (E.quadratic(lmax, Cl, np.array([teb(f[2 * k]), teb(f[2 * k + 1])]), "lens", "T", Lmax=lmax) for k in (0, 1))
     N = FullSkyBiases(x, y, np.array([[teb(cv[i, j]) for j in range(2)] for i in range(2)]), Cl, lmax).N0u().real
     Nt = np.asarray(ns.qtt_asym("lens", lmax, lmin, lmax, f[0], tt * f[1], f[2], tt * f[3], cv[0, 0], cv[1, 1], cv[0, 1],

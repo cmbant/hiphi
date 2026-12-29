@@ -30,6 +30,7 @@ Runs are saved under --out (one npz per run, named by the configuration and the 
 """
 import argparse
 import glob
+import itertools
 import os
 import time
 import warnings
@@ -149,7 +150,7 @@ def bands(a, x, edges):
     if a.sky == "flat":
         return annular_average(x, a.n, np.radians(a.box), edges)
     w = 2 * np.arange(len(x)) + 1
-    return np.array([np.sum((w * x)[lo:hi]) for lo, hi in zip(edges[:-1], edges[1:])])
+    return np.array([np.sum((w * x)[lo:hi]) for lo, hi in itertools.pairwise(edges)])
 
 
 def run(a):

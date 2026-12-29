@@ -1,6 +1,7 @@
 """Convenience API: two-sky (symmetrized) map-level estimators, None and over-long inputs, the curved-sky simulation
 helpers, Reconstruction.normalize, Experiment noise options, and keyword handling of the N1 wrappers."""
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -75,9 +76,9 @@ def test_alm_helpers(lmax=200):
     assert np.allclose(maps.alm_power(maps.full_from_packed(e, lmax), full), maps.alm_power(e, t))
     # mode-weighted power over all multipoles (about 4e4 modes)
     w = 2 * np.arange(lmax + 1.0) + 1
-    for (a, b), (i, j) in (((t, t), (0, 0)), ((e, e), (1, 1)), ((b, b), (2, 2)), ((t, e), (0, 1))):
+    for (x, y), (i, j) in (((t, t), (0, 0)), ((e, e), (1, 1)), ((b, b), (2, 2)), ((t, e), (0, 1))):
         Cij = Cw[2:, i, j]
-        est = np.sum(w[2:] * maps.alm_power(a, b)[2:] * Cij) / np.sum(w[2:] * Cij ** 2)
+        est = np.sum(w[2:] * maps.alm_power(x, y)[2:] * Cij) / np.sum(w[2:] * Cij ** 2)
         sig = np.sqrt(np.sum(w[2:] * Cij ** 2 * (Cw[2:, i, i] * Cw[2:, j, j] + Cij ** 2))) / np.sum(w[2:] * Cij ** 2)
         assert abs(est - 1) < 4 * sig
 
@@ -159,6 +160,7 @@ def test_qe_alm_packed_and_conjugate_exact(lmax=30, Lmax=40):
 
     def ref_qe(e, s1, s2=None):
         Xs = [maps.spin_components(e, *s1)] + ([maps.spin_components(e, *s2)] if s2 is not None else [])
+
         def lmap(leg, i=0):
             if not leg.w:
                 return np.zeros(grid.wpix.shape, complex)
@@ -186,8 +188,9 @@ def test_qe_alm_packed_and_conjugate_exact(lmax=30, Lmax=40):
 def test_kernel_library_freshness(tmp_path, monkeypatch):
     """The loader of the C kernels uses the installed extension only when it was built from the present source."""
     import importlib
-    from hiphi.fullsky._clib import library
+
     import hiphi.fullsky._clib as cl
+    from hiphi.fullsky._clib import library
     monkeypatch.setattr(cl, "compile_kernels", lambda src, quiet=False: "compiled")
     assert library("hiphi.fullsky._no_such_module", cl.__file__) == "compiled"
     src = os.path.join(os.path.dirname(cl.__file__), "_smaps.c")
@@ -196,7 +199,7 @@ def test_kernel_library_freshness(tmp_path, monkeypatch):
     except ImportError:
         pytest.skip("the extension module is not built")
     edited = tmp_path / "_smaps.c"
-    edited.write_bytes(open(src, "rb").read() + b"\n/* edited */\n")
+    edited.write_bytes(Path(src).read_bytes() + b"\n/* edited */\n")
     assert library("hiphi.fullsky._smaps", str(edited)) == "compiled"
     assert library("hiphi.fullsky._smaps", str(tmp_path / "missing.c")) == built
     assert library("hiphi.fullsky._smaps", src) in (built, "compiled")
@@ -214,6 +217,7 @@ def test_kernel_library_cpu(tmp_path, monkeypatch):
     import ctypes
     import hashlib
     import types
+
     import hiphi.fullsky._clib as cl
     src = tmp_path / "_smaps.c"
     src.write_bytes(b"x")
@@ -234,6 +238,7 @@ def test_kernel_library_cpu(tmp_path, monkeypatch):
 def test_kernel_compiler_options(tmp_path, monkeypatch):
     """Without the OpenMP library the kernels are still compiled with the vectorized loops, and a failure is raised."""
     import subprocess
+
     import hiphi.fullsky._clib as cl
     from hiphi import config
     src = tmp_path / "_k.c"
@@ -250,17 +255,18 @@ def test_kernel_compiler_options(tmp_path, monkeypatch):
     broken = True
     with pytest.raises(subprocess.CalledProcessError):
         cl.compile_kernels(str(src))
-    assert len(calls) == 4
+    assert len(calls) == 5
     broken = False
     so = cl.compile_kernels(str(src))
-    assert os.path.exists(so) and len(calls) == 6 and {"-march=native", "-fopenmp-simd"} <= set(calls[-1])
-    assert cl.compile_kernels(str(src)) == so and len(calls) == 6
+    assert os.path.exists(so) and len(calls) == 8 and {"-march=native", "-fopenmp-simd"} <= set(calls[-1])
+    assert cl.compile_kernels(str(src)) == so and len(calls) == 8
 
 
 def test_flat_lattice_and_band_checks(cmb):
     """normalize_flat warns when the lattice stops below the filter's lmax (unless given a response of the lattice), and
     the Monte Carlo helpers refuse annuli beyond the reconstruction's Lmax."""
     import warnings
+
     from hiphi import Experiment, Reconstruction
     from hiphi.flatsky import maps as fm
     r = Reconstruction(Experiment(delta_T=5.0, fwhm=1.4, lmin=2, lmax_T=300, lmax_P=300), "T", spec=cmb, Lmax=200)

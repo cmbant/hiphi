@@ -89,6 +89,7 @@ def _spin2_leg_chunk(lmax, theta, mvals):
         Fm[:, pole, :] = 0.0
     return L0, Fp, Fm
 
+
 def _cap_slepian_modes_z(lmax, R_rad, thresh=0.30):
     """Exact spherical-cap Slepian functions (concentrated in theta <= R_rad around +z) via per-m GL quadrature."""
     n_gl = int(lmax) + 10

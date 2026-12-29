@@ -21,3 +21,16 @@ def setup(cmb, lmax, lmin=2, delta=6.0, fwhm=1.4):
         F = inverse_filter(Ctot, lmin, lmax, lmax, joint=(fields == "TEB"))
         return lensing(lmax, Cg, F, fields, Lmax=2 * lmax if Lmax is None else Lmax, curl=curl)
     return Ctot, Cg, clpp, est
+
+
+def _skip_without_camb(item):
+    """Skips the tests that calculate spectra where CAMB is not installed."""
+    try:
+        return (yield)
+    except ModuleNotFoundError as e:
+        if e.name != "camb":
+            raise
+        pytest.skip("needs CAMB")
+
+
+pytest_runtest_setup = pytest_runtest_call = pytest.hookimpl(wrapper=True)(_skip_without_camb)

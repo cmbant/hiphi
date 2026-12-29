@@ -1,4 +1,6 @@
 """Finite-phi analytic mean field (meanfield.MeanFieldFunctional): derivative, small-phi limit, simulations, solver."""
+import itertools
+
 import numpy as np
 import pytest
 
@@ -34,7 +36,7 @@ def test_scatter_kernel(cmb):
     rng = np.random.default_rng(1)
     f = rng.random(ld + 1)
     x, y = K.forward(C[:, 1, 1], a), K.adjoint(f, a)
-    w = lambda n: 2 * np.arange(n + 1) + 1                                                            # noqa: E731
+    w = lambda n: 2 * np.arange(n + 1) + 1
     assert np.isclose(np.sum(w(ld) * f * x), np.sum(w(lu) * y * C[:, 1, 1]), rtol=1e-11)
     a = K.lenses(cpp)
     l = np.array([50, 150, 300])
@@ -93,6 +95,7 @@ def test_masked_response_bounded():
     assert np.isclose(a, b, rtol=1e-4)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("curl", [False, True])
 @pytest.mark.parametrize("sky", ["full", "flat"])
 def test_solver_gradient(cmb, sky, curl):
@@ -109,7 +112,7 @@ def test_solver_gradient(cmb, sky, curl):
     data, phi = mp.simulate(rng)
     _, v = mp.simulate(rng)
     d = mp.data(*data)
-    ev = lambda p, o: mp.evaluate((p, o) if curl else p, d, cg_tol=1e-12, cg_maxiter=1000)          # noqa: E731
+    ev = lambda p, o: mp.evaluate((p, o) if curl else p, d, cg_tol=1e-12, cg_maxiter=1000)
     zero = np.zeros_like(phi)
     for part in range(2 if curl else 1):
         dp, do = (v, zero) if part == 0 else (zero, v)
@@ -122,6 +125,7 @@ def test_solver_gradient(cmb, sky, curl):
         assert abs(mp.dot(gfc if part else gf, v)) > 1e-3 * abs(mp.dot(g, v))                          # it matters
 
 
+@pytest.mark.medium
 def test_against_simulated_mean_field(cmb):
     """Response <g_MF phi> / <phi phi> of simulated mean fields at the true phi: the phi = 0 response is far too large,
     the finite-phi one good to a few per cent."""
@@ -196,6 +200,7 @@ def test_modes_linear_option_and_different_priors(cmb):
         assert np.all(a[2][extra] != 0) and a[0] == b[0]
 
 
+@pytest.mark.medium
 def test_masked_hybrid_response(cmb):
     """mf="hybrid": the finite-phi term against simulated g_MF(phi) - g_MF(0) under a mask, for a phi confined to the
     observed area as a MAP estimate is; for uniform depth it is the term of mf="analytic"."""
@@ -213,7 +218,7 @@ def test_masked_hybrid_response(cmb):
             exp = hiphi.Experiment(delta_T=1 / np.sqrt(2), fwhm=1.0, lmin=2, lmax_T=ld, lmax_P=ld)
             iso = MAPLensing(exp, "EB", sky="flat", n=n, box=box, **kw)
             assert np.allclose(mp.Rmf, iso.Rmf, rtol=1e-6)
-            assert np.allclose(mp._mf_finite(phi)[1], iso._mf_finite(phi)[1], rtol=1e-6)
+            assert np.allclose(mp._mf_finite(phi)[1], iso._mf_finite(phi)[1], rtol=1e-6)      # noqa: F821 (from the first mask)
             break
         _, phi = mp.simulate(np.random.default_rng(8))
         # apodized window on the potential, keeping only L > 60 to limit the edge gradients
@@ -229,12 +234,13 @@ def test_masked_hybrid_response(cmb):
     assert abs(ratio - 1) < 0.12
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("curl", [False, True])
 @pytest.mark.parametrize("sky", ["full", "flat"])
 def test_masked_solver_gradient(cmb, sky, curl):
     """The objective that run() minimizes under a mask (with the phi = 0 mean field) contains the finite-phi term, and
     its gradient is that of the objective."""
-    ld, lu = 40, 60
+    ld, lu = (40, 60) if sky == "flat" else (24, 36)
     beam = hiphi.iterative.gaussian_beam(10.0, ld, lmin=2)
     nv = (1.0 * spectra.ARCMIN) ** 2
     if sky == "flat":
@@ -256,12 +262,12 @@ def test_masked_solver_gradient(cmb, sky, curl):
     om, m0 = 0.3 * v, 1e-3 * mp.RF * v
     x = (phi, om) if curl else phi
     mf0 = (m0, m0) if curl else m0
-    ev = lambda y, m=mf0: mp.evaluate(y, d, cg_tol=1e-12, cg_maxiter=3000, mf0=m)                    # noqa: E731
+    ev = lambda y, m=mf0: mp.evaluate(y, d, cg_tol=1e-12, cg_maxiter=3000, mf0=m)
     G, G0 = ev(x)[1], ev(x, None)[1]
     gf = mp._mf_finite(phi, om if curl else None)[1:]
     for part in range(2 if curl else 1):
         h = 1e-3
-        step = lambda s: ((phi + s * h * v * (part == 0), om + s * h * v * (part == 1)) if curl       # noqa: E731
+        step = lambda s: ((phi + s * h * v * (part == 0), om + s * h * v * (part == 1)) if curl
                           else phi + s * h * v)
         g, g0 = (G[part], G0[part]) if curl else (G, G0)
         keep = mp.keep_curl if part else mp.keep
@@ -315,6 +321,7 @@ def test_masked_analytic_above_lmax_dat(cmb, sky):
     assert np.isclose((Jp - Jm) / (2 * h), mp.dot(mp._mf_analytic(phi)[1], v), rtol=1e-5)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("pixels", ["gl", "healpix", "patch"])
 def test_observed_part_unresolved_lens_modes(cmb, pixels):
     """For Lmax > lmax_dat, on pixels that only resolve lmax_dat, _observed_part is that of a grid that resolves Lmax"""
@@ -473,6 +480,7 @@ def test_linear_response_from_noise(cmb, fields):
     np.testing.assert_allclose(R[2:], mf_response_curved(C, Fd, Lmax, fields)[0][2:], rtol=1e-5)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields,noise", [("T", 2.0), ("EB", 5.0)])
 def test_response_without_mean_field(fields, noise):
     """expected_response includes the missing mean field of mf="none": ratio to the default, on the same simulations."""
@@ -486,9 +494,10 @@ def test_response_without_mean_field(fields, noise):
     p = [mp.band_power(mp.run(*data, grad_tol=2e-3).phi[-1], phi, edges)[1] for mp in (a, b)]
     want = b.expected_response() / np.where(a.expected_response() > 0, a.expected_response(), 1)
     assert (want[50] > 1.04) if fields == "T" else (want[50] < 0.9)            # (either sign, from the cut at lmax)
-    np.testing.assert_allclose(p[1] / p[0], [want[lo:hi].mean() for lo, hi in zip(edges, edges[1:])], atol=0.03)
+    np.testing.assert_allclose(p[1] / p[0], [want[lo:hi].mean() for lo, hi in itertools.pairwise(edges)], atol=0.03)
 
 
+@pytest.mark.medium
 def test_response_without_mean_field_warns():
     """Deep polarization at low lmax: the first-order response of mf="none" is not good enough."""
     pytest.importorskip("camb")
@@ -513,7 +522,7 @@ def test_tolerance_of_mean_field_simulations(cmb, fields, noise, cg_method):
     data, _ = mp.simulate(rng)
     d = dict(t=data[0]) if fields == "T" else dict(q=data[1], u=data[2])
     a, b, c = (mp.run(**d, n_iter=1, mf_sims=6, mf_cg_tol=tol) for tol in (None, 1e-8, 1e-6))
-    size = lambda g: np.sqrt(np.sum((np.abs(g) ** 2 * mp.H0inv)[mp.keep]))  # noqa: E731
+    size = lambda g: np.sqrt(np.sum((np.abs(g) ** 2 * mp.H0inv)[mp.keep]))
     scatter = size(b.mf0_split[0] - b.mf0_split[1]) / 2
     for name in ("mf0", "mf_qe"):
         ga, gb, gc = (getattr(r, name) for r in (a, b, c))

@@ -28,7 +28,7 @@ def _both(monkeypatch, run):
 @pytest.mark.parametrize("n,kmax", [(16, 0), (16, 7.2), (33, 9.9), (33, 16.2), (64, 20.0)])
 def test_band(n, kmax, monkeypatch):
     rng = np.random.default_rng(0)
-    cplx = lambda *s: rng.standard_normal(s) + 1j * rng.standard_normal(s)  # noqa: E731
+    cplx = lambda *s: rng.standard_normal(s) + 1j * rng.standard_normal(s)
     k = np.fft.fftfreq(n, 1 / n)
     kx, ky = np.meshgrid(k, k, indexing="ij")
     band = flatband.Band((np.hypot(kx, ky) <= kmax) & (np.maximum(abs(kx), abs(ky)) <= (n - 1) // 2), 3)
@@ -111,6 +111,7 @@ def test_band_needs_filled_symmetric_mask():
             flatband.Band(bad)
 
 
+@pytest.mark.medium
 @pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
 @pytest.mark.parametrize("qu", [False, True])
 def test_preconditioner_and_operators(fields, qu, monkeypatch):
@@ -124,7 +125,7 @@ def test_preconditioner_and_operators(fields, qu, monkeypatch):
     wP = w * C[ld, 0, 0] / C[ld, 1, 1]
     beam = gaussian_beam(10.0, ld, lmin=2)
     rng = np.random.default_rng(1)
-    grid = lambda: np.fft.fft2(rng.standard_normal((n, n)))  # noqa: E731
+    grid = lambda: np.fft.fft2(rng.standard_normal((n, n)))
     R, phi = [[grid() for _ in fields] for _ in range(3)], grid() * 1e-6
     U = [grid() for _ in fields]
 

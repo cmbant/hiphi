@@ -7,8 +7,8 @@ polarization rotation by an angle proportional to cos(theta)); L = 2, 3 test the
 reference (test_dense) confirms the nonzero polarization curl dipole at lmax 4."""
 import numpy as np
 import pytest
-
 from conftest import setup
+
 from hiphi import FullSkyBiases, inverse_filter, lensing
 
 ducc0 = pytest.importorskip("ducc0")
@@ -25,8 +25,8 @@ def _w3j(j1, j2, j3, m1, m2, m3):
 def direct_response(e, Cg, Ls, lmax, curl=False):
     from test_perp import _c_mp_x
     Cp = np.zeros_like(Cg)
-    up = lambda l, s: np.sqrt(max((l - s) * (l + s + 1.0), 0.0))  # noqa: E731
-    dn = lambda l, s: -np.sqrt(max((l + s) * (l - s + 1.0), 0.0))  # noqa: E731
+    up = lambda l, s: np.sqrt(max((l - s) * (l + s + 1.0), 0.0))
+    dn = lambda l, s: -np.sqrt(max((l + s) * (l - s + 1.0), 0.0))
     out = []
     for L in Ls:
         aL = 0.5 * np.sqrt(L * (L + 1.0))

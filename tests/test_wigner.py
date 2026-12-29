@@ -1,20 +1,20 @@
 """Checks of hiphi.wigner against brute-force sums with ducc0 harmonics."""
-import numpy as np
 import ducc0
+import numpy as np
 
 from hiphi import wigner as corr
 
-U = lambda *a: np.array(a, dtype=np.uint64)  # noqa: E731
+U = lambda *a: np.array(a, dtype=np.uint64)
 
 
 def sYlm(s, lmax, theta, phi):
     """Dict (l, m) -> sY_lm(theta, phi) from ducc0 syntheses of unit coefficients (all m, both signs)."""
     out = {}
     nalm = (lmax + 1) * (lmax + 2) // 2
-    idx = lambda l, m: m * (2 * lmax + 1 - m) // 2 + l  # noqa: E731
+    idx = lambda l, m: m * (2 * lmax + 1 - m) // 2 + l
     kw = dict(theta=np.array([theta]), nphi=U(1), phi0=np.array([phi]), ringstart=U(0), lmax=lmax, spin=abs(s))
     for l in range(abs(s), lmax + 1):
-        for m in range(0, l + 1):
+        for m in range(l + 1):
             vals = []
             for c in (1.0, 1j):
                 alm = np.zeros((1 if s == 0 else 2, nalm), complex)
@@ -190,7 +190,9 @@ def test_pairs():
 
 def test_w3j_1():
     """The 3j symbols (1, l, l + d; m, m1, -m - m1) against the sum of Racah."""
-    from math import factorial as f, sqrt
+    from math import factorial as f
+    from math import sqrt
+
     from hiphi.fullsky.biases import _w3j_1
 
     def racah(a, b, c, al, be, ga):

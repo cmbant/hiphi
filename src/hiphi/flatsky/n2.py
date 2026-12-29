@@ -44,11 +44,11 @@ import copy
 import ctypes
 from concurrent.futures import ThreadPoolExecutor
 
-import numpy as np
 import ducc0
+import numpy as np
 
 from .. import config, wigner
-from ..estimators import COMPS, _U, cov_to_spin
+from ..estimators import _U, COMPS, cov_to_spin
 from ._clib import EstDataC, call
 from .biases import NEG, FlatSkyBiases, _spin_conj_sign
 
@@ -86,10 +86,10 @@ def _sums(W, terms1, terms4):
     place of Y(k).  Returns two complex arrays."""
     arrays = [W] + [a for t in (*terms1, *terms4) for a in t[:2]]
     assert all(a.dtype == W.dtype and a.flags.c_contiguous for a in arrays)
-    ptrs = lambda v: (ctypes.c_void_p * len(v))(*(a.ctypes.data for a in v))  # noqa: E731
+    ptrs = lambda v: (ctypes.c_void_p * len(v))(*(a.ctypes.data for a in v))
     out1, out4 = np.zeros(len(terms1), complex), np.zeros(len(terms4), complex)
     refl = np.array([t[2] for t in terms4], dtype=np.int32)
-    call("n2_sum_f" if W.dtype == np.complex64 else "n2_sum_d", *(ctypes.c_long(n) for n in W.shape[1:]), _ptr(W),
+    call("n2_sum_f" if W.dtype == np.complex64 else "n2_sum_d", *(ctypes.c_int64(n) for n in W.shape[1:]), _ptr(W),
          ctypes.c_int(len(terms1)), ptrs([t[0] for t in terms1]), ptrs([t[1] for t in terms1]), _ptr(out1),
          ctypes.c_int(len(terms4)), ptrs([t[0] for t in terms4]), ptrs([t[1] for t in terms4]), _ptr(refl), _ptr(out4))
     return out1, out4
@@ -170,6 +170,7 @@ class PackedEstimators:
         leg_s = []
         bands, band_map = [], {}
         ent_leg, ent_ia, ent_band, ent_cols = [], [], [], []
+
         def add_leg(leg):
             lid = id(leg)
             if lid in leg_idx:
@@ -320,6 +321,7 @@ class FlatN2(PackedEstimators):
             tol_h = 1e-13 * sc_h
             na = len(self.act)
             basis = []
+
             def add_part(part):
                 if np.max(np.abs(part)) <= tol_h:
                     return None
@@ -591,15 +593,15 @@ class FlatN2(PackedEstimators):
             auto = np.max(np.abs(gx_sym - np.conj(gy)), initial=0.0) <= 1e-12 * np.max(np.abs(gx_sym), initial=0.0)
         auto = auto and self.cs_herm                # the y side is the conjugate of the x side only then
         keep = np.flatnonzero(np.abs(gx_sym).sum((0, 1)) + np.abs(gy).sum((0, 1)) > 0)
-        c = lambda a, t=complex: np.ascontiguousarray(a, dtype=t)  # noqa: E731
+        c = lambda a, t=complex: np.ascontiguousarray(a, dtype=t)
         l1, l2 = (c([p["x"][keep], p["y"][keep]], float) for p in (p1, p2))
         P = dict(idx=idx[keep], gx=c(gx_sym[..., keep]), gy=c(gy[..., keep]), auto=auto, l1=l1, l2=l2,
                  u1=c(self._u(*l1)), u2=c(self._u(*l2)))
         # the parts of the links that do not depend on the lens mode
         na, grad = len(self.act), self._Hs is None
         P["H12"] = np.empty((len(keep), 2, (1 if grad else 3) * na ** 2), complex)
-        call("n2_prep_h_c", ctypes.c_long(len(keep)), ctypes.c_int(na), _ptr(c(self.ca, np.int32)), _ptr(l1), _ptr(l2),
-             ctypes.c_double(self.shift), ctypes.c_long(len(self._H) - 1), _ptr(self._H), ctypes.c_int(grad), _ptr(P["H12"]))
+        call("n2_prep_h_c", ctypes.c_int64(len(keep)), ctypes.c_int(na), _ptr(c(self.ca, np.int32)), _ptr(l1), _ptr(l2),
+             ctypes.c_double(self.shift), ctypes.c_int64(len(self._H) - 1), _ptr(self._H), ctypes.c_int(grad), _ptr(P["H12"]))
         sig_x = _spin_conj_sign(P["gx"], self.neg_act) if self.cs_conj else None
         sig_y = sig_x if auto else (_spin_conj_sign(P["gy"], self.neg_act) if self.cs_conj else None)
         P["sig_x"], P["sig_y"] = sig_x, sig_y
@@ -751,12 +753,12 @@ class FlatN2(PackedEstimators):
         single = np.dtype(dtype) == np.complex64
         out = (self._buf(f"links_s{yside}", (len(self_pairs), 7, npts), np.float32 if single else float),
                self._buf(f"links_c{yside}", (len(pairs), 7, npts), dtype))
-        i32 = lambda v: np.ascontiguousarray(v, dtype=np.int32)  # noqa: E731
+        i32 = lambda v: np.ascontiguousarray(v, dtype=np.int32)
         ij = [i32([p[k] for p in prs]) for prs in (self_pairs, pairs) for k in (0, 1)]
         ca, q = i32(self.ca), np.ascontiguousarray(q, dtype=float)
-        call("n2_links_c", ctypes.c_long(npts), ctypes.c_int(len(self.act)), _ptr(ca),
+        call("n2_links_c", ctypes.c_int64(npts), ctypes.c_int(len(self.act)), _ptr(ca),
              *(_ptr(P[k]) for k in ("l1", "l2", "u1", "u2", "gy" if yside else "gx")), _ptr(q), ctypes.c_double(self.shift),
-             ctypes.c_long(len(self._H) - 1), _ptr(self._H), ctypes.c_int(self._Hs is None), _ptr(P["H12"]), ctypes.c_int(yside),
+             ctypes.c_int64(len(self._H) - 1), _ptr(self._H), ctypes.c_int(self._Hs is None), _ptr(P["H12"]), ctypes.c_int(yside),
              ctypes.c_int(len(self_pairs)), _ptr(ij[0]), _ptr(ij[1]), ctypes.c_int(sig), _ptr(out[0]),
              ctypes.c_int(len(pairs)), _ptr(ij[2]), _ptr(ij[3]), _ptr(out[1]), ctypes.c_int(single))
         return out
@@ -947,7 +949,7 @@ class FlatN2(PackedEstimators):
         # in single precision everything is scaled to about 1, against overflow and underflow
         scale = dict.fromkeys(Ls, 1.0)
         H = self._H
-        top = lambda a: float(np.max(np.abs(a), initial=0.0)) or 1.0  # noqa: E731
+        top = lambda a: float(np.max(np.abs(a), initial=0.0)) or 1.0
         if single:
             hs = top(H)
             H = H / hs

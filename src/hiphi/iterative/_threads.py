@@ -31,10 +31,11 @@ def _get_openblas_handles():
                 if hasattr(lib, get_n) and hasattr(lib, set_n):
                     handles.append((getattr(lib, get_n), getattr(lib, set_n)))
                     break
-    except Exception:
+    except Exception:           # noqa: BLE001, S110 (then the threads of OpenBLAS are left as they are)
         pass
     _OPENBLAS_HANDLES = handles
     return handles
+
 
 _RING_POOLS = {}
 _BLAS_GUARD_LOCK = threading.Lock()

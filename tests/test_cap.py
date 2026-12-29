@@ -51,7 +51,7 @@ def test_rotate_alm():
     lmax, lon, lat = 40, 1.1, -0.4
     a = ralm(np.random.default_rng(3), lmax)
     b = maps.rotate_alm(a, lon, lat, nthreads=1)
-    v = lambda x, t, p: ducc0.sht.synthesis_general(alm=x[None], spin=0, lmax=lmax, loc=np.array([[t, p]]), epsilon=1e-12)[0, 0]  # noqa: E731
+    v = lambda x, t, p: ducc0.sht.synthesis_general(alm=x[None], spin=0, lmax=lmax, loc=np.array([[t, p]]), epsilon=1e-12)[0, 0]
     assert abs(v(b, 0.0, 0.0) - v(a, np.pi / 2 - lat, lon)) < 1e-10
     assert np.abs(maps.rotate_alm(b, lon, lat, inverse=True, nthreads=1) - a).max() < 1e-12
 
@@ -76,7 +76,7 @@ def test_cap_lensing_op():
     assert abs(lhs - rhs) < 1e-10 * abs(lhs)
     g = cap.grad_qd(c, Z, X, 60)                             # the gradient of <Z, D X>
     dp, do, h = maps.truncate_alm(ralm(rng, lu, 1e-4), 60), maps.truncate_alm(ralm(rng, lu, 1e-4), 60), 1e-3
-    pad = lambda a: cap._match(a, lu)  # noqa: E731
+    pad = lambda a: cap._match(a, lu)
     f = [sum(alm_dot(a, b) for a, b in zip(cap.forward(cap.deflection(plm + x * pad(dp), olm + x * pad(do)), *X), Z)) for x in (h, -h)]
     assert abs((f[0] - f[1]) / (2 * h) - alm_dot(g[0], dp) - alm_dot(g[1], do)) < 1e-4 * abs(alm_dot(g[0], dp))
 
@@ -92,7 +92,7 @@ def test_qe_on_cap():
     mask = x - np.sin(2 * np.pi * x) / (2 * np.pi)
     C = np.sqrt(np.stack([sp["len_" + p][:lmax + 1] for p in ("TT", "EE", "BB")]))
     l = maps.packed_index(lmax)[0]
-    n = lambda a: np.where(l > 0, a * (l + 10.0), 0)  # noqa: E731
+    n = lambda a: np.where(l > 0, a * (l + 10.0), 0)
     d = [n(ralm(rng, lmax)) * c[l] for c in C]
     t = ducc0.sht.synthesis(alm=d[0][None], spin=0, lmax=lmax, nthreads=1, **g.geom) * mask * g.wpix
     p = ducc0.sht.synthesis(alm=np.stack(d[1:]), spin=2, lmax=lmax, nthreads=1, **g.geom) * mask * g.wpix

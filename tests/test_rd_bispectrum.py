@@ -38,13 +38,14 @@ def test_rd_bispectrum_wick():
     assert np.isclose(W @ rd, moment(C - F, 2), rtol=1e-9) and np.isclose(W @ raw, moment(C, 2), rtol=1e-9)
 
 
+@pytest.mark.medium
 def test_terms():
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=500, lmax_P=500)
     rec = hiphi.Reconstruction(exp, "T", spec_lmax=1700)
     k = rec.bispectrum(nr=128, nphi=96)
     L = 300, 200, 400
     kk = np.asarray(rec.spec["kk"])
-    B = lambda a, b, c: 1e-3 * kk[200] * 1 / (1 + (a + b + c) / 500.0) ** 3  # noqa: E731
+    B = lambda a, b, c: 1e-3 * kk[200] * 1 / (1 + (a + b + c) / 500.0) ** 3
     kw = dict(nq=(32, 24), nq_T1=(32, 24), qmax=1000)
     o = k.terms(*L, rec.clpp, bispectrum=B, **kw)
     assert np.isclose(o["T0"], k.T0(*L)) and np.isclose(o["signal"], B(*L))

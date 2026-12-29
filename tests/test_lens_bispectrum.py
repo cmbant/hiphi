@@ -110,8 +110,8 @@ def test_postborn_full_sky(model):
     for Ls in ((3, 4, 5), (2, 7, 7)):
         y, sq = [Y(L) for L in Ls], [L * (L + 1) for L in Ls]
         P, _, C = zip(*(model._leg_data(np.array([float(L)]), "GM", False, True) for L in Ls))
-        M = lambda j, m: (P[j] * C[m])[0] @ (model.W ** 2 / model.chi ** 2 * model.dchi)                     # noqa: E731
-        c = lambda i, j, m: np.sum(w * y[i][1] * y[j][2] * y[m][1]) / np.sum(w * y[i][0] * y[j][0] * y[m][0])  # noqa: E731
+        M = lambda j, m: (P[j] * C[m])[0] @ (model.W ** 2 / model.chi ** 2 * model.dchi)
+        c = lambda i, j, m: np.sum(w * y[i][1] * y[j][2] * y[m][1]) / np.sum(w * y[i][0] * y[j][0] * y[m][0])
         want = [2 / (sq[j] * sq[m]) * (c(i, j, m) * M(j, m) + c(i, m, j) * M(m, j)) for i, j, m in ((0, 1, 2), (1, 2, 0), (2, 0, 1))]
         assert np.allclose(model.terms(*map(float, Ls))["postborn"], want, rtol=1e-10, atol=0)
 
@@ -138,6 +138,7 @@ def counted(model, monkeypatch):
 TABLE = 48 * 40 * 17                                       # triangles of a table
 
 
+@pytest.mark.medium
 def test_n32_tabulates_by_default(counted, cmb):
     """N32 interpolates a LensBispectrum from a table unless tabulate=False, and other functions only on request."""
     exp = hiphi.Experiment(delta_T=2.0, fwhm=1.4, lmin=10, lmax_T=200, lmax_P=200)
@@ -157,6 +158,7 @@ def test_n32_tabulates_by_default(counted, cmb):
     assert np.allclose(default, direct, rtol=2e-3)
 
 
+@pytest.mark.medium
 def test_kept_tables(counted):
     """Tables are kept for each range, normalization, part and fit, but not for a subclass."""
     from hiphi.flatsky.n32 import tabulated
@@ -200,7 +202,7 @@ def test_terms_tabulate(counted):
             assert np.isclose(o_n[key], o[key] * scale, rtol=1e-10, atol=0)
         r_n, _ = k.rings(*L, rec.clpp, B, norm=norm, n=2 ** 10, qmax=600)
         assert np.allclose(r_n, r * scale, rtol=1e-10, atol=0)
-        f = lambda x: hiphi.field_norm(x, norm, "lens") / hiphi.field_norm(x, "kappa", "lens")          # noqa: E731, B023
+        f = lambda x: hiphi.field_norm(x, norm, "lens") / hiphi.field_norm(x, "kappa", "lens")
         c = k.terms(*L, rec.clpp, bispectrum=lambda *x: B(*x) * f(x[0]) * f(x[1]) * f(x[2]), norm=norm, bnorm=norm, n_rings=0, **kw)
         assert np.allclose([c["signal"], c["P32"]], [q["signal"] * scale, q["P32"] * scale], rtol=1e-10, atol=0)
         # tracers are as given

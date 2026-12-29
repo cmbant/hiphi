@@ -48,12 +48,12 @@ def _sums32(W, X16s, Y1s, X4s, Y46s, X2s, Y3s):
     is_auto = Y1s is None
     arrays = [W, *X16s, *X4s, *Y46s, *X2s] if is_auto else [W, *X16s, *Y1s, *X4s, *Y46s, *X2s, *Y3s]
     assert all(a.dtype == W.dtype and a.flags.c_contiguous for a in arrays)
-    ptrs = lambda v: (ctypes.c_void_p * npairs)(*(a.ctypes.data for a in v))  # noqa: E731
+    ptrs = lambda v: (ctypes.c_void_p * npairs)(*(a.ctypes.data for a in v))
     out = np.zeros(npairs, complex)
     p_y1 = ctypes.c_void_p(0) if is_auto else ptrs(Y1s)
     p_y3 = ctypes.c_void_p(0) if is_auto else ptrs(Y3s)
     call("n32_sum_f" if W.dtype == np.complex64 else "n32_sum_d",
-         *(ctypes.c_long(n) for n in W.shape[1:]), _ptr(W), ctypes.c_int(npairs),
+         *(ctypes.c_int64(n) for n in W.shape[1:]), _ptr(W), ctypes.c_int(npairs),
          ptrs(X16s), p_y1, ptrs(X4s), ptrs(Y46s), ptrs(X2s), p_y3, _ptr(out))
     return out
 
@@ -71,13 +71,17 @@ def _expand_r2c(half, n):
     return full
 
 
+def check_not_curl(B):
+    if getattr(B, "__func__", None) is LensBispectrum.curl:
+        raise ValueError("LensBispectrum.curl is the bispectrum of the rotation and two convergences, not of three lenses")
+
+
 def phi_bispectrum(B, norm="kappa", shift=0.5, qmin=0.0, qmax=np.inf):
     """The function b(q1, q2, q3) of three wavenumbers (arrays that broadcast) that gives the bispectrum of phi, zero unless
     all are in [qmin, qmax], from B(L1, L2, L3), a function of arrays of (non-integer) multipoles L = q - shift that returns the
     bispectrum of the convergence (norm="kappa"), of phi ("phi") or of the deflection ("deflection")."""
     from ..reconstruction import field_norm
-    if getattr(B, "__func__", None) is LensBispectrum.curl:
-        raise ValueError("LensBispectrum.curl is the bispectrum of the rotation and two convergences, not of three lenses")
+    check_not_curl(B)
     field_norm(1.0, norm, "lens")                               # (checks norm)
 
     def b(q1, q2, q3):
@@ -155,7 +159,7 @@ class TabulatedBispectrum:
         if npts:
             c1, c2, c3 = (np.ascontiguousarray(x.ravel(), dtype=np.float64) for x in (a1, a2, a3))
             nt = config.NTHREADS if threading.current_thread() is threading.main_thread() else 1
-            call("tab_bispec_eval_c", ctypes.c_long(npts), _ptr(c1), _ptr(c2), _ptr(c3),
+            call("tab_bispec_eval_c", ctypes.c_int64(npts), _ptr(c1), _ptr(c2), _ptr(c3),
                  ctypes.c_int(self.n[0]), ctypes.c_int(self.n[1]), ctypes.c_int(self.n[2]),
                  ctypes.c_double(self.Lmin), ctypes.c_double(self.Lmax), ctypes.c_double(self.slope),
                  ctypes.c_double(self.shift), _ptr(self._c), _ptr(out), ctypes.c_int(nt))
@@ -380,7 +384,7 @@ class FlatN32(FlatN2):
             auto = (len(keep) > 0 and np.max(np.abs(gx_sym[..., keep] - np.conj(gy_sym[..., keep])))
                     <= 1e-12 * np.max(np.abs(gx_sym[..., keep])))
         auto = auto and self.cs_herm and self._cps_herm
-        c = lambda a, t=complex: np.ascontiguousarray(a, dtype=t)  # noqa: E731
+        c = lambda a, t=complex: np.ascontiguousarray(a, dtype=t)
         l1, l2 = (c([p["x"][keep], p["y"][keep]], float) for p in (p1, p2))
         u1, u2 = c(self._u(*l1)), c(self._u(*l2))
         gx = c(gx_sym[..., keep])
@@ -388,8 +392,8 @@ class FlatN32(FlatN2):
         na, grad = len(self.act), self._Hs is None
         H2 = np.empty((len(keep), (1 if grad else 3) * na ** 2), complex)
         if len(keep):
-            call("n2_prep_h_c", ctypes.c_long(len(keep)), ctypes.c_int(na), _ptr(self._ca_i32), _ptr(l2),
-                 ctypes.c_void_p(0), ctypes.c_double(self.shift), ctypes.c_long(len(self._H) - 1), _ptr(self._H),
+            call("n2_prep_h_c", ctypes.c_int64(len(keep)), ctypes.c_int(na), _ptr(self._ca_i32), _ptr(l2),
+                 ctypes.c_void_p(0), ctypes.c_double(self.shift), ctypes.c_int64(len(self._H) - 1), _ptr(self._H),
                  ctypes.c_int(grad), _ptr(H2))
         sig_x = _spin_conj_sign(gx, self.neg_act) if self.cs_conj else None
         sig_y = sig_x if auto else (_spin_conj_sign(gy, self.neg_act) if self.cs_conj else None)
@@ -401,7 +405,7 @@ class FlatN32(FlatN2):
         vscale = float(np.max(np.abs(V), initial=0.0)) or 1.0
         del V, FA, l1
         if single and len(keep):
-            top = lambda arr: float(np.max(np.abs(arr), initial=0.0)) or 1.0  # noqa: E731
+            top = lambda arr: float(np.max(np.abs(arr), initial=0.0)) or 1.0
             scX = top(gx)
             scY = scX if auto else top(gy)
             scale32 = scX * scY * vscale * h_scale
@@ -483,15 +487,15 @@ class FlatN32(FlatN2):
         ys = self._buf("l32_ys", (len(self_pairs), 6, npts), rdt)
         xc = self._buf("l32_xc", (len(pairs), 6, npts), dtype)
         yc = self._buf("l32_yc", (len(pairs), 6, npts), dtype)
-        i32 = lambda v: np.ascontiguousarray(v, dtype=np.int32)  # noqa: E731
+        i32 = lambda v: np.ascontiguousarray(v, dtype=np.int32)
         ij = [i32([p[k] for p in prs]) for prs in (self_pairs, pairs) for k in (0, 1)]
         qv = np.ascontiguousarray(q, dtype=float)
         H32 = self._H if self._H32 is None else self._H32
         gy_p = ctypes.c_void_p(0) if P["gy"] is None else _ptr(P["gy"])
         y4_p = ctypes.c_void_p(0) if P["Y4a"] is None else _ptr(P["Y4a"])
-        call("n32_links_c", ctypes.c_long(npts), ctypes.c_int(len(self.act)), _ptr(self._ca_i32),
+        call("n32_links_c", ctypes.c_int64(npts), ctypes.c_int(len(self.act)), _ptr(self._ca_i32),
              _ptr(P["l2"]), _ptr(P["u1"]), _ptr(P["u2"]), _ptr(P["gx"]), gy_p, _ptr(P["GA"]), y4_p,
-             _ptr(qv), ctypes.c_double(self.shift), ctypes.c_long(len(H32) - 1), _ptr(H32),
+             _ptr(qv), ctypes.c_double(self.shift), ctypes.c_int64(len(H32) - 1), _ptr(H32),
              ctypes.c_int(self._Hs is None), _ptr(P["H2"]),
              ctypes.c_int(len(self_pairs)), _ptr(ij[0]), _ptr(ij[1]), ctypes.c_int(sig_x), ctypes.c_int(sig_y),
              _ptr(xs), _ptr(ys),
@@ -602,8 +606,8 @@ class FlatN32(FlatN2):
         grad = self._Hs is None
         p_c = np.ascontiguousarray(p, dtype=float)
         H1 = np.empty((npts, (1 if grad else 3) * na ** 2), complex)
-        call("n2_prep_h_c", ctypes.c_long(npts), ctypes.c_int(na), _ptr(self._ca_i32), _ptr(p_c), ctypes.c_void_p(0),
-             ctypes.c_double(self.shift), ctypes.c_long(len(self._H) - 1), _ptr(self._H), ctypes.c_int(grad), _ptr(H1))
+        call("n2_prep_h_c", ctypes.c_int64(npts), ctypes.c_int(na), _ptr(self._ca_i32), _ptr(p_c), ctypes.c_void_p(0),
+             ctypes.c_double(self.shift), ctypes.c_int64(len(self._H) - 1), _ptr(self._H), ctypes.c_int(grad), _ptr(H1))
         if grad:
             M = H1.reshape(npts, na, na).transpose(1, 2, 0)
             return np.stack([p_c[0] * p_c[0], p_c[0] * p_c[1], p_c[1] * p_c[1]])[:, None, None] * M[None]
@@ -726,12 +730,12 @@ class FlatN32(FlatN2):
         out_re, out_im = ctypes.c_double(0.0), ctypes.c_double(0.0)
         cp_ptr = _ptr(self.Cps) if self.Cps is not None else ctypes.c_void_p(0)
         lr_p = len(self.Cps) - 1 if self.Cps is not None else 0
-        call("n32_ring_P_c", ctypes.c_long(npts), _ptr(l2[0]), _ptr(l2[1]), _ptr(l4[0]), _ptr(l4[1]),
+        call("n32_ring_P_c", ctypes.c_int64(npts), _ptr(l2[0]), _ptr(l2[1]), _ptr(l4[0]), _ptr(l4[1]),
              ctypes.c_double(L + self.shift), ctypes.c_double(float(P[0])), ctypes.c_double(float(P[1])),
              ctypes.c_double(self.shift), ctypes.c_double(self.dl),
              ctypes.byref(Ex[0]), ctypes.byref(Ey[0]),
              ctypes.c_int(len(self.act)), _ptr(self._ca_i32),
-             ctypes.c_long(len(self.Cs) - 1), _ptr(self.Cs), ctypes.c_long(lr_p), cp_ptr,
+             ctypes.c_int64(len(self.Cs) - 1), _ptr(self.Cs), ctypes.c_int64(lr_p), cp_ptr,
              _ptr(J_T), ctypes.byref(out_re), ctypes.byref(out_im))
         return complex(out_re.value, out_im.value)
 
@@ -769,12 +773,12 @@ class FlatN32(FlatN2):
         a, b = np.sqrt(self.qmin), np.sqrt(self.qmax)
         tq = 0.5 * (b - a) * (xg + 1) + a
         rq, wr = tq ** 2, 0.5 * (b - a) * wg * 2 * tq ** 3 * 2 * np.pi / nphi
-        top = lambda arr: float(np.max(np.abs(arr), initial=0.0)) or 1.0  # noqa: E731
+        top = lambda arr: float(np.max(np.abs(arr), initial=0.0)) or 1.0
         hs = top(self._H) if single else 1.0
         H_work = (self._H / hs) if single else self._H
         preps = {L: self._prep(L, single=single, h_scale=hs) for L in dict.fromkeys(Ls)}
         self._H_lattice(single=single)
-        zero = lambda P: P["Ex"][0].nterms == 0 or P["Ey"][0].nterms == 0       # noqa: E731 (h_L = 0)
+        zero = lambda P: P["Ex"][0].nterms == 0 or P["Ey"][0].nterms == 0
         all_auto = all(zero(P) or P["auto"] for P in preps.values())
         if half is False:
             refl, use_auto = False, False

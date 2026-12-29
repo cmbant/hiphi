@@ -1,12 +1,13 @@
 """Approximate shear and dilation estimators of lensing, from the flat-sky limit L << l (estimators.squeezed)."""
 import numpy as np
 import pytest
+import test_dense as td
 
 import hiphi
-import test_dense as td
 from hiphi import estimators as E
 
 
+@pytest.mark.medium
 def test_dense(lmax=5, Lp=4, tol=1e-9):
     """Response, N0 and N1 against brute-force matrices."""
     rng = np.random.default_rng(3)
@@ -23,6 +24,7 @@ def test_dense(lmax=5, Lp=4, tol=1e-9):
             assert np.abs(a - b).max() < tol * np.abs(b).max()
 
 
+@pytest.mark.medium
 def test_flat_weights(cmb):
     """The response on the flat sky against a direct integral of the weights over l, and the full sky."""
     e = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=100, lmax_T=1500, lmax_P=1500)
@@ -40,7 +42,7 @@ def test_flat_weights(cmb):
             l, t = l1[:, None] + 0.5, th[None]
             l2 = np.sqrt(L ** 2 + l ** 2 - 2 * L * l * np.cos(t)) - 0.5
             ok = (l2 >= 99.5) & (l2 <= 1500.5)
-            c = lambda a: np.interp(l2, np.arange(1501), a)  # noqa: E731
+            c = lambda a: np.interp(l2, np.arange(1501), a)
             f = L * l * np.cos(t) * G[l1.astype(int)][:, None] + (L ** 2 - L * l * np.cos(t)) * c(G)
             g = {"shear": dC * F ** 2, "dilation": (dC + 2 * C) * F ** 2}[kind][l1.astype(int)][:, None]
             g = g * L ** 2 / 4 * (np.cos(2 * t) if kind == "shear" else 1)

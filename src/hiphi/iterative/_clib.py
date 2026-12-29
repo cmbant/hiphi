@@ -50,7 +50,7 @@ def _linalg_pointers():
 
 
 def _setup_tiles(dll):
-    i, n, d, p = ctypes.c_int, ctypes.c_long, ctypes.c_double, ctypes.c_void_p
+    i, n, d, p = ctypes.c_int, ctypes.c_int64, ctypes.c_double, ctypes.c_void_p
     dll.tile_kernel.restype, dll.tile_kernel.argtypes = None, [i, n, p, n, p, d, n, p, p, p]
     dll.tile_pstrf.restype, dll.tile_pstrf.argtypes = n, [n, p, d, n, p]
     dll.tiles_build.restype = None
@@ -60,7 +60,7 @@ def _setup_tiles(dll):
 
 
 def _setup_flat(dll):
-    i, n, d, p = ctypes.c_int, ctypes.c_long, ctypes.c_double, ctypes.c_void_p
+    i, n, d, p = ctypes.c_int, ctypes.c_int64, ctypes.c_double, ctypes.c_void_p
     dll.permode_flat.restype, dll.permode_flat.argtypes = None, [n, i, i, p, p, p, p, p, p, n, n]
     dll.dot_flat.restype, dll.dot_flat.argtypes = d, [n, i, p, p, p, n, n]
     for s in ("d", "s"):
