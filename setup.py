@@ -1,5 +1,5 @@
-"""Builds the C kernels when a C compiler is available (gcc on Windows); without one the package still installs and compiles
-the kernels at first use (hiphi/fullsky/_clib.py). HIPHI_NATIVE=0 is for builds to be used on other machines."""
+"""Builds the C kernels when a C compiler is available; without one the package still installs (except on Windows, which needs
+gcc) and compiles the kernels at first use (hiphi/fullsky/_clib.py). HIPHI_NATIVE=0 is for builds to be used on other machines."""
 import hashlib
 import os
 import shlex
@@ -17,7 +17,7 @@ abi3 = not sysconfig.get_config_var("Py_GIL_DISABLED")         # one build for a
 
 def is_gcc():
     try:
-        out = subprocess.check_output(shlex.split(os.environ.get("CC", "cc")) + ["--version"], text=True)
+        out = subprocess.check_output(shlex.split(os.environ.get("CC") or "cc") + ["--version"], text=True)
     except (OSError, subprocess.CalledProcessError):
         return False
     return "Free Software Foundation" in out

@@ -627,3 +627,20 @@ def test_mirrored_zero_probe():
     got = FlatKernels._mirrored(kernel, qv, mspec)
     assert np.allclose(got, kernel(qv))
     assert np.all(FlatKernels._mirrored(lambda q: np.zeros(len(q), complex), qv, mspec) == 0)
+
+
+def test_without_camb():
+    """The flat-sky C kernels for simple spectra, as the other tests of them need CAMB, which the tests of the wheels do not have:
+    the rings of N2 and N^(3/2) against direct sums, and N1 from the pair loops against the full sky."""
+    l = np.arange(1501.0)
+    C = 1e3 / (l + 10) ** 2 * np.exp(-(l / 800) ** 2)
+    spec = {f"{a}_{b}": f * C for a in ("len", "grad", "unl") for b, f in (("TT", 1), ("EE", 0.03), ("BB", 0.001 * (a == "len")), ("TE", 0.05))}
+    spec["pp"] = 1e-7 / (l + 1) ** 4
+    rec = hiphi.Reconstruction(hiphi.Experiment(30.0, 5.0, lmin=10, lmax_T=300, lmax_P=300), "EB", spec=spec, Lmax=300)
+    q = np.array([120.0, 70.0])
+    m = hiphi.FlatN2(rec.est, rec.est, rec.Cresp, spec["pp"], dl=40.0, qmax=900.0)
+    assert np.isclose(m.ring(100, q), m.ring_direct(100, q), rtol=1e-11)
+    m = hiphi.FlatN32(rec.est, rec.est, rec.Cresp, lambda *L: np.prod([(x + 1) ** -3.0 for x in L], axis=0), bnorm="phi", dl=60.0,
+                      qmax=700.0)
+    assert np.allclose((m.ring32(100, q), m.ring_P(100, q)), m.pair_direct(100, q), rtol=1e-10, atol=0)
+    assert np.allclose(rec.bispectrum().N1([100, 250], spec["pp"]), rec.N1()[[100, 250]], rtol=5e-3, atol=0)

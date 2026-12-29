@@ -705,7 +705,7 @@ void accum_lowL_q(int nM, int nxk, int nyk, int ngam, int nlinks, int is_complex
             }
         }
     } else {
-        int64_t ng2 = 2L * ngam;
+        int64_t ng2 = 2 * (int64_t)ngam;
         for (int iM = 0; iM < nM; iM++) {
             const double *pxm = px + (int64_t)iM * nxk * ng2;
             const double *pym = auto_mode ? pxm : (py + (int64_t)iM * nyk * ng2);

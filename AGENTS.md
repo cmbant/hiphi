@@ -19,8 +19,11 @@ OMP_NUM_THREADS=1 pytest -n auto -m "not slow and not medium"     # as the CI, a
 - `.github/workflows/wheels.yml` builds the wheels for Linux, macOS and Windows and runs the tests that do not need CAMB: start
   it by hand (Run workflow) after changing C code or `setup.py`. To release, set `__version__` in `src/hiphi/__init__.py` and
   push the tag `vX.Y.Z`, which also uploads to PyPI.
-- C code is C99 for gcc and clang. Integers for sizes and offsets are `int64_t` (`ctypes.c_int64`), not `long`, which has 32 bits
-  on Windows.
+- C code is C99 for gcc and clang, without warnings from `-Wall -Wextra` (checked in the CI). Integers for sizes and offsets are
+  `int64_t` (`ctypes.c_int64`), not `long`, which has 32 bits on Windows.
+- After larger changes of C code run its tests with the sanitizers, in a copy of the source without built kernels (`*.so`):
+  `CC="gcc -g -fsanitize=address,undefined" LD_PRELOAD=$(gcc -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0
+  HIPHI_CACHE=$(mktemp -d) PYTHONPATH=src pytest tests/test_n32.py`
 
 ## Code style
 

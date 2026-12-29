@@ -19,7 +19,7 @@ _SCRIPT = textwrap.dedent("""
     resource.setrlimit(resource.RLIMIT_AS, (16 << 30, 16 << 30))
     null = ctypes.c_void_p(0)
     rc = dll.s_maps_cart(ctypes.c_int(0), ctypes.c_double(1.0), ctypes.c_double(0.0), ctypes.c_double(1.0),
-                         ctypes.c_double(0.0), ctypes.c_int(2**31 - 1), ctypes.c_long(0), ctypes.c_double(1.0),
+                         ctypes.c_double(0.0), ctypes.c_int(2**31 - 1), ctypes.c_int64(0), ctypes.c_double(1.0),
                          ctypes.c_int(0), null, null, null, null, ctypes.c_int(0), null, null, null,
                          ctypes.c_int(1))
     print("rc", rc)

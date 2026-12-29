@@ -1585,7 +1585,8 @@ class FlatKernels(PackedEstimators):
         o = dict.fromkeys(("M", "P1", "T0", "T1", "P2"), 0.0)
         b, err, qm = None, None, 2 * self.lmax if qmax is None else float(qmax)
         if bispectrum is not None:
-            from .n32 import _check_table, phi_bispectrum, tabulated
+            from .n32 import _check_table, check_not_curl, phi_bispectrum, tabulated
+            check_not_curl(bispectrum)
 
             def lens_legs(*x):
                 """bispectrum times the factors of bnorm of the tracers, which phi_bispectrum divides out"""
@@ -1860,7 +1861,8 @@ class FlatKernels(PackedEstimators):
         multipoles Ls: (1/2) int_q R(L; q, L - q) B(q, |L - q|, L), with bispectrum B(L1, L2, L3) that of two lens modes (L1 and L2, each in
         the normalization bnorm, symmetric) and a (L3, as it is), a function of arrays of multipoles.  Not removed by RDN0
         or the cross-correlation; the only bias of this order (Fabbian, Lewis & Beck 2019)."""
-        from .n32 import phi_bispectrum
+        from .n32 import check_not_curl, phi_bispectrum
+        check_not_curl(bispectrum)
         out, ind, Lp = self._outputs(Ls, (self.x,), norm)
         _fnorm(1.0, bnorm, "lens")
         b3 = lambda a, b, c: bispectrum(a, b, c) * _fnorm(c, bnorm, "lens")

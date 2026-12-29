@@ -255,11 +255,11 @@ def test_kernel_compiler_options(tmp_path, monkeypatch):
     broken = True
     with pytest.raises(subprocess.CalledProcessError):
         cl.compile_kernels(str(src))
-    assert len(calls) == 4
+    assert len(calls) == 5
     broken = False
     so = cl.compile_kernels(str(src))
-    assert os.path.exists(so) and len(calls) == 6 and {"-march=native", "-fopenmp-simd"} <= set(calls[-1])
-    assert cl.compile_kernels(str(src)) == so and len(calls) == 6
+    assert os.path.exists(so) and len(calls) == 8 and {"-march=native", "-fopenmp-simd"} <= set(calls[-1])
+    assert cl.compile_kernels(str(src)) == so and len(calls) == 8
 
 
 def test_flat_lattice_and_band_checks(cmb):

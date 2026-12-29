@@ -66,7 +66,7 @@ existing real-field harmonic inner products `alm_dot` (curved) and `flat_dot` (f
 
 ---
 
-## 2. Noise-Model Interface (`hiphi/src/hiphi/iterative/noise.py`)
+## 2. Noise-Model Interface (`src/hiphi/iterative/noise.py`)
 
 We introduce a small `NoiseModel` interface with three concrete implementations:
 

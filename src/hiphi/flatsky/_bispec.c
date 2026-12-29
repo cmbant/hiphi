@@ -2497,7 +2497,7 @@ int n2_links_c(int64_t np, int na, const int *ca, const double *l1, const double
                 v[s3 + d] = K[d][i][j] * w[0][i];
             }
             for (int m = 0; m < 7; m++) {
-                const int64_t o = (7L * r + m) * np + n;
+                const int64_t o = (7 * (int64_t)r + m) * np + n;
                 if (self) {
                     const double t = sig_self == 1 ? creal(v[m]) : cimag(v[m]);
                     if (single) ((float *)out_self)[o] = (float)t;
@@ -2675,7 +2675,7 @@ int n32_links_c(int64_t np, int na, const int *ca, const double *l2, const zc *u
     const int nn = na * na, hstride = is_grad ? nn : 3 * nn;
     const int is_auto = (gy == NULL);
     for (int64_t n = 0; n < np; n++) {
-        zc V0[2][N2_MAX][N2_MAX], VF[2][N2_MAX][N2_MAX], VH[2][N2_MAX][N2_MAX];
+        zc V0[2][N2_MAX][N2_MAX] = {0}, VF[2][N2_MAX][N2_MAX], VH[2][N2_MAX][N2_MAX];
         zc FB[2][N2_MAX][N2_MAX], HB[2][N2_MAX][N2_MAX];
         zc ux[N2_MAX], cu1[N2_MAX], u2n[N2_MAX], cu2[N2_MAX];
         zc gxn[N2_MAX][N2_MAX], gyn[N2_MAX][N2_MAX];
@@ -2753,7 +2753,7 @@ int n32_links_c(int64_t np, int na, const int *ca, const double *l2, const zc *u
             vy[4] *= cu1[pi];
             vy[5] *= cu1[pi];
             for (int m = 0; m < 6; m++) {
-                const int64_t o = (6L * r + m) * np + n;
+                const int64_t o = (6 * (int64_t)r + m) * np + n;
                 if (self) {
                     const double tx = sig_x == 1 ? creal(vx[m]) : cimag(vx[m]);
                     const double ty = sig_y == 1 ? creal(vy[m]) : cimag(vy[m]);

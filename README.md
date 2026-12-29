@@ -111,3 +111,10 @@ The spherical harmonic and non-uniform transforms are those of [ducc0](https://g
 spectra come from [CAMB](https://camb.info). Please cite the
 [papers](https://github.com/cmbant/hiphi/blob/main/docs/references.md) behind the parts you use, as well as this
 package.
+
+## Licence
+
+Copyright 2026 Antony Lewis. hiphi is free software, under the GNU Lesser General Public License, version 3 or later
+([COPYING.LESSER](https://github.com/cmbant/hiphi/blob/main/COPYING.LESSER), which adds to the GNU General Public License in
+[COPYING](https://github.com/cmbant/hiphi/blob/main/COPYING)). Its dependency ducc0 is under the GNU General Public License,
+version 2 or later.

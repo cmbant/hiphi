@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=70.1"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "hiphi"
 dynamic = ["version"]
 description = "High-fidelity CMB lensing reconstruction with quadratic and iterative estimators, and their responses and biases, on the full and flat sky"
 readme = "README.md"
+license = "LGPL-3.0-or-later"
+license-files = ["COPYING", "COPYING.LESSER"]
 requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 4 - Beta",

@@ -34,6 +34,12 @@ jobs:
           pip install -q pre-commit
           pre-commit run --all-files --show-diff-on-failure
 
+      - name: Compiler warnings
+        run: |
+          for cc in "gcc -fopenmp" "clang -fopenmp-simd"; do for f in src/hiphi/*/_*.c; do
+            $cc -O2 -mavx2 -mfma -Wall -Wextra -Werror -c $f -o "$RUNNER_TEMP/kernel.o"
+          done; done
+
       # CAMB 2.1.0 is not on PyPI yet: build a wheel once and keep it. For any CPU with AVX2 (not -march=native), as the
       # cached wheel is used on other machines. When it is released, remove these two steps and the wheel below.
       - name: Cached CAMB wheel

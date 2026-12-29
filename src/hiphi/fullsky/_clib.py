@@ -18,14 +18,14 @@ _LIB = None
 _LOCK = threading.Lock()
 # Compiler options in order of preference.  Without the OpenMP library (e.g. Apple clang) the kernels are single-threaded, but
 # still need the vectorized loops
-_FLAGS = ["-march=native", "-fopenmp"], ["-march=native", "-fopenmp-simd"], ["-fopenmp-simd"], []
+_FLAGS = ["-march=native", "-fopenmp"], ["-fopenmp"], ["-march=native", "-fopenmp-simd"], ["-fopenmp-simd"], []
 # (on Windows: a library that needs no other files of gcc; for the option of the assembler see setup.py)
 _WINDOWS = ["-static", "-Wa,-muse-unaligned-vector-move"] if sys.platform == "win32" else []
 
 
 def compile_kernels(src, quiet=False):
     """The shared library compiled from the C source src, in config.cache_dir() (kept for later processes)."""
-    cc = os.environ.get("CC", "gcc" if _WINDOWS else "cc")
+    cc = os.environ.get("CC") or ("gcc" if _WINDOWS else "cc")
     # keyed by the source, the compiler and the CPU (built with -march=native): installs or machines sharing the cache
     # (e.g. on a network file system) never load a library built for another instruction set
     with open(src, "rb") as f:
@@ -34,7 +34,7 @@ def compile_kernels(src, quiet=False):
     so = os.path.join(config.cache_dir(), f"hiphi{name}_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
     if not os.path.exists(so):
         tmp = f"{so}.{os.getpid()}.{threading.get_ident()}.tmp"
-        cmd, out = shlex.split(cc, posix=not _WINDOWS) + ["-O3"] + _WINDOWS, ["-shared", "-fPIC", src, "-o", tmp, "-lm"]
+        cmd, out = [c.strip('"') for c in shlex.split(cc, posix=not _WINDOWS)] + ["-O3"] + _WINDOWS, ["-shared", "-fPIC", src, "-o", tmp, "-lm"]
         kw = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if quiet else {}
         try:
             for flags in _FLAGS:

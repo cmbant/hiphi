@@ -71,13 +71,17 @@ def _expand_r2c(half, n):
     return full
 
 
+def check_not_curl(B):
+    if getattr(B, "__func__", None) is LensBispectrum.curl:
+        raise ValueError("LensBispectrum.curl is the bispectrum of the rotation and two convergences, not of three lenses")
+
+
 def phi_bispectrum(B, norm="kappa", shift=0.5, qmin=0.0, qmax=np.inf):
     """The function b(q1, q2, q3) of three wavenumbers (arrays that broadcast) that gives the bispectrum of phi, zero unless
     all are in [qmin, qmax], from B(L1, L2, L3), a function of arrays of (non-integer) multipoles L = q - shift that returns the
     bispectrum of the convergence (norm="kappa"), of phi ("phi") or of the deflection ("deflection")."""
     from ..reconstruction import field_norm
-    if getattr(B, "__func__", None) is LensBispectrum.curl:
-        raise ValueError("LensBispectrum.curl is the bispectrum of the rotation and two convergences, not of three lenses")
+    check_not_curl(B)
     field_norm(1.0, norm, "lens")                               # (checks norm)
 
     def b(q1, q2, q3):

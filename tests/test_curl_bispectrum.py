@@ -81,6 +81,14 @@ def test_sign_and_symmetry(model):
         hiphi.TabulatedBispectrum(model.curl, 500)
 
 
+def test_curl_is_not_a_lens_bispectrum(cmb, model):
+    rec = hiphi.Reconstruction(hiphi.Experiment(6.0, 1.4, lmin=30, lmax_T=100, lmax_P=100), "T", spec=cmb, Lmax=100)
+    for f in (lambda: rec.N32([40], model.curl), lambda: rec.N32_cross([40], model.curl),
+              lambda: rec.bispectrum().terms(30, 40, 50, cmb["pp"], bispectrum=model.curl)):
+        with pytest.raises(ValueError, match="rotation"):
+            f()
+
+
 def test_full_sky(model):
     """The relation of docs/bispectra.md to the full-sky bispectrum, for harmonics with m = +-L or m = L - 1."""
     from ducc0.misc import wigner3j_int
