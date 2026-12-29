@@ -3,11 +3,10 @@ between the rings, and the choice between that and the one on a plane (capflat.p
 import copy
 import weakref
 
+import ducc0
 import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.linalg import blas, cho_factor, cho_solve, lapack
-
-import ducc0
 
 from ..maps import cap_mmax, gaussian_alm, nalm, packed_index
 from ._threads import _blas_single_thread, _get_ring_pool
@@ -139,6 +138,7 @@ class CapRingPrecond:
         for r, (s, n) in enumerate(zip(rs, nphi)):
             ring[s:s + n] = r
         # square root of the noise weight relative to its ring average
+
         def relative(a, x):
             return np.divide(a, x[ring], out=np.zeros(noise.npix), where=x[ring] > 0)
         self._gain_T = np.sqrt(relative(ninv[0], w[0])) if "T" in fields else None
@@ -405,7 +405,7 @@ class CapRingPrecond:
         self.inner = 0
         if self.even:
             return tuple(z)
-        dot = lambda a, b: sum(rdot(p, q) for p, q in zip(a, b))                    # noqa: E731
+        dot = lambda a, b: sum(rdot(p, q) for p, q in zip(a, b))
         x, p, rz = np.zeros_like(r), z.copy(), dot(r, z)
         rz0 = rz
         if rz0 > 0:

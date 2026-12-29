@@ -24,8 +24,9 @@ pip install .[examples]     # with camb, matplotlib and jupyter, for the example
 pip install -e .[test]      # editable, with pytest and camb, to work on the code
 ```
 
-Python >= 3.10. The C kernels are built at install time, or compiled at first use, so a C compiler (gcc or clang) is
-needed at one of the two (tested on Linux). Only the Wiener filters of `hiphi.iterative` work without, more slowly. The
+Python >= 3.11. The C kernels are built at install time, or compiled at first use, so a C compiler is needed at one of the
+two: gcc or clang on Linux; gcc on Windows (from mingw-w64); and on macOS gcc (`CC=gcc-14`) rather than Apple clang, with
+which they use one thread. Only the Wiener filters of `hiphi.iterative` work without, more slowly. The
 install-time build uses `-march=native`; with `HIPHI_NATIVE=0` it uses AVX2 on x86, for installs or wheels to be used
 on other CPUs. Where the CPU does not have the instructions of the installed build, the kernels are compiled at first
 use instead.
@@ -99,6 +100,8 @@ The docstrings have the full lists of arguments. Notes on the development of the
 | `wigner` | one-dimensional Wigner transforms |
 
 ## Tests
+
+Conventions for working on the code are in `AGENTS.md`; `pre-commit install` checks each commit with ruff.
 
 `pytest -m "not slow and not medium"` runs the fast checks, as the continuous integration does (a few minutes);
 `pytest -m "not slow"` adds longer ones, and `pytest` the slow ones. Comparisons with other codes

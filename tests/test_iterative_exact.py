@@ -71,7 +71,7 @@ def test_against_exact_posterior(cmb):
     data, phi_in = mp.simulate(rng=1)
     d = mp.data(*data)
     ex, zero = Dense(mp, d), mp._zero_phi()
-    norm = lambda g: np.sqrt(mp.dot(g, mp.H0inv * g))                              # noqa: E731
+    norm = lambda g: np.sqrt(mp.dot(g, mp.H0inv * g))
     res = mp.run(*data, cg_tol=1e-9, grad_tol=1e-6)
     x = res.phi[-1]
     Jd0, D0, gq0, gm0 = ex(zero)
@@ -88,7 +88,7 @@ def test_against_exact_posterior(cmb):
     np.testing.assert_allclose(Pf, D - D0, rtol=0.05)
     assert norm(gm - gf) < 0.2 * norm(gm)
     # its error moves the lenses by little compared with their posterior width, and one simulation of the mean field by more
-    sigma = lambda g: norm(np.where(mp.keep, g, 0)) / np.sqrt(np.sum(mp.keep))     # noqa: E731
+    sigma = lambda g: norm(np.where(mp.keep, g, 0)) / np.sqrt(np.sum(mp.keep))
     assert sigma(gf - gm) < 0.08
     st = mp.op.deflection(x)
     one = [sigma(mc_mean_field(mp.op, mp.wf, st, mp.Lmax, n_sims=1, seed=s, cg_method=mp.cg_method)[0] - gm) for s in range(3)]

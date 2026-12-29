@@ -1,9 +1,9 @@
 """Spherical shear and dilation estimators (moments.moment)."""
 import numpy as np
 import pytest
+import test_dense as td
 
 import hiphi
-import test_dense as td
 from hiphi import estimators as E
 from hiphi import maps
 
@@ -134,7 +134,7 @@ def test_sources(cmb):
     L = np.arange(10, 400)
     u = hiphi.Profile(1 / (1 + (np.arange(1501) / 800.0) ** 2), "clusters")
     qe = hiphi.Reconstruction(e, "T", **kw)
-    ratio = lambda r, f: np.abs(r.response(f)[L] / r.response()[L])  # noqa: E731
+    ratio = lambda r, f: np.abs(r.response(f)[L] / r.response()[L])
     approx = hiphi.Reconstruction(e, "T", weights="squeezed-shear", **kw).N0()
     minvar = hiphi.Reconstruction(e, "T", weights="shear", weights_kw=dict(basis="full"), **kw)
     n = minvar.N0()

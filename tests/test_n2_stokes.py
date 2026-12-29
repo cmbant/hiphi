@@ -8,6 +8,7 @@ import numpy as np
 
 from hiphi import Estimator, FlatN2, Leg, Term, spectra
 
+
 def make_flatsky_lensing(lmax, Cw, F, fields="TEB", Lmax=None, curl=False):
     """Exact flat-sky limit of hiphi.lensing(): d_+- = +-l (instead of +-sqrt((l-+s)(l+-s+1))),
     h_L = +-L/2 (instead of +-sqrt(L(L+1))/2), matching real-space -div(Xbar grad X^w) identically."""
@@ -197,8 +198,8 @@ class PeriodicFlatBox:
         k2 = np.array([self.kx[ix2, iy2], self.ky[ix2, iy2]])
         q2 = k1 - k2 - q1
         # Find grid index of q2
-        iq2x = int(round(q2[0] / self.dl)) % self.N
-        iq2y = int(round(q2[1] / self.dl)) % self.N
+        iq2x = round(q2[0] / self.dl) % self.N
+        iq2y = round(q2[1] / self.dl) % self.N
         # Build exact pixel-grid covariance shift by summing over ALL unlensed modes p on the N x N grid
         # (only the 4 modes p in {k1, k2, k1-q1, k1-q2} can land on k1 and k2):
         D_pix = np.zeros((3, 3), complex)
@@ -262,8 +263,8 @@ class PeriodicFlatBox:
         k1 = np.array([self.kx[ix1, iy1], self.ky[ix1, iy1]])
         k2 = np.array([self.kx[ix2, iy2], self.ky[ix2, iy2]])
         q2 = k1 - k2 - q1
-        iq2x = int(round(q2[0] / self.dl)) % self.N
-        iq2y = int(round(q2[1] / self.dl)) % self.N
+        iq2x = round(q2[0] / self.dl) % self.N
+        iq2y = round(q2[1] / self.dl) % self.N
         # Build real-space grad phi for single complex plane waves phi_1 = e^{i q1.x}, phi_2 = e^{i q2.x}
         # Wait: for complex plane waves, x + alpha is complex, which works identically in exp(i p.(x+alpha))
         # Even better: use REAL deflections alpha_1 = grad(e^{i q1.x} + e^{-i q1.x}) = 2 Re(i q1 e^{i q1.x})
@@ -304,7 +305,6 @@ class PeriodicFlatBox:
         for sgn, p in ((1.0, k1), (-1.0, k1 - q1), (-1.0, k1 - q2), (1.0, k2)):
             D_st += sgn * np.dot(q1, p) * np.dot(q2, p) * self.C_tqu_at(p[0], p[1])
         return D_rem, D_st
-
 
 
 def test_n2_stokes_box(cmb):
@@ -348,7 +348,7 @@ def test_n2_stokes_box(cmb):
 
     # Step 2: Check FlatN2.ring(L, q) against exact Stokes map-level trace across T, EB, TEB, grad, curl, cross
     L = 80  # ixL = 2, iyL = 0
-    ixL, iyL = int(round(L / dl)), 0
+    ixL, iyL = round(L / dl), 0
     k1d = np.fft.fftfreq(N, 1.0 / N) * dl
     active_modes = []
     for ix in range(N):
@@ -427,4 +427,3 @@ def test_n2_stokes_box(cmb):
         val_st = stokes_ring(bx, by, q_test)
         rel = abs(val_n2 - val_st) / (abs(val_st) or 1.0)
         assert rel < 1e-12
-

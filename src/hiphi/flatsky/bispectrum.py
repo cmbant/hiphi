@@ -68,11 +68,13 @@ import warnings
 import numpy as np
 
 from .. import config
-from ..estimators import COMPS, MODULATIONS, Estimator, Leg, Term, _U, _UI, cov_to_spin
+from ..estimators import _U, _UI, COMPS, MODULATIONS, Estimator, Leg, Term, cov_to_spin
 from ..lens_bispectrum import LensBispectrum
 from ..wigner import gl_unit
-from ._clib import EstDataRealC, SpecDataC, SpecDataRealC, call as _bispec_call
-from .n2 import PackedEstimators, _interp_cell as _interp, gradgrad_frame
+from ._clib import EstDataRealC, SpecDataC, SpecDataRealC
+from ._clib import call as _bispec_call
+from .n2 import PackedEstimators, gradgrad_frame
+from .n2 import _interp_cell as _interp
 
 NEG = [0, 2, 1]          # index of the component -b
 LOOP_GRID = (128, 96)    # default (nr, nphi) of the normalized loop kernels, whose integrands are averaged over lens modes
@@ -347,6 +349,7 @@ class FlatKernels(PackedEstimators):
         na = len(act)
         act_l = list(act)
         neg_l = [NEG[i] for i in act_l]
+
         def pair_tab(C):
             if C is None:
                 return None, 0
@@ -642,6 +645,7 @@ class FlatKernels(PackedEstimators):
 
         # Deduplicate legs by (s, p_band, V values)
         legs_s, legs_V, legs_pb = [], [], []
+
         def add_leg(s, V, pb):
             # the same leg to round-off, compared per block (T, and E/B together) so a weak block is not ignored
             def same(Vu):
@@ -873,7 +877,7 @@ class FlatKernels(PackedEstimators):
             Q = l1 + l2
             if field == "curl":
                 Q = np.stack([-Q[..., 1], Q[..., 0]], -1)
-            perp = lambda v: np.stack([-v[..., 1], v[..., 0]], -1)  # noqa: E731
+            perp = lambda v: np.stack([-v[..., 1], v[..., 0]], -1)
             out = (_dot(Q, l1)[..., None, None] * self.pair(self.Cg, l1) * P1
                    + _dot(Q, l2)[..., None, None] * self.pair(self.Cg, l2) * P2)
             if self.Cp is not None:
@@ -1182,7 +1186,7 @@ class FlatKernels(PackedEstimators):
         act = self._active(self.x, self.y)
         K = np.zeros(nq_, dtype=np.complex128)
         S = np.zeros(nq_, dtype=np.complex128) if second else None
-        ptr = lambda a: ctypes.c_void_p(None if a is None else a.ctypes.data)  # noqa: E731
+        ptr = lambda a: ctypes.c_void_p(None if a is None else a.ctypes.data)
         if act and nq_ > 0:
             sd_r, srkeep = self._spec_real_c(act)
             ex_r, ekx_r = (self._pack_est_real(self.x, L1, act) if sd_r is not None else (None, None))
@@ -1438,9 +1442,9 @@ class FlatKernels(PackedEstimators):
             eds = [self._pack_est(e, x, act) for e, x in zip(ests, v)]
         if any(e[0].nterms == 0 for e in eds):
             return g, b
-        ptr = lambda a: ctypes.c_void_p(None if a is None else a.ctypes.data)  # noqa: E731
+        ptr = lambda a: ctypes.c_void_p(None if a is None else a.ctypes.data)
         ph = (ctypes.c_double(phase.real), ctypes.c_double(phase.imag)) if name == "ring_lensed_c" else ()
-        _bispec_call(name, ctypes.c_long(len(l)), ptr(l), ptr(q), ptr(p), ptr(v), (ctypes.c_void_p * 3)(*(ctypes.addressof(e[0]) for e in eds)),
+        _bispec_call(name, ctypes.c_int64(len(l)), ptr(l), ptr(q), ptr(p), ptr(v), (ctypes.c_void_p * 3)(*(ctypes.addressof(e[0]) for e in eds)),
                      ctypes.byref(sd), *ph, ptr(g), ptr(b), ctypes.c_int(self.nt))
         if not ph:                                                       # (real kernels)
             g *= phase.real
@@ -1859,7 +1863,7 @@ class FlatKernels(PackedEstimators):
         from .n32 import phi_bispectrum
         out, ind, Lp = self._outputs(Ls, (self.x,), norm)
         _fnorm(1.0, bnorm, "lens")
-        b3 = lambda a, b, c: bispectrum(a, b, c) * _fnorm(c, bnorm, "lens")              # noqa: E731 (the third leg as given)
+        b3 = lambda a, b, c: bispectrum(a, b, c) * _fnorm(c, bnorm, "lens")
         b = phi_bispectrum(b3, bnorm, self.shift)
         self = self._loops()
         m = self.mean2u(Lp, b, self.x, nq=nq, qmin=qmin, qmax=qmax, mirror=mirror)

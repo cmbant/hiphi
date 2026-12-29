@@ -19,14 +19,12 @@ to reuse the geometry, spin phases and interpolated leg/output weights across an
 import warnings
 import weakref
 
-import numpy as np
 import ducc0
+import numpy as np
 
 from .. import config
-from ..estimators import (_check_fields, _check_psd, _joint_cov, _psd_sqrt, _real_if_close, _signed_groups, _sky_maps,
-                          _used_fields)
-from ..maps import (_conj_partners, _mean_err, _mean_field_pair, _mean_halves, _n1_samples, _rdn0_samples, _split_mean,
-                    _split_power)
+from ..estimators import _check_fields, _check_psd, _joint_cov, _psd_sqrt, _real_if_close, _signed_groups, _sky_maps, _used_fields
+from ..maps import _conj_partners, _mean_err, _mean_field_pair, _mean_halves, _n1_samples, _rdn0_samples, _split_mean, _split_power
 from .biases import _refl2d
 
 
@@ -158,7 +156,7 @@ def teb_from_maps(T, Q, U, box):
     if not given or given[0].ndim != 2 or len(set(given[0].shape)) != 1 or any(a.shape != given[0].shape for a in given):
         raise ValueError("T, Q and U must be (n, n) arrays")
     n = len(given[0])
-    fft = lambda a: ducc0.fft.c2c(np.asarray(a, complex), nthreads=config.NTHREADS) * (box / n) ** 2                  # noqa: E731
+    fft = lambda a: ducc0.fft.c2c(np.asarray(a, complex), nthreads=config.NTHREADS) * (box / n) ** 2
     t = None if T is None else fft(T)
     if Q is None:
         return t, None, None
@@ -176,7 +174,7 @@ def maps_from_teb(T, E, B, box):
     if not given or given[0].ndim != 2 or len(set(given[0].shape)) != 1 or any(a.shape != given[0].shape for a in given):
         raise ValueError("T, E and B must be (n, n) arrays")
     n = len(given[0])
-    ifft = lambda a: ducc0.fft.c2c(np.asarray(a, complex), forward=False, nthreads=config.NTHREADS).real / box ** 2     # noqa: E731
+    ifft = lambda a: ducc0.fft.c2c(np.asarray(a, complex), forward=False, nthreads=config.NTHREADS).real / box ** 2
     t = None if T is None else ifft(T)
     if E is None:
         return t, None, None
@@ -497,7 +495,7 @@ def qe_flat(est, T, E, B, box, Lmax=None, shift=0.5, nthreads=None, fields2=None
     # opposite-spin conjugate product groups share one FFT via Q_{-S}(L) = sigma * (-1)^S * conj(Q_S(-L))
     work = {}
     for ie, e_ in enumerate(ests):
-        for S, h, signs, terms, k in _signed_groups(e_.terms, Lmax, lambda t: (leg_key(e_, t.A), leg_key(e_, t.B))):  # noqa: B023
+        for S, h, signs, terms, k in _signed_groups(e_.terms, Lmax, lambda t: (leg_key(e_, t.A), leg_key(e_, t.B))):
             work.setdefault(k, [e_, (terms, signs), []])[2].append((ie, h))
 
     # A group whose terms are, leg by leg, sigma times the complex conjugates of the terms of an earlier group (the
@@ -579,7 +577,7 @@ def _flat_response_nodes(Lo, Hi, dense=40, ratio=1.1, step=40):
     x = float(max(Ls[-1], 1))
     while Ls[-1] < Hi:
         x *= ratio
-        Ls.append(min(Hi, Ls[-1] + step, max(Ls[-1] + 1, int(round(x)))))
+        Ls.append(min(Hi, Ls[-1] + step, max(Ls[-1] + 1, round(x))))
     return np.array(Ls)
 
 
@@ -704,7 +702,7 @@ def flat_response(dl=4.0, dense=40, ratio=1.1, step=40):
             # more nodes towards 2 lmax, where the response falls to zero and the flat/spherical ratio changes
             E, d, extra = 2 * int(rec.est.lmax), 1.0, []
             while d < 0.2 * E:
-                extra.append(E - int(round(d)))
+                extra.append(E - round(d))
                 d = max(d * 1.1, d + 1)
             Ln = np.unique(np.concatenate([Ln, [L for L in extra if Lo + dense < L <= Hi]])).astype(int)
             Rn = _real_if_close(fb.response(Ln, field=rec.field, dl=dl))

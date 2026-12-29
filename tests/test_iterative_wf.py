@@ -3,12 +3,13 @@ import ducc0
 import numpy as np
 import pytest
 
-from hiphi import maps, estimators as es
+from hiphi import estimators as es
+from hiphi import maps
 from hiphi.flatsky import maps as fm
 from hiphi.iterative import CurvedLensingOp, FlatLensingOp, alm_dot, flat_dot
-from hiphi.iterative.harmonic import _apply_D, FIELDS, PerMode
-from hiphi.iterative.wiener import WienerFilter
+from hiphi.iterative.harmonic import FIELDS, PerMode, _apply_D
 from hiphi.iterative.meanfield import mf_response_curved, mf_response_flat
+from hiphi.iterative.wiener import WienerFilter
 
 rng = np.random.default_rng(11)
 

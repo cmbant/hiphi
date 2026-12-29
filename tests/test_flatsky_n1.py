@@ -1,12 +1,12 @@
 """Flat-sky N1 reductions (symmetrized G, combined Z01+Z10, spin-conjugation symmetry, batched FFTs)
 against the unreduced 9-FFT-per-pair reference, for T, EB, TEB, lensing and curl, auto and cross,
 with and without Cperp (and perp_weights), sig=-1 estimators, and general complex estimators."""
+import ducc0
 import numpy as np
 import pytest
-from scipy.interpolate import CubicSpline
-import ducc0
-
 from conftest import setup
+from scipy.interpolate import CubicSpline
+
 from hiphi import Estimator, FlatSkyBiases, Leg, Term, inverse_filter, lensing, spectra
 from hiphi.estimators import COMPS
 
@@ -29,7 +29,7 @@ def _n1u_unreduced(fb, Ls, clpp, dl=5.0, Lpmax=None, matrix=False, Lp_dense=40, 
                             grid_shape=(n, n), epsilon=eps, nthreads=fb.nt, fft_order=True)
     khkh = np.stack([kh[0] ** 2, kh[0] * kh[1], kh[1] ** 2]) / (nph[ring] * float(n) ** 2)
     Lc = np.arange(Lp + 1) + fb.shift
-    refl = lambda a: np.roll(a[::-1, ::-1], (1, 1), axis=(0, 1))  # noqa: E731
+    refl = lambda a: np.roll(a[::-1, ::-1], (1, 1), axis=(0, 1))
     same = fb.x is fb.y
     norm = (dl ** 2 / (2 * np.pi) ** 2) ** 2
     out = np.zeros(len(Ls), complex)
@@ -125,7 +125,7 @@ def flat_n1_env(cmb):
     F_eb = inverse_filter(Ctot, 10, lmax, lmax, joint=False)
 
     rng = np.random.default_rng(17)
-    w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)  # noqa: E731
+    w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)
     h = w()
     # General complex estimator without spin-conjugation symmetry
     gen = Estimator([Term(Leg(1, {0: w(), 2: w()}), Leg(-1, {-2: w(), 0: w()}), h),
@@ -224,7 +224,7 @@ def test_leg_order_invariance(cmb):
     lmax = 200
     Ctot, Cg, clpp, est = setup(cmb, lmax)
     rng = np.random.default_rng(11)
-    w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)  # noqa: E731
+    w = lambda: rng.normal(size=lmax + 1) + 1j * rng.normal(size=lmax + 1)
     A, B = Leg(1, {0: w(), 2: w()}), Leg(-1, {-2: w(), 0: w()})
     h = np.resize(w(), 2 * lmax + 1)
     F = est("TEB").F

@@ -17,16 +17,17 @@ import ctypes
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import numpy as np
 import ducc0
+import numpy as np
 from scipy.ndimage import convolve1d
 from scipy.special import erf, i0
 
 from .. import config, wigner
 from ..bessel import j_small_orders, jn_upto
 from ..estimators import COMPS, n1_angles
-from ..fullsky._clib import check_alloc, lib as _clib
-from ..fullsky.biases import _pairs, _h
+from ..fullsky._clib import check_alloc
+from ..fullsky._clib import lib as _clib
+from ..fullsky.biases import _h, _pairs
 
 _dp, _ip = ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int)
 
@@ -149,7 +150,7 @@ class Kernels:
         return self.pidx[rep], sw + 2 * cf
 
     def _common(self):
-        return (ctypes.c_int(self.tab.shape[1]), ctypes.c_long(self.ngrid), ctypes.c_double(self.dx),
+        return (ctypes.c_int(self.tab.shape[1]), ctypes.c_int64(self.ngrid), ctypes.c_double(self.dx),
                 ctypes.c_int(self.pad), _P(self.tab), _P(self.psc, _ip), _P(self.ofs, _ip),
                 _P(self.comp, _ip), ctypes.c_int(len(self.plist)), _P(self.pa, _ip), _P(self.pc, _ip))
 
@@ -338,7 +339,7 @@ def n1u(fb, clpp, Lmax, Lp, beta_max=None, Lsplit=100, rk=None, os_=32, taper=0.
         pv = np.ascontiguousarray(pv) if nb < nchunk else pv
         check_alloc(clib.hankel_low_c(
             ctypes.c_int(mc), ctypes.c_int(nb), ctypes.c_int(npair), ctypes.c_int(n_r), ctypes.c_int(Llow + 1),
-            ctypes.c_long(stride_m), _P(Gp_pool), _P(Gn_pool), _P(Jtab), _P(wl),
+            ctypes.c_int64(stride_m), _P(Gp_pool), _P(Gn_pool), _P(Jtab), _P(wl),
             ctypes.c_int(nprod), _P(pi1, _ip), _P(pi2, _ip), _P(pdf, _ip),
             ctypes.c_int(1 if matrix else 0), _P(pv), ctypes.c_int(nt)), "hankel_low_c")
         ibs = [ib for ib, _ in chunk_meta]

@@ -70,12 +70,12 @@ class Setup:
         t = self.op.t
         inv = np.where(t > 0, 2 / np.where(t > 0, t * (t + 1), 1.0), 0.0)
         out = {}
-        P = lambda u, v=None: annular_power(u, self.box, EDGES, b=v)[1]                                      # noqa: E731
+        P = lambda u, v=None: annular_power(u, self.box, EDGES, b=v)[1]
         for s in (1, -1):
             kap = [g + s * g2 for g, g2 in lenses]
             X = [[self.op.forward(self.op.deflection(k * inv), *u) for u in skies] for k in kap]            # X[lens][CMB]
             for f, r in self.recs.items():
-                x = lambda A, B=None: normalize_flat(r, qe_flat(r, *A, self.box, Lmax=r.Lmax, fields2=B), self.box)   # noqa: E731
+                x = lambda A, B=None: normalize_flat(r, qe_flat(r, *A, self.box, Lmax=r.Lmax, fields2=B), self.box)
                 cross = sum(P(x(X[i][j]), kap[i]) - P(kap[i]) for i in (0, 1) for j in (0, 1)) / 4
                 same = P(x(X[0][0], X[0][1])) + P(x(X[1][0], X[1][1]))
                 diff = P(x(X[0][0], X[1][1])) + P(x(X[1][0], X[0][1]))
@@ -109,7 +109,7 @@ def main():
     print(f"<g^2>^(1/2) = {S.var ** 0.5:.3f}, neglected terms up to about {4 * a.alpha ** 2 * S.var:.1%}")
     Ls = [20, 45, 80, 120, 180, 260, 340, 430, 520, 620, 720, 820, 910, 1000]
     grid = np.arange(EDGES[-1] + 1)
-    av = lambda v: annular_average(np.interp(grid, Ls, v), a.n, S.box, EDGES)                                # noqa: E731
+    av = lambda v: annular_average(np.interp(grid, Ls, v), a.n, S.box, EDGES)
     kk = annular_average(S.kk, a.n, S.box, EDGES)
     for f, r in S.recs.items():
         d = np.concatenate([x[f] for x in files])

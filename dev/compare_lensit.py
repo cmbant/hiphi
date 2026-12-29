@@ -23,6 +23,7 @@ import shutil
 import sys
 import time
 import warnings
+from pathlib import Path
 
 import numpy as np
 
@@ -33,16 +34,15 @@ n, box, ld, lu, nt = opt["n"], np.radians(opt["box"]), opt["lmax"], opt["lunl"],
 os.environ["OMP_NUM_THREADS"] = str(nt)
 warnings.simplefilter("ignore")
 
-import hiphi.iterative.solver as solver_mod                                                        # noqa: E402
-from hiphi.iterative import FlatPixelNoise, MAPLensing, gaussian_beam                               # noqa: E402
-from hiphi.iterative.operators import FlatLensingOp                                                # noqa: E402
-
+import hiphi.iterative.solver as solver_mod
+from hiphi.iterative import FlatPixelNoise, MAPLensing, gaussian_beam
+from hiphi.iterative.operators import FlatLensingOp
 
 
 def patch(mod, *subs):
     """Redefine the contents of a loaded LensIt module with text substitutions: its multigrid path still has Python 2
     integer divisions."""
-    src = open(mod.__file__).read()
+    src = Path(mod.__file__).read_text()
     for a, b in subs:
         assert a in src, (mod.__name__, a)
         src = src.replace(a, b)
@@ -50,13 +50,14 @@ def patch(mod, *subs):
 
 
 with contextlib.redirect_stdout(io.StringIO()):
-    import finufft                                                                                 # noqa: E402
-    from lensit.ffs_covs import ell_mat, ffs_cov                                                        # noqa: E402
-    from lensit.ffs_deflect import ffs_deflect                                                     # noqa: E402
-    from lensit.ffs_iterators.ffs_iterator_nufft import ffs_iterator_cstMF                         # noqa: E402
-    from lensit.ffs_qlms import qlms as ql                                                         # noqa: E402
-    from lensit.qcinv import chain_samples, dense, ffs_ninv_filt, multigrid, opfilt_cinv_noBB as opfilt, utils  # noqa
-    from lensit.misc import rfft2_utils                                                            # noqa: E402
+    import finufft
+    from lensit.ffs_covs import ell_mat, ffs_cov
+    from lensit.ffs_deflect import ffs_deflect
+    from lensit.ffs_iterators.ffs_iterator_nufft import ffs_iterator_cstMF
+    from lensit.ffs_qlms import qlms as ql
+    from lensit.misc import rfft2_utils
+    from lensit.qcinv import chain_samples, dense, ffs_ninv_filt, multigrid, utils
+    from lensit.qcinv import opfilt_cinv_noBB as opfilt
     patch(rfft2_utils, (" / ", " // "), ("(1. // (", "(1. / ("))
     patch(utils, ("neg[i] = _j[0]", "neg[i] = np.ravel(_j)[0]"))
     dense.ffs_converter = utils.ffs_converter
@@ -64,7 +65,7 @@ with contextlib.redirect_stdout(io.StringIO()):
 _Plan = finufft.Plan
 finufft.Plan = lambda *a, **k: _Plan(*a, **{"nthreads": nt, **k})
 TYP = {"T": "T", "EB": "QU", "TEB": "TQU"}[FIELDS]
-quiet = lambda: contextlib.redirect_stdout(io.StringIO())                                          # noqa: E731
+quiet = lambda: contextlib.redirect_stdout(io.StringIO())
 
 
 class Rounded(FlatLensingOp):
@@ -184,7 +185,7 @@ class ExactDot:
         return np.sum(self.w * (a.real * b.real + a.imag * b.imag))
 
 
-rel = lambda a, b: float(np.sqrt(np.sum(np.abs(a - b) ** 2) / np.sum(np.abs(b) ** 2)))             # noqa: E731
+rel = lambda a, b: float(np.sqrt(np.sum(np.abs(a - b) ** 2) / np.sum(np.abs(b) ** 2)))
 
 # ---- 1. operator ---------------------------------------------------------------------------------------------------
 rng = np.random.default_rng(5)
@@ -198,8 +199,8 @@ with quiet():
     a2 = to_q(f.lens_alm_adjoint(skyd, to_L(v, skyd), lib_alm_out=sky), sky)
 for op, name in ((mp.op, f"grid {mp.op.m}"), (mpf.op, f"grid {2 * n}")):
     s1 = op.deflection(phi)
-    print("1. lensing operator, hiphi %s: |D_L - D_q| / |D_q| = %.1e, adjoint %.1e" % (
-        name, rel(nz * a1, nz * op.forward(s1, u)[0]), rel(nz * a2, nz * op.adjoint(s1, v)[0])), flush=True)
+    print(f"1. lensing operator, hiphi {name}: |D_L - D_q| / |D_q| = {rel(nz * a1, nz * op.forward(s1, u)[0]):.1e}, "
+          f"adjoint {rel(nz * a2, nz * op.adjoint(s1, v)[0]):.1e}", flush=True)
 
 
 # ---- 2. Wiener filter ----------------------------------------------------------------------------------------------
@@ -287,11 +288,11 @@ if opt["dense"]:
 for name, kw in runs:
     try:
         sol, hist, setup = lensit_wf(1e-9, opt["budget"], ref=ref, **kw)
-        e = lambda x: next((f"{h[1]:.1f} s ({h[0]})" for h in hist if h[3] < x), "-")               # noqa: E731
+        e = lambda x: next((f"{h[1]:.1f} s ({h[0]})" for h in hist if h[3] < x), "-")
         print(f"   LensIt {name}: set-up {setup:.1f} s; error < 1e-1, 1e-2, 1e-3 after {e(1e-1)}, {e(1e-2)}, {e(1e-3)}; "
               f"last: {hist[-1][0]} iterations, {hist[-1][1]:.0f} s, |r|/|b| {hist[-1][2]:.0e}, error {hist[-1][3]:.0e}, "
               f"observed pixels {rel(in_mask(sol), refm):.0e}", flush=True)
-    except Exception as ex:                                                          # noqa: BLE001
+    except Exception as ex:
         if opt["debug"]:
             raise
         print(f"   LensIt {name}: failed ({type(ex).__name__}: {ex})", flush=True)
@@ -340,7 +341,7 @@ def lensit_cov(budget, cond):
 if CASE == "full":
     for cond in ("lensed", "unlensed"):
         h = lensit_cov(opt["budget"], cond)
-        e = lambda x: next((f"{q[1]:.1f} s ({q[0]})" for q in h if q[3] < x), "-")                  # noqa: E731
+        e = lambda x: next((f"{q[1]:.1f} s ({q[0]})" for q in h if q[3] < x), "-")
         print(f"   LensIt uniform-noise solver (data covariance), {cond} spectra: error < 1e-1, 1e-2, 1e-3, 1e-4 after "
               f"{e(1e-1)}, {e(1e-2)}, {e(1e-3)}, {e(1e-4)}; last: {h[-1][0]} iterations, {h[-1][1]:.0f} s, "
               f"|r|/|b| {h[-1][2]:.0e}, error {h[-1][3]:.0e}", flush=True)
@@ -355,7 +356,7 @@ for tol in (1e-2, 1e-3, 1e-4, 1e-5):
 print(f"   hiphi: set-up {tset:.1f} s; error (observed pixels) " + ", ".join(out), flush=True)
 st = mp.op.deflection(phi)
 un = mp.wf.unstack(xq)
-lens = lambda: mp.op.adjoint(st, *mp.op.forward(st, *un))                                           # noqa: E731
+lens = lambda: mp.op.adjoint(st, *mp.op.forward(st, *un))
 lens()
 t = time.time()
 for _ in range(5):
@@ -364,7 +365,7 @@ print(f"   one application of the lensed operator: LensIt {1e3 * tL:.0f} ms; the
       f"{200 * (time.time() - t):.0f} ms", flush=True)
 
 # ---- 3. gradient ---------------------------------------------------------------------------------------------------
-grad = lambda op, xb, xw: np.where(mp.keep, op.grad_qd(op.deflection(phi), mp.wf.unstack(xb),      # noqa: E731
+grad = lambda op, xb, xw: np.where(mp.keep, op.grad_qd(op.deflection(phi), mp.wf.unstack(xb),
                                                        mp.wf.unstack(xw), ld)[0], 0)
 with quiet():
     from lensit.ffs_covs import ffs_specmat
@@ -402,7 +403,7 @@ if opt["map"]:
         opfilt.dot_op = ExactDot
     t = time.time()
     k = mp.op.t
-    err = lambda a, b: rel(np.where((k > 30) & (k < ld / 2), a, 0), np.where((k > 30) & (k < ld / 2), b, 0))  # noqa: E731
+    err = lambda a, b: rel(np.where((k > 30) & (k < ld / 2), a, 0), np.where((k > 30) & (k < ld / 2), b, 0))
     for it in range(1, opt["iters"] + 1):
         with quiet():
             p = itl.iterate(it, "p")

@@ -132,7 +132,7 @@ class _StripBlockPrecond:
 
     def _set_args(self):
         """Sizes and addresses of the arrays of the blocks, for the kernel."""
-        ptr = lambda k: np.array([0 if a[k] is None else a[k].ctypes.data for a in self._flat], np.uintp)  # noqa: E731
+        ptr = lambda k: np.array([0 if a[k] is None else a[k].ctypes.data for a in self._flat], np.uintp)
         self._args = (np.array([len(b[0]) for b in self._flat], np.int64), ptr(2),
                       np.array([b[2].dtype == np.float32 for b in self._flat], np.int8), ptr(0), ptr(1))
 
@@ -151,7 +151,7 @@ class _StripBlockPrecond:
         K = X.shape[0]
         out = X.copy()
         if self._packed:
-            nt, block = self._nt if K * self._nbytes > 8e6 else 1, np.zeros(1, np.int_)
+            nt, block = self._nt if K * self._nbytes > 8e6 else 1, np.zeros(1, np.int64)
             args = (len(self._flat), *(a.ctypes.data for a in self._args), K, X.size // K, X.ctypes.data, out.ctypes.data,
                     block.ctypes.data)
             if any(run_threads(lambda _: _clib.flat().strips_apply(*args), range(nt), nt)):
@@ -339,7 +339,7 @@ class _TileSchwarz:
             # a tile is two consecutive cells, along each axis, of an even grid of about `core` pixels: every pixel is in
             # exactly 4 tiles also when the cells do not divide n (coverage that varies inside a hole spoils the
             # convergence)
-            nc_ax = max(2, int(round(n / core)))
+            nc_ax = max(2, round(n / core))
             edge = _tile_edges(n, nc_ax)
             spans = [(edge[i], edge[i + 2] - edge[i]) for i in range(nc_ax)]
             dens = 1.25 * np.count_nonzero(snr[:, g] > cut) / n ** 2         # modes above the truncation per pixel
@@ -435,7 +435,7 @@ class _TileSchwarz:
             self._apply_tiles(m, y, pool)
         else:
             start, args = self._batches(K), [a.ctypes.data for a in self._args]
-            batch = np.zeros(1, np.int_)
+            batch = np.zeros(1, np.int64)
 
             def run(o):
                 if dll.flat_tiles_apply(len(start) - 1, start.ctypes.data, *args, int(self._dtype == np.float32), K, npix, m.ctypes.data,

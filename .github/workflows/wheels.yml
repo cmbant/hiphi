@@ -1,0 +1,85 @@
+name: Wheels
+
+# Builds and tests the wheels, from "Run workflow" or for a tag vX.Y.Z, which is then uploaded to PyPI
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # (not Intel macs, for which there are no ducc0 wheels)
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Build and test
+        env:
+          # one wheel for all versions of Python (stable ABI), tested with the oldest and latest
+          CIBW_BUILD: cp311-* cp314-*
+          CIBW_SKIP: "*-win32 *-win_arm64 *_i686 *musllinux*"
+          CIBW_ENVIRONMENT: HIPHI_NATIVE=0
+          CIBW_ENVIRONMENT_MACOS: HIPHI_NATIVE=0 CC=gcc-14 MACOSX_DEPLOYMENT_TARGET=15.0      # (Apple clang has no OpenMP)
+          CIBW_TEST_REQUIRES: pytest pytest-xdist pytest-timeout
+          # the fast tests that do not need CAMB; CC so that the kernels must be those of the wheel
+          CIBW_TEST_ENVIRONMENT: CC=none OMP_NUM_THREADS=1
+          CIBW_TEST_COMMAND: pytest -q -n auto --timeout 300 -m "not slow and not medium" {project}/tests
+        run: |
+          python -m pip install -q cibuildwheel==4.4.0
+          python -m cibuildwheel --output-dir wheelhouse
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          retention-days: 7
+
+  sdist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the version against the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: grep -qxF "__version__ = \"${GITHUB_REF_NAME#v}\"" src/hiphi/__init__.py
+
+      - name: Build
+        run: |
+          pipx run build --sdist
+          pipx run twine check --strict dist/*
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-sdist
+          path: dist/*.tar.gz
+          retention-days: 7
+
+  publish:
+    needs: [wheels, sdist]
+    if: startsWith(github.ref, 'refs/tags/') && github.repository_owner == 'cmbant'
+    runs-on: ubuntu-latest
+    environment: pypi               # trusted publisher: set up for this workflow and environment in the project on PyPI
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

@@ -4,10 +4,10 @@ the dense brute-force reference of test_dense.py, where the modulations are appl
 delta _sX = m_s x _sX, and the source power as delta <T(n) T(n')> = S(n) delta(n, n')."""
 import numpy as np
 import pytest
-
 import test_dense as td
+
 import hiphi
-from hiphi import FullSkyBiases, Reconstruction, Experiment
+from hiphi import Experiment, FullSkyBiases, Reconstruction
 from hiphi import estimators as E
 from hiphi import maps as qm
 
@@ -23,7 +23,7 @@ def field_matrices(dofs, Lp, field):
     if src:                                   # the map of the sources convolved with their profile
         T = T * E._source_profile(field, lmax)[:, None, None]
     X = {0: T, 2: -(Eb + 1j * B), -2: -(Eb - 1j * B)}
-    flat = lambda a: a.reshape((lmax + 1) * (2 * lmax + 1), -1)  # noqa: E731
+    flat = lambda a: a.reshape((lmax + 1) * (2 * lmax + 1), -1)
     Xm = {s: Y[s] @ flat(X[s]) for s in X}
     ana = {s: (np.conj(Y[s]) * grid.wpix[:, None]).T for s in X}
     out = []

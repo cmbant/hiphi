@@ -1,4 +1,6 @@
 """Finite-phi analytic mean field (meanfield.MeanFieldFunctional): derivative, small-phi limit, simulations, solver."""
+import itertools
+
 import numpy as np
 import pytest
 
@@ -34,7 +36,7 @@ def test_scatter_kernel(cmb):
     rng = np.random.default_rng(1)
     f = rng.random(ld + 1)
     x, y = K.forward(C[:, 1, 1], a), K.adjoint(f, a)
-    w = lambda n: 2 * np.arange(n + 1) + 1                                                            # noqa: E731
+    w = lambda n: 2 * np.arange(n + 1) + 1
     assert np.isclose(np.sum(w(ld) * f * x), np.sum(w(lu) * y * C[:, 1, 1]), rtol=1e-11)
     a = K.lenses(cpp)
     l = np.array([50, 150, 300])
@@ -110,7 +112,7 @@ def test_solver_gradient(cmb, sky, curl):
     data, phi = mp.simulate(rng)
     _, v = mp.simulate(rng)
     d = mp.data(*data)
-    ev = lambda p, o: mp.evaluate((p, o) if curl else p, d, cg_tol=1e-12, cg_maxiter=1000)          # noqa: E731
+    ev = lambda p, o: mp.evaluate((p, o) if curl else p, d, cg_tol=1e-12, cg_maxiter=1000)
     zero = np.zeros_like(phi)
     for part in range(2 if curl else 1):
         dp, do = (v, zero) if part == 0 else (zero, v)
@@ -260,12 +262,12 @@ def test_masked_solver_gradient(cmb, sky, curl):
     om, m0 = 0.3 * v, 1e-3 * mp.RF * v
     x = (phi, om) if curl else phi
     mf0 = (m0, m0) if curl else m0
-    ev = lambda y, m=mf0: mp.evaluate(y, d, cg_tol=1e-12, cg_maxiter=3000, mf0=m)                    # noqa: E731
+    ev = lambda y, m=mf0: mp.evaluate(y, d, cg_tol=1e-12, cg_maxiter=3000, mf0=m)
     G, G0 = ev(x)[1], ev(x, None)[1]
     gf = mp._mf_finite(phi, om if curl else None)[1:]
     for part in range(2 if curl else 1):
         h = 1e-3
-        step = lambda s: ((phi + s * h * v * (part == 0), om + s * h * v * (part == 1)) if curl       # noqa: E731
+        step = lambda s: ((phi + s * h * v * (part == 0), om + s * h * v * (part == 1)) if curl
                           else phi + s * h * v)
         g, g0 = (G[part], G0[part]) if curl else (G, G0)
         keep = mp.keep_curl if part else mp.keep
@@ -492,7 +494,7 @@ def test_response_without_mean_field(fields, noise):
     p = [mp.band_power(mp.run(*data, grad_tol=2e-3).phi[-1], phi, edges)[1] for mp in (a, b)]
     want = b.expected_response() / np.where(a.expected_response() > 0, a.expected_response(), 1)
     assert (want[50] > 1.04) if fields == "T" else (want[50] < 0.9)            # (either sign, from the cut at lmax)
-    np.testing.assert_allclose(p[1] / p[0], [want[lo:hi].mean() for lo, hi in zip(edges, edges[1:])], atol=0.03)
+    np.testing.assert_allclose(p[1] / p[0], [want[lo:hi].mean() for lo, hi in itertools.pairwise(edges)], atol=0.03)
 
 
 @pytest.mark.medium
@@ -520,7 +522,7 @@ def test_tolerance_of_mean_field_simulations(cmb, fields, noise, cg_method):
     data, _ = mp.simulate(rng)
     d = dict(t=data[0]) if fields == "T" else dict(q=data[1], u=data[2])
     a, b, c = (mp.run(**d, n_iter=1, mf_sims=6, mf_cg_tol=tol) for tol in (None, 1e-8, 1e-6))
-    size = lambda g: np.sqrt(np.sum((np.abs(g) ** 2 * mp.H0inv)[mp.keep]))  # noqa: E731
+    size = lambda g: np.sqrt(np.sum((np.abs(g) ** 2 * mp.H0inv)[mp.keep]))
     scatter = size(b.mf0_split[0] - b.mf0_split[1]) / 2
     for name in ("mf0", "mf_qe"):
         ga, gb, gc = (getattr(r, name) for r in (a, b, c))

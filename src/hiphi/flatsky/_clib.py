@@ -6,7 +6,7 @@ import os
 import threading
 
 from .. import config
-from ..fullsky._clib import check_alloc, library  # noqa: F401  (check_alloc: re-exported)
+from ..fullsky._clib import check_alloc, library
 
 _LIB = None
 _LOCK = threading.Lock()

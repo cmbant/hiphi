@@ -18,16 +18,28 @@ import ctypes
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import numpy as np
 import ducc0
+import numpy as np
 
-from .. import config
-from .. import wigner
-from ..estimators import (COMPS, MODULATIONS, _check_field, _cov_blocks, _is_source, _output_lmax, _source_profile, _up_to_sign,
-                          conj_leg, cov_to_spin, lens_lmax, n1_angles)
-from ._clib import check_alloc, lib as _clib
+from .. import config, wigner
+from ..estimators import (
+    COMPS,
+    MODULATIONS,
+    _check_field,
+    _cov_blocks,
+    _is_source,
+    _output_lmax,
+    _source_profile,
+    _up_to_sign,
+    conj_leg,
+    cov_to_spin,
+    lens_lmax,
+    n1_angles,
+)
+from ._clib import check_alloc
+from ._clib import lib as _clib
 
-_U = lambda a: np.asarray(a, dtype=np.uint64)  # noqa: E731
+_U = lambda a: np.asarray(a, dtype=np.uint64)
 
 
 def _resp_spectra(cW, Cg_spin, ic):
@@ -166,7 +178,7 @@ def xspec(a, b, lmax, mmax=None):
 def jj(j1, j2, lmax, mmax=None):
     """sum_M (-1)^M j1_{L,-M} j2_{L M} for j = E + iB."""
     (E1, B1), (E2, B2) = j1, j2
-    x = lambda a, b: xspec(a, b, lmax, mmax)  # noqa: E731
+    x = lambda a, b: xspec(a, b, lmax, mmax)
     return x(E1, E2) - x(B1, B2) + 1j * (x(B1, E2) + x(E1, B2))
 
 
@@ -294,8 +306,8 @@ class FullSkyBiases:
             return Cu[ell, i, j], Cd[ell, i, j]
 
         aL = np.sqrt(2.0) / 2
-        up = lambda ll, s: np.sqrt(np.maximum((ll - s) * (ll + s + 1.0), 0.0))  # noqa: E731
-        dn = lambda ll, s: -np.sqrt(np.maximum((ll + s) * (ll - s + 1.0), 0.0))  # noqa: E731
+        up = lambda ll, s: np.sqrt(np.maximum((ll - s) * (ll + s + 1.0), 0.0))
+        dn = lambda ll, s: -np.sqrt(np.maximum((ll + s) * (ll - s + 1.0), 0.0))
         R, R_abs = 0.0j, 0.0
         for t in est.terms:
             h1 = _h(t, 2)[1]
@@ -581,6 +593,7 @@ class FullSkyBiases:
         def dedup_est(est):
             """Deduplicate legs of `est` by (spin, cW) and compute each distinct leg's theta profiles once."""
             legs, cWs, k_list = [], [], []
+
             def get_id(leg):
                 cW = est.cW(leg)
                 for idx, (m, c) in enumerate(zip(legs, cWs)):
@@ -603,7 +616,7 @@ class FullSkyBiases:
             term_ids = [(it, get_id(t.A), get_id(t.B), t.S) for it, t in enumerate(est.terms)]
             return legs, k_list, term_ids
 
-        sig = lambda c, i: c + (0, -1, 1)[i]  # noqa: E731
+        sig = lambda c, i: c + (0, -1, 1)[i]
         jpairs = {"+": ((0, 2), (1, 0)), "-": ((0, 1), (2, 0))}         # J_+ = W conj(C_2) + conj(W_C) A_1, ...
         # D_ab(gamma) = sign * sum_L' C_L' L'(L'+1) (2L'+1)/(4 pi) d^L'_{s1 s2}(gamma)
         dspin = {("+", "+"): (-1, 1, -1), ("+", "-"): (-1, -1, 1), ("-", "+"): (1, 1, 1), ("-", "-"): (1, -1, -1)}
@@ -686,7 +699,7 @@ class FullSkyBiases:
         tx_items = [[(g_idx[gk], sp2) for gk, sp2 in tx_base[k]] for k in tx_keys]
         ty_items = [[(g_idx[gk], sp2) for gk, sp2 in ty_base[k]] for k in ty_keys]
         # Precompute integer link tables for the C accumulator
-        iarr = lambda a: np.ascontiguousarray(a, dtype=np.int32)  # noqa: E731
+        iarr = lambda a: np.ascontiguousarray(a, dtype=np.int32)
         lk1 = iarr([tx_idx[k1] for k1, _, _ in links])
         lk2 = iarr([ty_idx[k2] for _, k2, _ in links])
         lab = iarr([ab_idx[ab] for _, _, ab in links])
@@ -696,7 +709,7 @@ class FullSkyBiases:
                      and all(not np.iscomplexobj(sp2) for lst in tx_items + ty_items for _, sp2 in lst))
         lib = _clib()
         dp, ip_ = ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int)
-        P_ptr = lambda a, t=dp: a.ctypes.data_as(t)  # noqa: E731
+        P_ptr = lambda a, t=dp: a.ctypes.data_as(t)
 
         def compute_L(L, use_msym, nthr):
             hx = [_h(t, L + 1)[L] for t in x.terms]
@@ -721,7 +734,7 @@ class FullSkyBiases:
             dL = np.zeros(L + 1)
             dL[L] = 4 * np.pi / (2 * L + 1)
             pref = 2 * np.pi * np.sqrt((2 * L + 1) / (4 * np.pi))
-            Ms = list(range(0, L + 1)) if use_msym else list(range(-L, L + 1))
+            Ms = list(range(L + 1)) if use_msym else list(range(-L, L + 1))
             nM = len(Ms)
 
             dm_jobs = [(dL, M, -S) for M in Ms for S in Ss]
@@ -952,7 +965,7 @@ class FullSkyBiases:
             T[neg] *= (-1) ** (s_c - s_y)
             T[over] *= (-1) ** (s_c + s_y)
         tab = np.ascontiguousarray(np.asarray(tabs).T)          # (ngrid, nprof), see s_maps_r
-        iarr = lambda a: np.ascontiguousarray(a, dtype=np.int32)  # noqa: E731
+        iarr = lambda a: np.ascontiguousarray(a, dtype=np.int32)
         psc, psy, ofs, comp = iarr(psc), iarr(psy), iarr(ofs), iarr(comp)
         if np.abs(psc).max() > 4 or np.abs(psy).max() > 6:
             raise ValueError("N1u supports leg spins |s| <= 4 (smaps.c)")
@@ -989,7 +1002,7 @@ class FullSkyBiases:
             raise ValueError("a pass has no separations with nonzero weight (beta_max or beta_hi too small)")
         lib = _clib()
         dp, ip_ = ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int)
-        P = lambda a, t=dp: a.ctypes.data_as(t)  # noqa: E731
+        P = lambda a, t=dp: a.ctypes.data_as(t)
         groups = {}
         # Precompute canonical pair indices and deduplicate term-pair quads once outside the beta loop
         pidx = {p: i for i, p in enumerate(plist)}
@@ -1058,10 +1071,8 @@ class FullSkyBiases:
                 nphi = ducc0.fft.good_size((mb + mmax) // 2 + 2) * 2
                 na = (mmax + 1) * (2 * Ls + 2 - mmax) // 2
                 steps.append((ib, beta, tcap, nr, mmax, nphi, na))
-                if nr * nphi > max_fn:
-                    max_fn = nr * nphi
-                if na > max_na:
-                    max_na = na
+                max_fn = max(max_fn, nr * nphi)
+                max_na = max(max_na, na)
             F_pool = np.empty(npair * max_fn, float)
             A_pool = np.empty(npair * max_na, complex)
             w_buf = np.empty(2 * max_na, float)
@@ -1077,7 +1088,7 @@ class FullSkyBiases:
                     else:
                         wr *= th[:nr] <= tcap
                 check_alloc(lib.s_maps_r(ctypes.c_int(nr), P(th), P(wr), ctypes.c_int(nphi), ctypes.c_double(beta / 2),
-                             ctypes.c_int(tab.shape[1]), ctypes.c_long(ngrid), ctypes.c_double(dx), ctypes.c_int(pad),
+                             ctypes.c_int(tab.shape[1]), ctypes.c_int64(ngrid), ctypes.c_double(dx), ctypes.c_int(pad),
                              P(tab), P(psc, ip_), P(ofs, ip_), P(comp, ip_), ctypes.c_int(npair),
                              P(pa, ip_), P(pcc, ip_), P(F), ctypes.c_int(config.NTHREADS)), "s_maps_r")
                 t1 = time.time()
@@ -1094,13 +1105,13 @@ class FullSkyBiases:
                 w_arr[1] = wodd[:na]
                 if not matrix:
                     # in C, not np.dot: the BLAS thread pool competes with the OpenMP and ducc0 threads around it
-                    check_alloc(lib.contract_s(ctypes.c_long(na), P(A.view(float)), P(w_arr),
+                    check_alloc(lib.contract_s(ctypes.c_int64(na), P(A.view(float)), P(w_arr),
                                                ctypes.c_int(len(unique_pairs)), P(ui1, ip_), P(ui2, ip_),
                                                P(uodd, ip_), P(usig, ip_), P(xv),
                                                ctypes.c_int(config.NTHREADS)), "contract_s")
                     Xi[:, ib] += bw_ib * (xv[qu1] + xv[qu2])
                 else:
-                    check_alloc(lib.contract_l(ctypes.c_int(Ls), ctypes.c_int(mmax), ctypes.c_long(na),
+                    check_alloc(lib.contract_l(ctypes.c_int(Ls), ctypes.c_int(mmax), ctypes.c_int64(na),
                                                P(A.view(float)), P(w_arr), ctypes.c_int(len(unique_pairs)),
                                                P(ui1, ip_), P(ui2, ip_), P(uodd, ip_), P(usig, ip_), P(xv),
                                                ctypes.c_int(config.NTHREADS)), "contract_l")

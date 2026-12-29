@@ -488,7 +488,7 @@ def quadratic(lmax, Cw, F, field="lens", fields="TEB", pairs=None, Lmax=None, Cp
         raise ValueError(f"F ends at {F.shape[-3] - 1} < lmax = {lmax}")
     F = F[..., :lmax + 1, :, :]
     two = F.ndim == 4
-    if F.ndim not in (3, 4) or two and len(F) != 2:
+    if F.ndim not in (3, 4) or (two and len(F) != 2):
         raise ValueError("F must be one filter (lmax + 1, 3, 3) or two (2, lmax + 1, 3, 3)")
     if symmetrize and not two:
         raise ValueError("symmetrize is for an estimator of two data maps")
@@ -612,7 +612,7 @@ def squeezed(lmax, Cw, F, kind="shear", Lmax=None, symmetrize=False):
     if min(F.shape[-3], len(Cw)) < lmax + 1:
         raise ValueError(f"F and Cw must reach lmax = {lmax}")
     two = F.ndim == 4
-    if F.ndim not in (3, 4) or two and len(F) != 2:
+    if F.ndim not in (3, 4) or (two and len(F) != 2):
         raise ValueError("F must be one filter (lmax + 1, 3, 3) or two (2, lmax + 1, 3, 3)")
     if not two and symmetrize:
         raise ValueError("symmetrize is for an estimator of two data maps")
@@ -620,7 +620,7 @@ def squeezed(lmax, Cw, F, kind="shear", Lmax=None, symmetrize=False):
     Lmax = 2 * lmax if Lmax is None else Lmax
     l, L, C = np.arange(lmax + 1.0), np.arange(Lmax + 1.0), Cw[:lmax + 1, 0, 0]
     dC = l * np.gradient(C)
-    b = lambda n: np.sqrt(np.maximum((n - 1) * n * (n + 1) * (n + 2), 0))  # noqa: E731
+    b = lambda n: np.sqrt(np.maximum((n - 1) * n * (n + 1) * (n + 2), 0))
     if kind == "shear":
         g, h, spins = b(l) / np.maximum(l * (l + 1), 1) * dC, b(L) / 8, (2, -2)
     else:

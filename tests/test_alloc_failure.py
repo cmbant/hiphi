@@ -45,7 +45,7 @@ _SCRIPT_BISPEC = textwrap.dedent("""
 
 
 def _run(script):
-    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300,
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300, check=False,
                          env={**os.environ, "OMP_NUM_THREADS": "1"})
     assert out.returncode == 0, out.stderr
     return out.stdout

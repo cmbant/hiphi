@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from hiphi import estimators as es
-from hiphi.flatsky.maps import qe_flat, lgrid, _interp, spin_components
+from hiphi.flatsky.maps import _interp, lgrid, qe_flat, spin_components
 
 
 def _direct(est, T, E, B, box, Ls, shift=0.5):
@@ -142,6 +142,7 @@ def test_flat_no_reference_cycles():
     """FlatSkyBiases.N0u and response leave no reference cycles, which would keep their large work arrays alive
     until a garbage-collection pass (a recursive closure once grew the memory by ~200 MB per multipole)."""
     import gc
+
     import hiphi
     lmax = 200
     l = np.arange(lmax + 1.0)
@@ -279,7 +280,6 @@ def test_mc_n1_flat(cmb):
         mc_n1_flat(rec, same, diff, box, edges, group=0)
 
 
-
 def test_flat_response_lattice(cmb):
     """flatsky.flat_response: the flat-sky response at the lattice modes against a direct sum over the modes of a
     coarse lattice (temperature; the lowest modes, also at non-integer |L| - 1/2, where the steep low-L response
@@ -361,6 +361,7 @@ def test_flat_response_shared(cmb, monkeypatch):
     reconstruction."""
     import gc
     import weakref
+
     import hiphi
     from hiphi.flatsky import biases, flat_response, normalize_flat
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=300)

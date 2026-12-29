@@ -363,7 +363,7 @@ def test_N2_M_brute(cmb):
 def test_real_fast_path_matches_complex(cmb, case):
     """The real TEB-basis kernels agree with the general complex spin-basis kernels (FlatKernels.real_fast = False)."""
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=300, lmax_P=350)
-    mk = lambda f, **kw: hiphi.Reconstruction(exp, f, spec=cmb, Lmax=600, **kw)  # noqa: E731
+    mk = lambda f, **kw: hiphi.Reconstruction(exp, f, spec=cmb, Lmax=600, **kw)
     if case == "T":
         recs = (mk("T", perp=False),)
     elif case == "EB_curl_perp":
@@ -413,6 +413,7 @@ def test_real_fast_edge_cases(cmb):
 
     def check_match(k, expect_fast):
         v1, v2, v3 = k.vectors(120.0, 100.0, 140.0)
+
         def ev():
             _, _, Ku, S3u = k.pair_loops(v1, v2, cmb["pp"], nq=(4, 4))
             return np.concatenate([np.atleast_1d(np.asarray(z, complex)).ravel() for z in (
@@ -484,15 +485,15 @@ def test_rings(cmb, fields):
     rec = hiphi.Reconstruction(exp, fields, spec=cmb, Lmax=400)
     k, pp, tri = rec.bispectrum(), np.asarray(cmb["pp"]), (200, 150, 250)
     q0, qmax = 40.0, 500.0
-    B = lambda a, b, c: 1e-3 * (1 + (a + b + c) / 300.0) ** -3  # noqa: E731
+    B = lambda a, b, c: 1e-3 * (1 + (a + b + c) / 300.0) ** -3
     val, err = k.rings(*tri, pp, B, qmin=q0, qmax=qmax)
     perm, e2 = k.rings(250, 150, 200, pp, B, qmin=q0, qmax=qmax, seed=1)
     assert np.all(np.abs(val - perm) < 5 * np.hypot(err, e2)) and err[0] < 0.03 * abs(val[0])
     b32, e32 = k.rings(*tri, 0 * pp, B, qmin=q0, qmax=qmax)                 # the bispectrum term alone
     assert b32[0] == 0 and abs(b32[1] - val[1]) < 5 * np.hypot(e32[1], err[1]) and e32[1] < 0.15 * abs(b32[1])
 
-    vec = lambda r, a: np.stack([r * np.cos(2 * np.pi * a), r * np.sin(2 * np.pi * a)], -1)  # noqa: E731
-    C = lambda x: np.interp(np.hypot(*x.T) - k.shift, np.arange(len(pp)), pp)  # noqa: E731
+    vec = lambda r, a: np.stack([r * np.cos(2 * np.pi * a), r * np.sin(2 * np.pi * a)], -1)
+    C = lambda x: np.interp(np.hypot(*x.T) - k.shift, np.arange(len(pp)), pp)
     rm, v = k._rmax() + k.edge, k.vectors(*tri)
     ref = []
     for seed in range(12):
@@ -553,7 +554,7 @@ def test_resp_normalization_terms_and_n32m(cmb):
     resp in N32_M()."""
     exp = hiphi.Experiment(delta_T=6.0, fwhm=1.4, lmin=30, lmax_T=200, lmax_P=200)
     rec = hiphi.Reconstruction(exp, "EB", Lmax=250, spec=cmb)
-    B = lambda a, b, c: np.full(np.shape(a), 1e-12)  # noqa: E731
+    B = lambda a, b, c: np.full(np.shape(a), 1e-12)
     kt = dict(nq=(8, 6), nq_T1=(8, 6), n_rings=0)             # (coarse loops: only the signal is checked)
     k_grid = rec.bispectrum()
     k_resp = rec.bispectrum(resp=rec.response())
@@ -622,7 +623,7 @@ def test_mirrored_zero_probe():
     up, _, probe = mspec
     probe_angles = {round(np.arctan2(abs(y), x), 6) for x, y in qv[up[probe]]}
     # odd in qy (r[mir] == -conj(r[up])), zero on every probe angle
-    kernel = lambda q: np.array([0.0 if round(np.arctan2(abs(y), x), 6) in probe_angles else y for x, y in q], complex)  # noqa: E731
+    kernel = lambda q: np.array([0.0 if round(np.arctan2(abs(y), x), 6) in probe_angles else y for x, y in q], complex)
     got = FlatKernels._mirrored(kernel, qv, mspec)
     assert np.allclose(got, kernel(qv))
     assert np.all(FlatKernels._mirrored(lambda q: np.zeros(len(q), complex), qv, mspec) == 0)

@@ -18,8 +18,8 @@ with an FFT (adjoint: inverse FFT and type 1).
 """
 from functools import lru_cache
 
-import numpy as np
 import ducc0
+import numpy as np
 
 from .. import config
 from ..maps import CapGrid, CapTransform, GLGrid, nalm, packed_index, ring_adjoint, ring_synthesis
@@ -27,15 +27,16 @@ from .flatband import Band
 
 
 def _lmax(n):
-    lmax = int(round((np.sqrt(8 * n + 1) - 3) / 2))
+    lmax = round((np.sqrt(8 * n + 1) - 3) / 2)
     if (lmax + 1) * (lmax + 2) // 2 != n:
         raise ValueError(f"{n} coefficients is not a packed real-field layout with mmax = lmax")
     return lmax
 
+
 try:                                  # newer ducc0 has these in ducc0.sht
-    from ducc0.sht import synthesis_general, adjoint_synthesis_general
+    from ducc0.sht import adjoint_synthesis_general, synthesis_general
 except ImportError:                   # pragma: no cover
-    from ducc0.sht.experimental import synthesis_general, adjoint_synthesis_general
+    from ducc0.sht.experimental import adjoint_synthesis_general, synthesis_general
 
 
 def rdot(a, b):
@@ -339,7 +340,6 @@ class CurvedLensingOp:
             return t, e_out, np.zeros_like(e_out)
         eb = self._adj_gen(p, 2, lu, st, epsilon, single_prec=single_prec)
         return t, np.asarray(eb[0], np.complex128), np.asarray(eb[1], np.complex128)
-
 
     # ---- helpers shared with the Wiener filter ------------------------------------------------------------------
     def ells(self, space):

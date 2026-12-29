@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.14"]          # oldest supported and latest
+        python-version: ["3.11", "3.14"]          # oldest supported, and latest
     steps:
       - uses: actions/checkout@v7
 
@@ -31,8 +31,8 @@ jobs:
 
       - name: Lint
         run: |
-          pip install -q ruff==0.17.8
-          ruff check --output-format github .
+          pip install -q pre-commit
+          pre-commit run --all-files --show-diff-on-failure
 
       # CAMB 2.1.0 is not on PyPI yet: build a wheel once and keep it. For any CPU with AVX2 (not -march=native), as the
       # cached wheel is used on other machines. When it is released, remove these two steps and the wheel below.
@@ -54,7 +54,7 @@ jobs:
       - name: Install
         run: |
           pip install -q "$RUNNER_TEMP"/camb/*.whl
-          pip install -q ".[test]" pytest-xdist pytest-timeout sympy
+          pip install -q ".[test]" pytest-timeout sympy
           # the kernels are optional extensions, so a failed compilation does not stop the installation
           cd "$RUNNER_TEMP"
           python - <<'PY'

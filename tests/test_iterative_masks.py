@@ -6,17 +6,30 @@
 - finite-difference objective/gradient consistency for masked hybrid & mc0 modes;
 - end-to-end masked + anisotropic reconstructions improving on the masked QE in the observed region (curved & flat).
 """
+import ducc0
 import numpy as np
 import pytest
-import ducc0
 
 import hiphi
-from hiphi import maps, spectra, estimators as es
+from hiphi import estimators as es
+from hiphi import maps, spectra
 from hiphi.flatsky import maps as fm
-from hiphi.iterative import (CurvedLensingOp, FlatLensingOp, IsotropicNoise, CurvedPixelNoise, FlatPixelNoise,
-                             WienerFilter, MAPLensing, alm_dot, flat_dot, gaussian_beam, mc_mean_field,
-                             mf_response_curved, mf_response_flat)
-from hiphi.iterative.harmonic import _apply_D, _dot, FIELDS
+from hiphi.iterative import (
+    CurvedLensingOp,
+    CurvedPixelNoise,
+    FlatLensingOp,
+    FlatPixelNoise,
+    IsotropicNoise,
+    MAPLensing,
+    WienerFilter,
+    alm_dot,
+    flat_dot,
+    gaussian_beam,
+    mc_mean_field,
+    mf_response_curved,
+    mf_response_flat,
+)
+from hiphi.iterative.harmonic import FIELDS, _apply_D, _dot
 
 
 def _ralm(rng, lmax, scale=1.0, lmin=2):
@@ -547,6 +560,7 @@ def test_end_to_end_masked_flat_improves_on_qe(cmb):
     n, box, ld, lu, Lmax = 64, np.radians(10.0), 500, 600, 500
     yy, xx = np.mgrid[0:n, 0:n] / n
     # Cosine-apodized border mask + circular masked hole + 2.5x anisotropic depth
+
     def edge(x, a, b):
         t = np.clip((x - a) / (b - a), 0.0, 1.0)
         return 0.5 * (1.0 - np.cos(np.pi * t))
@@ -580,6 +594,7 @@ def test_end_to_end_masked_flat_improves_on_qe(cmb):
     interior = mask > 0.8
     L2 = mp.op.lx ** 2 + mp.op.ly ** 2
     band_k = mp.keep & (mp.op.t >= 40) & (mp.op.t <= 350)
+
     def kappa_map(p):
         kap_k = np.where(band_k, 0.5 * L2 * p, 0.0)
         return np.fft.ifft2(kap_k).real / box ** 2
@@ -1029,6 +1044,7 @@ def test_curved_multiaxis_mask_detection_and_solver(cmb):
     automatic axis/corner detection, strict SPD symmetry of _MultiAxisRingPrecond, fast convergence at phi = 0
     and lensed phi != 0 (cold and warm) for T, EB and TEB, and clean zero-warning MAPLensing.run()."""
     import warnings
+
     from hiphi.iterative.maskshape import _detect_disjoint_caps, _detect_mask_axes, _detect_mask_corners
     from hiphi.iterative.ringcombined import _MultiAxisRingPrecond
     rng = np.random.default_rng(711)
@@ -1434,7 +1450,7 @@ def test_curved_phi0_pert_fgmres_and_variational_J(cmb):
     """Zero-cancellation phi = 0 perturbation FGMRES matches tight reference in X_WF, Xbar and variational J_data
     (including TEB with C_unl^BB = 0), caches (u_0, Xbar_0) across phi, warm-starts via _pert_eta (returning 0 iters
     at the same phi), preserves _pert_eta in compact_warm_start, and falls back cleanly when Clen is omitted."""
-    from hiphi.iterative.wiener import compact_warm_start, WienerFilter
+    from hiphi.iterative.wiener import WienerFilter, compact_warm_start
     rng = np.random.default_rng(902)
     nside, ld, lu, Lmax = 32, 64, 80, 64
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -2077,8 +2093,9 @@ def test_congruence_cbb_permode_and_minor_guards(cmb, monkeypatch, tmp_path):
     - _apply_2x2 validates shapes/lengths and handles float32 / non-contiguous inputs.
     - the run-time compilation of the kernels removes its temporary .so.tmp file when compilation fails."""
     import os
+
     from hiphi.iterative import _clib as _hc
-    from hiphi.iterative.harmonic import _CurvedDatOp, PerMode
+    from hiphi.iterative.harmonic import PerMode, _CurvedDatOp
     from hiphi.iterative.hodlr import _apply_2x2
     from hiphi.iterative.ringblocks import _RingBlockPrecond
     from hiphi.iterative.ringcombined import _CongruenceRingPrecond
@@ -2283,7 +2300,6 @@ def test_curved_deep_eb_multiaxis_auto(cmb):
     assert np.max(np.abs(xbl - xbr)) / np.max(np.abs(xbr)) < 1e-4
 
 
-
 def test_noise_model_checks():
     from hiphi.iterative import CurvedPixelNoise, FlatPixelNoise
     from hiphi.iterative.noise import _sim_noise_P
@@ -2402,6 +2418,7 @@ def test_ring_combinations_above_ring_lmax(cmb):
 def test_ring_blocks_with_holes_freed(cmb):
     """The (large) ring blocks are freed without waiting for the garbage collector."""
     import weakref
+
     from hiphi.iterative.ringblocks import _RingBlockPrecond
     V, area, op = _nside16()
     mask = (np.abs(V[:, 2]) > 0.3) & (V @ [np.sin(0.8), 0.0, np.cos(0.8)] < np.cos(np.radians(6.0)))

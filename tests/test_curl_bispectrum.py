@@ -26,7 +26,7 @@ def two_planes(B, Ls, G):
     """<omega kappa kappa> for a rotation omega(l1) = G(2, 3) psi_far(-l2) psi_near(-l3) + G(3, 2) psi_far(-l3) psi_near(-l2),
     where psi = 2 kappa / L^2 are the lensing potentials of two planes and the near one deflects the ray that reaches the far one."""
     P, _, C = zip(*(B._leg_data(np.array([float(L)]), "GM", False, True) for L in Ls))
-    M = lambda j, m: (P[j] * C[m])[0] @ (B.W ** 2 / B.r ** 2 * B.dchi)                                             # noqa: E731
+    M = lambda j, m: (P[j] * C[m])[0] @ (B.W ** 2 / B.r ** 2 * B.dchi)
     return 4 / np.prod([L * (L + 1.0) for L in Ls[1:]]) * (G[0] * M(1, 2) + G[1] * M(2, 1))
 
 
@@ -150,7 +150,7 @@ def test_camb_rotation_power(pars, definition, omk):
         pars = pars.copy()
         pars.set_cosmology(H0=67.74, ombh2=0.0223, omch2=0.1188, mnu=0.06, omk=omk)
     B = hiphi.LensBispectrum(pars, nchi=n, kmax=100.0)
-    power = lambda l: B._power(np.array([[l + 0.5]]) / B.r, "GM")[0]                                               # noqa: E731
+    power = lambda l: B._power(np.array([[l + 0.5]]) / B.r, "GM")[0]
     far, near = np.tril_indices(n)
     B.__class__, B.leg, B.pairs = Slices, 1, (far, near)
     ls, tot, one = np.unique(np.geomspace(1, 10000, 45).round()), 0.0, np.ones(len(far))
@@ -178,7 +178,7 @@ def test_robertson_lewis(pars, model):
     L = np.array([30, 60, 120, 250, 500, 1000, 2000, 3000, 4000.0])
     Nk = np.array([9.26, 9.52, 10.58, 14.40, 17.26, 25.33, 48.50, 95.2, 212.0]) * 1e-9
     Nw = np.array([6.06, 6.11, 6.29, 7.00, 8.78, 14.39, 36.5, 76.7, 194.0]) * 1e-9
-    noise = lambda x, N: np.exp(np.interp(np.log(x), np.log(L), np.log(N)))                                      # noqa: E731
+    noise = lambda x, N: np.exp(np.interp(np.log(x), np.log(L), np.log(N)))
     x, w = np.polynomial.legendre.leggauss(40)
     h = np.log(4000 / 30) / 2
     l = 30 * np.exp(h * (1 + x))

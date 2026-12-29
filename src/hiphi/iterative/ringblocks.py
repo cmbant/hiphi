@@ -7,8 +7,7 @@ from ..wigner import gl_nodes
 from . import _clib
 from ._threads import _blas_single_thread, _get_ring_pool, _map_ranges
 from .harmonic import _active_fields, _auto_l_mb_fields, _CurvedPrecond, _te_mixing
-from .hodlr import (_apply_2x2, _call_hodlr_forest, _hodlr_apply_Linv, _hodlr_factor, _hodlr_nbytes, _hodlr_solve,
-                    _pack_hodlr_forest)
+from .hodlr import _apply_2x2, _call_hodlr_forest, _hodlr_apply_Linv, _hodlr_factor, _hodlr_nbytes, _hodlr_solve, _pack_hodlr_forest
 from .holes import _HoleWoodbury, _ring_sums, _should_build_spin2_holes, _smooth_rings
 from .legendre import _spin0_leg_chunk, _spin2_leg_chunk
 from .maskshape import _find_mask_axis, _mean_ninv_P, _pixel_vectors

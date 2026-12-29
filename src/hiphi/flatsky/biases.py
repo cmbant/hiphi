@@ -22,16 +22,27 @@ with a general fallback for estimators without spin-conjugation symmetry.
 """
 import ctypes
 import functools
+import itertools
 import time
 
+import ducc0
 import numpy as np
 from scipy.interpolate import BSpline, CubicSpline, make_interp_spline
 from scipy.sparse.linalg import spsolve
-import ducc0
 
 from .. import config
-from ..estimators import (COMPS, MODULATIONS, _check_field, _cov_blocks, _data_cov_maps, _is_source, _output_lmax,
-                          _source_profile, cov_to_spin, lens_lmax)
+from ..estimators import (
+    COMPS,
+    MODULATIONS,
+    _check_field,
+    _cov_blocks,
+    _data_cov_maps,
+    _is_source,
+    _output_lmax,
+    _source_profile,
+    cov_to_spin,
+    lens_lmax,
+)
 from ..fullsky._clib import lib as _clib
 from ..fullsky.biases import _spin_blocks
 from ..wigner import gl_unit
@@ -101,7 +112,7 @@ class FlatSkyBiases:
         for name, arr in (("Ctot", Cb[0][0]), ("Cresp", Cresp), ("Cperp", Cperp), ("Clen", Clen)):
             if arr is not None and len(arr) < self.lmax + 1:
                 raise ValueError(f"{name} ends at {len(arr) - 1} < lmax = {self.lmax}")
-        pad = lambda a: np.concatenate([a, np.zeros((1,) + a.shape[1:], a.dtype)])  # noqa: E731
+        pad = lambda a: np.concatenate([a, np.zeros((1,) + a.shape[1:], a.dtype)])
         self._Ctot_teb = np.asarray(Ctot)[..., :self.lmax + 1, :, :]
         self.Ct = _spin_blocks(Cb, self.lmax, pad)
         self.Cg = pad(cov_to_spin(np.asarray(Cresp)[:self.lmax + 1]))
@@ -205,7 +216,7 @@ class FlatSkyBiases:
         npts = len(p1["x"])
         G = np.zeros((na, na, npts), complex)
         act_idx = {b: i for i, b in enumerate(act)}
-        padz = lambda a: np.concatenate([a, [0.0]])  # noqa: E731
+        padz = lambda a: np.concatenate([a, [0.0]])
         cache = {}
         band_cache = {}
         ep_cache = ({}, {})
@@ -309,7 +320,7 @@ class FlatSkyBiases:
         br = np.unique(br[(br >= r0) & (br <= r1)])
         br = br[np.concatenate([[True], np.diff(br) > 1e-9 * r1])]
         rs, wr = [], []
-        for a, b in zip(br[:-1], br[1:]):
+        for a, b in itertools.pairwise(br):
             u, wu = _leggauss(4 + 4 * int(np.ceil(0.35 * (b - a) / min(dl, max(0.5, a / 32)))))
             u, wu = (1 + u) / 2, wu / 2
             rs.append(a + (b - a) * u ** 2 * (3 - 2 * u))      # the angles start as square roots at the breaks
@@ -594,7 +605,7 @@ class FlatSkyBiases:
             raise ValueError("_accum_auto needs v20 and v21 unless conj_sig is given or v2_w = 0")
         nt = config.NTHREADS if nthreads is None else nthreads
         _clib().accum_auto_c(
-            ctypes.c_long(n), P(T[0], np.float64), P(T[1], np.float64), P(T[2], np.float64),
+            ctypes.c_int64(n), P(T[0], np.float64), P(T[1], np.float64), P(T[2], np.float64),
             P(fx[0]), P(fx[1]), P(fx[2]), P(fx[3]), P(fx[4]), P(fx[5]),
             None if v20 is None else P(v20), None if v21 is None else P(v21),
             ctypes.c_double(v2_w), ctypes.c_int(0 if conj_sig is None else int(conj_sig)),

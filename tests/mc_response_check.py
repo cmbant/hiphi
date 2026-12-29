@@ -16,6 +16,7 @@ alone.  (A curl field alone with the power of phi changes the non-perturbative r
   python tests/mc_response_check.py --kind curl --nsim 40
 """
 import argparse
+import itertools
 import time
 import warnings
 
@@ -94,7 +95,7 @@ def main():
             warnings.simplefilter("ignore")
             R = np.real(r.response())
         n, rat, err = np.array(num[f]), [], []
-        for lo, hi in zip(edges[:-1], edges[1:]):
+        for lo, hi in itertools.pairwise(edges):
             # every L of a band estimates the same ratio to R_L: weight by R_L; jackknife error over simulations
             A, B = (n[:, lo:hi] * R[lo:hi]).sum(1), (den[:, lo:hi] * R[lo:hi] ** 2).sum(1)
             with np.errstate(divide="ignore", invalid="ignore"):

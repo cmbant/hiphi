@@ -115,7 +115,7 @@ def test_plane(spec):
 
 
 def test_choice_and_solution(spec):
-    hole = lambda t, p: (np.hypot(t * np.cos(p) - 0.1, t * np.sin(p)) > 0.02) * (1 + 0.4 * np.cos(p))      # noqa: E731
+    hole = lambda t, p: (np.hypot(t * np.cos(p) - 0.1, t * np.sin(p)) > 0.02) * (1 + 0.4 * np.cos(p))
     sky = patch("EB", depth=5.0, radius=12, shape=hole, full=True)
     rings, sel = sky.observed_rings()
     assert rings.npix < sky.npix / 8 and np.array_equal(rings.ninv_P[0], sky.ninv_P[0][sel]) and sky.observed_rings()[0] is rings
@@ -140,7 +140,7 @@ def test_choice_and_solution(spec):
 
 @pytest.mark.medium
 def test_square_patch(spec):
-    shape = lambda t, p: np.maximum(np.abs(np.cos(p)), np.abs(np.sin(p))) * t < 8 * DEG                    # noqa: E731
+    shape = lambda t, p: np.maximum(np.abs(np.cos(p)), np.abs(np.sin(p))) * t < 8 * DEG
     for f, depth, its in ("EB", 5.0, 30), ("TEB", 30.0, 50):
         square = patch(f, depth=depth, shape=shape)
         a = MAPLensing(noise=square, spec=spec, **KW)
@@ -158,7 +158,7 @@ def test_plane_with_curl(spec):
     phi, Omega = (maps.gaussian_alm(big, rng=rng)[0] for i in range(2))
     r = tuple(rng.standard_normal((2, N.npix)) * (N.ninv_P[0] > 0))
     exact = [CapDual(a.wf, a.wf._get_cap_prec(), a.op.deflection(phi, o)) for o in (Omega, 0 * Omega)]
-    size = lambda x: np.linalg.norm(np.stack(x))                                                            # noqa: E731
+    size = lambda x: np.linalg.norm(np.stack(x))
     err = []
     for D in exact:
         D.plane.tol = D.plane.tol_many = 1e-3
@@ -215,7 +215,7 @@ def test_mean_field_of_patch(spec):
     d, _ = a.simulate(np.random.default_rng(3))
     x, y = (m.run(*d, n_iter=2, cg_tol=1e-6, mf_sims=2).phi[-1] for m in (a, b))
     z = MAPLensing(noise=N, spec=spec, **KW).run(*d, n_iter=2, cg_tol=1e-6).phi[-1]
-    size = lambda p: np.sqrt(np.sum(maps.alm_power(p)[2:]))                                                  # noqa: E731
+    size = lambda p: np.sqrt(np.sum(maps.alm_power(p)[2:]))
     assert size(x - y) < 1e-3 * size(x) < size(x - z)
 
 
@@ -370,7 +370,7 @@ def test_coarse_rings_and_shared_plane(spec):
     mp = MAPLensing(noise=patch("EB", depth=10.0).at_pole(), spec=spec, **dict(KW, prec="cap"))
     M, C, Clen, st = mp.wf._get_cap_prec(), mp.wf._C_arr, mp.wf._Clen_arr, mp.op.deflection(mp.simulate(1)[1])
     r = [np.random.default_rng(i).standard_normal(M.noise.npix) for i in (1, 2)]
-    new = lambda c, cl=Clen: CapFlatPrecond(M.noise, c, cl, "EB", st).apply_dual_bj(r)      # noqa: E731
+    new = lambda c, cl=Clen: CapFlatPrecond(M.noise, c, cl, "EB", st).apply_dual_bj(r)
     for c in (C, 2 * C, C):
         a, b = M.with_lensing(c, Clen, st).apply_dual_bj(r), new(c)
         assert all(np.allclose(p, q, rtol=0, atol=1e-4 * np.abs(q).max()) for p, q in zip(a, b))
@@ -392,9 +392,9 @@ def test_failed_preconditioner_is_not_convergence(spec):
     N = patch("T", depth=10.0)
     b = (np.random.default_rng(1).standard_normal(N.npix),)
     diag = np.linspace(1.0, 10.0, N.npix)
-    A = lambda y: tuple(diag * a for a in y)                   # noqa: E731
+    A = lambda y: tuple(diag * a for a in y)
     for bad in (0.0, np.nan, -1.0):
-        M_bad = lambda r, bad=bad: tuple(bad * a for a in r)   # noqa: E731
+        M_bad = lambda r, bad=bad: tuple(bad * a for a in r)
         assert not _solve_dual_fcg(A, M_bad, b, N)[3][-1] <= 1e-6
         assert not _solve_dual_fcg(A, M_bad, b, N, y0=b, bnorm_cached=1.0)[3][-1] <= 1e-6
         assert not _solve_dual_pcg(A, M_bad, b, N)[3][-1] <= 1e-6
@@ -402,6 +402,6 @@ def test_failed_preconditioner_is_not_convergence(spec):
         # preconditioner works on the first call (b), then fails on the next residual
         for solver in (_solve_dual_fcg, _solve_dual_pcg):
             scale = iter([1.0] + [bad] * 300)
-            assert not solver(A, lambda r: tuple(a * next(scale) for a in r), b, N)[3][-1] <= 1e-6             # noqa: B023
+            assert not solver(A, lambda r: tuple(a * next(scale) for a in r), b, N)[3][-1] <= 1e-6
     assert _solve_dual_fcg(A, lambda r: r, b, N)[3][-1] <= 1e-6
     assert _solve_dual_pcg(A, lambda r: r, b, N)[3][-1] <= 1e-6

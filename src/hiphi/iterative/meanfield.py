@@ -35,8 +35,8 @@ K_ll' (E at l' scattered into B at l by the lenses, linear in C^pp):
 After substituting s(b, K), Phi_B is stationary in b at the fixed point. The explicit derivative through K gives
 dPhi_B/dC^pp. E -> E and T -> T scattering and the lensing of an unlensed B spectrum are left at quadratic order.
 """
-import numpy as np
 import ducc0
+import numpy as np
 
 from .. import wigner
 from .harmonic import FIELDS, PerMode, _apply_D
@@ -412,6 +412,7 @@ def mf_response_flat(op, C, F, fields="TEB", Ninv=None, curl=False):
     for the lattice sums (no interpolation in L), symmetrized over +-L.  curl=True computes the curl potential Omega
     counterpart."""
     idx = list(FIELDS[fields])
+
     def full(M, space):
         pm = PerMode(op, M, space, fields)
         t = pm.table[pm.idx]                                      # (n, n, nf, nf)

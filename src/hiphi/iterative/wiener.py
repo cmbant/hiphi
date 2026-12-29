@@ -48,12 +48,9 @@ import weakref
 import numpy as np
 
 from ._threads import _blas_single_thread, _get_ring_pool
-from .cgsolvers import (_axpy, _solve_dual_fcg, _solve_dual_pcg, _solve_harm_pcg, _solve_harm_pcg_energy,
-                        _solve_harm_pcg_energy_batch)
-from .coarse import (_DualLowLSqrt, _make_dual_woodbury_delens, _make_dual_woodbury_static, _MultigridPrecond,
-                     _TwoLevelPrecond)
-from .harmonic import (FIELDS, PerMode, _apply_D, _CurvedDatOp, _CurvedPrecond, _dot, _extrapolate_noise, _is_curved,
-                       _peak_snr, _whitened)
+from .cgsolvers import _axpy, _solve_dual_fcg, _solve_dual_pcg, _solve_harm_pcg, _solve_harm_pcg_energy, _solve_harm_pcg_energy_batch
+from .coarse import _DualLowLSqrt, _make_dual_woodbury_delens, _make_dual_woodbury_static, _MultigridPrecond, _TwoLevelPrecond
+from .harmonic import FIELDS, PerMode, _apply_D, _CurvedDatOp, _CurvedPrecond, _dot, _extrapolate_noise, _is_curved, _peak_snr, _whitened
 from .operators import _cut
 from .perturbation import _PhiPerturbation
 from .ringcombined import _CongruenceRingPrecond, _make_curved_ring_precond, _woodbury_correction
@@ -88,7 +85,6 @@ def compact_warm_start(u):
     return _DualTagged(np.asarray(u), dual_y=tuple(np.asarray(a, dtype=np.float32) for a in dy),
                        dual_fcg_bnorm=u._dual_fcg_bnorm, dual_b_sig=u._dual_b_sig,
                        pert_eta=getattr(u, "_pert_eta", None))
-
 
 
 class WienerFilter:
@@ -252,7 +248,6 @@ class WienerFilter:
                     out[nz[-1] + 1:, i, i] = 1.0 / N[nz[-1] + 1:, i, i]
             self._M_iso_len = self.S.one_plus_inv(PerMode(self.op, out, "unl", fields))
         return self._M_iso_len
-
 
     def _make_ring_precond(self, op, C, M_iso=None):
         return _make_curved_ring_precond(op, self.noise, C, self.fields, M_iso, l_mb_max=self._ring_lmax, kind=self._ring_kind)
@@ -781,7 +776,7 @@ class WienerFilter:
         # keeps the plain criterion: the error of xbar is then at most about 100 tol, and the stricter one triples
         # the iterations.  The extended preconditioners are small on modes above lmax_dat that lensing leaves
         # uncoupled, where |M r| hides the error of a warm start: it needs |r| / |u| as well
-        if extended or not noise.is_isotropic and ("T" in fields or isinstance(M, _CurvedPrecond)):
+        if extended or (not noise.is_isotropic and ("T" in fields or isinstance(M, _CurvedPrecond))):
             return _solve_harm_pcg_energy(op, A, M, b, u0=u0, tol=tol, maxiter=maxiter, return_residual=True)
         return _solve_harm_pcg(op, A, M, b, u0, tol, maxiter)
 

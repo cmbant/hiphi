@@ -23,8 +23,8 @@ import time
 import numpy as np
 
 from .estimators import _real_per_L, _term_size, lens_lmax, n1_angles
-from .fullsky import FullSkyBiases
 from .flatsky import FlatSkyBiases, twocentre
+from .fullsky import FullSkyBiases
 
 
 def _check_keywords(kw, *funcs):
@@ -40,7 +40,7 @@ def l_nodes(L0, L1, ratio=1.08, step=60):
         raise ValueError(f"need integer multipoles L0 = {L0} and L1 = {L1}, and step >= 1")
     out = [int(L0)]
     while out[-1] < L1:
-        out.append(min(int(L1), max(out[-1] + 1, min(int(round(out[-1] * ratio)), out[-1] + step))))
+        out.append(min(int(L1), max(out[-1] + 1, min(round(out[-1] * ratio), out[-1] + step))))
     return np.array(out)
 
 

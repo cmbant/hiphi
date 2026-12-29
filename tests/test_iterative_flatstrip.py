@@ -15,9 +15,9 @@ import pytest
 
 from hiphi import estimators as es
 from hiphi.iterative import FlatLensingOp, FlatPixelNoise, WienerFilter, gaussian_beam
-from hiphi.iterative.flatstrip import _StripBlockPrecond, _StripSweepPrecond, make_flat_strip_precond, strip_axes
 from hiphi.iterative.cgsolvers import _solve_harm_pcg_energy, _solve_harm_pcg_energy_batch
-from hiphi.iterative.harmonic import _dot, FIELDS, PerMode
+from hiphi.iterative.flatstrip import _StripBlockPrecond, _StripSweepPrecond, make_flat_strip_precond, strip_axes
+from hiphi.iterative.harmonic import FIELDS, PerMode, _dot
 
 
 def _spec(lmax, snr=1.0, cbb=0.2):
@@ -384,7 +384,7 @@ def test_unequal_qu_weights_and_shared_preconditioner():
 def test_nan_preconditioner_is_not_converged():
     op, noise, S, _ = _setup(16, "T", np.ones((16, 16)))
     b = _rand(op, np.random.default_rng(1), 1)
-    nan = lambda x: x * np.nan                                    # noqa: E731
+    nan = lambda x: x * np.nan
     assert _solve_harm_pcg_energy(op, lambda x: x, nan, b)[2][-1] == np.inf
     assert _solve_harm_pcg_energy_batch(op, lambda x: x, nan, b[None])[2][0][-1] == np.inf
 

@@ -11,11 +11,12 @@ with beta the angle between the points, and psi1 (psi2) the angle at n1 (n2), me
 of the direction of the great circle from n1 to n2 (at n2: continuing away from n1).  [Checked numerically against
 ducc0 in tests/test_wigner.py.]
 """
-import numpy as np
 import ducc0
+import numpy as np
 
 from . import config
-_U = lambda *a: np.array(a, dtype=np.uint64)  # noqa: E731
+
+_U = lambda *a: np.array(a, dtype=np.uint64)
 
 
 def gl_unit(n):

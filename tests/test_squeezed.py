@@ -1,9 +1,9 @@
 """Approximate shear and dilation estimators of lensing, from the flat-sky limit L << l (estimators.squeezed)."""
 import numpy as np
 import pytest
+import test_dense as td
 
 import hiphi
-import test_dense as td
 from hiphi import estimators as E
 
 
@@ -42,7 +42,7 @@ def test_flat_weights(cmb):
             l, t = l1[:, None] + 0.5, th[None]
             l2 = np.sqrt(L ** 2 + l ** 2 - 2 * L * l * np.cos(t)) - 0.5
             ok = (l2 >= 99.5) & (l2 <= 1500.5)
-            c = lambda a: np.interp(l2, np.arange(1501), a)  # noqa: E731
+            c = lambda a: np.interp(l2, np.arange(1501), a)
             f = L * l * np.cos(t) * G[l1.astype(int)][:, None] + (L ** 2 - L * l * np.cos(t)) * c(G)
             g = {"shear": dC * F ** 2, "dilation": (dC + 2 * C) * F ** 2}[kind][l1.astype(int)][:, None]
             g = g * L ** 2 / 4 * (np.cos(2 * t) if kind == "shear" else 1)

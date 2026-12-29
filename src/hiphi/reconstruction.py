@@ -27,9 +27,26 @@ from copy import copy
 import numpy as np
 
 from . import spectra as _spectra
-from .spectra import _multipole
-from .estimators import (Estimator, Profile, Term, _check_field, _data_cov_maps, _is_source, _real_if_close, _real_per_L, _term_size, _used_fields,
-                         field_pairs, harden, inverse_filter, pad, pairs_fields, quadratic, squeezed, teb_matrix)
+from .estimators import (
+    Estimator,
+    Profile,
+    Term,
+    _check_field,
+    _data_cov_maps,
+    _is_source,
+    _real_if_close,
+    _real_per_L,
+    _term_size,
+    _used_fields,
+    field_pairs,
+    harden,
+    inverse_filter,
+    pad,
+    pairs_fields,
+    quadratic,
+    squeezed,
+    teb_matrix,
+)
 from .flatsky import FlatN2, FlatN32, FlatSkyBiases
 from .flatsky.biases import _check_Ls
 from .flatsky.n32 import _check_table, tabulated
@@ -37,7 +54,7 @@ from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
 from .lens_bispectrum import LensBispectrum
 from .moments import moment
-
+from .spectra import _multipole
 
 N2_RESP_MARGIN = 2000   # N2 needs the response spectra to lmax + N2_RESP_MARGIN (FlatN2 sets them to zero beyond)
 

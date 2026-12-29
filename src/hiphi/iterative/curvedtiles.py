@@ -552,7 +552,7 @@ class _Level:
         K2 = _Kernel(far, self.spin, lmax, 2 * reach)
         sub = np.arange(1 << (2 * k))
 
-        rows = lambda fr: np.concatenate(fr, 1)                                              # noqa: E731
+        rows = lambda fr: np.concatenate(fr, 1)
         tiles = _Tiles(1 if self.spin == 0 else 2, g.npix, self.nt)
         for i in range(0, len(members), CHUNK):
             cs = members[i:i + CHUNK]

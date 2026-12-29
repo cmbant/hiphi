@@ -35,6 +35,8 @@ With sources, the a_k(L) are those of least variance among the ones for which th
 
 estimators.squeezed has instead the usual approximate weights: the flat-sky limit L << l, with C_l a continuous function of l.
 """
+import itertools
+
 import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.optimize import least_squares
@@ -337,7 +339,7 @@ def moment(lmax, Cw, F, kind="shear", Lmax=None, sources=None, basis="fast", min
     c = {L: fit(L) for L in nodes}
     for step in range(6):                                        # checks half way between the nodes, all again after each change
         k = sorted(c)
-        for L in {(a + b) // 2 for a, b in zip(k[:-1], k[1:])} - set(cases):
+        for L in {(a + b) // 2 for a, b in itertools.pairwise(k)} - set(cases):
             if usable(L):
                 cases[L] = problem(L)
         tests = sorted(L for L in set(cases) - set(c) if len(cases[L][1]))

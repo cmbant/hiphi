@@ -1,5 +1,7 @@
 """Operations on the n x n Fourier grids of the flat sky that use only the modes inside a band (kernels of _flat.c, or numpy
 without a compiler)."""
+import itertools
+
 import ducc0
 import numpy as np
 
@@ -42,7 +44,7 @@ class Band:
         nt = nthreads or self.nthreads
         nt = 1 if nf * self.n ** 2 < NPAR else min(nt, self.n)
         cut = [self.n * i // nt for i in range(nt + 1)]
-        return run_threads(lambda r: f(*r), list(zip(cut, cut[1:])), nt)
+        return run_threads(lambda r: f(*r), list(itertools.pairwise(cut)), nt)
 
     def _weight(self, w):
         return self._one if w is None else np.ascontiguousarray(w, np.float64)

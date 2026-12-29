@@ -6,12 +6,11 @@ import numpy as np
 import pytest
 
 from hiphi import spectra
-from hiphi.maps import GLGrid
-from hiphi.iterative import CurvedLensingOp, CurvedPixelNoise, WienerFilter
-from hiphi.iterative import _clib, curvedtiles
-from hiphi.iterative.operators import _pixel_angles
+from hiphi.iterative import CurvedLensingOp, CurvedPixelNoise, WienerFilter, _clib, curvedtiles
 from hiphi.iterative.maskshape import _hole_pixels
+from hiphi.iterative.operators import _pixel_angles
 from hiphi.iterative.ringcombined import _make_curved_ring_precond
+from hiphi.maps import GLGrid
 
 
 @pytest.fixture(scope="module")

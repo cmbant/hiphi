@@ -72,6 +72,7 @@ cls_len = {"tt": spec["len_TT"][:lsim + 1], "ee": spec["len_EE"][:lsim + 1], "bb
 
 import lenspyx.wigners.wigners as _lw
 
+
 def _u64(f):   # lenspyx 2.0.52 passes int64 mval / mstart, which ducc0 >= 0.40 refuses (it needs size_t)
     def g(*a, **kw):
         for k in ("mval", "mstart"):
@@ -80,13 +81,16 @@ def _u64(f):   # lenspyx 2.0.52 passes int64 mval / mstart, which ducc0 >= 0.40 
         return f(*a, **kw)
     return g
 
+
 _lw.alm2leg, _lw.leg2alm = _u64(_lw.alm2leg), _u64(_lw.leg2alm)
 
 
 # ---- simulation (healpy alm ordering) ------------------------------------------------------------------------
+import itertools
+
 from lenspyx.remapping import deflection
 from lenspyx.remapping.utils_geom import Geom
-from lenspyx.utils_hp import almxfl, alm2cl, Alm, alm_copy
+from lenspyx.utils_hp import Alm, alm2cl, alm_copy, almxfl
 
 rng = np.random.default_rng(args.seed)
 
@@ -98,6 +102,7 @@ def synalm(cl, lmax, mmax, rlm_dtype=None, rng=rng):
     sig = np.sqrt(np.asarray(cl, float)[l])
     re, im = rng.standard_normal(len(l)), rng.standard_normal(len(l))
     return np.where(m == 0, re, (re + 1j * im) / np.sqrt(2.0)) * sig
+
 
 elm_unl = synalm(cls_unl["ee"], lsim, lsim, rlm_dtype=np.float64, rng=rng)
 plm_in = synalm(cls_unl["pp"], lsim, lsim, rlm_dtype=np.float64, rng=rng)
@@ -142,7 +147,7 @@ def binned_rho(a, b):
     caa, cbb, cab = (alm2cl(x, y, Lmax, Lmax, Lmax) for x, y in ((a, a), (b, b), (a, b)))
     w = 2 * np.arange(Lmax + 1) + 1.0
     s = lambda c, lo, hi: np.sum((w * c)[lo:hi])
-    return np.array([s(cab, lo, hi) / np.sqrt(s(caa, lo, hi) * s(cbb, lo, hi)) for lo, hi in zip(edges[:-1], edges[1:])])
+    return np.array([s(cab, lo, hi) / np.sqrt(s(caa, lo, hi) * s(cbb, lo, hi)) for lo, hi in itertools.pairwise(edges)])
 
 
 def frac_diff(a, b):
@@ -150,7 +155,7 @@ def frac_diff(a, b):
     d = alm2cl(a - b, a - b, Lmax, Lmax, Lmax)
     c = alm2cl(b, b, Lmax, Lmax, Lmax)
     w = 2 * np.arange(Lmax + 1) + 1.0
-    return np.array([np.sqrt(np.sum((w * d)[lo:hi]) / np.sum((w * c)[lo:hi])) for lo, hi in zip(edges[:-1], edges[1:])])
+    return np.array([np.sqrt(np.sum((w * d)[lo:hi]) / np.sum((w * c)[lo:hi])) for lo, hi in itertools.pairwise(edges)])
 
 
 bins = " ".join(f"{lo:>5d}-" for lo in edges[:-1])
@@ -178,7 +183,7 @@ if "q" not in args.skip:
                     nthreads=nth)
     if args.q_mf_len:
         from plancklens import qresp as _qr
-        _cu = lambda a: np.where(a > 0, 1 / np.where(a > 0, a, 1), 0.0)    # noqa: E731
+        _cu = lambda a: np.where(a > 0, 1 / np.where(a > 0, a, 1), 0.0)
         _N = np.where(transf > 0, (args.nlev * arcmin) ** 2 * _cu(transf ** 2), 0.0)
         _f = {"ee": _cu(cls_len["ee"][:ld + 1] + _N) * (transf > 0), "bb": _cu(cls_len["bb"][:ld + 1] + _N) * (transf > 0)}
         r_len = _qr.get_mf_resp("p_p", cls_unl, _f, ld, Lmax)[0]
@@ -249,12 +254,12 @@ if "q" not in args.skip:
 
 # ---- delensalot ----------------------------------------------------------------------------------------------
 if "d" not in args.skip:
-    from plancklens import qresp
-    from lenspyx.remapping.utils_geom import pbdGeometry, pbounds
     from delensalot.core.cg import cd_solve
     from delensalot.core.iterator import cs_iterator, steps
     from delensalot.core.opfilt import MAP_opfilt_iso_p, QE_opfilt_iso_p
     from delensalot.utils import cli
+    from lenspyx.remapping.utils_geom import pbdGeometry, pbounds
+    from plancklens import qresp
 
     t0 = time.time()
     fel = cli(cls_len["ee"][:ld + 1] + (args.nlev * arcmin) ** 2 * cli(transf ** 2)) * (transf > 0)

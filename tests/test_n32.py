@@ -128,6 +128,7 @@ def test_single_batch_aliasing_and_fallbacks(cmb):
     Ls5 = [20, 40, 60, 80, 100]
     assert np.allclose(m_lo.N32u(Ls5, nq=(4, 8), batch=2), m_lo.N32u(Ls5, nq=(4, 8), batch=5), rtol=1e-12)
     # qmax well above the cuts of the CMB: the lattice of ring_P must cover all lens modes
+
     class Large(hiphi.FlatN32):
         n_P = property(lambda self: 2 * super().n_P)
 
@@ -169,7 +170,7 @@ def test_mean_mirror_and_validation(cmb):
     assert np.allclose(km.N32_M(Ls, B, nq=(12, 12), qmax=1000.0, mirror=True),
                        km.N32_M(Ls, B, nq=(12, 12), qmax=1000.0, mirror=False), rtol=1e-11)
     # tabulate=True with bnorm='phi' and with L=0 in Ls
-    Bp = lambda *L: B(*L) / np.prod([x * (x + 1) / 2 for x in L], axis=0)                                     # noqa: E731
+    Bp = lambda *L: B(*L) / np.prod([x * (x + 1) / 2 for x in L], axis=0)
     kw = dict(dl=20.0, nq=(8, 8), nq_mean=(16, 12), qmax=1000.0)
     v_ex = p.N32([0, 60, 140], Bp, bnorm="phi", **kw)
     v_tb = p.N32([0, 60, 140], Bp, bnorm="phi", tabulate=True, **kw)
@@ -197,7 +198,7 @@ def test_mean_mirror_and_validation(cmb):
 
 def test_phi_bispectrum():
     b = phi_bispectrum(lambda *L: np.ones_like(L[0]), "kappa", 0.5, 2.0, 100.0)
-    f = lambda L: L * (L + 1) / 2                                                                            # noqa: E731
+    f = lambda L: L * (L + 1) / 2
     assert np.isclose(b(10.5, 20.5, 25.5), 1 / (f(10) * f(20) * f(25)))
     assert np.array_equal(b(np.array([1.0, 50.0, 101.0]), 60.0, 60.0) > 0, [False, True, False])
     with pytest.raises(ValueError, match="finite real array"):
@@ -218,7 +219,7 @@ def test_reconstruction(cmb):
     assert np.allclose(p.cross(p).N32(Ls, B, **kw), mean + pair, rtol=1e-10)
     # phi in place of kappa, for the input and output
     f = [np.interp(np.arange(len(kk)), np.arange(len(kk)), np.arange(len(kk)) * (np.arange(len(kk)) + 1.0) / 2)][0]
-    Bp = lambda *L: B(*L) / np.prod([x * (x + 1) / 2 for x in L], axis=0)                                     # noqa: E731
+    Bp = lambda *L: B(*L) / np.prod([x * (x + 1) / 2 for x in L], axis=0)
     assert np.allclose(p.N32(Ls, Bp, bnorm="phi", norm="phi", **kw) * f[Ls] ** 2, mean + pair, rtol=1e-9)
     # the mean term is twice the correlation of the second-order mean with the lenses, for one estimator
     c = p.N32_cross(Ls, B, nq=(24, 16))

@@ -1,14 +1,25 @@
 """Tests for MAP power-spectrum debiasing, joint gradient+curl MAP, and adaptive CG tolerance."""
+import itertools
+
+import ducc0
 import numpy as np
 import pytest
-import ducc0
 
 import hiphi
 from hiphi import maps, spectra
 from hiphi.flatsky import maps as fm
 from hiphi.iterative import (
-    CurvedLensingOp, CurvedPixelNoise, FlatLensingOp, FlatPixelNoise,
-    MAPLensing, MAPDebiasCalibration, band_centers, gaussian_beam, map_power, mf_response_curved, mf_response_flat,
+    CurvedLensingOp,
+    CurvedPixelNoise,
+    FlatLensingOp,
+    FlatPixelNoise,
+    MAPDebiasCalibration,
+    MAPLensing,
+    band_centers,
+    gaussian_beam,
+    map_power,
+    mf_response_curved,
+    mf_response_flat,
 )
 from hiphi.iterative.harmonic import FIELDS
 
@@ -32,6 +43,7 @@ def _dense_curl_d2(op, C, Ninv, fields, Omega_dir, h=1e-4):
         act_d = np.array([Ninv[l_d, f, f] > 0 for f in idx])
         act_u = np.array([C[l_u, f, f] > 0 for f in idx])
         # Build real orthonormal basis vectors for dat & unl
+
         def _basis(l_arr, m_arr, act):
             vecs = []
             for fi in range(nf):
@@ -218,6 +230,7 @@ def test_joint_curl_objective_gradient(cmb, sky, fields):
         d = mp.data(*[(rng.standard_normal(len(l)) + 1j * rng.standard_normal(len(l))) * 1e-2 * (m > 0)
                       + rng.standard_normal(len(l)) * 1e-2 * (m == 0) for _ in range(3)])
         l_p, m_p = maps.packed_index(Lmax)
+
         def _rfield(keep, H0inv):
             a = rng.standard_normal(len(l_p)) + 1j * rng.standard_normal(len(l_p))
             a[m_p == 0] = a[m_p == 0].real
@@ -231,6 +244,7 @@ def test_joint_curl_objective_gradient(cmb, sky, fields):
         mp = MAPLensing(_exp(ld, 10.0, 2.0, lmin=30), fields, spec=cmb, Lmax=ld, lmax_unl=lu,
                         sky="flat", n=n, box=box, band=ld + lu + ld, epsilon=1e-11, nthreads=2, curl=True)
         d = mp.data(*fm.gaussian_teb(mp.C, n, box, rng=rng))
+
         def _rflat(keep, H0inv):
             a = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
             a = 0.5 * (a + np.conj(np.roll(np.flip(a, (0, 1)), 1, (0, 1))))
@@ -272,6 +286,7 @@ def test_joint_curl_injection_and_delensed_curl(cmb, sky):
         res_b = mp_both.run(e=e, b=b, n_iter=5, cg_tol=1e-6)
         res_g = mp_grad.run(e=e, b=b, n_iter=5, cg_tol=1e-6)
         s = mp_both.keep_curl & (mp_both.op.t >= 60) & (mp_both.op.t < 600)
+
         def rho(a, b_):
             return np.sum(np.real(np.conj(a[s]) * b_[s])) / np.sqrt(np.sum(np.abs(a[s])**2) * np.sum(np.abs(b_[s])**2))
     else:
@@ -294,6 +309,7 @@ def test_joint_curl_injection_and_delensed_curl(cmb, sky):
         res_g = mp_grad.run(e=e, b=b, n_iter=4, cg_tol=1e-6)
         lidx = maps.packed_index(ld)[0]
         sc = (lidx >= 15) & (lidx <= 100)
+
         def rho(a, b_):
             return hiphi.iterative.alm_dot(a * sc, b_ * sc) / np.sqrt(
                 hiphi.iterative.alm_dot(a * sc, a * sc) * hiphi.iterative.alm_dot(b_ * sc, b_ * sc))
@@ -931,7 +947,7 @@ def test_debias_guards():
     assert np.allclose(r[0], r[1], rtol=1e-12) and np.allclose(r[2], r[1], rtol=1e-12)
     assert np.allclose(r[1], mp.map_n0(it=it, edges=edges), rtol=0.1)                  # both kappa by default
     n1, err = mp.mc_n1(n_pairs=30, it=it, edges=edges, seed=4)
-    n1a = np.array([np.average(it.N1()[int(a):int(c)], weights=2 * np.arange(a, c) + 1) for a, c in zip(edges[:-1], edges[1:])])
+    n1a = np.array([np.average(it.N1()[int(a):int(c)], weights=2 * np.arange(a, c) + 1) for a, c in itertools.pairwise(edges)])
     assert np.all(np.abs(n1 - n1a) < 4 * err + 0.03 * n1a), (n1 / n1a, err / n1a)
     for kw, m in ((dict(Lmax_sim=100), "Lmax_sim"), (dict(phi=p, Lmax_sim=400), "given phi")):
         with pytest.raises(ValueError, match=m):

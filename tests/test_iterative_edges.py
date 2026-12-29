@@ -78,7 +78,7 @@ def test_converged_needs_inner_solve(spec):
     mp = MAPLensing(hiphi.Experiment(10, 1.4, lmax_T=12, lmax_P=12), "T", spec=spec, Lmax=8, lmax_unl=14, nthreads=1)
     d, _ = mp.simulate(47)
     for ok in (True, False):
-        fake = lambda phi, d, **kw: (0.0, np.zeros_like(phi), dict(xwf=None, xbar=None, u=None,  # noqa: E731
+        fake = lambda phi, d, **kw: (0.0, np.zeros_like(phi), dict(xwf=None, xbar=None, u=None,
                                                                   cg=dict(iters=0, converged=ok)))
         with patch.object(mp, "evaluate", side_effect=fake), warnings.catch_warnings():
             warnings.simplefilter("ignore")
