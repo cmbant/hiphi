@@ -48,6 +48,36 @@ jobs:
           path: wheelhouse/*.whl
           retention-days: 7
 
+  forktest:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: |
+          CC=gcc-14 pip install -q . pytest
+          cat > "$RUNNER_TEMP/f.py" <<'PY'
+          import sys, re, os, threading, time, subprocess
+          src = open(sys.argv[1]).read()
+          code = src.split('FORK = """')[1].split('"""')[0] if False else src[src.index('FORK = """') + 10:]
+          code = code[:code.index('\n"""\n')]
+          def watch():
+              time.sleep(20)
+              import hiphi
+              print("levels", [hasattr(d, "omp_set_max_active_levels") for d in hiphi.config.OPENMP_LIBS], flush=True)
+              for p in subprocess.run(["pgrep", "-P", str(os.getpid())], capture_output=True, text=True).stdout.split():
+                  subprocess.run(["sample", p, "2", "-mayDie"])
+              os._exit(3)
+          threading.Thread(target=watch, daemon=True).start()
+          exec(code)
+          print("fork ok", flush=True)
+          os._exit(0)
+          PY
+          cd "$RUNNER_TEMP"
+          for v in "A=1" "VECLIB_MAXIMUM_THREADS=1" "OMP_NUM_THREADS=1"; do echo "== $v"; env "$v" python f.py "$GITHUB_WORKSPACE/tests/test_config.py" 2>&1 | head -150 || true; done
+
   sdist:
     runs-on: ubuntu-latest
     timeout-minutes: 10

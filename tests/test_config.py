@@ -9,11 +9,17 @@ import pytest
 
 import hiphi
 
+THREADS = """
+import numpy as np, hiphi, ducc0
+ducc0.fft.c2c(np.ones((200, 200), complex), nthreads=2)
+print(hiphi.config.NTHREADS)
+"""
+
 
 @pytest.mark.parametrize("value, n", [("3", 3), ("4,2", 4), ("", None), ("-2", None), ("0", None), ("x", None), (None, None)])
 def test_omp_num_threads(value, n):
     env = {k: v for k, v in os.environ.items() if k != "OMP_NUM_THREADS"} | ({} if value is None else {"OMP_NUM_THREADS": value})
-    out = subprocess.run([sys.executable, "-c", "import hiphi; print(hiphi.config.NTHREADS)"], env=env, capture_output=True,
+    out = subprocess.run([sys.executable, "-c", THREADS], env=env, capture_output=True,
                          text=True, check=True).stdout
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     assert int(out) == (n or cpus)
@@ -36,7 +42,8 @@ with multiprocessing.get_context("fork").Pool(1) as pool:
 """
 
 
-@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="no fork")
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods() or sys.platform == "darwin",
+                    reason="no fork, or not safe (system libraries of macOS)")
 def test_fork():
     """The kernels run in a forked process after the parent has used OpenMP threads."""
     subprocess.run([sys.executable, "-W", "ignore", "-c", FORK], check=True, timeout=100)

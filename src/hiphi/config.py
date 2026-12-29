@@ -14,6 +14,9 @@ def _default_nthreads():
 
 
 NTHREADS = _default_nthreads()
+if not os.environ.get("OMP_NUM_THREADS", "1").strip().isdecimal():
+    # ducc0 (imported after this) fails with other values, such as the list 4,2 of nested levels
+    os.environ.setdefault("DUCC0_NUM_THREADS", str(NTHREADS))
 
 
 def set_nthreads(n):
