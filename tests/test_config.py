@@ -43,7 +43,7 @@ with multiprocessing.get_context("fork").Pool(1) as pool:
 
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods() or sys.platform == "darwin",
-                    reason="no fork, or not safe (system libraries of macOS)")
+                    reason="no fork, or not safe (the Accelerate library of macOS)")
 def test_fork():
     """The kernels run in a forked process after the parent has used OpenMP threads."""
     subprocess.run([sys.executable, "-W", "ignore", "-c", FORK], check=True, timeout=100)

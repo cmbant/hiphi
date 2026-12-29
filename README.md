@@ -33,7 +33,7 @@ use instead.
 
 [CAMB](https://github.com/cmbant/CAMB) 2.1.0 or later is needed to calculate spectra; without it you can pass your own
 (`spec=`). The number of threads is `OMP_NUM_THREADS`, by default all, or `hiphi.set_nthreads(n)`; processes started by
-`fork` use one.
+`fork` use one (on macOS use `spawn`, or set `VECLIB_MAXIMUM_THREADS=1`: its linear algebra can hang after a fork).
 
 ## Quick start
 
