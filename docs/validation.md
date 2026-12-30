@@ -73,12 +73,13 @@ checkout).
 - **The noise** of the normalized estimate at L = 100-1000, from 24 pairs of simulations with the same lenses, relative
   to N0 + N1 of `IterativeLensing`: 0.972 +- 0.008 for EB at 1 muK-arcmin, 0.981 +- 0.011 at 3 muK-arcmin and 0.988 +-
   0.016 for TEB at 5 muK-arcmin (lmax 2000), and 0.94 for EB at 0.5 muK-arcmin and lmax 4000. The model is therefore
-  slightly pessimistic for the deepest polarization. The reason is
-  that the same E modes make the residual lensing B modes and are used to estimate the lenses, so the two are correlated.
-  This raises the noise of the lenses, by N1, but it also lowers the effective power of the residual B modes by several per
-  cent, which the model leaves out. For linear lensing with known E modes the noise can be calculated exactly, from the
-  inverse curvature matrix averaged over E modes on a small patch: N0 + N1 is then 3-5% too high where N1 is about 0.1 N0,
-  and 0.4-2% too high with the leading-order reduction of the B modes included.
+  slightly pessimistic for the deepest polarization. For linear lensing with known E modes the noise can be calculated
+  exactly, from the inverse curvature matrix averaged over E modes on a small patch. For the B modes at 1 and 0.5
+  muK-arcmin (lmax 2000), where N1 is 0.11 and 0.14 N0, N0 + N1 is then also about 2% too high at L = 100-1000. The model
+  leaves out two effects of the order of N1. N1 increases the residual lenses, and so the residual B modes, but the power
+  of these B modes is also lower because the same E modes make them and are used to estimate the lenses. The two nearly
+  cancel at L < 1000, so the remaining 2% is presumably of higher order. N1 should therefore not be included in the
+  iteration alone: the noise is then about 8% and 15% too high.
 - The squared correlation with the input agrees with C^pp / (C^pp + N0 + N1) of `IterativeLensing` to within 0.01 in
   bands above L = 100 for 1 muK-arcmin, 1 arcmin and lmax 3000 on the flat sky, and at 5 muK-arcmin and lmax 1500 on the
   full sky. N1 matters here: without it the prediction is 3-4% high at L > 700 for polarization. At lmax 1000 the model
