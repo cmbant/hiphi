@@ -74,12 +74,12 @@ checkout).
   to N0 + N1 of `IterativeLensing`: 0.972 +- 0.008 for EB at 1 muK-arcmin, 0.981 +- 0.011 at 3 muK-arcmin and 0.988 +-
   0.016 for TEB at 5 muK-arcmin (lmax 2000), and 0.94 for EB at 0.5 muK-arcmin and lmax 4000. The model is therefore
   slightly pessimistic for the deepest polarization. For linear lensing with known E modes the noise can be calculated
-  exactly, from the inverse curvature matrix averaged over E modes on a small patch. For the B modes at 1 and 0.5
-  muK-arcmin (lmax 2000), where N1 is 0.11 and 0.14 N0, N0 + N1 is then also about 2% too high at L = 100-1000. The model
+  exactly, from the inverse curvature matrix averaged over E modes on a small patch. At temperature depths 1 and 0.5
+  muK-arcmin (lmax 2000), where N1 is 0.11 and 0.14 N0, N0 + N1 is also 2-3% too high at L = 100-1000. The model
   leaves out two effects of the order of N1. N1 increases the residual lenses, and so the residual B modes, but the power
-  of these B modes is also lower because the same E modes make them and are used to estimate the lenses. The two nearly
-  cancel at L < 1000, so the remaining 2% is presumably of higher order. N1 should therefore not be included in the
-  iteration alone: the noise is then about 8% and 15% too high.
+  of these B modes is also lower because the same E modes make them and are used to estimate the lenses. Including all
+  pairings with one crossing lowers the prediction from N0 + N1 by 2.3% and 3.6% of N0, bringing the band averages
+  within about 1% of the exact noise. Iterating the lens correction alone gives about 8% and 16% too much noise.
 - The squared correlation with the input agrees with C^pp / (C^pp + N0 + N1) of `IterativeLensing` to within 0.01 in
   bands above L = 100 for 1 muK-arcmin, 1 arcmin and lmax 3000 on the flat sky, and at 5 muK-arcmin and lmax 1500 on the
   full sky. N1 matters here: without it the prediction is 3-4% high at L > 700 for polarization. At lmax 1000 the model
