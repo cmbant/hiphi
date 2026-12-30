@@ -19,8 +19,10 @@ _LOCK = threading.Lock()
 # Compiler options in order of preference.  Without the OpenMP library (e.g. Apple clang) the kernels are single-threaded, but
 # still need the vectorized loops
 _FLAGS = ["-march=native", "-fopenmp"], ["-fopenmp"], ["-march=native", "-fopenmp-simd"], ["-fopenmp-simd"], []
-# (on Windows: a library that needs no other files of gcc; for the option of the assembler see setup.py)
-_WINDOWS = ["-static", "-Wa,-muse-unaligned-vector-move"] if sys.platform == "win32" else []
+# (on Windows: a library that needs no other files of gcc; for the option of the assembler see setup.py, and for --wrap
+# _windows.c)
+_WINDOWS = ["-static", "-Wa,-muse-unaligned-vector-move", "-Wl,--wrap=___w64_mingwthr_add_key_dtor",
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "_windows.c")] if sys.platform == "win32" else []
 
 
 def compile_kernels(src, quiet=False):
@@ -29,7 +31,7 @@ def compile_kernels(src, quiet=False):
     # keyed by the source, the compiler and the CPU (built with -march=native): installs or machines sharing the cache
     # (e.g. on a network file system) never load a library built for another instruction set
     with open(src, "rb") as f:
-        tag = hashlib.sha1(f.read() + repr(_FLAGS).encode() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
+        tag = hashlib.sha1(f.read() + repr(_FLAGS + tuple(_WINDOWS[:-1])).encode() + cc.encode() + _cpu_id().encode()).hexdigest()[:12]
     name = os.path.splitext(os.path.basename(src))[0]
     so = os.path.join(config.cache_dir(), f"hiphi{name}_{tag}" + (sysconfig.get_config_var("SHLIB_SUFFIX") or ".so"))
     if not os.path.exists(so):
@@ -44,7 +46,11 @@ def compile_kernels(src, quiet=False):
                 except (subprocess.CalledProcessError, OSError):
                     if flags is _FLAGS[-1]:
                         raise
-            os.replace(tmp, so)
+            try:
+                os.replace(tmp, so)
+            except PermissionError:             # on Windows, when another process has compiled and loaded it meanwhile
+                if not os.path.exists(so):
+                    raise
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)

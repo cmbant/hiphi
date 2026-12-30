@@ -30,6 +30,8 @@ are given the variance of l = 2 and then projected out exactly (_ScalarOrSpin2._
 A of the finest level uses the pixels and weights of the data.  Data on other grids than the HEALPix grid of the tiles
 are resampled for the tile matrices and the coarse levels only; if they are too sparse for that, the tile matrices use
 their own points.  The factors of T are stored as 8-bit integers, and its maps are in single precision."""
+import contextlib
+import sys
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 
@@ -248,9 +250,11 @@ def _tile_factors(fr, d, ba, data, w, bd, K0, K1, K2, nthreads):
     fr, d, data, w = (np.ascontiguousarray(x, float) for x in (fr, d, data, w))
     vo = np.concatenate([[0], np.cumsum((npol * np.diff(ba)) ** 2)]).astype(np.int64)
     out, rank = np.empty(vo[-1], np.float32), np.empty(nt, np.int32)
-    dll.tiles_build(K1.spin, nt, ba.ctypes.data, fr.ctypes.data, d.ctypes.data, bd.ctypes.data, data.ctypes.data,
-                    w.ctypes.data, K1.dt, K1.n, *(t.ctypes.data for K in (K0, K1, K2) for t in (K.tab[0], K.tab[-1])),
-                    EIG_CUT[K0.spin // 2], vo.ctypes.data, out.ctypes.data, rank.ctypes.data, dll.linalg, nthreads)
+    # on Windows dsyevd of a multithreaded OpenBLAS crashes or hangs when it is called from several threads
+    with _blas_single_thread() if sys.platform == "win32" else contextlib.nullcontext():
+        dll.tiles_build(K1.spin, nt, ba.ctypes.data, fr.ctypes.data, d.ctypes.data, bd.ctypes.data, data.ctypes.data,
+                        w.ctypes.data, K1.dt, K1.n, *(t.ctypes.data for K in (K0, K1, K2) for t in (K.tab[0], K.tab[-1])),
+                        EIG_CUT[K0.spin // 2], vo.ctypes.data, out.ctypes.data, rank.ctypes.data, dll.linalg, nthreads)
     if np.any(rank == -1):
         raise MemoryError("tiles_build")
     if np.any(rank < 0):

@@ -31,6 +31,16 @@ install-time build uses `-march=native`; with `HIPHI_NATIVE=0` it uses AVX2 on x
 on other CPUs. Where the CPU does not have the instructions of the installed build, the kernels are compiled at first
 use instead.
 
+On Windows the `ducc0` wheels have no vector instructions (its vector code is not compiled with MSVC), which makes the
+harmonic transforms, and so the full-sky biases, about three times slower. To build it with gcc instead, with gcc on the PATH
+(PowerShell):
+
+```powershell
+$env:CC = "gcc"; $env:CXX = "g++"; $env:CMAKE_GENERATOR = "Ninja"
+$env:DUCC0_FLAGS = "-static -fno-lto -Wa,-muse-unaligned-vector-move"
+pip install --no-binary ducc0 --no-cache-dir --force-reinstall --no-deps ducc0
+```
+
 [CAMB](https://github.com/cmbant/CAMB) 2.1.0 or later is needed to calculate spectra; without it you can pass your own
 (`spec=`). The number of threads is `OMP_NUM_THREADS`, by default all, or `hiphi.set_nthreads(n)`; processes started by
 `fork` use one (on macOS use `spawn`, or set `VECLIB_MAXIMUM_THREADS=1`: its linear algebra can hang after a fork).

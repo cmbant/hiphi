@@ -1,6 +1,8 @@
 """Convenience API: two-sky (symmetrized) map-level estimators, None and over-long inputs, the curved-sky simulation
 helpers, Reconstruction.normalize, Experiment noise options, and keyword handling of the N1 wrappers."""
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -235,10 +237,29 @@ def test_kernel_library_cpu(tmp_path, monkeypatch):
         assert cl.library("m", str(src)) == used
 
 
+def test_kernels_in_ending_threads():
+    """Threads that have called an OpenMP kernel can end (a crash with the static libraries of some gcc on Windows)."""
+    code = """if 1:
+        import sys
+        import threading
+        import numpy as np
+        from hiphi.iterative import _clib
+        dll = _clib.tiles()
+        def work():
+            x, o = np.ones((1, 4), np.float32), np.zeros(1, np.int64)
+            assert dll.tiles_apply(0, o.ctypes.data, None, o.ctypes.data, None, None, 1, 4, x.ctypes.data, 2) == 0
+        for _ in range((500 if sys.platform == "win32" else 20) if dll else 0):
+            t = [threading.Thread(target=work) for _ in range(4)]
+            for f in (threading.Thread.start, threading.Thread.join):
+                for x in t:
+                    f(x)
+        print("done")"""
+    run = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, timeout=100)
+    assert run.returncode == 0 and run.stdout.strip() == "done", run.stderr
+
+
 def test_kernel_compiler_options(tmp_path, monkeypatch):
     """Without the OpenMP library the kernels are still compiled with the vectorized loops, and a failure is raised."""
-    import subprocess
-
     import hiphi.fullsky._clib as cl
     from hiphi import config
     src = tmp_path / "_k.c"

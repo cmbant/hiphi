@@ -2,4 +2,4 @@ include tests/conftest.py
 recursive-include tests *.py
 recursive-include examples *.ipynb
 recursive-include docs *.md
-include src/hiphi/_module.h
+include src/hiphi/_module.h src/hiphi/_windows.c

@@ -37,6 +37,7 @@ version = { attr = "hiphi.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
+"hiphi" = ["_windows.c"]
 "hiphi.fullsky" = ["_smaps.c"]
 "hiphi.flatsky" = ["_bispec.c"]
 "hiphi.iterative" = ["_hodlr.c", "_tiles.c", "_flat.c"]

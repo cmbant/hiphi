@@ -35,7 +35,7 @@ link = list(omp)
 if windows:
     # gcc saves AVX registers on the stack with instructions for more alignment than it has (https://gcc.gnu.org/PR54412)
     arch += ["-Wa,-muse-unaligned-vector-move"]
-    link += ["-static", "-Wl,--export-all-symbols"]
+    link += ["-static", "-Wl,--export-all-symbols", "-Wl,--wrap=___w64_mingwthr_add_key_dtor"]      # (see _windows.c)
 
 
 class BuildExt(build_ext):
@@ -49,8 +49,9 @@ def ext(name, src):
     with open(src, "rb") as f:
         tag = hashlib.sha1(f.read()).hexdigest()
     macros = [("HIPHI_PYMODULE", "1"), ("HIPHI_SRC_HASH", f'"{tag}"')] + abi3 * [("Py_LIMITED_API", "0x030B0000")]
-    return Extension(name, [src], define_macros=macros, depends=["src/hiphi/_module.h"], extra_compile_args=["-O3", *arch, *omp],
-                     extra_link_args=link, libraries=["m"], py_limited_api=abi3, optional=native)
+    srcs = [src] + windows * ["src/hiphi/_windows.c"]
+    return Extension(name, srcs, define_macros=macros, depends=["src/hiphi/_module.h"],
+                     extra_compile_args=["-O3", *arch, *omp], extra_link_args=link, libraries=["m"], py_limited_api=abi3, optional=native)
 
 
 kernels = ("fullsky._smaps", "flatsky._bispec", "iterative._hodlr", "iterative._tiles", "iterative._flat")
