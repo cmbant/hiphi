@@ -28,8 +28,10 @@ of R^F + Cpp^-1. Pixel noise uses the observed-sky Fisher and mean-field respons
 (wiener.py) and one quadratic gradient (operators.grad_qd).
 """
 import copy
+import os
 import time
 import warnings
+import weakref
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -47,6 +49,7 @@ from .harmonic import FIELDS, PerMode
 from .meanfield import MCMeanField, MeanFieldError, MeanFieldFunctional, _stream, mc_mean_field, mf_response_curved, mf_response_flat
 from .noise import IsotropicNoise, PatchPixelNoise, enclosing_circle
 from .operators import CapLensingOp, CurvedLensingOp, FlatLensingOp, _cut
+from .saved import SavedSteps, _stored, _write_npz, check_signature
 from .wiener import WienerFilter
 
 
@@ -111,6 +114,31 @@ class MAPResult:
     mf0_n: int = None
     mf0_key: tuple = None                                          # (n_sims, seed, method, tolerance, cg_maxiter if it was reached) of the mean-field simulations
     converged: bool = None
+
+    def save(self, file):
+        """Write this result to file (.npz), for MAPLensing.load_result of the same solver, e.g. in another process (to
+        calibrate, or to continue it with init=).  With run(keep_steps=False) only the last estimate is kept, and written."""
+        out = dict(info=self.info, converged=self.converged, mf0_n=self.mf0_n, mf0_key=self.mf0_key, n_phi=len(self.phi))
+        arrays = dict(xwf=self.xwf, xbar=self.xbar, mf0=self.mf0, mf_qe=self.mf_qe, mf0_split=self.mf0_split)
+        for name, steps in (("phi", self.phi), ("Omega", self.Omega)):
+            for i, a in enumerate(steps or []):
+                arrays[f"{name}_{i}"] = a
+        _write_npz(file, self.solver, "MAPResult", out, arrays)
+
+    def mf_noise_fraction(self, edges):
+        """Power of the Monte Carlo noise of the phi = 0 mean field in the final estimate, as a fraction of the power of the estimate, in
+        the bands of MAPLensing.band_power, from the two halves of its simulations (mf0_split): (mean L, fraction), or None without
+        them.  It is that of the first order in the noise with the diagonal Hessian of the solver, which can be too small
+        below L of about 200 on a mask, and does not include errors of the noise model (for these compare the mean of the
+        estimates of several simulations with their scatter).  See mf_noise_bias for the bias of a spectrum."""
+        if self.mf0_split is None:
+            return None
+        mp = self.solver
+        a, b = (m[0] if mp.curl else m for m in self.mf0_split)
+        n = self.mf0_n or 2
+        L, noise = mp.band_power(0.5 * np.sqrt(2 * (n // 2) / n) * mp.H0inv * (a - b), None, edges)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return L, noise / mp.band_power(self.phi[-1], None, edges)[1]
 
     def _estimate(self, step, curl=False):
         """phi[step], or Omega[step]"""
@@ -200,6 +228,55 @@ class MAPResult:
     def debiased_spectrum(self, W=None, rdn0=None, n1=None, mf_bias="auto", **kw):
         """Debiased lensing power spectrum from this MAPResult; delegates to solver.debiased_spectrum."""
         return self.solver.debiased_spectrum(self, W=W, rdn0=rdn0, n1=n1, mf_bias=mf_bias, **kw)
+
+
+class _SavedMAPResult(MAPResult):
+    """A MAPResult in a file of MAPResult.save, with its arrays read when they are used"""
+
+    def __init__(self, file, solver):
+        self._file, self.solver, self._held = os.path.abspath(file), solver, weakref.WeakValueDictionary()
+        with np.load(self._file) as f:
+            meta = check_signature(f, solver, "MAPResult", file)
+            names = set(f.files)
+        self.info, self.converged, self.mf0_n = meta["info"], meta["converged"], meta["mf0_n"]
+        self.mf0_key = None if meta["mf0_key"] is None else tuple(meta["mf0_key"])
+        self.phi = SavedSteps(self, "phi", meta["n_phi"], names)
+        self.Omega = SavedSteps(self, "Omega", meta["n_phi"], names) if solver.curl else None
+
+    def __repr__(self):
+        return f"<MAPResult in {self._file}>"
+
+    def __reduce__(self):
+        return type(self), (self._file, self.solver)
+
+    def _read(self, name):
+        a = self._held.get(name)
+        if a is None:
+            with np.load(self._file) as f:
+                a = _stored(f, name)
+            if isinstance(a, np.ndarray):                          # (the same object while it is in use)
+                self._held[name] = a
+        return a
+
+    xwf = property(lambda self: self._read("xwf"))
+    xbar = property(lambda self: self._read("xbar"))
+    mf0 = property(lambda self: self._read("mf0"))
+    mf_qe = property(lambda self: self._read("mf_qe"))
+    mf0_split = property(lambda self: self._read("mf0_split"))
+
+
+def _warn_mf_noise(res):
+    """Warn when the Monte Carlo noise of the mean field is more than 5% of the power of the estimate in a band at L >= 10 (or half
+    of a smaller Lmax)"""
+    top = res.solver.Lmax + 1
+    edges = np.unique(np.append(np.geomspace(min(10, top / 2), top, 7).astype(int), top))
+    r = res.mf_noise_fraction(edges)
+    frac = np.zeros(1) if r is None else np.where(np.isfinite(r[1]), r[1], 0)       # (empty bands, or phi = 0)
+    k = int(np.argmax(frac))
+    if frac[k] <= 0.05:
+        return
+    warnings.warn(f"MAPLensing.run: the noise of the mean field from {res.mf0_n} simulations is {frac[k]:.0%} of the power "
+                  f"of the estimate at L = {edges[k]}-{edges[k + 1] - 1}: raise mf_sims (the noise power goes as 1 / mf_sims)", RuntimeWarning, stacklevel=3)
 
 
 def _warn_cg(what, n_bad, n, of="solves"):
@@ -350,6 +427,7 @@ class MAPLensing:
                 raise ValueError(f"spec[{k!r}] ends at {v} < {name} = {need}")
         self.exp, self.fields, self.sky = exp, fields, sky
         self._mf_cache = {}
+        self._file_signature = None
         self.prec, self.chol_max = prec, int(chol_max)
         self.ring_lmax = ring_lmax
         self.curl = bool(curl)
@@ -848,6 +926,42 @@ class MAPLensing:
             old = self._mf_cache[kind] = (key, new())
         return copy.deepcopy(old[1])                              # (the caller may change the arrays)
 
+    def mean_fields(self, file=None, mf_sims=20, mf_seed=0, mf_method="sig_cv", mf_cg_tol=None, cg_tol=1e-6, cg_maxiter=200):
+        """Compute the Monte Carlo mean fields at phi = 0 of the MAP and of the quadratic estimate that it starts from ahead of the
+        runs, and keep them for these.  Returns their options, to be passed on: opts = mp.mean_fields("mf.npz", mf_sims=200);
+        mp.run(t=t, **opts), with the same cg_maxiter if it is not the default.  file: read them from this .npz
+        file if it exists (ValueError if it is for another solver or other options), or else write it, e.g. for the runs of several
+        processes.  The options are those of run; mf_seed must be an integer."""
+        if not self._mf_const or self.noise.is_isotropic:
+            raise ValueError(f"mean_fields is for the Monte Carlo mean field at phi = 0 of pixel noise, not mf={self.mf!r}")
+        n, seed = int(mf_sims), (int(mf_seed) if isinstance(mf_seed, (int, np.integer)) else None)
+        if seed is None:
+            raise ValueError(f"mean_fields needs an integer mf_seed, not {mf_seed!r}")
+        tol = {"map": self._mf_tol(mf_cg_tol, cg_tol, self.cg_method), "qe": self._mf_tol(mf_cg_tol, cg_tol, self._qe_method)}
+        if tol["map"] != tol["qe"]:                                # (one mf_cg_tol for both, so that run finds them again)
+            tol = dict.fromkeys(tol, min(tol.values()))
+        args = {"map": (n, seed, mf_method, tol["map"], cg_maxiter, self.cg_method),
+                "qe": (n, self._qe_seed(seed), mf_method, tol["qe"], cg_maxiter, self._qe_method)}
+        opts = dict(mf_sims=n, mf_seed=seed, mf_method=mf_method, mf_cg_tol=tol["map"])
+        if file is not None and os.path.exists(file):
+            with np.load(file) as f:
+                meta = check_signature(f, self, "mean fields", file)
+                if meta["args"] != {k: list(a) for k, a in args.items()}:
+                    raise ValueError(f"{file} has mean fields with other options: {meta['args']['map']} for the number of simulations, the "
+                                     f"seed, the method, the tolerance, cg_maxiter and cg_method, not {list(args['map'])}")
+                for k, a in args.items():
+                    self._mf_cache[k] = (a, (_stored(f, f"{k}_mean"), {**meta["info"][k], "split": _stored(f, f"{k}_split")}))
+            return opts
+        out, arrays = dict(args={k: list(a) for k, a in args.items()}, info={}), {}
+        for k, wf in (("map", self.wf), ("qe", self.wf_qe)):
+            mean, info = self._mean_field_at_0(k, wf, *args[k])
+            _warn_cg("mean_fields: the Wiener filter of the simulations", info["cg_bad"], info["n_sims"])
+            arrays[f"{k}_mean"], arrays[f"{k}_split"] = mean, info.pop("split")
+            out["info"][k] = info
+        if file is not None:
+            _write_npz(file, self, "mean fields", out, arrays)
+        return opts
+
     @property
     def _qe_method(self):
         return self.cg_method if self.cg_method in ("whitened", "dual_fcg") else "data"
@@ -1142,7 +1256,7 @@ class MAPLensing:
                           f"mean-field response do not allow for (use n >= {2 * int(np.ceil(top * box / (2 * np.pi))) + 1}, or "
                           "lower multipoles)", UserWarning, stacklevel=3)
 
-    def simulate(self, rng=None, phi=None, lmax_sim=None, Omega=None, Lmax_sim=None):
+    def simulate(self, rng=None, phi=None, lmax_sim=None, Omega=None, Lmax_sim=None, splits=None):
         """Simulated data for this solver: a Gaussian unlensed CMB of the solver's spectra to lmax_sim (default
         lmax_unl; larger values include the power lensed in from beyond the solver's unlensed band, within the
         spectra and, on the flat sky, the grid), lensed by `phi` (default: a Gaussian realization of C^phiphi to
@@ -1154,11 +1268,16 @@ class MAPLensing:
         grad phi + (-d_y Omega, d_x Omega) (for null tests and the response of curl estimators; phi = zeros for a
         curl deflection alone).  With the same seed and phi given,
         calls with different lenses share the unlensed CMB and the noise.
+        splits: a number m of splits of the data, for which data is a list of m data sets of the same sky with independent noise
+        of m times the variance, whose mean has that of the noise model.
 
         Returns (data, phi): data = (t, e, b) harmonic coefficients for isotropic noise or (t, q, u) pixel maps for
         pixel noise, with None for the unused fields, so that run(*data) and qe_start(*data) take it directly; phi
         in the layout of the reconstruction (MAPResult.phi), cut to Lmax, when generated here."""
         rng = np.random.default_rng(rng)
+        if splits is not None and (int(splits) != splits or splits < 1):
+            raise ValueError(f"splits must be a positive number of splits, not {splits!r}")
+        splits = None if splits is None else int(splits)
         ld, lu, full = self.lmax, self.lmax_unl, self.sky == "full"
         C = self.C
         if lmax_sim is not None and int(lmax_sim) != lu:
@@ -1208,13 +1327,16 @@ class MAPLensing:
         cmb = [cmb[i] if i in used else None for i in range(3)]
         lensed = op.forward(op.deflection(phi) if Omega is None else op.deflection(phi, Omega), *cmb)
         sig = self.noise.signal_to_data(np.stack([lensed[i] for i in used]))
-        nz = self.noise.simulate_noise(rng)
-        out = [None, None, None]
-        for k, i in enumerate(used):
-            out[i] = sig[k] + nz[k]
+        data = []
+        for _ in range(1 if splits is None else splits):
+            nz = self.noise.simulate_noise(rng)
+            out = [None, None, None]
+            for k, i in enumerate(used):
+                out[i] = sig[k] + (nz[k] if splits is None else np.sqrt(splits) * nz[k])
+            data.append(tuple(out))
         if phi.shape != self.keep.shape and Lmax_sim is not None:
             phi = truncate_alm(phi, self.Lmax)
-        return tuple(out), phi if Lmax_sim is None else np.where(self.keep, phi, 0)
+        return data[0] if splits is None else data, phi if Lmax_sim is None else np.where(self.keep, phi, 0)
 
     def _tracer_matrices(self, clpp):
         """The Gaussian model of the lenses and the tracers at each multipole (full sky) or |l| (flat sky) of the modes of phi, all from
@@ -1761,8 +1883,16 @@ class MAPLensing:
                           "continue with init=res, or raise n_iter", RuntimeWarning, stacklevel=2)
         if not keep_steps:
             phis, oms = ([None] * (len(a) - 1) + a[-1:] if a is not None else None for a in (phis, oms))
-        return MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe,
-                         Omega=oms, mf0_split=mf0_split, mf0_n=mf0_n, mf0_key=mf0_key, converged=converged)
+        res = MAPResult(phi=phis, xwf=aux["xwf"], xbar=aux["xbar"], info=info, solver=self, mf0=mf0, mf_qe=mf_qe,
+                        Omega=oms, mf0_split=mf0_split, mf0_n=mf0_n, mf0_key=mf0_key, converged=converged)
+        _warn_mf_noise(res)
+        return res
+
+    def load_result(self, file):
+        """The MAPResult that MAPResult.save wrote to file, for this solver: one with the same sky, bands, spectra and noise.  Its
+        arrays are read when they are used, and not kept, so that a list of many can be passed to calibrate_debias; the file
+        must stay.  (dataclasses.replace does not apply to it.)"""
+        return _SavedMAPResult(file, self)
 
     # ---- power-spectrum debiasing methods (delegating to debias.py) ---------------------------------------------
     def grad_qd_pair(self, st, xbar1, xwf1, xbar2, xwf2, curl=False):

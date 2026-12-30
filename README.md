@@ -87,7 +87,7 @@ L, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))
 | Estimators on maps, RDN0, Monte Carlo N1, data splits, mean fields | [docs/simulations.md](https://github.com/cmbant/hiphi/blob/main/docs/simulations.md) | [simulations](https://github.com/cmbant/hiphi/blob/main/examples/simulations.ipynb) |
 | Bispectra of reconstructions and tracers | [docs/bispectra.md](https://github.com/cmbant/hiphi/blob/main/docs/bispectra.md) | [bispectra](https://github.com/cmbant/hiphi/blob/main/examples/bispectra.ipynb) |
 | Iterative (MAP) reconstruction and its debiasing | [docs/iterative.md](https://github.com/cmbant/hiphi/blob/main/docs/iterative.md) | [iterative](https://github.com/cmbant/hiphi/blob/main/examples/iterative.ipynb) |
-| Masks, anisotropic noise, small patches | [docs/iterative.md](https://github.com/cmbant/hiphi/blob/main/docs/iterative.md#masks-and-anisotropic-noise) | [masks and patches](https://github.com/cmbant/hiphi/blob/main/examples/masks_and_patches.ipynb) |
+| Masks, anisotropic noise, small patches | [docs/iterative.md](https://github.com/cmbant/hiphi/blob/main/docs/iterative.md#masks-and-anisotropic-noise) | [masks and patches](https://github.com/cmbant/hiphi/blob/main/examples/masks_and_patches.ipynb), [a survey](https://github.com/cmbant/hiphi/blob/main/examples/survey.ipynb) |
 | Wiener filter methods and preconditioners, with timings | [docs/wiener_filter.md](https://github.com/cmbant/hiphi/blob/main/docs/wiener_filter.md) | |
 | Accuracy: comparisons with simulations and other codes | [docs/validation.md](https://github.com/cmbant/hiphi/blob/main/docs/validation.md) | |
 | Papers to cite | [docs/references.md](https://github.com/cmbant/hiphi/blob/main/docs/references.md) | |

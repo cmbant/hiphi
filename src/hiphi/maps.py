@@ -894,12 +894,37 @@ def qe_alm(est, tlm, elm, blm, Lmax=None, grid=None, fields2=None, nthreads=None
     return outs if many else outs[0]
 
 
-def _split_power(estimate, power, X, Y, sx, sy):
+def depth_moments(var, mask, wpix=None):
+    """Moments (m1, m2) of a varying depth, for the argument depth of Reconstruction.N0 and RDN0: the N0 of masked maps, with a
+    filter that does not follow the depth, is the mean over the sky of that for the local noise v N_l, weighted by mask^4.
+    var: map of the noise variance per unit solid angle, in any units (1 / hits); not used where the mask is 0.  mask: the
+    apodized mask that multiplies the maps.  wpix: the solid angles of the pixels when they differ (GLGrid.wpix).
+
+        m1 = <mask^4 v> / <mask^4>,  m2 = <mask^4 v^2> / <mask^4>,  with <mask^2 v> = <mask^2>,
+
+    so that N_l is the noise as measured from the masked maps, maps.alm_power / <mask^2>, which the model of the
+    Reconstruction should have too.  Both are 1 for a uniform depth.  The mask and the depth must be smooth on the scale
+    of the CMB modes used.  For independent noise of T and P the variation is assumed to be the same."""
+    W, v = np.asarray(mask, float), np.asarray(var, float)
+    if W.shape != v.shape:
+        raise ValueError(f"var and mask must be maps of the same pixels, not of shapes {v.shape} and {W.shape}")
+    on = W != 0
+    W, v = W[on], v[on]
+    if not len(W) or not np.all(np.isfinite(W)) or not np.all(np.isfinite(v)) or np.any(v < 0) or not np.any(v > 0):
+        raise ValueError("var must be finite and not negative, with some noise, where the mask is not 0")
+    w = 1.0 if wpix is None else np.broadcast_to(np.asarray(wpix, float), on.shape)[on]
+    a, b = w * W ** 2, w * W ** 4
+    v = v * np.sum(a) / np.sum(a * v)
+    b = b / np.sum(b)
+    return float(np.sum(b * v)), float(np.sum(b * v ** 2))
+
+
+def _split_power(estimate, power, X, Y, sx, sy, mean=False):
     """The power of quadratic estimates over all sets of four different splits: the mean of C(x_ij, x_kl) over distinct i, j,
     k, l, with x_ij the symmetrized estimate of the split i of the sky X and the split j of Y (of X and Y exchanged too).
     estimate(X_i, Y_j, store_i, store_j) -> a tuple of estimates, power(estimates) -> their (cross-)power.  With
     A_i = sum_j x_ij (j != i) and A = sum_i A_i, the sum over distinct i, j, k, l is C(A, A) - 4 sum_i C(A_i, A_i)
-    + 4 sum_(i<j) C(x_ij, x_ij) (Madhavacheril et al. 2021)."""
+    + 4 sum_(i<j) C(x_ij, x_ij) (Madhavacheril et al. 2021).  mean: also the mean of the x_ij."""
     m = len(X)
     if m < 4 or len(Y) != m:
         raise ValueError("a power spectrum without noise bias needs at least 4 splits (the same number for every sky)")
@@ -913,8 +938,10 @@ def _split_power(estimate, power, X, Y, sx, sy):
             pairs = pairs + power(x)
             for k in (i, j):
                 A[k] = x if A[k] is None else tuple(p + q for p, q in zip(A[k], x))
-    tot = power(tuple(sum(a) for a in zip(*A))) - 4 * sum(power(a) for a in A) + 4 * pairs
-    return tot / (m * (m - 1) * (m - 2) * (m - 3))
+    A2 = sum(power(a) for a in A)
+    tot = tuple(sum(a) for a in zip(*A))
+    C = (power(tot) - 4 * A2 + 4 * pairs) / (m * (m - 1) * (m - 2) * (m - 3))
+    return (C, tuple(a / (m * (m - 1)) for a in tot)) if mean else C
 
 
 def _mean_field_pair(mf):
@@ -965,10 +992,7 @@ def _pair_power(rec, grid, norm, nthreads, cache, splits=False, mf=None):
         xb = xa if xb is xa0 else b.normalize(xb, norm)
         return (xa, xb) if mf is None else (xa - mf[0], xb - mf[1])
     if mf is not None:                      # (a cross-spectrum has the smaller Lmax of its two sides)
-        mf = [m[:Lmax + 1, (m.shape[1] - 1) // 2 - Lmax:(m.shape[1] - 1) // 2 + Lmax + 1] if m.shape[0] > Lmax + 1 else m
-              for m in _mean_field_pair(mf)]
-        if any(m.shape != (Lmax + 1, 2 * Lmax + 1) for m in mf):
-            raise ValueError(f"the mean fields must reach Lmax = {Lmax}, with the shape (Lmax + 1, 2 Lmax + 1)")
+        mf = _cut_mean_fields(mf, Lmax)
 
     def power(X, Y, sx, sy):
         if splits:
@@ -978,7 +1002,7 @@ def _pair_power(rec, grid, norm, nthreads, cache, splits=False, mf=None):
     return power, store
 
 
-def split_power(rec, splits, grid=None, norm="kappa", nthreads=None, cache=True, mean_field=None):
+def split_power(rec, splits, grid=None, norm="kappa", nthreads=None, cache=True, mean_field=None, return_estimate=False):
     """Power spectrum of a reconstruction (for rec = a.cross(b) the cross-spectrum) without noise bias, from m >= 4 splits of
     the data with independent noise (Madhavacheril et al. 2021, arXiv:2011.02475): the mean of the cross-spectra of
     the estimates x_ij and x_kl over all distinct i, j, k, l, L = 0..Lmax in the normalization norm.  splits: a sequence of the
@@ -988,11 +1012,63 @@ def split_power(rec, splits, grid=None, norm="kappa", nthreads=None, cache=True,
     mc_rdn0(rec, splits, sims, splits=True); N1 is unchanged.  The filter of rec should be that for the noise of the sum of the
     splits.  Takes m (m - 1) / 2 estimates; cache: keep the leg maps of all the splits.
     mean_field: (mf1, mf2), subtracted from the estimates of the two sides, in the same normalization: the two halves of
-    mean_field(rec, sims, splits=True) (for a cross-spectrum, one of rec.a and one of rec.b)."""
+    mean_field(rec, sims, splits=True) (for a cross-spectrum, one of rec.a and one of rec.b).
+    rec may also be a list of Reconstructions with the same filter, lmax and Lmax (e.g. lensing and its curl), which share the transforms:
+    the powers are then a list, and so is mean_field (of one pair for each).
+    return_estimate: also return the normalized estimate [L, Lmax + M] of a Reconstruction (or the list of them), the mean of
+    those of two different splits, without subtraction of mean_field: its mean over simulations is the mean field, which so needs no
+    further estimates (leave a simulation out of the mean that is subtracted from it)."""
     splits = list(splits)
+    many = isinstance(rec, (list, tuple))
+    if many or return_estimate:
+        return _split_powers(list(rec) if many else [rec], splits, grid, norm, nthreads, cache,
+                             mean_field if many or mean_field is None else [mean_field], return_estimate, many)
     power, store = _pair_power(rec, grid, norm, nthreads, cache, splits=True, mf=mean_field)
     s = store(splits)
     return power(splits, splits, s, s)
+
+
+def _cut_mean_fields(mf, Lmax):
+    """The pair of mean fields cut to Lmax"""
+    mf = [m[:Lmax + 1, (m.shape[1] - 1) // 2 - Lmax:(m.shape[1] - 1) // 2 + Lmax + 1] if m.shape[0] > Lmax + 1 else m
+          for m in _mean_field_pair(mf)]
+    if any(m.shape != (Lmax + 1, 2 * Lmax + 1) for m in mf):
+        raise ValueError(f"the mean fields must reach Lmax = {Lmax}, with the shape (Lmax + 1, 2 Lmax + 1)")
+    return mf
+
+
+def _split_powers(recs, splits, grid, norm, nthreads, cache, mean_field, return_estimate, many):
+    """split_power for a list of reconstructions, and for the estimates"""
+    if not recs or any(not hasattr(r, "normalize") for r in recs):
+        raise TypeError("split_power takes a list, and return_estimate, for Reconstructions, not for cross-spectra")
+    Lmax = recs[0].Lmax
+    if any(r.Lmax != Lmax for r in recs):
+        raise ValueError("the reconstructions of a list must have the same Lmax")
+    if mean_field is not None:
+        if len(mean_field) != len(recs):
+            raise ValueError("mean_field must be a list of one pair (mf1, mf2) for each reconstruction")
+        mean_field = [_cut_mean_fields(mf, Lmax) for mf in mean_field]
+    lmax = recs[0].lmax
+    if grid is None:
+        grid = GLGrid(2 * lmax + Lmax, max(lmax, Lmax), nthreads=nthreads, thin=True)
+
+    def estimate(X, Y, sx, sy):
+        x = qe_alm(recs, *X, Lmax=Lmax, grid=grid, fields2=Y, _legs=None if sx is None else [sx, sy])
+        return tuple(r.normalize(a, norm) for r, a in zip(recs, x))
+
+    def power(x):
+        return np.array([alm_power(a, a) for a in x])
+    legs = [({}, {}) for _ in splits] if cache else None
+    if mean_field is None:
+        C, x = _split_power(estimate, power, splits, splits, legs, legs, mean=True)
+    else:                                                        # C[x - mf1, x - mf2] = C[x - a, x - a] - C[d, d], a, d = (mf1 +- mf2) / 2
+        def less(X, Y, sx, sy):
+            return tuple(a - 0.5 * (mf[0] + mf[1]) for a, mf in zip(estimate(X, Y, sx, sy), mean_field))
+        C, x = _split_power(less, power, splits, splits, legs, legs, mean=True)
+        C = C - np.array([alm_power(0.5 * (mf[0] - mf[1])) for mf in mean_field])
+        x = tuple(a + 0.5 * (mf[0] + mf[1]) for a, mf in zip(x, mean_field))
+    C, x = (list(C), list(x)) if many else (C[0], x[0])
+    return (C, x) if return_estimate else C
 
 
 def mc_rdn0(rec, data, sims, grid=None, norm="kappa", nthreads=None, cache=True, splits=False):

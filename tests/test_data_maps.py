@@ -495,3 +495,97 @@ def test_optimal_symmetrization(cmb, exps):
     assert np.allclose(u.N0(), v.N0(), rtol=1e-9)
     with pytest.raises(ValueError, match="symmetrize must be"):
         hiphi.Reconstruction(e0, "T", symmetrize="best", **kw)
+
+
+def test_varying_depth(cmb):
+    """N0 and RDN0 for a varying depth against the average of those of the local noise levels, with the same filter; the moments of
+    the depth on a map; and simulations of a noise that varies over the sky."""
+    e = hiphi.Experiment(delta_T=1500.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
+    r, b = (hiphi.Reconstruction(e, f, spec=cmb, Lmax=50) for f in ("TEB", "T"))
+    S, N = r.Clen, r.Ctot - r.Clen
+    f, v = np.array([0.3, 0.5, 0.2]), np.array([0.5, 0.9, 2.1])
+    depth = f @ v, f @ v ** 2
+    for x in (r, r.cross(b)):
+        assert np.allclose(x.N0(depth=(1, 1)), x.N0(), rtol=1e-12)
+        assert np.allclose(x.RDN0(S + 1.3 * N, depth=(1, 1)), x.RDN0(S + 1.3 * N), rtol=1e-12)
+        want = sum(p * x.RDN0(S + q * N, cl_model=S + q * N) for p, q in zip(f, v))
+        assert np.allclose(x.N0(depth=depth), want, rtol=1e-11)
+        want = sum(p * x.RDN0(S + 1.3 * q * N, cl_model=S + q * N) for p, q in zip(f, v))
+        assert np.allclose(x.RDN0(S + 1.3 * N, depth=depth), want, rtol=1e-11)
+    sky = r.cross(r, noise_cross=0)                                   # (nothing varies)
+    assert np.allclose(sky.RDN0(1.2 * S, depth=depth), sky.RDN0(1.2 * S), rtol=1e-12)
+    assert np.allclose(sky.N0(depth=depth), sky.N0(), rtol=1e-10)
+    two = hiphi.Reconstruction(e, "TEB", spec=cmb, Lmax=50, exp_grad=e, noise_cross=0)       # two data maps of independent noise
+    S2 = two.Ctot - np.eye(2)[:, :, None, None, None] * N
+    want = sum(p * two.RDN0(S2 + q * (two.Ctot - S2), cl_model=S2 + q * (two.Ctot - S2)) for p, q in zip(f, v))
+    assert np.allclose(two.N0(depth=depth), want, rtol=1e-10)
+    for bad in ((1.0,), (1.0, 0.5), (np.nan, 1.0), 1.2):
+        with pytest.raises(ValueError, match="depth must be"):
+            r.N0(depth=bad)
+    # a mask that is flat over three regions of these noise levels: <v> = 1 with the weights mask^2
+    var, mask = np.repeat(v, (30, 50, 20)), np.ones(100)
+    m = f @ v, f @ v ** 2
+    assert np.allclose(maps.depth_moments(7 * var, mask), (1, m[1] / m[0] ** 2), rtol=1e-12)
+    w = np.repeat([2.0, 1.0], 50)
+    assert np.allclose(maps.depth_moments(var, mask, w), maps.depth_moments(np.append(var, var[:50]), np.ones(150)), rtol=1e-12)
+    mask[:30] = 0.5
+    var[mask == 1] = np.where(var[mask == 1] == 0.9, 1.0, 3.0)
+    a = np.array([30 / 4, 50, 20]) @ [0.5, 1, 3] / (30 / 4 + 70)
+    b4 = np.array([30 / 16, 50, 20]) / (30 / 16 + 70)
+    assert np.allclose(maps.depth_moments(var, mask), (b4 @ [0.5, 1, 3] / a, b4 @ [0.25, 1, 9] / a ** 2), rtol=1e-12)
+    for bad in ((var[:-1], mask), (-var, mask), (0 * var, mask), (var, 0 * mask)):
+        with pytest.raises(ValueError, match="var"):
+            maps.depth_moments(*bad)
+
+
+def test_varying_depth_simulations(cmb):
+    """The power of the estimates of a sky with noise of a depth that varies over it is N0(depth=...), and not N0."""
+    e = hiphi.Experiment(delta_T=4000.0, fwhm=20.0, lmin=30, lmax_T=300, lmax_P=300)
+    r = hiphi.Reconstruction(e, "T", spec=cmb, Lmax=300)
+    grid = maps.GLGrid(900, 300, thin=True)
+    x = np.repeat(np.cos(grid.geom["theta"]), grid.geom["nphi"].astype(int))
+    v = 1 + 0.9 * x                                                  # <v> = 1, <v^2> = 1.27
+    depth = maps.depth_moments(v, np.ones_like(v), grid.wpix)
+    assert np.allclose(depth, (1, 1.27), rtol=1e-6)
+    rng = np.random.default_rng(3)
+    beam = np.sqrt((r.Ctot - r.Clen)[:, 0, 0])
+    ns = 24
+    P = 0
+    for _ in range(ns):
+        t = maps.gaussian_alm(r.Clen, rng=rng)[0]
+        n = maps.ring_adjoint((np.sqrt(v * grid.wpix) * rng.standard_normal(v.shape))[None], 0, 300, grid.geom)[0]   # variance v / wpix
+        P = P + maps.alm_power(r.normalize(maps.qe_alm(r, t + n * beam[maps.packed_index(300)[0]], None, None))) / ns
+    L, k = np.arange(301), slice(100, 301)
+    w = (2 * L + 1)[k] / r.N0()[k] ** 2
+    n0, nd = r.N0()[k], r.N0(depth=depth)[k]
+    amp = lambda n: np.sum(w * P[k] * n) / np.sum(w * n ** 2)
+    err = np.sqrt(2 / ns / np.sum((2 * L + 1)[k]))
+    assert abs(amp(nd) - 1) < 4 * err and amp(n0) - 1 > 10 * err, (amp(nd), amp(n0), err)
+
+
+def test_split_power_list(cmb):
+    """split_power of several reconstructions together, and the mean of the estimates of different splits."""
+    e = hiphi.Experiment(delta_T=1500.0, fwhm=20.0, lmin=2, lmax_T=40, lmax_P=40)
+    rs = [hiphi.Reconstruction(e, "TEB", spec=cmb, Lmax=50, curl=c) for c in (False, True)]
+    sims = [[maps.gaussian_alm(rs[0].Ctot, rng=10 * i + j) for j in range(5)] for i in range(2)]
+    d = sims[1]
+    want = [maps.split_power(r, d) for r in rs]
+    same = lambda a, b: np.allclose(a, b, rtol=0, atol=1e-10 * np.abs(b).max())
+    P, x = maps.split_power(rs, d, return_estimate=True)
+    assert all(same(p, q) for p, q in zip(P, want)) and all(same(p, q) for p, q in zip(maps.split_power(rs, d, cache=False), want))
+    for r, q in zip(rs, x):
+        assert same(q, np.mean([r.normalize(maps.qe_alm(r, *d[i], fields2=d[j], Lmax=50)) for i in range(5) for j in range(5)
+                                if i != j], axis=0))
+    mfs = [maps.mean_field(r, sims, splits=True) for r in rs]
+    P2, x2 = maps.split_power(rs, d, mean_field=mfs, return_estimate=True)
+    assert all(same(p, maps.split_power(r, d, mean_field=m)) for p, r, m in zip(P2, rs, mfs)) and all(map(same, x2, x))
+    high = maps.mean_field(hiphi.Reconstruction(e, "TEB", spec=cmb, Lmax=60), sims, splits=True)
+    assert same(maps.split_power(rs[0], d, mean_field=high, return_estimate=True)[0], maps.split_power(rs[0], d, mean_field=high))
+    p, q = maps.split_power(rs[0], d, mean_field=mfs[0], return_estimate=True)
+    assert same(p, P2[0]) and same(q, x[0])
+    with pytest.raises(ValueError, match="same Lmax"):
+        maps.split_power([rs[0], hiphi.Reconstruction(e, "TEB", spec=cmb, Lmax=40)], d)
+    with pytest.raises(ValueError, match="one pair"):
+        maps.split_power(rs, d, mean_field=mfs[0][:1])
+    with pytest.raises(TypeError, match="Reconstructions"):
+        maps.split_power(rs[0].cross(rs[1]), d, return_estimate=True)

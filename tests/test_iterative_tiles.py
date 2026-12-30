@@ -401,3 +401,29 @@ def test_holes_shifted_longitude_and_tile_pickle():
     t.add(np.arange(2), np.array([[1., 2.]], np.float32))
     u = pickle.loads(pickle.dumps(t.finish()))
     assert u.ptr[0] == u._V[0].ctypes.data
+
+
+def test_weights_of_other_grids(ns=512):
+    """The HEALPix map of the weights of a Gauss-Legendre grid: the mean of the nearest pixels to the points of a finer map, in pieces
+    that take much less memory than that map."""
+    import tracemalloc
+    lmax, start = 200, 0.001                                       # (the first longitude, for no points halfway between pixels)
+    th = ducc0.misc.GL_thetas(lmax + 10)
+    nphi = 2 * lmax + 12
+    wpix = np.repeat(ducc0.misc.GL_weights(lmax + 10, nphi), nphi)
+    v = _vectors(np.repeat(th, nphi), np.tile(start + np.arange(nphi) * 2 * np.pi / nphi, len(th)))
+    depth = _irregular(v)
+    geom = dict(theta=th, nphi=np.full(len(th), nphi, np.uint64), phi0=np.full(len(th), start),
+                ringstart=(np.arange(len(th)) * nphi).astype(np.uint64))
+    noise = CurvedPixelNoise(geom, lmax, ninv_T=depth * wpix, wpix=wpix, fields="T", nthreads=1)
+    tracemalloc.start()
+    got = curvedtiles._healpix_weights(noise, 0, ns)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    k = np.arange(0, 12 * ns ** 2, 1009)
+    sub = 16 * ducc0.healpix.Healpix_Base(ns, "RING").ring2nest(k)[:, None] + np.arange(16)
+    a = ducc0.healpix.Healpix_Base(4 * ns, "NEST").pix2ang(sub)
+    r = np.argmin(np.abs(a[..., 0, None] - th), axis=-1)
+    want = depth[r * nphi + np.rint((a[..., 1] - start) * nphi / (2 * np.pi)).astype(int) % nphi].mean(1) * 4 * np.pi / (12 * ns ** 2)
+    assert np.allclose(got[k], want, rtol=1e-12, atol=0)
+    assert peak < 6e8                                                          # (2.2e9 for a map of all the points)

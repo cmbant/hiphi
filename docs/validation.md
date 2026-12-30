@@ -38,6 +38,10 @@ checkout).
 - **N1 of other estimators** (1 muK-arcmin, 30 <= l <= 500): rotation within errors of 0.2-0.9% of N1, GMV x
   polarization within 0.4-0.6%, and temperature amplitude and sources, whose N1 is below 0.6% of N0, within 1-3e-4 N0.
   Source-hardened GMV on flat boxes to lmax 2000: within errors of 0.7-1.6%.
+- **Noise of varying depth**: for the lensing N0 of temperature maps of the full sky with a noise variance `1 + 0.9 cos(theta)`, the
+  simulated N0 is 1.090 +- 0.001 of the isotropic one and 1.001 +- 0.001 of that with `depth`. For a simulated ground-based survey (40% of
+  the sky, a hits map, 1/f noise, lmax 3000) the isotropic N0 is 2-4% too low, and that with `depth` agrees with the
+  Monte Carlo N0 within 0.7% at L > 40, and to 1-2% at lower L.
 - **N2**: for the polarization amplitude estimator at 1 muK-arcmin and lmax 500 the simulated bias exceeds N1 by 0.10 N0
   at L < 30, and N1 + N2 reproduces it (chi^2 = 7.6 for six bands, 1370 for N1 alone).
 - **N^(3/2)** (`mc_n32_check.py`), lenses of local type, lmax 1000, 1 muK-arcmin GMV: the bias of the cross-spectrum is

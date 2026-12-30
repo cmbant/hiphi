@@ -26,6 +26,12 @@ For pixel noise:
   (above 2.5 `nside` the solver warns), and an unmasked constant depth on HEALPix is treated as pixel noise, since its
   quadrature is not exact.
 
+The methods stop on different norms, so times at the same `cg_tol` do not compare them. For a survey mask of 40% of the sky with
+uneven depth, the time to an error of 0.16% in the gradient at `lmax=1000` (`TEB`, S/N per mode of 0.3 and 8 at `lmax`)
+is 1.6 times longer with `"data"` than with `"whitened"` at `phi = 0`, but 1.4 times shorter for the first at a lensed `phi`,
+where most of the time of `run()` goes. For deep `EB` at `lmax=400`, `"dual_fcg"` takes 1.7 times longer than
+`"whitened"` at `phi = 0`, and is 2.5 times faster at a lensed `phi`. For small problems with many mean-field simulations `"whitened"` can be faster overall, and is worth trying.
+
 `prec="iso"` is the isotropic preconditioner, which does not converge for sharp masks at high S/N. The solver warns when
 the Wiener filter does not reach `cg_tol`.
 

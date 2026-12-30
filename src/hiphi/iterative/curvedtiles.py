@@ -662,14 +662,18 @@ def _healpix_weights(noise, spin, ns):
     theta, nphi, start = np.asarray(g["theta"]), np.asarray(g["nphi"]).astype(int), np.asarray(g["ringstart"]).astype(int)
     order = np.argsort(theta)
     mid = 0.5 * (theta[order][1:] + theta[order][:-1])
-    hb = ducc0.healpix.Healpix_Base(4 * ns, "RING")
-    out = np.empty(hb.npix())
-    for i in range(0, len(out), 1 << 22):
-        a = hb.pix2ang(np.arange(i, min(i + (1 << 22), len(out))), nthreads=noise.nthreads)
+    hf, hb = ducc0.healpix.Healpix_Base(4 * ns, "NEST"), ducc0.healpix.Healpix_Base(ns, "NEST")
+    out, step = np.empty(hb.npix()), 1 << 15
+
+    def fill(i):                    # (in pieces, of about 30 MB for each thread: at ns = 4096 a map of all the points takes 24 GB)
+        k = np.arange(i, min(i + step, len(out)))
+        a = hf.pix2ang(np.arange(16 * k[0], 16 * (k[-1] + 1)), nthreads=1)
         r = order[np.searchsorted(mid, a[:, 0])]
         j = np.rint((a[:, 1] - np.asarray(g["phi0"])[r]) * nphi[r] / (2 * np.pi)).astype(int) % nphi[r]
-        out[i:i + (1 << 22)] = dens[start[r] + j]
-    return _rebin(out * (4 * np.pi / len(out)), 4 * ns, ns)
+        out[hb.nest2ring(k)] = dens[start[r] + j].reshape(-1, 16).mean(1) * (4 * np.pi / len(out))
+    with ThreadPoolExecutor(noise.nthreads) as pool:
+        list(pool.map(fill, range(0, len(out), step)))
+    return out
 
 
 class _ScalarOrSpin2:

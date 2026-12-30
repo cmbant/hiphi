@@ -110,6 +110,26 @@ simulated mean fields to about 0.3% of the curvature (Fisher information plus pr
 Carlo error, for 2 muK-arcmin polarization in a patch of 5 degrees radius. Five iterations are not converged there: the
 amplitude of the lenses changes by several per cent more with the default number.
 
+`res.mf_noise_fraction(edges)` is the power of the Monte Carlo noise of the mean field in the estimate relative to that of
+the estimate, and `run()` warns if it is above 5% in a band at L >= 10. This noise is the same in all runs with the same mean field, so it
+does not average down over simulations, and it can remove the gain of the iterations over the quadratic estimate
+at low L: use more simulations (`mf_sims`), of which the noise power goes as the inverse.
+
+`opts = mp.mean_fields("mf.npz", mf_sims=100)` computes the mean fields once, or reads them from the file if it exists,
+and `mp.run(..., **opts)` uses them, e.g. in several processes. `res.save("map_1.npz")` writes a result, and
+`mp.load_result("map_1.npz")` reads it for a solver with the same sky, bands, spectra and noise, which is checked. The arrays
+are read when they are used, so `calibrate_debias` can take a list of many such results without holding them in memory.
+
+**Noise that is not white.** The noise of the model is white in each pixel, with any variance. Isotropic noise of another
+shape, e.g. 1/f noise at low `l`, goes into the beam: with noise `N_l` of the map (before the beam is divided out) and its white
+level `N_w`, multiply the maps by `g_l = sqrt(N_w / N_l)` in harmonic space, and use `beam_T = g_l B_l` (`beam_P` with the
+`N_l` of polarization) and the inverse variance of the white noise. The filtered maps then have white noise and the
+effective beam. Modes at low `l` that are lost, or left out, need a very small `g_l` but not zero, in the filter and in the beam,
+since the tile preconditioner of the Wiener filter, much the fastest for irregular masks, needs beams without zeros from `l = 2`. For noise with an amplitude that varies over the sky
+this holds where it varies slowly on the scale of the filter `g_l`. Filter the maps before they are masked, or with a wider
+apodized mask than that in the inverse variance, since the filter spreads the edges. For a filter that also depends on
+direction (scan-synchronous modes, or large-scale modes lost along the scan) there is no such exact description.
+
 The solver chooses the method and the preconditioner of the Wiener filter; `mp.describe()` says which, and how much
 memory they take. See [Wiener filter](wiener_filter.md) for the choices, their limits and timings. Apodizing cuts that
 are not along the pixel rings by 1-2 degrees avoids a slowdown from the staircase of HEALPix pixels, and with an S/N per

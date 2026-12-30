@@ -577,14 +577,17 @@ class Reconstruction:
             out = np.where(np.abs(R) > 0, Nu / np.abs(R) ** 2, 0.0)
         return _real_if_close(out * field_norm(L, norm, self.field) ** 2)
 
-    def N0(self, norm="kappa"):
+    def N0(self, norm="kappa", depth=None):
         """Gaussian reconstruction noise of the normalized estimator, L = 0..Lmax (norm: for lensing and curl
         estimators; other fields are not rescaled).  Zero, not infinite, where the estimator has no response (L = 0 and
-        L > 2 lmax): leave those L out of sums over C / (C + N0)."""
+        L > 2 lmax): leave those L out of sums over C / (C + N0).
+        depth: (m1, m2) of maps.depth_moments, for a noise variance that varies over the observed area while the filter
+        does not: the mean of the N0 of the local depth, with the noise of the model that measured from masked maps."""
         L = np.arange(self.Lmax + 1)
-        return self._normalize(self.full.N0u(), L, norm)
+        Nu = self.full.N0u() if depth is None else _n0u_depth(self.est, self.est, self.Ctot, self.Clen, self.Cresp, self.Lmax, depth)
+        return self._normalize(Nu, L, norm)
 
-    def RDN0(self, cl_data, norm="kappa", cl_model=None):
+    def RDN0(self, cl_data, norm="kappa", cl_model=None, depth=None):
         """Semi-analytic realization-dependent N0, L = 0..Lmax: N0[Chat, C] + N0[C, Chat] - N0[C, C] = N0[Chat] -
         N0[Chat - C] (2 N0[Chat, C] - N0[C, C] when N0 is symmetric in its two covariance slots).  cl_data: the
         measured total spectra Chat of the data maps that enter the estimator (beam-deconvolved signal plus noise, as
@@ -593,9 +596,12 @@ class Reconstruction:
         self.Ctot), when they differ from the filter model.  For an estimator of two data maps: a dict {(i, j): spectra} of the map i
         with the map j, (0, 0), (0, 1) and (1, 1), each in these formats, or an array like self.Ctot.  Subtracting it from the data
         power spectrum removes N0 to first order in Chat - C (the isotropic part of the Monte Carlo RDN0 with
-        simulations of spectrum C); equal to N0 for Chat = C."""
+        simulations of spectrum C); equal to N0 for Chat = C.
+        depth: (m1, m2) of maps.depth_moments, for a noise variance that varies over the observed area while the filter does
+        not (as N0), where the isotropic formula is too low by a few per cent of N0.  Chat - C is then taken to be noise with
+        that variation; for a difference in the spectra of the sky the correction is wrong by a factor between m1 and m2 / m1."""
         L = np.arange(self.Lmax + 1)
-        return self._normalize(_rdn0u(self.est, self.est, self.Ctot, cl_data, self.Cresp, self.Lmax, cl_model), L,
+        return self._normalize(_rdn0u(self.est, self.est, self.Ctot, cl_data, self.Cresp, self.Lmax, cl_model, depth, self.Clen), L,
                                norm)
 
     def N1(self, norm="kappa", matrix=False, clpp=None, flat=False, **kw):
@@ -850,11 +856,40 @@ def _check_compatible(a, b):
     _check_spectra(a, b)
 
 
-def _rdn0u(x, y, Ctot, cl_data, Cresp, Lmax, cl_model=None):
-    """Unnormalized semi-analytic RDN0 = N0u[Chat] - N0u[Chat - C] (N0u is bilinear in the observed spectra)."""
+def _depth(depth):
+    """The moments (m1, m2) of a varying depth, checked"""
+    m = np.asarray(depth, float)
+    if m.shape != (2,) or not np.all(np.isfinite(m)) or m[0] <= 0 or m[1] < m[0] ** 2 * (1 - 1e-9):
+        raise ValueError(f"depth must be the two moments (m1, m2 >= m1^2) of maps.depth_moments, not {depth!r}")
+    return m
+
+
+def _n0u_depth(x, y, C, S, Cresp, Lmax, depth, D=None):
+    """Unnormalized N0 for the spectra S + v (C - S) with a relative noise variance v of moments depth = (<v>, <v^2>) over the
+    sky (N0u is bilinear in the observed spectra: N0[S + v N] = (1 - v) N0[S] + v N0[S + N] + (v^2 - v) N0[N]).  D: less
+    the N0 of v D."""
+    m1, m2 = _depth(depth)
+
+    def n0(c):
+        return FullSkyBiases(x, y, c, Cresp, Lmax).N0u()
+    C = np.asarray(C)[..., :x.lmax + 1, :, :]
+    S = np.broadcast_to(np.asarray(S)[:x.lmax + 1], C.shape)
+    out = m1 * n0(C) + (m2 - m1) * n0(C - S)
+    if m1 != 1:
+        out = out + (1 - m1) * n0(S)
+    return out if D is None else out - m2 * n0(D)
+
+
+def _rdn0u(x, y, Ctot, cl_data, Cresp, Lmax, cl_model=None, depth=None, S=None):
+    """Unnormalized semi-analytic RDN0 = N0u[Chat] - N0u[Chat - C] (N0u is bilinear in the observed spectra).  depth: the mean of
+    this over the sky for a noise Chat - S and a difference Chat - C that vary as the depth (S: the spectra of the sky)."""
     C0 = np.asarray(Ctot)[..., :x.lmax + 1, :, :]
     C = C0 if cl_model is None else _data_cov_maps(cl_model, x, y, C0, name="cl_model")
     Ch = _data_cov_maps(cl_data, x, y, C)
+    if depth is not None and np.allclose(C0, S[:x.lmax + 1], rtol=1e-12, atol=0):
+        _depth(depth)                                              # (no noise in common: nothing varies)
+    elif depth is not None:
+        return _n0u_depth(x, y, Ch, S, Cresp, Lmax, depth, D=Ch - C)
     n_d = FullSkyBiases(x, y, Ch, Cresp, Lmax).N0u()
     n_dd = FullSkyBiases(x, y, Ch - C, Cresp, Lmax).N0u()
     return n_d - n_dd
@@ -1134,17 +1169,20 @@ class CrossReconstruction:
         f = field_norm(L, norm, self.a.field) * field_norm(L, norm, self.b.field)
         return np.sqrt(self._n0[0][L] * self._n0[1][L]) * f
 
-    def N0(self, norm="kappa"):
-        """Gaussian noise cross-spectrum of the two normalized estimators, L = 0..Lmax."""
+    def N0(self, norm="kappa", depth=None):
+        """Gaussian noise cross-spectrum of the two normalized estimators, L = 0..Lmax.  depth: as Reconstruction.N0 (the same
+        variation for all the maps)."""
         L = np.arange(self.Lmax + 1)
-        return self._normalize(self.full.N0u(), L, norm)[1]
+        Nu = self.full.N0u() if depth is None else _n0u_depth(self.ea, self.eb, self.Ctot, self._m.Clen, self._m.Cresp, self.Lmax, depth)
+        return self._normalize(Nu, L, norm)[1]
 
-    def RDN0(self, cl_data, norm="kappa", cl_model=None):
+    def RDN0(self, cl_data, norm="kappa", cl_model=None, depth=None):
         """Semi-analytic realization-dependent N0 of the cross-spectrum (Reconstruction.RDN0), L = 0..Lmax.  When the
         data maps differ (separate_maps), cl_data are the cross-spectra of the map of the first with that of the second (for
-        several maps a dict {(i, j): spectra})."""
+        several maps a dict {(i, j): spectra}).  depth: as Reconstruction.RDN0; without effect for noise_cross=0, where the spectra
+        are of the sky alone."""
         L = np.arange(self.Lmax + 1)
-        return self._normalize(_rdn0u(self.ea, self.eb, self.Ctot, cl_data, self._m.Cresp, self.Lmax, cl_model),
+        return self._normalize(_rdn0u(self.ea, self.eb, self.Ctot, cl_data, self._m.Cresp, self.Lmax, cl_model, depth, self._m.Clen),
                                L, norm)[1]
 
     def N1(self, norm="kappa", matrix=False, clpp=None, flat=False, **kw):

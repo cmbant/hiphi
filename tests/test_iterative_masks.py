@@ -1000,7 +1000,7 @@ def test_curved_auto_method_selection_and_special_masks(cmb):
 
 def test_end_to_end_masked_curved_t_map_run(cmb):
     """End-to-end warm-started MAPLensing.run() on masked + anisotropic curved-sky HEALPix T
-    (Galactic cut + point-source holes + anisotropy, mf='hybrid') converges cleanly with zero warnings."""
+    (Galactic cut + point-source holes + anisotropy, mf='hybrid') converges cleanly, with no warning but that of the few simulations."""
     import warnings
     rng = np.random.default_rng(703)
     nside, ld, lu, Lmax = 32, 64, 84, 64
@@ -1031,6 +1031,7 @@ def test_end_to_end_masked_curved_t_map_run(cmb):
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always", RuntimeWarning)
         res = mp.run(t=T_obs, n_iter=4, init="qe", cg_tol=1e-6, cg_maxiter=40, mf_sims=4, mf_seed=3)
+    rec = [w for w in rec if "noise of the mean field from 4 simulations" not in str(w.message)]
     assert not rec, f"unexpected warnings: {[str(w.message) for w in rec]}"
     assert all(r["cg_converged"] for r in res.info)
     assert all(r["cg"] < 25 for r in res.info)
@@ -1145,6 +1146,7 @@ def test_curved_multiaxis_mask_detection_and_solver(cmb):
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always", RuntimeWarning)
         res = mp_run.run(t=T_obs, n_iter=3, init="qe", cg_tol=1e-6, cg_maxiter=40, mf_sims=2, mf_seed=5)
+    rec = [w for w in rec if "noise of the mean field from 2 simulations" not in str(w.message)]
     assert not rec, f"unexpected warnings: {[str(w.message) for w in rec]}"
     assert all(r["cg_converged"] for r in res.info)
     J = [r["J"] for r in res.info[1:]]

@@ -38,6 +38,20 @@ different). It removes N0 to first order in the difference between the data and 
 `maps.mc_rdn0(rec, d, [(S1, S2), ...])` is the Monte Carlo version, `4 <|x[d, S]|^2> - 2 <|x[S, S']|^2>`, with its
 error, also for cross-spectra (`cache=False` uses less memory and is slower).
 
+For a noise variance that varies over the observed area, `v(n) N_l`, while the filter does not, the N0 of masked maps is
+the mean over the sky of that of the local depth, weighted by the fourth power of the mask. N0 is quadratic in the
+spectra, so it needs only the first two moments of the depth, which `maps.depth_moments` gives:
+
+```python
+depth = maps.depth_moments(1 / hits, mask)                 # hits where the mask is not 0
+rec.N0(depth=depth), rec.RDN0(cl_data, depth=depth)        # cl_data and the noise of rec: measured spectra / mean(mask**2)
+```
+
+The noise of the model must be that of the masked maps, `<mask^2 v> N_l / <mask^2>`. The usual formula is too low by a few
+per cent for the depth of a typical ground-based survey, which matters where N0 is much larger than the signal
+([a test](validation.md#simulations-of-the-biases)). It is for data that are filtered with one isotropic filter; the
+gradients of the mask and of the depth are neglected, and RDN0 takes `Chat - C` to be a difference in the noise.
+
 For bispectra `maps.rd_bispectrum` does the corresponding [subtraction](bispectra.md).
 
 ## Data splits
@@ -50,7 +64,12 @@ sims, splits=True)`.
 
 `maps.mean_field(rec, sims)` returns the Monte Carlo mean field of the normalized estimates in two halves, one for each
 side of a power spectrum (`splits=True` for simulations of the splits), and `split_power(..., mean_field=(mf1, mf2))`
-subtracts them.
+subtracts them. `split_power` also takes a list of reconstructions (e.g. gradient and curl), which share the transforms,
+and `return_estimate=True` gives the mean of the estimates from two different splits with the power: the average of these
+over the simulations is their mean field, without a second pass (for each simulation, leave its own out).
+
+`MAPLensing.simulate(rng, splits=m)` makes `m` splits of a sky for [pixel noise](iterative.md#masks-and-anisotropic-noise),
+each with `m` times the noise variance.
 
 ## Monte Carlo N1
 
