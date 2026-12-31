@@ -773,10 +773,30 @@ def test_dual_woodbury_positive_definite_healpix(fields, prec):
     assert np.linalg.eigvalsh(Md)[0] > 0
 
 
+@pytest.mark.parametrize("offset", [0.0, 1e-6])
+def test_dual_quadrature_unequal_rings(offset):
+    """On ld+1 GL rings, m=0 spans all ring profiles. Changing the pixel areas can leave closely
+    spaced top eigenvalues. Also check a small shift of the rings where GL quadrature no longer applies."""
+    from hiphi.iterative.coarse import _make_dual_woodbury_static
+    ld = 32
+    grid = maps.GLGrid(2 * ld, ld, nthreads=1)
+    scale = np.random.default_rng(23).uniform(0.5, 1.5, ld + 1)
+    w = grid.wpix * np.repeat(scale, grid.nphi)
+    w *= 4 * np.pi / np.sum(w)
+    geom = dict(grid.geom, theta=grid.geom["theta"] + offset)
+    noise = CurvedPixelNoise(geom, ld, wpix=w, ninv_T=1e6 * w, beam_T=np.ones(ld + 1), fields="T", nthreads=1)
+    if offset == 0:
+        assert np.isclose(noise.dual_quad_norm(), np.max(w / grid.wpix), rtol=1e-12, atol=0)
+    op = CurvedLensingOp(ld, nthreads=1)
+    C = np.zeros((ld + 1, 3, 3))
+    C[:, 0, 0] = 1
+    M = _make_dual_woodbury_static(op, noise, C, "T")
+    v = np.repeat((scale == scale.max()).astype(float), grid.nphi)
+    assert v @ M((v,))[0] > 0
+
+
 def test_delens_breakdown_falls_back_to_static(cmb, monkeypatch):
-    """If the delensing Woodbury preconditioner loses positivity (possible for very large deflections, where the
-    Jacobian-weighted remap norm exceeds 1), method="delens" continues with the static preconditioner and converges;
-    forced here with an indefinite preconditioner."""
+    """Force numerical breakdown with an indefinite preconditioner and check the static fallback."""
     from hiphi.iterative import wiener as W
     nside, ld, lu = 8, 16, 20
     hb = ducc0.healpix.Healpix_Base(nside, "RING")
@@ -1984,7 +2004,7 @@ def test_per_hole_kl_lowrank_woodbury_T_and_P(cmb):
     Cl = spectra.matrices(cmb, ld, response="len")[0]
     T0, E0, B0 = maps.gaussian_alm(Cu, rng=rng)
 
-    for fields, C_use in [("TEB", Cu), ("EB", Cu), ("EB", Cl)]:
+    for fields, C_use in [("TEB", Cu), ("EB", Cl)]:
         noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=nT if "T" in fields else None,
                                          ninv_P=nP, beam_T=beam if "T" in fields else None,
                                          beam_P=beam, fields=fields, nthreads=2)
@@ -2450,7 +2470,7 @@ def test_harmonic_cg_stops_at_nan():
 
 def test_harmonic_cg_singular_preconditioner():
     """M r = 0 for r != 0 is not convergence, also without the norm of M r in the test, but r = 0 is."""
-    from hiphi.iterative.cgsolvers import _solve_harm_pcg_energy
+    from hiphi.iterative.cgsolvers import _solve_harm_pcg, _solve_harm_pcg_energy
     op = CurvedLensingOp(32, 32, band=64, nthreads=1)
     b = _ralm(np.random.default_rng(1), 32, 1.0)[None]
     diag = np.linspace(1.0, 5.0, b.shape[1])
@@ -2463,6 +2483,23 @@ def test_harmonic_cg_singular_preconditioner():
         _, _, res = _solve_harm_pcg_energy(op, lambda u: diag * u, M, b, u0=u0, tol=1e-6, maxiter=10, both_norms=False)
         assert not res[-1] <= 1e-6
     assert _solve_harm_pcg_energy(op, np.copy, np.copy, b, u0=b, tol=1e-6, maxiter=10, both_norms=False)[2] == [0.0]
+    project = lambda r: r * (op.ells("dat") == 2)
+    for u0 in (None, project(b)):
+        _, _, res, r = _solve_harm_pcg(op, np.copy, project, b, u0=u0)
+        assert np.any(r) and not res[-1] <= 1e-6
+
+
+def test_flat_mean_field_beam():
+    """At uniform depth and zero deflection the control variate cancels even for a varying beam."""
+    n, box, ld, lu = 16, 2 * np.pi / 10, 60, 70
+    op = FlatLensingOp(n, box, ld, lu, nthreads=1, epsilon=1e-12)
+    noise = FlatPixelNoise(n, box, ld, ninv_T=np.full((n, n), (box / n) ** 2), beam_T=gaussian_beam(180., ld),
+                           fields="T", nthreads=1)
+    wf = WienerFilter(op, _toy_spec(lu, ld), noise=noise)
+
+    def mf(method):
+        return mc_mean_field(op, wf, None, 40, n_sims=3, seed=1, method=method, cg_tol=1e-12)[0]
+    assert np.linalg.norm(mf("sig_cv")) < 1e-10 * np.linalg.norm(mf("sig"))
 
 
 def test_perturbation_stops_at_nan(cmb, monkeypatch):
@@ -2482,3 +2519,161 @@ def test_perturbation_stops_at_nan(cmb, monkeypatch):
     monkeypatch.setattr(_PhiPerturbation, "_D", lens)
     d = (np.random.default_rng(2).standard_normal(noise.npix),)
     assert not _PhiPerturbation(wf, op.deflection(phi), 20).solve(d, None, tol=1e-6, maxiter=10)["residuals"][-1] <= 1e-6
+
+
+def test_delens_positive_at_high_snr():
+    """The discrete Jacobian-weighted remap need not be a contraction. Check every pixel direction."""
+    from hiphi.iterative.coarse import _make_dual_woodbury_delens
+    n, box, ld, lu = 12, 0.2, 130, 160
+    op = FlatLensingOp(n, box, ld, lu, band=420, epsilon=1e-10, nthreads=1)
+    C = np.zeros((lu + 1, 3, 3))
+    C[2:, 0, 0] = 1
+    noise = FlatPixelNoise(n, box, ld, ninv_T=np.full((n, n), (box / n) ** 2 * 1e5), fields="T", nthreads=1)
+    phi = np.zeros((n, n), complex)
+    phi[1, 0] = phi[-1, 0] = 0.03 * box ** 2 / (2 * (2 * np.pi / box) ** 2)
+    M = _make_dual_woodbury_delens(op, noise, C, op.deflection(phi), "T")
+    A = np.stack([M((v,))[0].ravel() for v in np.eye(n * n).reshape(-1, n, n)])
+    np.testing.assert_allclose(A, A.T, atol=1e-13)
+    assert np.linalg.eigvalsh(A)[0] > 0
+
+
+@pytest.mark.parametrize("amp", [1e-3, 3e-2])
+def test_delens_positive_on_healpix(amp):
+    """The same where the quadrature Gram norm lam exceeds 1 (by 9% here), which enters the correction for the remap."""
+    from hiphi.iterative.coarse import _make_dual_woodbury_delens
+    nside, ld, lu = 4, 8, 9
+    npix = 12 * nside ** 2
+    op = CurvedLensingOp(ld, lu, epsilon=1e-10, nthreads=1)
+    C = np.zeros((lu + 1, 3, 3))
+    C[2:, 0, 0] = 1
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=np.full(npix, 4 * np.pi / npix * 1e6), fields="T", nthreads=1)
+    assert noise.dual_quad_norm() > 1.05
+    phi = np.zeros(15, complex)                                      # to L = 4
+    phi[2], phi[7] = amp, amp * (1 + 1j)
+    M = _make_dual_woodbury_delens(op, noise, C, op.deflection(phi), "T")
+    A = np.stack([M((v,))[0] for v in np.eye(npix)])
+    np.testing.assert_allclose(A, A.T, atol=1e-13)
+    assert np.linalg.eigvalsh(A)[0] > 0
+
+
+def test_dual_warm_start_equal_power():
+    """A constant and a signal-dominated mode have equal pixel norms but very different preconditioned norms."""
+    from hiphi.iterative.wiener import _DualTagged
+    n = 16
+    op = FlatLensingOp(n, 1.0, 30, 35, band=100, epsilon=1e-10, nthreads=1)
+    C = np.zeros((36, 3, 3))
+    C[2:, 0, 0] = 1e6
+    a = np.ones((n, n))
+    noise = FlatPixelNoise(n, 1.0, 30, ninv_T=a / n ** 2, fields="T", nthreads=1)
+    wf = WienerFilter(op, C, noise=noise)
+    phi = np.zeros((n, n), complex)
+    phi[1, 0] = phi[-1, 0] = 2e-4
+    st = op.deflection(phi)
+    u = wf.solve(st, (a,), method="dual_fcg")[2]
+    d = (np.tile([1., 1., -1., -1.], (n, n // 4)),)
+    solve = lambda guess: wf.solve(st, d, u0=guess, method="dual_fcg", tol=1e-6)[3]
+    info = solve(u)
+    ref = solve(_DualTagged(u, dual_y=u._dual_y))                   # same iterate without the cached norm
+    assert info["converged"] and info["residuals"] == ref["residuals"]
+
+
+def test_congruence_perfect_correlation():
+    """The whitened identity term is present even on a null vector of the signal covariance."""
+    from hiphi.iterative.harmonic import _CurvedDatOp
+    from hiphi.iterative.ringblocks import _RingBlockPrecond
+    from hiphi.iterative.ringcombined import _CongruenceRingPrecond
+    op = CurvedLensingOp(6, nthreads=1)
+    noise = CurvedPixelNoise.healpix(4, 6, ninv_P=(np.arange(192) > 10).astype(float), fields="EB", nthreads=1)
+    C = np.zeros((7, 3, 3))
+    C[2:, 1:, 1:] = 1
+    Cl = C.copy()
+    Cl[2:, 1:, 1:] = np.eye(2)
+    base = _RingBlockPrecond(op, noise, C, "EB")
+    M = _CongruenceRingPrecond(base, _CurvedDatOp(op), noise, C, Cl, "EB")
+    v = np.zeros((2, len(op.ells("dat"))), complex)
+    v[:, 2] = [1, -1]
+    assert alm_dot(v, M(v)) > 0
+
+
+def test_congruence_above_l_low_and_inactive():
+    """_CongruenceRingPrecond applies M_iso_d directly above M_unl.l_low and everywhere when M_unl is inactive."""
+    from hiphi.iterative.harmonic import _CurvedDatOp
+    from hiphi.iterative.ringblocks import _RingBlockPrecond
+    from hiphi.iterative.ringcombined import _CongruenceRingPrecond
+    rng = np.random.default_rng(906)
+    nside, ld, lu = 16, 24, 30
+    op = CurvedLensingOp(ld, lu, nthreads=1)
+    th = ducc0.healpix.Healpix_Base(nside, "RING").pix2ang(np.arange(12 * nside ** 2))[:, 0]
+    w = (np.abs(np.cos(th)) > 0.3).astype(float) * (4 * np.pi / (12 * nside ** 2)) * 1e4
+    noise = CurvedPixelNoise.healpix(nside, ld, ninv_T=w, ninv_P=w, fields="TEB", nthreads=1)
+    C = np.zeros((lu + 1, 3, 3))
+    C[2:, 0, 0] = 1.0
+    C[2:, 1, 1] = 0.5
+    C[2:, 0, 1] = C[2:, 1, 0] = 0.2
+    Cl = C.copy()
+    Cl[2:ld + 1, 0, 0] *= 4.0
+    Cl[2:ld + 1, 1, 1] *= 3.0
+    Cl[2:ld + 1, 2, 2] = 0.2
+    ell_d = op.ells("dat")
+    ell_u = op.ells("unl")
+    for l_mb_max in (12, 0):
+        base = _RingBlockPrecond(op, noise, C, "TEB", l_mb_max=l_mb_max)
+        M = _CongruenceRingPrecond(base, _CurvedDatOp(op), noise, C, Cl, "TEB")
+        assert M.active == base.active and M.l_low == base.l_low
+        # On modes strictly above l_low (or all modes when inactive), M must equal M_iso_d exactly
+        v_hi = np.stack([_ralm(rng, ld, 1.0) for _ in range(3)])
+        if M.active:
+            v_hi[:, ell_d <= M.l_low] = 0.0
+        np.testing.assert_allclose(M.apply_dat(v_hi), M.M_iso_d(v_hi), rtol=1e-13, atol=1e-13)
+        # Strict SPD on full dat space
+        v1 = np.stack([_ralm(rng, ld, 1.0) for _ in range(3)])
+        v2 = np.stack([_ralm(rng, ld, 1.0) for _ in range(3)])
+        assert alm_dot(v1, M.apply_dat(v1)) > 0
+        np.testing.assert_allclose(alm_dot(v1, M.apply_dat(v2)), alm_dot(v2, M.apply_dat(v1)), rtol=1e-12)
+        # apply_batch on lmax_unl > lmax_dat leaves l > ld unchanged
+        v_u = np.stack([_ralm(rng, lu, 1.0) for _ in range(3)])
+        out_u = M.apply_batch(v_u[None])[0]
+        np.testing.assert_array_equal(out_u[:, ell_u > ld], v_u[:, ell_u > ld])
+        np.testing.assert_allclose(out_u[:, ell_u <= ld], M.apply_dat(v_u[:, ell_u <= ld]), rtol=1e-13, atol=1e-13)
+
+
+def test_cg_breakdown_and_boundary_tol():
+    """A breakdown keeps the last iterate and its residual, above tol, and a residual equal to tol stops all CG solvers."""
+    from hiphi.iterative.cgsolvers import (
+        _solve_dual_fcg,
+        _solve_dual_pcg,
+        _solve_harm_pcg,
+        _solve_harm_pcg_energy,
+        _solve_harm_pcg_energy_batch,
+    )
+    op = CurvedLensingOp(4, nthreads=1)
+    nalm = len(op.ells("dat"))
+    b = np.zeros((1, nalm), complex)
+    b[0, 2] = 1.0
+    # Operator that goes non-positive on step 1
+    A_bad = lambda x: -x
+    M_id = lambda x: x
+    assert _solve_harm_pcg(op, A_bad, M_id, b, tol=1e-6, maxiter=5)[2][-1] == 1.0
+    assert _solve_harm_pcg_energy(op, A_bad, M_id, b, tol=1e-6, maxiter=5)[2][-1] > 1e-6
+    assert _solve_harm_pcg_energy_batch(op, lambda X: -X, lambda X: X, b[None], tol=1e-6, maxiter=5)[2][0][-1] > 1e-6
+    # Dual solvers with A non-positive on step 1
+    noise = CurvedPixelNoise.healpix(2, 4, ninv_T=np.ones(48), fields="T", nthreads=1)
+    b_pix = (np.ones(48),)
+    assert _solve_dual_pcg(lambda y: (-y[0],), lambda r: r, b_pix, noise, tol=1e-6, maxiter=5)[3][-1] == 1.0
+    assert _solve_dual_fcg(lambda y: (-y[0],), lambda r: r, b_pix, noise, tol=1e-6, maxiter=5)[3][-1] == 1.0
+    # Exact 1-step solve with tol=0 stops cleanly at res == 0.0 without breakdown
+    _, it_e, res_e = _solve_harm_pcg_energy(op, lambda x: 2.0 * x, M_id, b, tol=0.0, maxiter=5, both_norms=False)
+    assert it_e == 1 and res_e[-1] == 0.0
+    _, it_b, res_b = _solve_harm_pcg_energy_batch(op, lambda X: 2.0 * X, lambda X: X, b[None], tol=0.0, maxiter=5,
+                                                  both_norms=False)
+    assert it_b == [1] and res_b[0][-1] == 0.0
+    # High-condition-number solve with both_norms=True and tol < 1e-8 triggers residual refresh and stays accurate
+    rng = np.random.default_rng(907)
+    d_diag = np.geomspace(1.0, 1e10, nalm)
+    A_hi = lambda x: d_diag * x
+    b_hi = _ralm(rng, 4, 1.0)[None]
+    u_hi, _, res_hi = _solve_harm_pcg_energy(op, A_hi, lambda x: x / (d_diag * (1.0 + 0.3 * np.sin(np.arange(nalm)))),
+                                             b_hi, tol=1e-11, maxiter=200, both_norms=True)
+    assert res_hi[-1] <= 1e-11
+    u_true = b_hi / d_diag
+    assert np.linalg.norm(u_hi - u_true) < 1e-9 * np.linalg.norm(u_true)

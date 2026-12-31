@@ -11,6 +11,8 @@ with beta the angle between the points, and psi1 (psi2) the angle at n1 (n2), me
 of the direction of the great circle from n1 to n2 (at n2: continuing away from n1).  [Checked numerically against
 ducc0 in tests/test_wigner.py.]
 """
+from math import comb
+
 import ducc0
 import numpy as np
 
@@ -73,6 +75,29 @@ def wig(cl, theta, s1, s2):
     d_m_minus_s = (-1) ** s * (-plus.real)          # sum c pref d^l_{m,-s}
     d_m_plus_s = (-minus.real)                      # (-s)Y_lm = (-1)^s pref d^l_{m,s} -> -(-1)^s (-1)^s = -1
     return d_m_plus_s if s2 > 0 else d_m_minus_s
+
+
+def d_table(lmax, theta, s1, s2):
+    """d^l_{s1 s2}(theta), l = 0..lmax: (lmax + 1, len(theta)), from the recurrence in l (stable for the small spins
+    used here)."""
+    theta = np.asarray(theta, float)
+    out = np.zeros((lmax + 1, len(theta)))
+    l0 = max(abs(s1), abs(s2))
+    if l0 > lmax:
+        return out
+    # the first one in closed form (accurate relative to its size at small angles), with the sign of wig
+    a, b = abs(s1 + s2), abs(s1 - s2)
+    out[l0] = comb(2 * l0, l0 + min(abs(s1), abs(s2))) ** 0.5 * np.cos(theta / 2) ** a * np.sin(theta / 2) ** b
+    if s1 > s2 and (s1 - s2) % 2:          # each raising step in exp(-i theta J_y) has a minus sign
+        out[l0] *= -1
+    x = np.cos(theta)
+    r = lambda l: np.sqrt((l * l - s1 * s1) * float(l * l - s2 * s2))
+    for l in range(l0, lmax):
+        if l == 0:
+            out[1] = x
+            continue
+        out[l + 1] = ((2 * l + 1) * (l * (l + 1) * x - s1 * s2) * out[l] - (l + 1) * r(l) * out[l - 1]) / (l * r(l + 1))
+    return out
 
 
 def wig_pairs(cl, theta, m, s):

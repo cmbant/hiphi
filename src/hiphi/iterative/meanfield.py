@@ -479,7 +479,13 @@ def _draw_white_flat(op, nf, rng):
 def _iso_f0_obs(wf):
     """Isotropic phi = 0 inverse covariance PerMode at the observed-sky noise density of wf.noise."""
     op, fields = wf.op, wf.fields
-    Ninv_obs = PerMode(op, wf.noise.mean_Ninv_spec("obs"), "dat", fields)
+    spec = wf.noise.mean_Ninv_spec("obs")
+    if hasattr(op, "box") and not wf.noise.is_isotropic:
+        # FlatPixelNoise interpolates the beam before applying it twice. Its mean precision is diagonal.
+        root = PerMode(op, np.sqrt(spec), "dat", fields)
+        Ninv_obs = root._new(root.table ** 2)
+    else:
+        Ninv_obs = PerMode(op, spec, "dat", fields)
     # Extract C on dat space from wf.C
     if np.issubdtype(op.ells("dat").dtype, np.integer):
         Cd_tab = wf.C.table[:int(op.lmax_dat) + 1]
@@ -507,8 +513,9 @@ class MCMeanField:
     Supported estimators (all strictly unbiased for g^MF(phi) = grad (1/2) ln det Cov(phi)):
       * "sig_cv" (default): signal-only Carron & Lewis estimator g^QD(phi; Xbar(M X), X) minus the zero-mean
         isotropic control variate g^QD(0; f_sky F0_obs X, X); eliminates B-mode noise variance, cuts the
-        variance from a mask by 2-4, and vanishes identically at phi = 0 on uniform unmasked skies.  The least noisy
-        one with polarization; for temperature alone "std" has less noise at low L.
+        variance from a mask by 2-4, and vanishes up to solve accuracy at phi = 0 when the reference matches
+        the observation (uniform depth, isotropic Stokes weights and exact quadrature). For temperature alone
+        "std" has less noise at low L.
       * "sig": signal-only g^QD(phi; Xbar(M X), X) without control variate.
       * "std": standard full-data g^QD(phi; Xbar(M X + n), X_WF(M X + n)).
       * "noi": noise-only g^QD(phi; B^T P^T N_pix^-1 n, X_WF(n))."""

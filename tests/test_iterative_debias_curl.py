@@ -1,5 +1,8 @@
 """Tests for MAP power-spectrum debiasing, joint gradient+curl MAP, and adaptive CG tolerance."""
+import dataclasses
 import itertools
+import warnings
+from types import SimpleNamespace
 
 import ducc0
 import numpy as np
@@ -16,6 +19,7 @@ from hiphi.iterative import (
     MAPDebiasCalibration,
     MAPLensing,
     band_centers,
+    debias,
     gaussian_beam,
     map_power,
     mf_response_curved,
@@ -422,6 +426,15 @@ def test_debias_isotropic_api_and_identities(cmb, sky):
     assert np.allclose(cal_exact.N_mc, 0.0, atol=1e-20)
     assert cal_exact.C_xbar_fid is None
 
+    # W_cal is the response that normalize applies, one factor per band, also if the bands differ
+    gain = np.interp(np.arange(len(W)), edges[[0, -1]], [0.8, 1.2]) if sky == "full" else np.interp(mp.op.t, edges[[0, -1]], [0.8, 1.2])
+    p_gain = p_scaled * (gain[maps.packed_index(ld)[0]] if sky == "full" else gain)
+    cal_band = mp.calibrate_debias([p_gain], [p_in], W_ref=W, norm="phi", edges=edges)
+    ell = np.arange(int(edges[0]), int(edges[-1]))
+    k = np.searchsorted(edges, ell, side="right") - 1
+    ratio = cal_band.W_cal[ell] / W[ell]
+    assert np.ptp(cal_band._band_transfer) > 0.05 and np.allclose(ratio, cal_band._band_transfer[k], rtol=1e-10)
+
     # calibrate_debias on actual MAPResult sims stores C_xbar_fid and gives consistent rdn0 & debiased_spectrum
     d2, p2 = mp.simulate(rng=np.random.default_rng(32))
     res2 = mp.run(*d2, n_iter=3, cg_tol=1e-6)
@@ -432,8 +445,9 @@ def test_debias_isotropic_api_and_identities(cmb, sky):
     assert np.allclose(drd_mean, 0.0, atol=1e-12 * np.max(cal.N_mc))
     # Delegation consistency
     rd_c, rd_ce = res.rdn0(cal=cal)
-    rd_c2, _ = cal.rdn0(res)
-    assert np.allclose(rd_c, rd_c2) and np.allclose(rd_ce, cal.N_mc_err)
+    rd_c2, rd_ce2 = cal.rdn0(res)
+    assert np.allclose(rd_c, rd_c2) and np.array_equal(rd_ce, rd_ce2)
+    assert np.array_equal(res.rdn0(cal=cal, rd=False)[1], cal.N_mc_err)        # (with rd also that of the shift)
     deb_cal = res.debiased_spectrum(cal=cal)
     assert np.allclose(deb_cal, cal.debiased_spectrum(res))
     assert np.allclose(deb_cal, cal.raw_power(res) - rd_c)
@@ -503,7 +517,6 @@ def test_debias_masked_pixel_paired_cal_and_split_mf_bias(cmb):
     expected_mb = 0.25 * map_power(mp, dmf_norm, edges=edges) / mp.noise.fsky
     assert np.allclose(mb, expected_mb, rtol=1e-12)
     # An odd number of mean-field simulations: the halves use 2 (n // 2) of n, so their noise is rescaled by 2/3
-    import dataclasses
     assert res.mf0_n == 4
     mb3 = dataclasses.replace(res, mf0_n=3).mf_noise_bias(W=W, norm="kappa", edges=edges)
     assert np.allclose(mb3, mb * 2.0 / 3.0, rtol=1e-12)
@@ -738,52 +751,146 @@ def test_debias_input_checks_and_curl_callback(cmb):
     assert len(res2.phi) == len(res2.Omega)
 
 
-def test_delta_rdn0_feedback_and_quadratic_scaling(cmb):
-    """Updated delta_rdn0 uses zero-centered quadratic N0u and analytic fixed-W delensing feedback 1 / (1 - M_b)."""
-    from types import SimpleNamespace
-    ld, lu, n, box = 600, 750, 48, np.radians(8.0)
-    edges = np.array([60.0, 250.0, 500.0])
+def test_delta_rdn0_parts(cmb):
+    """The realization-dependent shift averages to zero over the calibration, scales as the N0 of scaled spectra, and is refused or
+    announced where there are no delensed fields."""
+    ld = 400
+    edges = np.array([60.0, 200.0, 400.0])
+    mp = MAPLensing(_exp(ld, delta=4.0, fwhm=3.0, lmin=30), "EB", spec=cmb, Lmax=ld, lmax_unl=550, sky="flat", n=48,
+                    box=np.radians(9.0), epsilon=1e-6, nthreads=2)
+    data, pins = zip(*(mp.simulate(rng=70 + k) for k in range(3)))
+    sims = [mp.run(*d, n_iter=3, cg_tol=1e-5) for d in data]
+    cal = mp.calibrate_debias(sims, pins, spec_res=cmb, edges=edges)
+    assert np.allclose(cal.rd_coef, 1) and cal.rd_parts == ("signal", "B")
+    assert np.allclose(np.mean([cal.delta_rdn0(s) for s in sims], axis=0), 0, atol=1e-12 * np.max(cal.N_mc))
+    # N0 is quadratic in the spectra, and that of EB and EE changes with E alone by between f - 1 and f^2 - 1
+    f = 1.5
+    part = lambda e, b: cal._rd_change(SimpleNamespace(solver=mp, phi=sims[0].phi, xwf=np.sqrt(e) * sims[0].xwf, xbar=np.sqrt(b) * sims[0].xbar))
+    one = part(1, 1).sum(0) + cal._rd_cache["mean"].sum(0) * cal.N_mc
+    assert np.allclose(part(f, f).sum(0) + cal._rd_cache["mean"].sum(0) * cal.N_mc, f ** 2 * one, rtol=1e-12)
+    signal = (part(f, 1) - part(1, 1))[0] / one
+    assert np.all((signal > 0.9 * (f - 1)) & (signal < f ** 2 - 1))
+    # B power that is raised above l_split is in the last part only, and the parts add up to the same
+    rc = cal._rd_cache
+    spec = cal.C_xbar_fid.copy()
+    spec[250:, 2, 2] *= f
+    whole, parts = (debias._rd_terms(mp, spec, cal.C_xbar_fid, {**rc, **k}, cal.norm, edges)
+                    for k in ({}, dict(terms=["signal", "B_low", "B_high"], l_split=250)))
+    assert np.allclose(parts[1], 0, atol=1e-12) and np.all(parts[2] > 0.1) and np.allclose(parts.sum(0), whole.sum(0), rtol=1e-12)
+    # arrays of phi: no shift, with a warning and not silently, and no calibration of it
+    bare = mp.calibrate_debias([s.phi[-1] for s in sims], pins, spec_res=cmb, edges=edges)
+    with pytest.warns(UserWarning, match="no realization-dependent shift"):
+        assert not np.any(bare.delta_rdn0(sims[0]))
+    with pytest.raises(ValueError, match="rd_sims needs MAPResults"):
+        mp.calibrate_debias([s.phi[-1] for s in sims], pins, spec_res=cmb, edges=edges, rd_sims=[dict(fid=0, noise=0, cmb=0)] * 3)
+    for bad in ([], [dict(fid=0, noise=0)] * 2, [dict(fid=0, noise=0, l_split=k) for k in (None, None, 300)]):
+        with pytest.raises(ValueError, match="at least 3 simulations"):
+            mp.calibrate_debias(sims, pins, spec_res=cmb, edges=edges, rd_sims=bad)
+    for kw, m in ((dict(l_split=1), "l_split"), (dict(l_split=30), "both sides"), (dict(l_split=401), "both sides"), (dict(noise=0), "positive"), (dict(simulate=dict(phi=pins[0])), "other than")):
+        with pytest.raises(ValueError, match=m):
+            mp.rdn0_sims([1], **kw)
+    # simulations that do not change the power are refused rather than fitted with a coefficient of zero, and "fid" is found by its name
+    other = [dataclasses.replace(x, xbar=1.05 * x.xbar) for x in sims]
+    rows = [dict(phi_in=None, l_split=None, fid=x, noise=y) for x, y in zip(sims, other)]
+    with pytest.raises(ValueError, match="do not change"):
+        mp.calibrate_debias(sims, pins, spec_res=cmb, edges=edges, rd_sims=[{**row, "noise": row["fid"]} for row in rows])
+    assert debias._check_rd_sims([dict(reversed(row.items())) for row in rows]) == ["fid", "noise"]
+    with pytest.raises(ValueError, match="at least 3 simulations"):
+        mp.calibrate_debias(sims, pins, spec_res=cmb, edges=edges, rd_sims=[dict(fid=x) for x in sims])
+    # but a small change is as good as a large one
+    small = mp.rdn0_sims(range(5, 8), n_iter=3, noise=5e-4)
+    assert np.all(mp.calibrate_debias(sims, pins, spec_res=cmb, edges=edges, rd_sims=small).rd_coef[1] > 0.3)
 
-    # Deep EB with IterativeLensing has feedback gain > 1; T has feedback gain ~ 1; without it/spec_res gain == 1
-    camb = spectra.CambLensing(1500)
-    spec = camb.spectra(gradgrad=False)
-    exp_eb = _exp(ld, delta=1.0, fwhm=3.0, lmin=30)
-    it_eb = hiphi.IterativeLensing(exp_eb, "EB", n_iter=4, camb=camb, Lmax=ld, Lmax_delens=ld)
-    mp_eb = MAPLensing(exp_eb, "EB", spec=spec, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box,
-                       epsilon=1e-6, nthreads=2)
-    sims, pins = [], []
-    for k in range(3):
-        d_k, p_k = mp_eb.simulate(rng=70 + k)
-        sims.append(mp_eb.run(*d_k, n_iter=3, cg_tol=1e-5))
-        pins.append(p_k)
-    cal_it = mp_eb.calibrate_debias(sims, pins, it=it_eb, norm="kappa", edges=edges)
-    cal_noit = mp_eb.calibrate_debias(sims, pins, norm="kappa", edges=edges)
-    assert np.all(cal_it._rd_cache["feedback_gain"] > 1.1)
-    assert np.allclose(cal_noit._rd_cache["feedback_gain"], 1.0)
-    # Exact zero-mean calibration identity holds to machine precision
-    assert np.allclose(np.mean([cal_it.delta_rdn0(s) for s in sims], axis=0), 0.0, atol=1e-12 * np.max(cal_it.N_mc))
 
-    # Uniformly rescaling both xwf and xbar by sqrt(s) scales N0u quadratically (as s^2, not linear 2s - 1)
-    s_fac = 1.5
-    s0 = sims[0]
-    s_scaled = SimpleNamespace(solver=mp_eb, phi=s0.phi,
-                               xbar=np.sqrt(s_fac) * s0.xbar, xwf=np.sqrt(s_fac) * s0.xwf)
-    rc = cal_noit._rd_cache
-    n0_s0 = cal_noit.delta_rdn0(s0) / rc["scale_rd"] + rc["n0_cal_mean"]
-    n0_s1 = cal_noit.delta_rdn0(s_scaled) / rc["scale_rd"] + rc["n0_cal_mean"]
-    assert np.allclose(n0_s1, (s_fac ** 2) * n0_s0, rtol=1e-12)
+def test_rdn0_sims_options(cmb, monkeypatch):
+    """All runs of a seed start in the same way (the error from the stopping of the iterations then cancels in their differences), and have
+    the same random mean-field simulations also if these are new ones."""
+    mp = MAPLensing(_exp(300, delta=4.0, fwhm=3.0, lmin=30), "EB", spec=cmb, Lmax=300, lmax_unl=400, sky="flat", n=32,
+                    box=np.radians(9.0), nthreads=2)
+    calls = []
+    monkeypatch.setattr(mp, "run", lambda *d, **kw: calls.append(kw) or len(calls))
+    for kw, names in (({}, ["noise"]), (dict(cmb=0.05), ["noise", "cmb"]), (dict(l_split=100), ["noise_low", "noise_high"])):
+        calls.clear()
+        rows = mp.rdn0_sims([1, 2], mf_seed=None, n_iter=2, **kw)
+        n = len(names) + 1
+        assert [k for k in rows[0] if k not in ("phi_in", "l_split")] == ["fid", *names] and len(calls) == 2 * n
+        assert all(c == calls[0] and "init" not in c for c in calls[:n]) and all(c == calls[n] for c in calls[n:])
+        assert calls[0]["mf_seed"] is not None and calls[0]["mf_seed"] != calls[n]["mf_seed"]
+    calls.clear()
+    mp.rdn0_sims([1, 2], mf_seed=np.random.default_rng(3))
+    assert calls[0] == calls[1] and calls[2] == calls[3] and calls[0]["mf_seed"] != calls[2]["mf_seed"]
 
-    # Temperature has negligible delensing feedback (gain ~ 1.0)
-    exp_t = _exp(ld, delta=5.0, fwhm=3.0, lmin=30)
-    it_t = hiphi.IterativeLensing(exp_t, "T", n_iter=2, camb=camb, Lmax=ld, Lmax_delens=ld)
-    mp_t = MAPLensing(exp_t, "T", spec=spec, Lmax=ld, lmax_unl=lu, sky="flat", n=n, box=box,
-                      epsilon=1e-6, nthreads=2)
-    dt, pt = mp_t.simulate(rng=80)
-    rt = mp_t.run(*dt, n_iter=2, cg_tol=1e-5)
-    dt2, pt2 = mp_t.simulate(rng=81)
-    rt2 = mp_t.run(*dt2, n_iter=2, cg_tol=1e-5)
-    cal_t = mp_t.calibrate_debias([rt, rt2], [pt, pt2], it=it_t, norm="kappa", edges=edges)
-    assert np.allclose(cal_t._rd_cache["feedback_gain"], 1.0, atol=1e-2)
+
+def test_semi_analytic_rdn0_warns_for_deep_polarization(cmb):
+    """The shift from the spectra before delensing is announced as unreliable where delensing removes much of the B power"""
+    delensed = {**cmb, "len_BB": 0.2 * cmb["len_BB"]}
+    for delta, warns in ((1.0, True), (7.0, False)):
+        mp = MAPLensing(_exp(1000, delta=delta, fwhm=1.0, lmin=30), "EB", spec=cmb, Lmax=1000, lmax_unl=1000, sky="flat", n=104,
+                        box=np.radians(9.0), nthreads=2)
+        data, _ = mp.simulate(rng=1)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            for rd in (True, False):
+                mp.rdn0(data=data, spec_res=delensed, edges=np.array([100.0, 500.0, 1000.0]), rd=rd)
+        assert sum("delensing removes" in str(x.message) for x in w) == warns
+
+
+@pytest.mark.medium
+@pytest.mark.parametrize("split", [False, True])
+def test_rdn0_follows_noise_and_cmb_power(split):
+    """With rd_sims the debiased spectrum of data with other noise or CMB power than assumed does not change, on simulations that
+    are not those of the calibration, where the bias itself changes by 4-9%.  With l_split also the coefficient of the signal is fitted."""
+    ld = 1000
+    full = dict(lmax_sim=2000, Lmax_sim=1800)
+    camb = spectra.CambLensing(3200)
+    exp = _exp(ld, delta=3.5, fwhm=1.0, lmin=30)
+    mp = MAPLensing(exp, "EB", spec=camb.spectra(gradgrad=False), Lmax=ld, lmax_unl=1400, sky="flat", n=104, box=np.radians(9.0), nthreads=2)
+    edges = np.array([300.0, 500.0, 700.0, 1000.0])
+    data, pins = zip(*(mp.simulate(rng=k, **full) for k in range(8)))
+    rd = mp.rdn0_sims(range(20, 26), simulate=full, **(dict(l_split=500, cmb=0.05) if split else {}))
+    assert np.all(rd[0]["fid"].phi[-1] == mp.run(*mp.simulate(rng=20, **full)[0]).phi[-1])
+    sims, it = [mp.run(*d, keep_steps=False) for d in data], mp.forecast(camb=camb)
+    cal = mp.calibrate_debias(sims, pins, it=it, edges=edges, rd_sims=rd)
+    assert cal.rd_coef.shape == (2 + split, 3) and np.all(cal.rd_coef_err < 0.2) and np.all(cal.rd_coef[0] == 1) == (not split)
+    # the coefficients of each band follow the simulations that they are fitted to better than the same for all bands
+    check = cal.rd_check
+    rms = {k: np.sqrt(np.mean((check[k] - check["shift"]) ** 2)) for k in ("fit", "common")}
+    applied = [np.mean([cal.delta_rdn0(row[k]) - cal.delta_rdn0(row["fid"]) for row in rd], axis=0) / cal.N_mc for k in check["names"]]
+    assert np.allclose(applied, check["fit"], rtol=1e-8)
+    assert rms["fit"] < 0.005 and rms["fit"] < 0.5 * rms["common"], rms
+    # the jackknife samples are the fits without one simulation, and the errors of the calibration have those of the shift
+    n, x = len(rd), rd[0]["noise_low" if split else "noise"]
+    loo, jk = mp.calibrate_debias(sims, pins, it=it, edges=edges, rd_sims=rd[1:]), cal._rd_coef_jk
+    assert np.allclose(loo.rd_coef, jk[0], rtol=1e-8)
+    assert np.allclose(np.std(jk, axis=0) * np.sqrt(n - 1), cal.rd_coef_err, rtol=1e-8)
+    extra = cal.calibration_covariance(x) - dataclasses.replace(cal, _rd_coef_jk=None).calibration_covariance(x)
+    shifts = [dataclasses.replace(cal, rd_coef=c).delta_rdn0(x) for c in jk]
+    expected = np.cov(shifts, rowvar=False) * (n - 1) ** 2 / n
+    assert np.allclose(extra, expected, rtol=1e-6, atol=1e-6 * np.max(expected))
+    # the error of the noise bias at fixed normalization has that of the coefficients, and that from the calibration simulations, which are in
+    # N_mc and in the reference spectra of the shift: against calibrations without each of them, with the same normalization and coefficients
+    ones, w = dataclasses.replace(cal, _rd_coef_jk=None), cal._band_transfer
+    assert np.allclose(cal.rdn0(x)[1] ** 2 - ones.rdn0(x)[1] ** 2, np.diag(expected), rtol=1e-5, atol=0)
+    B = []
+    for k in range(len(sims)):
+        one = mp.calibrate_debias(sims[:k] + sims[k + 1:], pins[:k] + pins[k + 1:], it=it, edges=edges, rd_sims=rd)
+        power = one._jk_cache
+        N = np.mean(power["ak"] / w ** 2 - 2 * power["xk"] / w + power["ik"], axis=0)
+        B.append(N + dataclasses.replace(one, rd_coef=cal.rd_coef, _rd_cache={**one._rd_cache, "scale": N}).delta_rdn0(x))
+    assert np.allclose(ones.rdn0(x)[1], np.std(B, axis=0) * np.sqrt(len(sims) - 1), rtol=0.1, atol=0)      # (11-46% off without the reference spectra)
+    assert np.allclose(cal._rd_cache["drd_sim"], [cal.delta_rdn0(r) for r in sims], rtol=1e-8, atol=1e-10 * np.max(cal.N_mc))
+    # (with l_split: the noise is higher at high l only)
+    s_n, s_c = np.where(mp.op.ells("dat") < 500, 1.0, np.sqrt(1.1)) if split else np.sqrt(1.1), np.sqrt(1.05)
+    change = {rd: [] for rd in (True, False)}
+    for seed in range(40, 46):
+        ds, _ = mp.simulate(rng=seed, _scale=[(1, 1), (1, s_n), (s_c, 1)], **full)
+        r = [mp.run(*d, keep_steps=False) for d in ds]
+        for k, c in change.items():
+            spec = [cal.debiased_spectrum(x, rd=k) for x in r]
+            c.append([(spec[1] - spec[0]) / cal.N_mc, (spec[2] - spec[0]) / cal.N_mc])
+    with_rd, without = (np.mean(change[k], axis=0) for k in (True, False))
+    assert np.all(without[0] > (0.04 if split else 0.06)) and np.all(without[1] > 0.03)
+    assert np.all(np.abs(with_rd) < 0.015), with_rd
 
 
 @pytest.mark.medium

@@ -405,3 +405,42 @@ def test_failed_preconditioner_is_not_convergence(spec):
             assert not solver(A, lambda r: tuple(a * next(scale) for a in r), b, N)[3][-1] <= 1e-6
     assert _solve_dual_fcg(A, lambda r: r, b, N)[3][-1] <= 1e-6
     assert _solve_dual_pcg(A, lambda r: r, b, N)[3][-1] <= 1e-6
+
+
+def test_capring_masked_projection_and_zero_rz(spec):
+    """CapRingPrecond leaves unobserved pixels unchanged, stays SPD, and falls back to identity if rz0 == 0."""
+    rng = np.random.default_rng(17)
+    lmax = 80
+    C = spectra.matrices(spec, lmax, response="len")[0]
+    beam = gaussian_beam(10.0, lmax, lmin=2)
+    # Square patch inside a polar cap: corners are unobserved on partially observed rings
+    N0 = patch("EB", lmax=lmax, nside=64, radius=10, depth=15.0)
+    th = np.repeat(N0.geom["theta"], N0.geom["nphi"].astype(int))
+    ph = np.concatenate([p0 + 2 * np.pi * np.arange(n) / n for p0, n in zip(N0.geom["phi0"], N0.geom["nphi"])])
+    inside = (np.abs(th * np.cos(ph)) < 7 * DEG) & (np.abs(th * np.sin(ph)) < 7 * DEG)
+    # Rank-1 Q-only on a subset + masked corners
+    w_q = np.where(inside, N0.ninv_P[0], 0.0)
+    w_u = np.where(inside & (th > 3 * DEG), N0.ninv_P[2], 0.0)
+    N = CurvedPixelNoise(N0.geom, lmax, ninv_P=(w_q, w_u), beam_P=beam, fields="EB", wpix=N0.wpix, nthreads=1)
+    M = CapRingPrecond(N, C, "EB")
+    assert not M.even and np.any(~M._obs)
+    r = tuple(rng.standard_normal(N.npix) for _ in range(2))
+    out = M.apply_dual_bj(r, maxiter_in=80)
+    assert M.inner <= 15
+    for c in range(2):
+        np.testing.assert_array_equal(out[c][~M._obs[c]], r[c][~M._obs[c]])
+    # Symmetry and strict positivity on a vector supported on both observed and unobserved pixels
+    r2 = tuple(rng.standard_normal(N.npix) for _ in range(2))
+    out2 = M.apply_dual_bj(r2, maxiter_in=80)
+    assert N.pix_dot(r, out) > 0
+    assert abs(N.pix_dot(r, out2) - N.pix_dot(r2, out)) < 1e-2 * abs(N.pix_dot(r, out))
+    # rz0 == 0 on nonzero observed r falls back to identity in both CapRingPrecond and CapFlatPrecond
+    M.solve = lambda x: np.zeros_like(x)
+    out_z = M.apply_dual_bj(r)
+    for a, b in zip(out_z, r):
+        np.testing.assert_array_equal(a, b)
+    F = CapFlatPrecond(N, C, C, "EB")
+    F._M = lambda x: [None if a is None else np.zeros_like(a) for a in x]
+    out_f = F.apply_dual_bj(r)
+    for a, b in zip(out_f, r):
+        np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)

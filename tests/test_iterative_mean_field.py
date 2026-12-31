@@ -507,7 +507,8 @@ def test_response_without_mean_field_warns():
         assert np.all(np.isfinite(mp.expected_response()))
 
 
-@pytest.mark.parametrize("fields,noise,cg_method", [("T", 5, "auto"), ("EB", 3, "auto"), ("EB", 20, "whitened")])
+@pytest.mark.parametrize("fields,noise,cg_method", [("T", 5, "auto"), ("EB", 20, "whitened"),
+                                                    pytest.param("EB", 3, "auto", marks=pytest.mark.medium)])
 def test_tolerance_of_mean_field_simulations(cmb, fields, noise, cg_method):
     """The looser tolerance of the phi = 0 mean-field simulations changes them by much less than their Monte Carlo noise,
     and the filter of the solver is used with its own method when none is given."""

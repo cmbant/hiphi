@@ -165,7 +165,9 @@ class FlatSkyBiases:
         """Grid q = dl * integers (n x n, FFT ordering); points where both l1 = L/2 + q and l2 = L/2 - q are within
         the band.  Returns flat indices and, for l1 and l2: components, interpolation index and weight, phase."""
         k = np.fft.fftfreq(n, 1.0 / n) * dl
-        qx, qy = np.meshgrid(k, k, indexing="ij")
+        # |q| = |l1 - l2| / 2 is in the band too, so only these rows and columns of the grid can have points
+        sel = np.flatnonzero(np.abs(k) < self.lmax + 0.5 + dl / 2 + self.shift)
+        qx, qy = np.meshgrid(k[sel], k[sel], indexing="ij")
         Lf = L + self.shift
         out = []
         ok = None
@@ -176,13 +178,14 @@ class FlatSkyBiases:
             good = (t > -1) & (t < self.lmax + 0.5 + dl / 2)
             ok = good if ok is None else ok & good
             out.append((lx, ly, r, t))
-        idx = np.flatnonzero(ok)
+        inside = np.flatnonzero(ok)
         res = []
         for lx, ly, r, t in out:
-            lx, ly, r, t = lx.ravel()[idx], ly.ravel()[idx], r.ravel()[idx], t.ravel()[idx]
+            lx, ly, r, t = lx.ravel()[inside], ly.ravel()[inside], r.ravel()[inside], t.ravel()[inside]
             e = np.where(r > 0, (lx + 1j * ly) / np.where(r > 0, r, 1.0), 1.0)
             res.append(dict(x=lx, y=ly, t=t, w=dl, e=e))
-        return idx, res[0], res[1]
+        i, j = np.divmod(inside, max(len(sel), 1))
+        return sel[i] * n + sel[j], res[0], res[1]
 
     @classmethod
     def _at(cls, a, p, cut=True):
@@ -635,6 +638,22 @@ class FlatSkyBiases:
             out[:, 0, nh:] += src[:, 0, :]
             out[:, 1:, nh:] += src[:, :0:-1, :]
 
+    def _n0_model(self, top):
+        """(N0_x N0_y)^(1/2), unnormalized, for L = 0..top and uncorrelated data maps with the inverse of the filters (of the norm of
+        their column of each field) as spectra: a smooth function with the steep dependence of N1 on L, zero only for an estimator that
+        vanishes"""
+        from ..fullsky import FullSkyBiases
+        out = 1.0
+        for e in {id(e): e for e in (self.x, self.y)}.values():
+            F = np.reshape(e.F, (-1,) + np.shape(e.F)[-3:])
+            C = np.zeros((len(F),) + F.shape)
+            for k, f in enumerate(F):
+                d = np.sqrt(np.sum(np.abs(f) ** 2, axis=1))
+                np.einsum("lii->li", C[k, k])[...] = np.divide(1.0, d, out=np.zeros_like(d), where=d > 0)
+            n0 = FullSkyBiases(e, e, C if len(F) > 1 else C[0, 0], C[0, 0], top).N0u().real
+            out = out * np.maximum(n0, 0.0)
+        return out if self.x is self.y else np.sqrt(out)
+
     def N1u(self, clpp, matrix=False, Lmax=None, Lpmax=None, Lswitch=30, nodes=None, dl=None, verbose=False, method=None,
             _Lmin=0, **kw):
         """Unnormalized flat-sky N1 for L = 0..Lmax (complex in general; default Lmax = self.Lmax), and with
@@ -672,22 +691,6 @@ class FlatSkyBiases:
             raise ValueError(f"{sorted(kw)} are for method='two-centre'")
         dl_points, dl = (10.0, 5.0) if dl is None else (dl, dl)
 
-        def noise(top):
-            """(N0_x N0_y)^(1/2), unnormalized, for uncorrelated data maps with the inverse of the filters (of the norm of
-            their column of each field) as spectra: a smooth function with the steep dependence of N1 on L, zero only for an estimator that
-            vanishes"""
-            from ..fullsky import FullSkyBiases
-            out = 1.0
-            for e in {id(e): e for e in (self.x, self.y)}.values():
-                F = np.reshape(e.F, (-1,) + np.shape(e.F)[-3:])
-                C = np.zeros((len(F),) + F.shape)
-                for k, f in enumerate(F):
-                    d = np.sqrt(np.sum(np.abs(f) ** 2, axis=1))
-                    np.einsum("lii->li", C[k, k])[...] = np.divide(1.0, d, out=np.zeros_like(d), where=d > 0)
-                n0 = FullSkyBiases(e, e, C if len(F) > 1 else C[0, 0], C[0, 0], top).N0u().real
-                out = out * np.maximum(n0, 0.0)
-            return out if self.x is self.y else np.sqrt(out)
-
         def join(kn, values, scale, L):
             """The values at the multipoles kn (first axis), joined by a cubic spline in units of scale at the multipoles L"""
             if len(kn) == len(L):
@@ -698,7 +701,7 @@ class FlatSkyBiases:
         if points and (Lswitch == 0 or Lswitch <= Lmax):
             from ..hybrid import l_nodes
             top = max([Lmax] + anchors)
-            scale, L0 = noise(top), max(Lswitch, _Lmin)
+            scale, L0 = self._n0_model(top), max(Lswitch, _Lmin)
             res = np.zeros(top + 1, complex)
             mat = np.zeros((top + 1, Lp + 1), complex) if matrix else None
             L = np.arange(L0, top + 1)[scale[L0:] > 0]              # the others are zero
@@ -726,7 +729,7 @@ class FlatSkyBiases:
             Ltop = max([len(Llo) - 1] + anchors)
             # sum |h_t h_u| carries the steep dependence on L (L(L+1) for lensing)
             from ..fullsky.biases import _h
-            scale = (scale if anchors else noise(Ltop)) if points else sum(
+            scale = (scale if anchors else self._n0_model(Ltop)) if points else sum(
                 (np.abs(_h(t, Ltop + 1) * _h(u, Ltop + 1)) for t in self.x.terms for u in self.y.terms), np.zeros(Ltop + 1))
             if nodes is None:
                 standard = all(getattr(e, "standard", False) for e in (self.x, self.y))
@@ -776,6 +779,43 @@ class FlatSkyBiases:
             mat = mat.real if matrix else None
         return (res, mat) if matrix else res
 
+    def _grid_size(self, dl, Lp):
+        """Side of the grid of N1u_points, of spacing dl, for lens multipoles to Lp"""
+        return ducc0.fft.good_size(int((2 * (self.lmax + 2) + Lp + 2) / dl) + 2)
+
+    def _rings(self, n, dl, Lp, Lp_dense, Lp_step):
+        """Points on rings of lens wavevectors for the average over their direction (N1u_points): the multipoles and radii of
+        the rings, the ring of each point, its k_i k_j / k^2 (with the weight of the average) and coordinates for the non-uniform FFT."""
+        Lr = np.unique(np.concatenate([np.arange(min(Lp_dense, Lp) + 1), np.arange(Lp_dense, Lp, Lp_step), [Lp]]))
+        rad = Lr + self.shift
+        # points per ring: more than the angular bandwidth r |x|_max, |x|_max = sqrt(2) pi / dl at the grid corners
+        nph = np.ceil(rad * np.sqrt(2) * np.pi / dl).astype(int) + 16
+        ring = np.repeat(np.arange(len(Lr)), nph)
+        ph = 2 * np.pi * (np.concatenate([np.arange(m) for m in nph]) + 0.5) / nph[ring]
+        kh = np.stack([np.cos(ph), np.sin(ph)])
+        coord = np.ascontiguousarray((kh * rad[ring] * (2 * np.pi / (n * dl))).T)
+        khkh = np.stack([kh[0] ** 2, kh[0] * kh[1], kh[1] ** 2]) / (nph[ring] * float(n) ** 2)
+        return Lr, rad, ring, khkh, coord
+
+    def _lens_kernel(self, cl, n, dl, Lp_dense=40, Lp_step=4, eps=1e-7):
+        """The transform of L'_i L'_j C^phiphi_L' (xx, xy, yy) to the real-space grid of N1u_points: (3, n, n), real to eps.
+        The exact adjoint of the average on rings and spline of the matrix, so that N1u = matrix @ cl (to ~1e-15)."""
+        Lp = len(cl) - 1
+        Lr, rad, ring, khkh, coord = self._rings(n, dl, Lp, Lp_dense, Lp_step)
+        Lc = np.arange(Lp + 1) + self.shift
+        wL = (2 * np.pi * Lc ** 3 / dl ** 2) * cl
+        if len(Lr) >= 4:
+            tk = make_interp_spline(rad, np.zeros(len(rad)), k=3, bc_type="not-a-knot").t
+            wr = spsolve(BSpline.design_matrix(rad, tk, 3).T.tocsc(), BSpline.design_matrix(Lc, tk, 3).T @ wL)
+        elif len(Lr) > 1:
+            wr = np.array([CubicSpline(rad, np.eye(len(Lr))[i])(Lc) @ wL for i in range(len(Lr))])
+        else:
+            wr = wL
+        K = np.empty((3, n, n), complex)
+        ducc0.nufft.nu2u(points=np.ascontiguousarray((khkh * wr[ring]).astype(complex)), coord=coord, forward=False, out=K,
+                         epsilon=eps, nthreads=self.nt, fft_order=True)
+        return K
+
     def N1u_points(self, Ls, clpp, dl=5.0, Lpmax=None, matrix=False, Lp_dense=40, Lp_step=4, eps=1e-7):
         """Unnormalized N1 at the integer multipoles Ls (array), and with matrix=True also its derivative with
         respect to C^phiphi_L' (array (len(Ls), Lpmax + 1), real for an auto spectrum, with N1 = matrix @ clpp).
@@ -795,41 +835,22 @@ class FlatSkyBiases:
         cl = clpp[:Lp + 1].copy()
         cl[0] = 0.0                  # a lens monopole does not deflect
         out = np.zeros(len(Ls), complex)
-        mat = np.zeros((len(Ls), Lp + 1), complex)
+        mat = np.zeros((len(Ls), Lp + 1), complex) if matrix else None
         na = len(self.act)
         if na == 0 or len(Ls) == 0:
             return (out, mat) if matrix else out
-        n = ducc0.fft.good_size(int((2 * (self.lmax + 2) + Lp + 2) / dl) + 2)
+        n = self._grid_size(dl, Lp)
         nh = n // 2 + 1
-        Lr = np.unique(np.concatenate([np.arange(min(Lp_dense, Lp) + 1), np.arange(Lp_dense, Lp, Lp_step), [Lp]]))
-        rad = Lr + self.shift
-        # points per ring: more than the angular bandwidth r |x|_max, |x|_max = sqrt(2) pi / dl at the grid corners
-        nph = np.ceil(rad * np.sqrt(2) * np.pi / dl).astype(int) + 16
-        ring = np.repeat(np.arange(len(Lr)), nph)
-        ph = 2 * np.pi * (np.concatenate([np.arange(m) for m in nph]) + 0.5) / nph[ring]
-        kh = np.stack([np.cos(ph), np.sin(ph)])
-        coord = np.ascontiguousarray((kh * rad[ring] * (2 * np.pi / (n * dl))).T)
-        khkh = np.stack([kh[0] ** 2, kh[0] * kh[1], kh[1] ** 2]) / (nph[ring] * float(n) ** 2)
-        Lc = np.arange(Lp + 1) + self.shift
         same = self.x is self.y
         norm = (dl ** 2 / (2 * np.pi) ** 2) ** 2
         if not matrix:
-            # Exact adjoint of u2nu + CubicSpline via one nu2u before the L loop (matches matrix=True @ cl to ~1e-15).
-            wL = (2 * np.pi * Lc ** 3 / dl ** 2) * cl
-            if len(Lr) >= 4:
-                tk = make_interp_spline(rad, np.zeros(len(rad)), k=3, bc_type="not-a-knot").t
-                wr = spsolve(BSpline.design_matrix(rad, tk, 3).T.tocsc(), BSpline.design_matrix(Lc, tk, 3).T @ wL)
-            elif len(Lr) > 1:
-                wr = np.array([CubicSpline(rad, np.eye(len(Lr))[i])(Lc) @ wL for i in range(len(Lr))])
-            else:
-                wr = wL
-            K_buf = np.empty((3, n, n), complex)
-            ducc0.nufft.nu2u(points=np.ascontiguousarray((khkh * wr[ring]).astype(complex)), coord=coord,
-                             forward=False, out=K_buf, epsilon=eps, nthreads=self.nt, fft_order=True)
+            K_buf = self._lens_kernel(cl, n, dl, Lp_dense, Lp_step, eps)
             K_phi = np.ascontiguousarray(K_buf.real) if same else K_buf
             del K_buf
             plan = None
         else:
+            Lr, rad, ring, khkh, coord = self._rings(n, dl, Lp, Lp_dense, Lp_step)
+            Lc = np.arange(Lp + 1) + self.shift
             plan = ducc0.nufft.plan(nu2u=False, coord=coord, grid_shape=(n, n), epsilon=eps, nthreads=self.nt,
                                     fft_order=True)
             K_phi = None

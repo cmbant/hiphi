@@ -204,8 +204,8 @@ def _import_camb():
             raise
         raise ModuleNotFoundError("camb is needed to compute spectra: pip install camb, or "
                                   "pass your own spectra (spec=)", name="camb") from e
-    if _version_tuple(camb.__version__) < (2, 1, 0):
-        raise ImportError(f"CAMB 2.1.0 or later is needed to compute spectra (installed: {camb.__version__}): pip install -U camb")
+    if _version_tuple(camb.__version__) < (2, 1, 1):
+        raise ImportError(f"CAMB 2.1.1 or later is needed to compute spectra (installed: {camb.__version__}): pip install -U camb")
     return camb
 
 
@@ -270,6 +270,36 @@ def _spectra_from_results(res, lmax, full_sky, clpp_res=None, gradgrad=True):
     return out
 
 
+def lensing_changes(spec, lmax, weights):
+    """Changes of the lensed gradient and lensed spectra to first order in those of the lensing spectrum, d ln C^phiphi_L =
+    weights[b, L], for the same unlensed CMB: a dict with the keys grad_*, perp_* and len_* of spec (as from camb_spectra),
+    of raw C_l, arrays (lmax + 1, len(weights)).  Uses CAMB's derivatives of the spectra on the full sky."""
+    _import_camb()
+    from camb.correlations import lensed_cl_derivatives, lensed_gradient_cl_derivatives
+    missing = [k for k in ("unl_TT", "unl_EE", "unl_TE", "pp") if k not in spec]
+    if missing:
+        raise ValueError(f"the spectra have no {', '.join(missing)}, needed for the derivatives in the lensing spectrum")
+    if "pp_res" in spec:
+        raise ValueError("the derivatives in the lensing spectrum are for the lensed CMB, not for partially delensed spectra")
+    n = min(max(lmax + 1000, 2500) + 1, *(len(spec[k]) for k in ("unl_TT", "unl_EE", "unl_TE", "pp")))
+    if n <= lmax:
+        raise ValueError(f"the unlensed spectra end at {n - 1} < lmax = {lmax}")
+    L = np.arange(len(spec["pp"]), dtype=float)
+    D = L * (L + 1) / (2 * np.pi)
+    unl = np.zeros((n, 4))
+    for i, k in ((0, "unl_TT"), (1, "unl_EE"), (3, "unl_TE")):
+        unl[:, i] = D[:n] * spec[k][:n]
+    w = np.zeros((len(weights), len(L)))
+    m = min(len(L), np.shape(weights)[1])
+    w[:, :m] = np.asarray(weights)[:, :m]
+    args = (unl, L * (L + 1) * D * spec["pp"])
+    kw = dict(lmax=n - 1, lmax_phi=len(L) - 1, lmax_lensed=lmax, bin_weights=w)
+    raw = np.divide(1.0, D[:lmax + 1], out=np.zeros(lmax + 1), where=L[:lmax + 1] > 1)[:, None]
+    g, c = (f(*args, **kw) * raw for f in (lensed_gradient_cl_derivatives, lensed_cl_derivatives))
+    return dict(grad_TT=g[0], grad_EE=g[1], grad_BB=g[2], grad_TE=g[4], perp_EB=-g[3] / 2, perp_TB=-g[5],
+                len_TT=c[0], len_EE=c[1], len_BB=c[2], len_TE=c[3])
+
+
 class CambLensing:
     """A CAMB model kept to compute spectra with a modified lensing spectrum, e.g. of a partially delensed CMB:
     spectra(clpp_res) is the dict of camb_spectra with the lensed, gradient and gradient-gradient spectra lensed by
@@ -299,7 +329,7 @@ def _camb_build_id():
 
 
 def camb_spectra(lmax, pars=None, cache=True, lens_potential_accuracy=None, full_sky=True, **kw):
-    """Spectra from CAMB (requires camb 2.1.0 or later) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
+    """Spectra from CAMB (requires camb 2.1.1 or later) to lmax, in muK^2: dict with unl_TT, unl_EE, unl_TE, len_TT,
     len_EE, len_BB, len_TE, grad_TT, grad_EE, grad_BB, grad_TE, perp_EB, perp_TB (module docstring), pp (C^phiphi_L),
     kk (C^kappakappa_L) and gradgrad: the lensed gradient-gradient spectra ((lmax + 1, 12), the exact second-order
     response used by FlatN2).

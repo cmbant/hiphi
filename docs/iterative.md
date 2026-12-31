@@ -239,14 +239,103 @@ cl_kk_hat = cal.debiased_spectrum(res)                 # calibrated total noise 
 - With `mode="paired"` on a mask there is also `cal.mean_power`, the power of the common mean of the estimates, which is not in
   `N_mc` or `cal.rdn0(res)`. `cal.debiased_spectrum(res)` subtracts everything, so prefer it to combining the parts.
 - Bands must not include modes where the reference filter vanishes together with others.
-- `cal.rdn0(res)` is that total noise with a realization-dependent shift from the delensed fields of the data, at no extra
-  cost, and its error. The shift alone is `cal.delta_rdn0(res)`, with zero mean over the calibration simulations.
+- `cal.rdn0(res)` is that total noise with a [realization-dependent shift](#realization-dependent-noise-of-the-map-estimate), and
+  its error at fixed normalization, with that of the shift (so not `cal.N_mc_err`). For the error of the spectrum use `cal.calibration_covariance(res)`.
 - `mp.run(..., keep_steps=False)` keeps only the last estimate of each run, to save memory.
 - `cal.calibration_covariance(res)` and `cal.calibration_error(res)` are the uncertainty from the finite number of
   simulations.
 - The simulations need the full lensing power of the sky. `mp.simulate` stops the lenses at `mp.Lmax` and the unlensed
   CMB at `mp.lmax_unl` unless told otherwise as above, which makes N0 about 6% too low for EB at 3 muK-arcmin with lmax
   = Lmax = 1000. Simulated data that the calibration is applied to need the same bands.
+
+### Realization-dependent noise of the MAP estimate
+
+`cal.delta_rdn0(res)` follows the noise bias with the power of the observed CMB and noise. It removes most of the bias from noise that is not
+that of the simulations (all of it to first order in the linear model below; 84-96% in the simulations of the table), and scatter that is correlated between bands. This makes the spectrum robust to the noise, but not more precise (see below). It uses the final Wiener-filtered fields of the same run, at no cost: the power of the delensed T and E modes
+(`res.xwf`), and of the B modes that are left after delensing (`res.xbar`). With `N0[r_S, r_B]` the N0 of the model `it` when the T and E modes (B modes)
+in the residual-lensed covariance have `r_S` (`r_B`) times the power, where `r(l)` is the power measured in `res` relative to its mean over
+the calibration simulations,
+
+```
+delta_rdn0 = N_mc (c_S (t_S - <t_S>) + c_B (t_B - <t_B>)),    t_S = N0[r_S, 1] / N0,    t_B = (N0[r_S, r_B] - N0[r_S, 1]) / N0
+```
+
+with averages over the calibration simulations. TE is taken to change with TT and EE. There are no simulations at the lenses of the estimate as in
+the estimator of Legrand & Carron (2022, 2023), `4 <ds> - 2 <ss>`.
+
+**The coefficients are 1** unless they are calibrated. This is the result of a linear model of the MAP estimate (known E modes, neglecting terms of
+the order of N1). There is no factor for the feedback of delensing, `N0` to residual lenses to residual B modes, since the power of `xbar` already
+includes it. The rms change of the debiased spectrum over bands, in % of C + N, for data that differ from the simulations (flat sky, temperature
+noise and beam, `lmax_unl = lmax + 400`):
+
+| | shift | noise +10% | CMB power +0.5% | C^phiphi +10% |
+|---|---|---|---|---|
+| EB, 1.55 muK-arcmin, 30', lmax 1000 | none | 5.8 | 0.25 | 4.9 |
+| | coefficients 1 | 0.4 | 0.04 | 1.0 |
+| | `rd_sims` | 0.2 | 0.04 | 0.7 |
+| TEB, 6 muK-arcmin, 1.4', lmax 4000 (T 3000) | none | 3.0 | 0.6 | 0.35 |
+| | coefficients 1 | 0.3 | 0.07 | 0.3 |
+| | `rd_sims` | 0.1 | 0.07 | 0.3 |
+| TEB, 2.2 muK-arcmin, 1.2', lmax 4000 (T 3000) | none | 4.0 | 0.4 | 0.5 |
+| | coefficients 1 | 0.15 | 0.05 | 0.3 |
+| | `rd_sims` | 0.1 | 0.05 | 0.3 |
+| EB, 3.5 muK-arcmin, 1', lmax 1200 | none | 6.8 | 0.3 | 1.9 |
+| | coefficients 1 | 1.1 | 0.02 | 0.5 |
+| | `rd_sims` | 0.1 | 0.02 | 0.3 |
+| EB, 0.7 muK-arcmin, 1', lmax 2000 | none | 3.1 | 0.2 | 1.8 |
+| | coefficients 1 | 0.45 | 0.02 | 0.4 |
+| | `rd_sims` | 0.1 | 0.02 | 0.2 |
+
+**Calibration of the coefficients.** With `lmax_unl > lmax`, as it should be, the E modes beyond lmax are not observed but inferred from the B modes. More
+B power than expected then raises their amplitude and that of the lenses, and so the response: a relative change `d ln W` changes the normalized spectrum by
+`2 (C + N) d ln W`, which matters where `N >> C`. For EB at 3.5 muK-arcmin and lmax 1200 `c_B` is 1.0 with `lmax_unl = lmax`, and 1.1-1.3 with
+`lmax_unl` 200-800 higher. If the E modes at lmax are well above the noise (a low lmax for the depth, unlike the first three cases of the table), measure
+`c_B` in each band on a few simulations with 10% more noise at the same lenses and random phases, also as a check if the noise is known to a few per cent only:
+
+```python
+# for each seed two runs, with the options of those of the data; other seeds than for `sims`, as the errors are for independent simulations
+rd_sims = mp.rdn0_sims(range(200, 208), simulate=full, n_iter=8)
+cal = mp.calibrate_debias([mp.run(*d, n_iter=8) for d, _ in sims], [p for _, p in sims], it=mp.forecast(), edges=edges, rd_sims=rd_sims)
+cal.rd_parts, cal.rd_coef, cal.rd_coef_err                            # ("signal", "B"), c_S and c_B in each band, and errors
+cal.rd_check                                                          # changes of the spectrum in rd_sims, and those with the coefficients
+```
+
+- `l_split=` changes the noise below and above that multipole in separate runs, with a coefficient of B for each (isotropic noise). With one
+  coefficient a change of the noise at high l only is corrected too little, and one at low l only too much. Use it if the shape of the noise is uncertain.
+- For temperature alone the signal part is the only one, and its coefficient is fitted: use `cmb=` where the noise is well below the CMB.
+- `cmb=0.05` adds a run with 5% more CMB power (the step of the derivative: use the same for any size of the error), to fit `c_S` too. It is not
+  needed for CMB spectra known to a per cent.
+- For an lmax that is much too low (300 at 5 muK-arcmin, 1200 at 0.7) the response depends strongly on the noise, and `c_B` is 1.5-3: the bias is
+  still removed, but the scatter of the spectrum increases. There is a warning if it is far from 1.
+- With the wrong noise the shift corrects the spectrum, not the estimate, which is no longer optimal. For large changes make new simulations.
+- The shift uses spectra averaged over the observed sky, so it corrects for the wrong level or spectrum of the noise, but not for the wrong pattern on the sky.
+  In a test with a mask and varying depth (EB, about 3 muK-arcmin, lmax 1000), an error of the pattern of 22% (rms) that follows the depth changes the
+  spectrum by 5-7% of N at L < 400, of which 3-6% is left with the shift. The simulations need the right noise map.
+- The calibration simulations must be MAPResults (the shift needs their fields), not arrays of `phi`: otherwise it is zero, with a warning.
+
+**In a likelihood.** For given E modes the mean of `|phi_hat|^2` is C^phiphi less the posterior variance, which depends on the power of the E modes that
+are there: the signal part follows this, with a smaller change of the B part of the opposite sign. The inverse of the curvature of the posterior at the MAP point does
+the same (for 5% more CMB power at 3.5 muK-arcmin it leaves at most 0.4 of 4.3% of N at L > 200, both parts of the shift -0.2 to -0.4%, and the signal part alone -0.7 to -0.8%), but it is no substitute for the B part: with 10% more noise it makes the error larger, not smaller. The B part removes from the
+spectrum most of what is degenerate with the noise spectrum. If the noise is known this loses the information in the power of the lensing B modes
+(the dependence of N0 on C^phiphi), and the error of the lensing amplitude, for a likelihood with the full dependence of each spectrum on C^phiphi, is
+
+| | error with the shift / without | bias without shift, 1% more noise | with the shift |
+|---|---|---|---|
+| EB, 1.55 muK-arcmin, 30', lmax 1000 | 1.39 +- 0.12 | 0.7 sigma | 0.05 sigma |
+| EB, 3.5 muK-arcmin, 1', lmax 1200 | 1.11 +- 0.07 | 2.2 sigma | 0.45 sigma |
+| TEB, 6 muK-arcmin, 1.4', lmax 4000 (T 3000) | 1.03 +- 0.04 | 1.8 sigma | 0.2 sigma |
+| TEB, 2.2 muK-arcmin, 1.2', lmax 4000 (T 3000) | 0.97 +- 0.04 | 2.7 sigma | 0.1 sigma |
+
+(coefficients of 1, bands weighted by response / variance, sigma scaled to 40% of the sky, noise error the same at all l, scaled from 10%; the simulations of the first
+two rows are described in [validation](validation.md)). The signal part alone changes the error by less than 10%. If the noise is known well enough,
+the spectrum without the shift and the power of `xbar`, as extra data with their dependence on C^phiphi, recover the information.
+
+The shift also follows most of the change of N0 with C^phiphi, through the residual B modes (last column of the table: the change of the spectrum less that of the
+lenses). So do not add the full derivative of N0 to the model of a spectrum debiased in this way, but do include what is left: up to about 1% of N for 10%
+more lensing, which is not small compared to C^phiphi in bands dominated by noise. For the amplitude it adds 7-18% to the response in the last three cases
+above, and 20-80% in the first, depending on the weights of the bands dominated by noise. Measure it on simulations with other lenses, with the bands and weights
+of the analysis. Without the shift the full derivative must be there: see
+[the dependence on C^phiphi](biases.md#model-of-iterative-reconstruction).
 
 **Without MAP simulations.** For isotropic noise the model of
 [IterativeLensing](biases.md#model-of-iterative-reconstruction) gives the response, N0 and N1:
@@ -260,7 +349,9 @@ cl_kk = res.debiased_spectrum(mp.map_wiener(it=it), rdn0=rdn0, n1=n1, edges=edge
 ```
 
 This is adequate for noise of 5 muK-arcmin or more, or in bands dominated by the signal. For deep polarization, low lmax
-or varying depth use the calibration.
+or varying depth use the calibration. The realization-dependent part here is from the spectra of the data before delensing. For
+deep polarization these are dominated by the lensed B modes, whose scatter it then adds to the spectrum although delensing removes most of
+them: there is a warning if it removes more than 30%, and `res.rdn0(it=it, edges=edges, rd=False)` is the N0 without it.
 
 **Mean-field noise.** `res.mf_noise_bias()` is a linear estimate of the bias from the Monte Carlo noise of the mean
 field, and `res.split_half_mf(data)` runs two MAP solves with independent halves of it.

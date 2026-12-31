@@ -291,7 +291,7 @@ class CapFlatPrecond:
                 p = [None if u is None else u + np.float32(new / rz) * v for u, v in zip(z, p)]
                 rz = new
                 self.inner += 1
-        elif rz0 < 0:
+        else:
             x = r
         out = [np.array(a, float) for a in r_pix]             # (unobserved pixels: unchanged)
         if "T" in self.fields:

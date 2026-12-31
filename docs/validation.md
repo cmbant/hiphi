@@ -10,6 +10,81 @@ What the results were compared with, and how well they agree. Most of these are 
   Wigner-3j evaluation.
 - `test_flat_twocentre.py`: flat-sky N1 at all L against the calculation for each multipole.
 - `test_n32.py`: the N^(3/2) pair term against lattice sums.
+- `test_derivatives.py`: the derivatives of the response and N1 in the CMB spectra against differences of the same
+  calculations. For a wide band and lmax 250, dN1 of `cmb_derivatives` agrees with that of the accurate N1 to 0.03% rms
+  of its largest value at L > 20, and is 7-10% off at L = 2. At lmax 2000 (6 muK-arcmin), for the change of the spectra
+  with cosmological parameters (as in the table below), the error of dN1 / N1 is at most 0.14% of its largest value for T and 0.05%
+  for GMV; for single bands of 25-50 multipoles it is mostly 1-4%.
+- `test_derivatives.py` also checks the small dipole response of TB and EB under an overall rescaling of the
+  gradient spectra, and that projecting inside the Wigner integral agrees with binning the full matrices.
+- `test_likelihood.py` compares `LikelihoodData.theory` with a recomputation of the response and N1 (`flat=True`)
+  for the same estimator on a changed sky. It also checks the TE dependence of TB and propagation of a measured
+  CMB mean and covariance (as in [Planck 2018 VIII](https://arxiv.org/abs/1807.06210)).
+
+For the cosmology test, change (Omega_c h^2, H0) from (0.122, 67.5) to (0.1244, 66.6). The table gives the largest absolute
+fractional error over the four bands with edges 8, 40, 100, 200, 301, relative to the recomputed bandpowers. It uses
+6 muK-arcmin, 1.4 arcmin FWHM and l = 20–300. T is the automated test and GMV a separate run with the same cuts.
+
+| Estimator | C^kappakappa alone | Linear correction with clkk to L = 600 | Linear correction with clkk to L = 300 |
+|---|---:|---:|---:|
+| T | 2.35% | 0.096% | 0.86% |
+| GMV | 3.42% | 0.14% | 0.15% |
+
+The last column holds the higher lens modes in N1 fixed. The error for GMV is mostly the second-order term
+dC^kappakappa dln|R|^2, and is 0.11% also with the changes of the gradient spectra themselves. These numbers test the
+linearization and the changes of the gradient spectra. They do not test the absolute accuracy of the fiducial N1 or a
+survey pipeline.
+
+Lensed and gradient spectra differ more in the damping tail (by 8% for TT at l = 3000). The next table has the largest
+error of the complete `LikelihoodData.theory`, with N1, at lmax 3500 (separate runs, bands in L = 8–1000, l >= 30, 1.4
+arcmin FWHM), without and with `dgrad_dkk`. The last columns also have the second-order term dC^kappakappa dln|R|^2,
+which is not in `theory`.
+
+| Change | T, 6 muK-arcmin: lensed spectra alone | with `dgrad_dkk` | and second order | EB, 1 muK-arcmin: lensed alone | with `dgrad_dkk` | and second order |
+|---|---:|---:|---:|---:|---:|---:|
+| (Omega_c h^2, H0) as above | 0.22% | 0.01% | 0.01% | 0.09% | 0.05% | 0.01% |
+| H0 + 1 | 0.12% | 0.07% | 0.05% | 0.03% | 0.02% | 0.01% |
+| C^phiphi + 10%, same unlensed CMB | 0.53% | 0.11% | 0.004% | 0.23% | 0.14% | 0.05% |
+| A_s + 5% | 0.50% | 0.71% | 0.26% | 0.62% | 0.67% | 0.21% |
+
+For GMV at 6 muK-arcmin the errors with `dgrad_dkk` are 0.02%, 0.04%, 0.22% and 0.62%, instead of 0.15%, 0.07%, 0.39% and 0.47%.
+
+The derivatives of `lensing_derivatives` agree with central differences of CAMB's spectra and of the response to 0.2% of
+the largest value, and those of N1 for T and EB (lmax 2000 and 1500) to 1-2% (the perpendicular spectra are fixed in N1).
+
+The covariance was compared with flat-sky simulations (10 degree box, l = 100–3500, 1.4 arcmin FWHM, weights 2L + 1),
+with RDN0 and the measured CMB spectra of each: 1300-4000 maps per case, in pairs with the same lenses. The bands are L =
+60–199, 200–399, 400–699 and 700–1000. The table has the variance in units of that of `d.cov` (errors 0.03-0.05), the largest
+correlation of two bands, and the error of the amplitude of C^kappakappa in units of that from `d.cov` (errors 0.01-0.02).
+
+| | T, 6 muK-arcmin | GMV, 6 muK-arcmin | EB, 1 muK-arcmin |
+|---|---:|---:|---:|
+| Theory CMB: variance | 1.03, 1.12, 1.23, 1.23 | 0.91, 1.10, 1.11, 1.10 | 0.97, 1.22, 1.31, 1.31 |
+| Largest correlation | 0.15 | 0.12 | 0.28 |
+| Error of the amplitude | 1.23 | 1.15 | 1.33 |
+| Measured CMB: variance | 1.08, 1.08, 1.20, 1.20 | 1.12, 1.08, 1.10, 1.08 | 1.05, 1.15, 1.13, 1.19 |
+| Largest correlation | 0.13 | 0.10 | 0.19 |
+| Error of the amplitude | 1.19 | 1.13 | 1.18 |
+| Error from `d.cov + d.cov_cmb` (theory CMB) | 1.05 | 1.05 | 1.19 |
+
+"Measured CMB" is the bandpowers less `cmb_correction` of the spectra of the same map. The correlation of the amplitude
+with this correction is 0.26, 0.19 and 0.46 before it is subtracted, and 0.00, -0.12 and -0.04 after.
+
+The excess was compared for T with calculations of single terms, in units of `d.cov`, for the last two bands and their covariance:
+
+| Term | 400–699 | 700–1000 | between them |
+|---|---:|---:|---:|
+| Simulations with theory CMB, less `d.cov` | 0.23 | 0.23 | 0.19 |
+| Realized CMB in the response and N1 | 0.04 | 0.03 | 0.03 |
+| Gaussian CMB (15000 Gaussian maps after RDN0) | 0.02 | 0.04 | 0.03 |
+| Lens mode and noise (type B) | 0.04 | 0.03 | 0.04 |
+| Noise correlated by the lenses | 0.02 | 0.02 | 0.02 |
+| Sample variance of the lenses in N1 | 0.01 | 0.01 | 0.01 |
+
+These add up to 55-70% of the excess (the errors of the simulations are 0.02-0.03). The others were not calculated. The covariance of maps with the same
+lenses, which has the sample variance of the lenses alone, agrees with the prediction within the errors, so the rest is not a
+function of the lenses alone. At lmax 2000 the excess for EB at 1 muK-arcmin is larger: 57% with the measured
+CMB spectra at L = 400–1000.
 
 ## Other codes
 
@@ -24,6 +99,7 @@ checkout).
 | [falafel](https://github.com/simonsobs/falafel) | estimators on maps | round-off |
 | [lensitbiases](https://github.com/NextGenCMB/lensitbiases) | flat-sky response and N1 | `test_lensitbiases.py` |
 | [qescov](https://github.com/carronj/qescov) | temperature N1; full-sky Gaussian bispectrum against the flat-sky `T0` | 0.4% (`T0`, sides >= 100) |
+| [Cobaya](https://github.com/CobayaSampler/cobaya) 3.6.2 | `test_cobaya` in `test_likelihood.py` compares the log likelihood from exported files with the Python quadratic form for calibration and for a marginalized CMB mean | 1e-10 relative |
 | [delensalot](https://github.com/NextGenCMB/delensalot) | MAP estimates on the full sky | [dev/delensalot_comparison.md](../dev/delensalot_comparison.md) |
 | [LensIt](https://github.com/carronj/lensit) | flat-sky lensing, Wiener filter and MAP with masks | [dev/lensit_comparison.md](../dev/lensit_comparison.md) |
 | CAMB 2.1 | full-sky rotation spectrum from the rotation bispectrum `LensBispectrum.curl` with lenses at single distances, both definitions, with the factors of l + 1/2 of CAMB | 0.05% at L = 3 (0.5% with L(L+1) as in `curl`) |
@@ -75,11 +151,12 @@ checkout).
   0.016 for TEB at 5 muK-arcmin (lmax 2000), and 0.94 for EB at 0.5 muK-arcmin and lmax 4000. The model is therefore
   slightly pessimistic for the deepest polarization. For linear lensing with known E modes the noise can be calculated
   exactly, from the inverse curvature matrix averaged over E modes on a small patch. At temperature depths 1 and 0.5
-  muK-arcmin (lmax 2000), where N1 is 0.11 and 0.14 N0, N0 + N1 is also 2-3% too high at L = 100-1000. The model
+  muK-arcmin (lmax 2000), where N1 is 0.11 and 0.14 N0, N0 + N1 is also 2-3% too high at L = 100-1000, and N0 alone 8-10% too low. The model
   leaves out two effects of the order of N1. N1 increases the residual lenses, and so the residual B modes, but the power
   of these B modes is also lower because the same E modes make them and are used to estimate the lenses. Including all
   pairings with one crossing lowers the prediction from N0 + N1 by 2.3% and 3.6% of N0, bringing the band averages
-  within about 1% of the exact noise. Iterating the lens correction alone gives about 8% and 16% too much noise.
+  within about 1% of the exact noise. Adding N1 to N0 in the iteration without the
+  B-mode correction gives about 6% and 11% too much noise (8% and 16% if the correction is applied to the inverse noise).
 - The squared correlation with the input agrees with C^pp / (C^pp + N0 + N1) of `IterativeLensing` to within 0.01 in
   bands above L = 100 for 1 muK-arcmin, 1 arcmin and lmax 3000 on the flat sky, and at 5 muK-arcmin and lmax 1500 on the
   full sky. N1 matters here: without it the prediction is 3-4% high at L > 700 for polarization. At lmax 1000 the model
@@ -90,6 +167,26 @@ checkout).
 - Debiased spectra from `calibrate_debias` recovered the input within about 2 sigma in every band for flat EB at 1 and 5
   muK-arcmin and lmax 1200, isotropic EB on the sphere and masked flat EB, including bands with N0 up to 80 times the
   signal. Check new configurations on simulations.
+- For data with 10% more noise than the simulations, the spectrum with the realization-dependent shift of `calibrate_debias` changes by 0.15-1.1% of
+  C + N (rms over bands), and by 0.1-0.2% with coefficients from `rd_sims` of other simulations, where it changes by 3-7% without the shift: see the table in
+  [iterative.md](iterative.md#realization-dependent-noise-of-the-map-estimate). For EB on the sphere at lmax 300, and with a mask and varying depth on
+  the flat sky at lmax 800 (5 and 3.5 muK-arcmin), the change is 7-17% of N without the shift, and about 0.6% or less in every band with `rd_sims`
+  (two and six test simulations), and up to 11% and 3% with coefficients 1.
+- For C^phiphi 10% higher than the solver assumes, the MAP spectrum less that of the lenses changes in simulations by 2.4-2.6% of N at L > 200 for EB
+  at 3.5 muK-arcmin and lmax 1200 (errors of 0.05-0.15), and 3.7-4.3% at L > 400 at 0.7 muK-arcmin and lmax 2000 (0.07-0.4). `IterativeLensing.noise_derivatives` gives
+  2.3-2.5% and 4.3-4.5%. For 1.55 muK-arcmin, a 30 arcmin beam and lmax 1000 these are 4.4-6.3% (0.1-0.2) and 4.7-5.7% at L < 800, and for
+  TEB at 6 and 2.2 muK-arcmin and lmax 4000 0.4 +- 0.2% and 0.7%, and 1.1 +- 0.3% and 1.0%, on average for L = 60-2000. With the
+  realization-dependent noise and coefficients from the simulations with more noise, 0.1-0.4% is left in the first two cases (0.6-1.3% with coefficients of 1),
+  consistent with the N1 matrix times (1 - W)^2 C^phiphi (0.2-0.5%).
+- The errors of the lensing amplitude with and without the realization-dependent noise in iterative.md are from flat-sky simulations: for the two
+  EB cases 80 of each, with the response from pairs with 10% more lensing or noise for all of them (L = 60-800 and 60-1200; two
+  earlier sets of 120-160 gave ratios of 1.30-1.33 and 1.16-1.18, +-0.05-0.10), and for TEB 132-160, with 12-40 pairs (L from 60 to 3000).  All have diagonal weights.
+- With a mask and a noise variance that varies by a factor of 9 (32 flat-sky simulations of 12 degrees, EB, effective depth of 3.2 muK-arcmin, lmax 1000, no mean
+  field), 10% more noise everywhere changes the spectrum by 8-10% of N, and by 1.2-2.5% with the shift and coefficients of 1 (errors of 0.1-0.4). With an error
+  of the noise pattern of 22% (rms) along the variation of the depth, the changes at L = 60-200 and 200-400 are -7.4 and -5.3%, and -5.5 and -3.2% with the shift
+  (0.3-0.7), and less than 2% at higher L.
+- Runs that continue the MAP estimate of other data differ from runs from the start by up to 0.5% of N for the default `grad_tol`, so differences between
+  simulations with the same random numbers should be of runs that start in the same way: the error then cancels to 0.05%.
 - The linear mean-field response agrees with the calculation of Legrand & Carron (arXiv:2504.20919), as coded in lenspyx,
   to four digits for temperature with the noise, beams and multipole cuts of that paper. The response of an estimate
   without the mean field, relative to one with it, agrees with `mp.expected_response()` to 0.02 for temperature at 1

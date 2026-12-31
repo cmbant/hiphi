@@ -21,17 +21,21 @@ under the null hypothesis; their N0 and their lensing N1 are as for lensing (N1 
 response(field=...) gives cross-responses (e.g. of a lensing estimator to point sources, for bias hardening).
 Hu-Okamoto estimators: pairs="TT,TE,EE,EB,TB" (a subset) with separately filtered fields.
 """
+import itertools
 import warnings
 from copy import copy
+from itertools import pairwise
 
 import numpy as np
 
 from . import spectra as _spectra
 from .estimators import (
+    _TEB_INDEX,
     Estimator,
     Profile,
     Term,
     _check_field,
+    _check_spectra_keys,
     _data_cov_maps,
     _is_source,
     _real_if_close,
@@ -49,6 +53,7 @@ from .estimators import (
 )
 from .flatsky import FlatN2, FlatN32, FlatSkyBiases
 from .flatsky.biases import _check_Ls
+from .flatsky.derivatives import n1_cmb
 from .flatsky.n32 import _check_table, tabulated
 from .fullsky import FullSkyBiases
 from .hybrid import LensingBiases
@@ -461,6 +466,19 @@ class Reconstruction:
             raise ValueError(f"the gradient-gradient spectra end at {len(gg) - 1} < {lr}, the end of the response "
                              "spectra used for N2")
         return gg[:lr + 1]
+
+    def likelihood_data(self, edges, fsky=1.0, weights="variance", bias=None, flat=True, *, dl=None, step=None):
+        """The ingredients of a Gaussian likelihood of the lensing power spectrum in the bands edges[b] <= L < edges[b +
+        1]: windows, fiducial spectra and biases, the linear dependence of the bands on C^kappakappa and on the lensed
+        CMB spectra, and the Gaussian covariance: a likelihood.LikelihoodData, with methods for the data and the model
+        (bandpowers, theory) and to write a dataset for Cobaya (save_cmblikes).
+
+        fsky: the sky fraction, for the covariance.  weights: those of the multipoles in each band: "variance",
+        C^kappakappa_L / Var(C_L), "uniform", or an array over L.  bias: other biases to subtract with N1, e.g. N2 and
+        N32 interpolated to L = 0..Lmax (kappa). flat selects the fiducial N1 and its lensing matrix.
+        dl and step affect only the grid and spline of the CMB derivatives (see cmb_derivatives)."""
+        from .likelihood import LikelihoodData
+        return LikelihoodData(self, edges, fsky, weights, bias, flat, dl=dl, step=step)
 
     def hardened(self, against=("src",), source_fields=None):
         """Bias-hardened reconstruction (Namikawa, Hanson & Takahashi 2013, generalized to any number of sources):
@@ -932,88 +950,110 @@ def _n32(a, b, m, ea, eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, 
     return (mean, pair) if parts else mean + pair
 
 
-def cmb_derivatives(rec, edges, spectra=None, norm="kappa", n1=True, flat=True, **kw):
+def _check_edges(edges):
+    """The edges of bands of multipoles, edges[b] <= l < edges[b + 1]"""
+    edges = np.asarray(edges)
+    if edges.ndim != 1 or len(edges) < 2:
+        raise ValueError("edges must be a sequence of at least two multipoles")
+    edges = np.array([_multipole(e, "edges") for e in edges])
+    if np.any(np.diff(edges) <= 0):
+        raise ValueError("edges must be increasing multipoles (edges[b] <= l < edges[b + 1])")
+    return edges
+
+
+def _used_spectra(recs):
+    """The CMB spectra of the fields used by the estimators of recs"""
+    used = np.any([[np.any(u) for u in _used_fields([r.est])] for r in recs], axis=0)
+    # Deflecting E generates B. In particular the TB response is proportional to TE.
+    return [k for k, (i, j) in _TEB_INDEX.items() if used[i] and (used[j] or (k == "TE" and used[2]))]
+
+
+def _n1_factor(rec, norm):
+    """From unnormalized spectra of rec (a cross-spectrum or not), L = 0..Lmax, to the normalization norm"""
+    L = np.arange(rec.Lmax + 1)
+    if isinstance(rec, CrossReconstruction):
+        return rec._normalize(np.ones(len(L)), L, norm)[0]
+    R2 = np.abs(rec._response()) ** 2
+    return np.divide(field_norm(L, norm, rec.field) ** 2, R2, out=np.zeros(len(L)), where=R2 > 0)
+
+
+def cmb_derivatives(rec, edges=None, spectra=None, norm="kappa", n1=True, flat=True, clpp=None, *, dl=None, step=None):
     """Derivatives of the response and of N1 with respect to the CMB spectra, for a fixed estimator (weights, filter and
     normalization), as used to propagate the uncertainty of the CMB spectra to a measured lensing spectrum: for a true sky with
     D_l + dD_l, the mean spectrum of the reconstruction normalized with rec (after RDN0) is
 
-        C_L (1 + sum_X,b dlnR[X][L, b] dD^X_b) + N1_L + sum_X,b dN1[X][L, b] dD^X_b
+        C_L (1 + sum_X,l dlnR[X][L, l] dD^X_l) + N1_L + sum_X,l dN1[X][L, l] dD^X_l
 
-    to first order, D_l = l(l+1) C_l / 2pi, dD^X_b its (constant) change in the band edges[b] <= l < edges[b + 1].  dlnR is the
-    derivative of ln |R_L|^2 (of ln(R^a_L conj(R^b_L)) for a cross-spectrum), twice that of ln R_L.
+    to first order, D_l = l(l+1) C_l / 2pi, for every multipole l = 0..lmax, or with edges for bands, of constant dD^X
+    in edges[b] <= l < edges[b + 1].  dlnR is the derivative of ln |R_L|^2 (of ln(R^a_L conj(R^b_L)) for a
+    cross-spectrum, zero where either response vanishes), twice that of ln R_L.
 
-    rec: a Reconstruction or CrossReconstruction;  spectra: from TT, EE, BB, TE
-    (default those of the fields of the estimators);  returns (dlnR, dN1), dicts of arrays (Lmax + 1, number of
-    bands), dN1 in the normalization norm (None for n1=False).  The spectra of dlnR are those of the
-    response (the lensed gradient spectra for lensing, the lensed spectra for a modulation or rotation; zero for sources),
-    and of dN1, which is always from lensing, the lensed gradient spectra; the small perpendicular gradient spectra are held fixed.
-    The response is linear and N1 quadratic in the spectra, so that the differences used are exact up to round-off.  Takes one
-    response, and two N1, for each band and spectrum: use bands as wide as the spectra allow.  flat and kw: as for rec.N1 (flat=True by default, for speed).  The derivative of N1 in C^phiphi is
-    rec.N1(matrix=True)."""
+    rec: a Reconstruction or CrossReconstruction. spectra: from TT, EE, BB, TE (default those of the fields of the
+    estimators, including TE for TB).  returns (dlnR, dN1), dicts of arrays (Lmax + 1, lmax + 1 or number of bands), dN1 in the normalization
+    norm (None for n1=False).  The spectra of dlnR are those of the response (the lensed gradient spectra for lensing,
+    the lensed spectra for a modulation or rotation; zero for sources), and of dN1, which is always from lensing, the
+    lensed gradient spectra; the small perpendicular gradient spectra are held fixed.
+
+    dlnR is a full-sky integral. dN1 uses a flat-sky grid of spacing dl (default lmax / 150, from 2.5 to 10),
+    joined by a spline in L with maximum step (default lmax / 50, from 1 to 40). Each row is multiplied by the
+    ratio of rec.N1(flat=flat) to the grid N1 except near cancellations. Single columns can be noisy and errors at
+    L = 2 can reach 10% even for smooth changes (docs/validation.md). clpp: the lensing spectrum of N1 (default
+    the model's). The derivative of N1 in C^phiphi is rec.N1(matrix=True)."""
+    return _cmb_derivatives(rec, edges, spectra, norm, n1, flat, clpp, dl=dl, step=step)
+
+
+def _cmb_derivatives(rec, edges, spectra, norm, n1, flat, clpp, *, dl, step, N1=None, windows=None, clkk=None):
+    """cmb_derivatives, optionally projected into likelihood bands (with clkk multiplying dlnR).
+    N1: that of rec with norm="kappa", if it is known."""
     cross = isinstance(rec, CrossReconstruction)
     recs = (rec.a, rec.b) if cross else (rec,)
     m = rec._m if cross else rec
-    edges = np.asarray(edges, int)
-    if edges.ndim != 1 or len(edges) < 2 or np.any(np.diff(edges) <= 0) or edges[0] < 0:
-        raise ValueError("edges must be increasing multipoles (edges[b] <= l < edges[b + 1])")
-    index = {"TT": (0, 0), "EE": (1, 1), "BB": (2, 2), "TE": (0, 1)}
-    if spectra is None:
-        used = [any(np.any(_used_fields([r.est])[i]) for r in recs) for i in range(3)]
-        spectra = [k for k, (i, j) in index.items() if used[i] and used[j]]
-    spectra = [spectra] if isinstance(spectra, str) else list(spectra)
-    if set(spectra) - set(index):
-        raise ValueError(f"spectra must be from {', '.join(index)}, not {spectra}")
-    l = np.arange(rec.lmax + 1)
-    nb, Lmax = len(edges) - 1, rec.Lmax
-    dlnR = {k: np.zeros((Lmax + 1, nb)) for k in spectra}
-    ests = (rec.ea, rec.eb) if cross else (rec.est, rec.est)
-    if "Lmax" in kw:
-        raise ValueError("the derivatives are at L = 0..Lmax of rec")
+    spectra = _used_spectra(recs) if spectra is None else spectra
+    spectra = _check_spectra_keys(spectra)
+    edges = None if edges is None else _check_edges(edges)
 
-    clpp = kw.pop("clpp", None)
-    if kw.pop("matrix", False):
-        raise ValueError("cmb_derivatives returns derivatives in CMB bands, use rec.N1(matrix=True) for lens bands")
-
-    def n1u(C):
-        h = LensingBiases(*ests, rec.Ctot, C, Lmax, Cperp=m.Cperp, Clen=m.Clen)
-        return (h.N1u_flat if flat else h.N1u)(m.clpp if clpp is None else clpp, **kw)
-    dN1 = {k: np.zeros((Lmax + 1, nb)) for k in spectra} if n1 else None
-    for k in spectra:
-        i, j = index[k]
-        for b in range(nb):
-            E = np.zeros((rec.lmax + 1, 3, 3))
-            band = (l >= max(edges[b], 1)) & (l < edges[b + 1])
-            if not np.any(band):
-                continue
-            E[band, i, j] = E[band, j, i] = 2 * np.pi / (l[band] * (l[band] + 1.0))
-            x = []
-            for r in recs:
-                if _is_source(r.field):                      # (its response does not depend on the CMB spectra)
-                    x.append(np.zeros(Lmax + 1))
-                    continue
-                n = r.lmax + 1
-                R = FullSkyBiases(r.est, r.est, r.Ctot, E[:n], Lmax, Clen=E[:n]).response(field=r.field)
-                R0 = r._response()[:Lmax + 1]
-                x.append(np.divide(R, R0, out=np.zeros(Lmax + 1, complex), where=np.abs(R0) > 0))
-            d = _real_if_close(x[0] + np.conj(x[-1]))
-            dlnR[k] = dlnR[k].astype(np.result_type(dlnR[k], d), copy=False)
-            dlnR[k][:, b] = d
-            if n1:
-                # a step like the spectrum itself, against round-off: the central difference is exact for any step
-                C = m.Cresp
-                step = max((np.max(np.abs(c[band]) / E[band, i, j]) for c in (C[:, i, j], np.sqrt(np.abs(C[:, i, i] * C[:, j, j])))
-                            if np.any(c[band])), default=0.0)
-                if step == 0:
-                    step = np.max(np.abs(m.Cresp)) / np.max(E)
-                d = (n1u(m.Cresp + step * E) - n1u(m.Cresp - step * E)) / (2 * step)
-                d = rec._normalize(d, np.arange(Lmax + 1), norm)
-                d = d[1] if cross else d
-                dN1[k] = dN1[k].astype(np.result_type(dN1[k], d), copy=False)
-                dN1[k][:, b] = d
-    return dlnR, dN1
+    def bins(a):
+        """From derivatives in C_l to those in D_l, summed over the bands"""
+        l = np.arange(a.shape[1])
+        a = a * np.where(l > 1, 2 * np.pi / np.maximum(l * (l + 1.0), 1), 0.0)        # (the lensed spectra start from l = 2)
+        if edges is None:
+            return a
+        c = np.concatenate([np.zeros((len(a), 1)), np.cumsum(a, axis=1)], axis=1)
+        e = np.minimum(edges, a.shape[1])
+        return c[:, e[1:]] - c[:, e[:-1]]
+    Lmax = rec.Lmax
+    seen = np.all([r._response()[:Lmax + 1] != 0 for r in recs], axis=0)
+    x = []
+    for r in (recs[:1] if recs[0] is recs[-1] else recs):
+        R0 = r._response()[:Lmax + 1]
+        if windows is None:
+            d = r.full.response_matrix(spectra, field=r.field, bins=bins)[:, :Lmax + 1]
+            d = np.divide(d, R0[:, None], out=np.zeros_like(d), where=seen[:, None])
+        else:
+            w = windows * np.divide(clkk, R0, out=np.zeros_like(R0), where=seen)
+            w = np.pad(w, ((0, 0), (0, r.Lmax - Lmax)))
+            d = r.full.response_matrix(spectra, field=r.field, bins=bins, windows=w)
+        if edges is None and d.shape[2] < rec.lmax + 1:      # (a cross-spectrum of estimators with different lmax)
+            d = np.pad(d, ((0, 0), (0, 0), (0, rec.lmax + 1 - d.shape[2])))
+        x.append(d)
+    dlnR = {k: _real_if_close(x[0][i] + np.conj(x[-1][i])) for i, k in enumerate(spectra)}
+    if not n1:
+        return dlnR, None
+    cl = m.clpp if clpp is None else clpp
+    lb = rec.hybrid
+    if N1 is None:
+        N1u = (lb.N1u_flat if flat else lb.N1u)(cl)
+    else:
+        f = _n1_factor(rec, "kappa")
+        N1u = np.divide(N1, f, out=np.zeros(Lmax + 1, np.result_type(N1, f)), where=f != 0)
+    f = _n1_factor(rec, norm)
+    w = None if windows is None else windows * f
+    d = n1_cmb(lb.flat, cl, Lmax, N1u, spectra=spectra, bins=bins, windows=w, dl=dl, step=step)
+    f = f[:, None] if windows is None else 1.0
+    return dlnR, {k: _real_if_close(d[i] * f) for i, k in enumerate(spectra)}
 
 
-def lensing_derivatives(rec, edges, camb, norm="kappa", n1=True, step=0.05, **kw):
+def lensing_derivatives(rec, edges, norm="kappa", n1=True, flat=True, *, dl=None, step=None):
     """Total derivatives of the response and of N1 with respect to the lensing spectrum, for a fixed estimator (weights, filter
     and normalization): the counterpart of cmb_derivatives for a true sky with C^phiphi_L' (1 + a_b) in the band
     edges[b] <= L' < edges[b + 1].  The mean spectrum of the reconstruction normalized with rec (after RDN0) is, to first order,
@@ -1025,61 +1065,41 @@ def lensing_derivatives(rec, edges, camb, norm="kappa", n1=True, step=0.05, **kw
     of the response spectra.  Both second terms are of first order in the lenses relative to the first, so a likelihood that
     varies C^phiphi needs them at the same order as N2.
 
-    rec: a Reconstruction or CrossReconstruction;  camb: a CambLensing with the model of the spectra of rec (its C^phiphi is
-    checked), to lmax at least;  returns (dlnR, dN1), arrays (Lmax + 1, number of bands), dN1 in the normalization norm (None for
-    n1=False).  step: the relative change of each band in the central differences.  Takes two CAMB lensing calculations
-    for each band, and two flat-sky N1 (kw: as for LensingBiases.N1u_flat)."""
+    rec: a Reconstruction or CrossReconstruction, for spectra with the unlensed ones (unl_*, as from camb_spectra), of a lensed
+    CMB (not the steps of IterativeLensing);  returns (dlnR, dN1), arrays (Lmax + 1, number of bands), dN1 in the
+    normalization norm (None for n1=False).  flat, dl, step: as for cmb_derivatives.  All the bands take one CAMB
+    lensing calculation and about four N1. dN1 leaves out the lensing of the perpendicular gradient spectra."""
     cross = isinstance(rec, CrossReconstruction)
     recs = (rec.a, rec.b) if cross else (rec,)
     m = rec._m if cross else rec
-    edges = np.asarray(edges, int)
-    if edges.ndim != 1 or len(edges) < 2 or np.any(np.diff(edges) <= 0) or edges[0] < 0:
-        raise ValueError("edges must be increasing multipoles (edges[b] <= L < edges[b + 1])")
-    if not 0 < step < 1:
-        raise ValueError("step must be between 0 and 1")
-    if set(kw) & {"Lmax", "matrix", "clpp"}:
-        raise ValueError("Lmax, matrix and clpp are set by lensing_derivatives")
-    if camb.lmax < rec.lmax:
-        raise ValueError(f"the spectra of camb end at {camb.lmax} < lmax = {rec.lmax}")
-    pp = np.asarray(camb.results.get_lens_potential_cls(raw_cl=True))[:, 0]
-    ref = np.asarray(m.clpp, float)
+    edges, Lmax = _check_edges(edges), rec.Lmax
+    pp = np.asarray(m.clpp, float)
+    ref = np.asarray(rec.spec["pp"], float)
     n = min(len(pp), len(ref))
     if not np.allclose(pp[2:n], ref[2:n], rtol=1e-2, atol=0):
-        raise ValueError("camb and rec have different C^phiphi: make the CambLensing with the parameters of the spectra of rec")
-    ests = (rec.ea, rec.eb) if cross else (rec.est, rec.est)
-    L, nb = np.arange(rec.Lmax + 1), len(edges) - 1
-
-    def sky(b, sign):
-        def scale(c):
-            c = np.array(c, float)
-            c[edges[b]:edges[b + 1]] *= 1 + sign * step
-            return c
-        sp = camb.spectra(scale(pp), gradgrad=False)
-        _, Cresp, Cperp = _spectra.matrices(sp, rec.lmax, perp=True)
-        Clen = _spectra.matrices(sp, rec.lmax, response="len")[1]
-        R = []
-        for r in recs:
-            k = r.lmax + 1
-            R.append(FullSkyBiases(r.est, r.est, r.Ctot, Cresp[:k], rec.Lmax, Cperp=None if r.Cperp is None else Cperp[:k],
-                                   Clen=Clen[:k]).response(field=r.field))
-        N = None
-        if n1:
-            N = LensingBiases(*ests, rec.Ctot, Cresp, rec.Lmax, Cperp=None if m.Cperp is None else Cperp,
-                              Clen=Clen).N1u_flat(scale(ref), **kw)
-        return R, N
-
-    dlnR, dN1 = [], []
-    for b in range(nb):
-        (Rp, Np), (Rm, Nm) = sky(b, 1), sky(b, -1)
-        x = []
-        for r, p, q in zip(recs, Rp, Rm):
-            R0 = r._response()[:rec.Lmax + 1]
-            x.append(np.divide(p - q, 2 * step * R0, out=np.zeros(len(L), complex), where=np.abs(R0) > 0))
-        dlnR.append(_real_if_close(x[0] + np.conj(x[-1])))
-        if n1:
-            d = rec._normalize((Np - Nm) / (2 * step), L, norm)
-            dN1.append(d[1] if cross else d)
-    return np.stack(dlnR, 1), np.stack(dN1, 1) if n1 else None
+        raise ValueError("the C^phiphi of rec is not that of its spectra")
+    Lp = np.arange(max(len(ref), edges[-1]))
+    W = np.array([(Lp >= a) & (Lp < b) for a, b in pairwise(edges)], float)
+    d = _spectra.lensing_changes(rec.spec, rec.lmax, W)
+    seen = np.all([r._response()[:Lmax + 1] != 0 for r in recs], axis=0)
+    x = []
+    for r in (recs[:1] if recs[0] is recs[-1] else recs):
+        k, R0, dR = r.lmax + 1, r._response()[:Lmax + 1], []
+        for b in range(len(W)):                               # (the response is linear in the spectra)
+            s = {key: a[:, b] for key, a in d.items()}
+            Clen, Cresp, Cperp = _spectra.matrices(s, k - 1, perp=True)
+            dR.append(FullSkyBiases(r.est, r.est, r.Ctot, Cresp, Lmax, Cperp=None if r.Cperp is None else Cperp,
+                                    Clen=Clen).response(field=r.field))
+        x.append(np.divide(np.stack(dR, 1), R0[:, None], out=np.zeros((Lmax + 1, len(W)), complex), where=seen[:, None]))
+    dlnR = _real_if_close(x[0] + np.conj(x[-1]))
+    if not n1:
+        return dlnR, None
+    N1, M = rec.N1(norm=norm, matrix=True, flat=flat)
+    k = min(M.shape[1], len(pp), W.shape[1])
+    f, spectra = _n1_factor(rec, norm), _used_spectra(recs)
+    N1u = np.divide(N1, f, out=np.zeros(Lmax + 1, np.result_type(N1, f)), where=f != 0)
+    dN = n1_cmb(rec.hybrid.flat, pp, Lmax, N1u, spectra=spectra, changes={s: d["grad_" + s] for s in spectra}, dl=dl, step=step)
+    return dlnR, _real_if_close(M[:, :k] @ (pp[:k, None] * W.T[:k]) + f[:, None] * dN)
 
 
 class CrossReconstruction:
@@ -1224,6 +1244,11 @@ class CrossReconstruction:
         return _n32(self.a, self.b, self._m, self.ea, self.eb, Ls, bispectrum, norm, bnorm, f2, tabulate, parts, dl, nq,
                     nq_mean, qmin, qmax, nthreads, kw)
 
+    def likelihood_data(self, edges, fsky=1.0, weights="variance", bias=None, flat=True, *, dl=None, step=None):
+        """Reconstruction.likelihood_data, for the cross-spectrum"""
+        from .likelihood import LikelihoodData
+        return LikelihoodData(self, edges, fsky, weights, bias, flat, dl=dl, step=step)
+
     def bispectrum(self, z=None, **kw):
         """Flat-sky kernels of the bispectrum biases of the two estimators (at L1, L2) with the reconstruction z (at
         L3; default the second estimator): Reconstruction.bispectrum(b, z, **kw) of the first."""
@@ -1334,6 +1359,17 @@ class _UnresolvedB:
         return out
 
 
+class _ScaledLenses:
+    """The CambLensing `camb` for a sky with C^phiphi_L scale_L"""
+
+    def __init__(self, camb, clpp, scale):
+        self.camb, self.lmax, self.clpp = camb, camb.lmax, clpp * scale
+
+    def spectra(self, clpp_res=None, gradgrad=True):
+        cl = self.clpp if clpp_res is None else np.append(clpp_res, self.clpp[len(clpp_res):])
+        return {**self.camb.spectra(cl, gradgrad=gradgrad), "pp": self.clpp}
+
+
 class IterativeLensing:
     """Lensing reconstruction iterated on a partially delensed CMB, the usual analytic model of iterative (maximum a
     posteriori) lensing reconstruction: each step builds the estimator, its filter and response from the CMB spectra
@@ -1344,8 +1380,8 @@ class IterativeLensing:
     modes that the reconstructed lenses W make from the part of E that a Wiener filter of the data does not recover
     (all of it outside the cuts of the experiment) are added to the residual spec["len_BB"] of each step, to first
     order in C^phiphi: a B-mode residual K[C^E, C^phiphi] - K[W^E C^E, W C^phiphi].  They matter for deep polarization
-    with a low lmax (they raise N0 by 12-17% for EB at 1.4 muK-arcmin and lmax 1000), and little when lmax reaches
-    the noise.  False: the residual lenses act alone, as in other codes.  solver_lmax_unl: leave out all lenses above
+    with a low lmax (they raise N0 by 11-16% for EB at 1 muK-arcmin, 1.4 in polarization, and lmax 1000), and little when
+    lmax reaches the noise.  False: the residual lenses act alone, as in other codes.  solver_lmax_unl: leave out all lenses above
     Lmax_delens from the spectra of the filter, take its residual B modes only from E up to this multipole, and include the
     E modes that the B modes measure through the reconstructed lenses, also above lmax_P.  This gives the W of a map-level
     solver of that band, rather than that of the quadratic estimators here on a real sky (N0, N1 and clpp_res are not
@@ -1385,6 +1421,7 @@ class IterativeLensing:
             raise ValueError("iterative lensing is for a single data map (no exp_grad, noise_cross or symmetrize)")
         rec_keys = ("perp", "weights", "perp_weights", "joint", "pairs", "curl", "field", "weights_kw")
         rec_kw = {k: kw.pop(k) for k in rec_keys if k in kw}
+        self._args = dict(exp=exp, fields=fields, unresolved_E=unresolved_E, solver_lmax_unl=solver_lmax_unl, **rec_kw)
         if camb is not None and (camb_pars is not None or kw):
             raise ValueError("pass either camb or CAMB parameters (camb_pars / keywords), not both")
         used = pairs_fields(field_pairs(fields, rec_kw.get("pairs")))
@@ -1492,7 +1529,8 @@ class IterativeLensing:
         N1 with that step's partially delensed spectra in the filter, weights and response and, with
         lenses="residual" (default, as in Legrand & Carron 2022), its residual lensing spectrum C^phiphi (1 - W) in
         the trispectrum; lenses="full" uses the full C^phiphi.  matrix=True also returns dN1_L / dC^phiphi_L' with
-        respect to the full C^phiphi at fixed W (the residual-spectrum derivative times 1 - W_L').  flat=True: the
+        respect to the full C^phiphi at fixed W (the residual-spectrum derivative times 1 - W_L'), so that its product with
+        C^phiphi is N1.  This is not the change of N1 for a sky with another C^phiphi: see noise_derivatives.  flat=True: the
         flat-sky N1 (faster); kw: Reconstruction.N1 arguments."""
         if lenses not in ("residual", "full"):
             raise ValueError(f"lenses must be 'residual' or 'full', not {lenses!r}")
@@ -1506,6 +1544,40 @@ class IterativeLensing:
         with np.errstate(divide="ignore", invalid="ignore"):
             f = np.where(self.clpp > 0, cl / self.clpp, 1.0)[:mat.shape[1]]
         return n1, mat * f[None, :]
+
+    def noise_derivatives(self, edges, norm="kappa", step=0.05, n_iter=8, n1=True, **kw):
+        """Derivatives of the noise N0 and N1 of the iterated estimate with respect to ln C^phiphi in the lens bands
+        edges[b] <= L' < edges[b + 1], as arrays (Lmax + 1, number of bands) (None for N1 with n1=False).
+
+        For lenses of another power C^phiphi (1 + a) than the solver assumes, the residual lenses change by (1 - W)^2 a C^phiphi,
+        less than the 1 - W of N1(matrix=True), but also by W^2 dN0, as the noise of the estimate is that of maps with these
+        residual lenses.  The derivatives are from iterating again for C^phiphi (1 +- step) in a band: the change of W has no
+        effect at first order, as W is optimal.  The mean spectrum of a MAP estimate made with the fiducial spectra then changes by
+        a C^phiphi + (dN0 + dN1) a, without a realization-dependent noise bias (which follows most of dN0 + dN1).
+
+        n_iter: iterations of both models (more than for the noise itself, as derivatives converge more slowly); kw: as for N1().
+        It takes 2 n_iter CAMB lensing calculations and N0 for each band."""
+        if self.tracers is not None:
+            raise ValueError("noise_derivatives is for the CMB without other tracers")
+        if set(kw) & {"Lmax", "matrix", "lenses", "step"}:
+            raise ValueError("Lmax, matrix, lenses and step are set by noise_derivatives")
+        edges, given = np.asarray(edges, int), np.asarray(edges)
+        if edges.ndim != 1 or len(edges) < 2 or np.any(edges != given) or np.any(np.diff(edges) <= 0) or edges[0] < 0 or edges[-1] > len(self.clpp):
+            raise ValueError(f"edges must be increasing integer multipoles (edges[b] <= L < edges[b + 1]) to at most {len(self.clpp)}")
+        if not 0 < step < 1:
+            raise ValueError("step must be between 0 and 1")
+        kw = {"flat": True, **kw}
+        out = np.zeros((2, self.Lmax + 1, len(edges) - 1))
+        for b, (lo, hi) in enumerate(itertools.pairwise(edges)):
+            for sign in (1, -1):
+                scale = np.ones(len(self.clpp))
+                scale[lo:hi] += sign * step
+                it = IterativeLensing(**self._args, n_iter=n_iter, camb=_ScaledLenses(self.camb, self.clpp, scale), Lmax=self.Lmax,
+                                      Lmax_delens=self.Lmax_delens)
+                out[0, :, b] += sign * np.real(it.N0(norm=norm)) / (2 * step)
+                if n1:
+                    out[1, :, b] += sign * np.real(it.N1(norm=norm, **kw)) / (2 * step)
+        return out[0], out[1] if n1 else None
 
     def _ensure_gradgrad(self, step, f2):
         """Return (rec, clpp_res) for `step`, populating rec.spec['gradgrad'] via CAMB when f2 != 'grad'."""

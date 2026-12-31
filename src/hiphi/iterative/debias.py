@@ -18,11 +18,11 @@ Two-tier debiasing scheme (keeping normalization and N0/N1 strictly matched):
      R_pow_pair)`) and the total MAP noise bias `N_mc` (= N0^MAP + N1^MAP) of the actual MAP estimator, with a
      Monte Carlo error, a jackknife estimate of the normalization uncertainty, and a full-calibration delete-one
      jackknife band covariance (`cal.calibration_covariance` / `cal.calibration_error`). A realization-dependent
-     shift `delta_rdn0`, computed from the delensed fields `res.xbar` / `res.xwf` at no extra Wiener-filter cost
-     using the zero-centered quadratic `N0u` kernel and analytic fixed-$W$ delensing feedback `1 / (1 - M_b)`,
-     has exact zero mean over the calibration simulations and tracks data-model noise and lensing-amplitude
-     mismatches. The calibration is unbiased within errors on tested flat EB (1-5 uK'), curved isotropic EB and
-     masked flat/curved EB ensembles; validate new configurations on simulations.
+     shift `delta_rdn0`, from the power of the delensed fields `res.xbar` / `res.xwf`, has zero mean over the calibration
+     simulations. It removes the scatter from the power of the observed CMB and noise, and corrects for noise of the data that
+     differs from that of the simulations; its coefficients can be measured on a few simulations with other noise
+     (`rdn0_sims`). The calibration is unbiased within errors on tested flat EB (1-5 uK'), curved isotropic EB and masked
+     flat/curved EB ensembles; validate new configurations on simulations.
   3. Mean-field noise bias (`mf_noise_bias`, `split_half_mf`):
      * Zero-extra-solve linear estimate using the effective masked/delensed inverse Hessian (fsky_eff * R_eff +
        C_pp^-1)^-1 (an isotropic-Hessian approximation; clearly labelled).
@@ -493,62 +493,127 @@ def _measure_res_spec_1d(mp, res, ell_edges=None):
     return _measure_dat_spec_1d(mp, tuple(picked), ell_edges=ell_edges)
 
 
-def _rd_eval_n0_band(mp, Cxb, C_xbar_fid, x_ref, Ctot_ref, Cresp_ref, R_ref, norm, edges):
-    """Evaluate the full quadratic N0 bandpower of `C_eff` formed by rescaling `Ctot_ref` by `Cxb / C_xbar_fid`."""
-    # A diagonal congruence preserves PSD even for a model with TB or EB.
-    scale = np.ones(Ctot_ref.shape[:2])
-    with np.errstate(divide="ignore", invalid="ignore"):
-        for i in FIELDS[mp.fields]:
-            fid = C_xbar_fid[:, i, i]
-            ratio = np.divide(Cxb[:, i, i], fid, out=np.ones_like(fid), where=fid > 0)
-            scale[:, i] = np.sqrt(np.where(np.isfinite(ratio) & (ratio >= 0), ratio, 1.0))
-    C_eff = Ctot_ref * scale[:, :, None] * scale[:, None, :]
-    n0u = np.real(FullSkyBiases(x_ref, x_ref, C_eff, Cresp_ref, mp.Lmax).N0u())
-    L = np.arange(mp.Lmax + 1, dtype=float)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        n0_L = np.where(R_ref > 0, n0u * norm_factor(L, norm) / np.where(R_ref > 0, R_ref ** 2, 1.0), 0.0)
-    return bin_spectrum(mp, n0_L, edges)
+def _rd_terms(mp, spec, ref, rc, norm, edges):
+    """N0 of the residual-lensed model with its covariance scaled by the measured power `spec` of the delensed fields relative to
+    the mean `ref`, over the N0 of the model, in the parts of `rc["terms"]` (array (n_terms, n_bands)): the first with the ratios
+    of the signal fields alone (T and E, from xwf), and then the changes on scaling also B (from xbar), at l < l_split and above."""
+    ratio = np.ones(rc["Ctot"].shape[:2])
+    for i in FIELDS[mp.fields]:
+        x = np.divide(spec[:, i, i], ref[:, i, i], out=np.ones(len(spec)), where=ref[:, i, i] > 0)
+        ratio[:, i] = np.where(np.isfinite(x) & (x >= 0), x, 1.0)
+    L, l = np.arange(mp.Lmax + 1, dtype=float), np.arange(len(ratio))
+    R = rc["R"]
+    fac = np.divide(norm_factor(L, norm), R ** 2, out=np.zeros(len(L)), where=R > 0)
+    out, last = [], 0.0
+    for term in rc["terms"]:
+        q = ratio.copy()
+        if "B" in mp.fields:
+            if term == "signal":
+                q[:, 2] = 1
+            elif term == "B_low":
+                q[l >= rc["l_split"], 2] = 1
+        s = np.sqrt(q)                                             # (a diagonal congruence keeps the covariance positive, also with TE)
+        n0u = np.real(FullSkyBiases(rc["x"], rc["x"], rc["Ctot"] * s[:, :, None] * s[:, None, :], rc["Cresp"], mp.Lmax).N0u())
+        n0 = bin_spectrum(mp, n0u * fac, edges)
+        out.append(np.divide(n0 - last, rc["n0_band"], out=np.zeros(len(n0)), where=rc["n0_band"] > 0))
+        last = n0
+    return np.array(out)
 
 
-def _delensing_feedback_gain(mp, x_ref, Ctot_ref, Cresp_ref, R_ref, n0_ref_L, W_ref, norm, edges,
-                             it=None, spec_res=None):
-    """Analytic fixed-W iterative delensing feedback amplification 1 / (1 - M_b) for `delta_rdn0`.
+def rdn0_sims(mp, seeds, *, noise=0.1, cmb=None, l_split=None, simulate=None, **run_kw):
+    """Simulations with a noise spectrum different from that which the solver assumes, to calibrate the realization-dependent
+    part of the noise bias (`rd_sims` of `calibrate_debias`; docs/iterative.md).
 
-    At fixed solver prior C_pp and noise N_fid, a fractional MAP noise shift eps = dN / N shifts the residual
-    lensing potential by eps * W_L^2 N_{0,L} = eps * W_L (1 - W_L) C_L^pp, adding ~eps * W_bar * (C_res - C_unl)
-    to the residual CMB spectra and feeding back into N0 with gain M_b.  Automatically reduces to 1 for T and
-    high-noise regimes (W_L << 1), and captures the ~1.03-1.31x feedback amplification in deep polarization."""
-    sp = it.spec if (spec_res is None and it is not None) else spec_res
-    n0_band = bin_spectrum(mp, n0_ref_L, edges)
-    ones = np.ones_like(n0_band, dtype=float)
-    if sp is None:
-        return ones
-    ld, Lmax = mp.lmax, mp.Lmax
-    L = np.arange(Lmax + 1, dtype=float)
-    clpp = np.asarray(mp.spec["pp"], float)[:Lmax + 1].copy()
-    clpp[0] = 0.0
-    W = np.asarray(it.W[:Lmax + 1], float) if it is not None else np.asarray(W_ref[:Lmax + 1], float)
-    W = np.clip(W, 0.0, 1.0)
-    w_def = (2.0 * L + 1.0) * (L * (L + 1.0)) ** 2 * (1.0 - W) * clpp
-    w_sum = float(np.sum(w_def))
-    if w_sum <= 0.0:
-        return ones
-    W_bar = float(np.sum(w_def * W) / w_sum)
-    if W_bar <= 0.0:
-        return ones
-    C_res = _spectra.matrices(sp, ld, response="len")[1].copy()
-    C_res[:2] = 0.0
-    C_unl = mp.C[:ld + 1]
-    eps = 0.05
-    C_pert = Ctot_ref + eps * W_bar * (C_res - C_unl)
-    n0u_p = np.real(_rdn0u(x_ref, x_ref, Ctot_ref, C_pert, Cresp_ref, Lmax))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        n0_p_L = np.where(R_ref > 0, n0u_p * norm_factor(L, norm) / np.where(R_ref > 0, R_ref ** 2, 1.0), 0.0)
-        M_b = np.where(n0_band > 0,
-                       bin_spectrum(mp, (n0_p_L - n0_ref_L) / eps, edges) / np.where(n0_band > 0, n0_band, 1.0),
-                       0.0)
-    M_b = np.clip(np.where(np.isfinite(M_b), M_b, 0.0), 0.0, 0.75)
-    return 1.0 / (1.0 - M_b)
+    For each seed: a simulation with the lenses, CMB and noise of `mp.simulate(rng=seed, **simulate)`, and its copy with the
+    noise power raised by the fraction `noise`, at the same lenses and phases, so that a few (8 or so) give the change of the
+    MAP spectrum to a few per cent.  l_split (isotropic noise with B modes only): raise the noise below and above this
+    multipole in separate copies, for noise errors that depend on l.  cmb: also a copy with the power of the lensed CMB raised by this
+    fraction (such as 0.05: the step of a derivative, not the error of the spectrum), to fit the coefficient of the T and E modes too.
+    simulate: keywords of `mp.simulate`, with the bands of the calibration simulations (lmax_sim, Lmax_sim).  run_kw: those of `mp.run`,
+    as for the data.  (The copies do not continue the first run: the change from its last iterations would add to that measured,
+    0.5% of the noise for the default grad_tol, while in runs that start in the same way it cancels.)
+
+    Returns a list of dicts with the MAPResults "fid" and "noise" (or "noise_low" and "noise_high") and "cmb", the input lenses
+    "phi_in" and "l_split".  Use other seeds than those of the calibration simulations: the errors of the calibration are for independent ones."""
+    _no_tracers(mp, "rdn0_sims")
+    if not (noise > 0 and (cmb is None or cmb > 0)):
+        raise ValueError("noise and cmb must be positive fractions of the power")
+    if l_split is not None:
+        if not mp.noise.is_isotropic or "B" not in mp.fields:
+            raise ValueError("l_split is for isotropic noise and data with B modes")
+        l_B, ell = np.flatnonzero(mp.noise.Ninv[:, 2, 2] > 0), mp.op.ells("dat")
+        ell = ell[(ell >= l_B[0]) & (ell <= l_B[-1])]
+        if not np.min(ell) < l_split <= np.max(ell):
+            raise ValueError(f"l_split must have observed B modes on both sides ({np.min(ell):.4g} < l_split <= {np.max(ell):.4g})")
+    if set(simulate or {}) & {"rng", "phi", "splits"}:
+        raise ValueError("simulate is for the keywords of mp.simulate other than rng, phi and splits")
+    up, ell = np.sqrt(1.0 + noise), mp.op.ells("dat") if l_split is not None else None
+    scale = {"fid": (1, 1)}
+    if l_split is None:
+        scale["noise"] = (1, up)
+    else:
+        scale.update(noise_low=(1, np.where(ell < l_split, up, 1.0)), noise_high=(1, np.where(ell < l_split, 1.0, up)))
+    if cmb is not None:
+        scale["cmb"] = (np.sqrt(1.0 + cmb), 1)
+    out = []
+    for seed in seeds:
+        data, phi_in = mp.simulate(rng=seed, _scale=list(scale.values()), **(simulate or {}))
+        kw = {"keep_steps": False, **run_kw}
+        if kw.get("mf_seed", 0) is None or isinstance(kw.get("mf_seed"), (np.random.Generator, np.random.BitGenerator)):
+            kw["mf_seed"] = int(np.random.default_rng(kw["mf_seed"]).integers(2 ** 31))      # (new mean-field simulations, but the same for the copies)
+        out.append(dict(phi_in=phi_in, l_split=l_split, **{name: mp.run(*d, **kw) for name, d in zip(scale, data)}))
+    return out
+
+
+def _check_rd_sims(rd_sims):
+    """The names of the simulations in the output of `rdn0_sims`, "fid" first"""
+    keys = {(row.get("l_split"), frozenset(row) - {"phi_in", "l_split"}) for row in rd_sims}
+    if len(rd_sims) < 3 or len(keys) != 1 or "fid" not in rd_sims[0] or not set(rd_sims[0]) & {"noise", "noise_low", "noise_high"}:
+        raise ValueError("rd_sims must be at least 3 simulations of `rdn0_sims`, all with the same l_split")
+    return ["fid", *(k for k in rd_sims[0] if k not in ("fid", "phi_in", "l_split"))]
+
+
+def _fit_rd_coef(cal, rd_sims):
+    """Coefficients (n_terms, n_bands) of the parts of `_rd_terms` for which N_mc times their sum follows the mean change of the
+    normalized MAP power in `rd_sims`: first the same for all bands, and then for each band those with the least chi^2 and a
+    Gaussian prior of width 0.2 about these, for bands where the simulations do not determine them.  That of the signal is 1
+    without simulations of another CMB, unless it is the only part.  Returns them, their delete-one
+    jackknife samples (without the width of the prior, so that errors are too small where it matters), and `rd_check`."""
+    names = _check_rd_sims(rd_sims)
+    P = np.array([[cal.raw_power(row[k]) for k in names] for row in rd_sims])
+    T = np.array([[_rd_terms(cal.solver, cal._delensed_power(row[k]), cal.C_xbar_fid, cal._rd_cache, cal.norm, cal.edges)
+                   for k in names] for row in rd_sims])
+    T = np.moveaxis(T[:, 1:] - T[:, :1], 2, 3)                      # (sims, perturbations, bands, terms)
+    n, N, terms = len(rd_sims), cal.N_mc, cal._rd_cache["terms"]
+    free = np.array(["cmb" in names or len(terms) == 1 or term != "signal" for term in terms])
+    ok = np.all(np.isfinite(P), axis=(0, 1)) & (N > 0)
+    if not np.any(ok):
+        raise ValueError("no band with a finite spectrum and positive noise in the calibration")
+    shift = np.zeros((n, len(names) - 1, len(N)))                   # (sims, perturbations, bands)
+    shift[..., ok] = (P[:, 1:] - P[:, :1])[..., ok] / N[ok]
+    # (a small step is as good as a large one, but the change must be the same in the simulations: with the same random numbers its scatter is small)
+    change = T.sum(axis=-1)[..., ok]
+    seen = np.any(np.abs(change.mean(axis=0)) > 3 * change.std(axis=0, ddof=1) / np.sqrt(n), axis=1) & np.any(shift != 0, axis=(0, 2))
+    if not np.all(seen):
+        raise ValueError(f"the simulations {[k for k, x in zip(names[1:], seen) if not x]} of rd_sims do not change the measured power")
+
+    def fit(use):
+        y, err2 = shift[use].mean(axis=0), shift[use].var(axis=0, ddof=1) / len(use)
+        size = np.max(np.abs(y), axis=1, keepdims=True)
+        t = T[use].mean(axis=0)
+        y1, t1 = y - t[..., ~free].sum(axis=-1), t[..., free]
+        # (floors: one coefficient for all bands is not better than a few per cent, nor the response linear to 1%)
+        w = ok / np.sqrt(err2 + (0.03 * size) ** 2)
+        mean = np.linalg.lstsq((t1 * w[..., None]).reshape(-1, t1.shape[-1]), (y1 * w).ravel(), rcond=1e-8)[0]
+        w = ok / (err2 + (0.01 * size) ** 2)
+        A = np.einsum("pbi,pb,pbj->bij", t1, w, t1) + np.eye(len(mean)) / 0.2 ** 2
+        c, common = np.ones((2, *t.shape[1:]))
+        common[:, free] = mean
+        c[:, free] = mean + np.linalg.solve(A, np.einsum("pbi,pb,pb->bi", t1, w, y1 - t1 @ mean)[..., None])[..., 0]
+        return c.T, dict(shift=y, err=np.sqrt(err2), fit=np.einsum("pbi,bi->pb", t, c), common=np.einsum("pbi,bi->pb", t, common))
+    coef, check = fit(np.arange(n))
+    jk = np.array([fit(np.delete(np.arange(n), k))[0] for k in range(n)])
+    return coef, jk, dict(names=names[1:], **{k: np.where(ok, x, np.nan) for k, x in check.items()})
 
 
 @dataclass
@@ -558,7 +623,8 @@ class MAPDebiasCalibration:
 
     Bundles the matched signal normalization and total MAP noise bias so they cannot get out of sync:
       * mode="cross" (default on isotropic skies or unpaired sims): per-L calibrated transfer function `W_cal`
-        with sky fraction `fsky`, and total MAP noise bias `N_mc` (= N0^MAP + N1^MAP) of `phi_hat / W_cal`
+        (`W_ref` times one factor in each band, as `normalize` applies it) with sky fraction `fsky`, and total MAP
+        noise bias `N_mc` (= N0^MAP + N1^MAP) of `phi_hat / W_cal`
         (free of phi_in cosmic variance on isotropic skies; on masks single simulations leave some, and if they
         share the data's mean field `N_mc` also contains the mean-field noise bias: then pass
         `mf_bias=False` to `debiased_spectrum`).
@@ -571,9 +637,10 @@ class MAPDebiasCalibration:
     `cal.calibration_covariance(res)` / `cal.calibration_error(res)`.  The calibration remembers the MAP iteration
     `step` and the analytic model `it` / `spec_res` it was built with, and uses them by default.
     When simulation entries are `MAPResult` instances (carrying `.xbar`), also stores the mean delensed residual
-    spectrum `C_xbar_fid` so `cal.rdn0(res)` adds a zero-mean, zero-extra-WF realization-dependent N0 shift
-    (full quadratic `N0u` zero-centered on the calibration ensemble, with analytic fixed-W delensing feedback
-    `1 / (1 - M_b)`).
+    spectrum `C_xbar_fid` so `cal.rdn0(res)` adds the realization-dependent shift `delta_rdn0(res)`.  Its coefficients are
+    `rd_coef` (n_parts, n_bands), for the parts `rd_parts`, with the errors `rd_coef_err`, and `rd_check` has the changes of the
+    spectrum in `rd_sims` (names, shift, err) and those with the coefficients (fit) and with the same ones for all bands (common), in
+    units of `N_mc`.  With as many perturbations as parts, fit is close to shift by construction: check the shift on other simulations.
 
     Note: `N_mc` (and `cal.rdn0(res)`) already includes both N0^MAP and N1^MAP — do NOT subtract N1 again."""
     solver: object
@@ -602,6 +669,20 @@ class MAPDebiasCalibration:
     mean_power: np.ndarray = None
     _jk_cache: dict = None
     _mf_free: bool = False      # known to be made from estimates without a Monte Carlo mean field
+    rd_coef: np.ndarray = None  # (n_terms, n_bands)
+    rd_check: dict = None
+    _rd_coef_jk: np.ndarray = None
+
+    @property
+    def rd_parts(self):
+        """The parts of the realization-dependent shift that `rd_coef` multiplies"""
+        return None if self._rd_cache is None else tuple(self._rd_cache["terms"])
+
+    @property
+    def rd_coef_err(self):
+        """Jackknife errors of `rd_coef` over `rd_sims`, or None without them"""
+        jk = self._rd_coef_jk
+        return None if jk is None else np.sqrt((len(jk) - 1) * jk.var(axis=0))
 
     def _step(self, step):
         return self.step if step is None else step
@@ -650,23 +731,44 @@ class MAPDebiasCalibration:
                 return np.divide(raw, R, out=np.full_like(raw, np.nan), where=R > 0)
         return raw / self.fsky
 
-    def delta_rdn0(self, res):
-        """Zero-mean, zero-extra-WF realization-dependent N0 shift computed from the ratio of the data's delensed
-        field spectra (T, E from `res.xwf`; B from `res.xbar`) to the fiducial simulation average `self.C_xbar_fid`,
-        mapped through the quadratic residual-filter `N0u` kernel (zero-centered on the calibration ensemble) and
-        scaled by `(N_mc / N0_ref) / (1 - M_b)` (incorporating analytic fixed-W delensing feedback).  Returns zeros
-        if `.xbar`/`.xwf` or `C_xbar_fid` is unavailable."""
-        if (self.C_xbar_fid is None or self._rd_cache is None
-                or getattr(res, "xbar", None) is None or getattr(res, "xwf", None) is None):
-            return np.zeros_like(self.N_mc)
+    def _delensed_power(self, res):
         if self._result_step(res, None) % len(res.phi) != len(res.phi) - 1:
             raise ValueError("RD-N0 requires Wiener fields at the calibrated step")
-        mp = self.solver
-        Cxb = _measure_res_spec_1d(mp, res, ell_edges=self._ell_edges)
+        return _measure_res_spec_1d(self.solver, res, ell_edges=self._ell_edges)
+
+    def _rd_change(self, res):
+        """The parts of `_rd_terms` for the delensed fields of `res` less their mean over the calibration, times N_mc"""
         rc = self._rd_cache
-        n0_b = _rd_eval_n0_band(mp, Cxb, self.C_xbar_fid, rc["x"], rc["Ctot"], rc["Cresp"], rc["R"],
-                                self.norm, self.edges)
-        return (n0_b - rc["n0_cal_mean"]) * rc["scale_rd"]
+        return (_rd_terms(self.solver, self._delensed_power(res), self.C_xbar_fid, rc, self.norm, self.edges) - rc["mean"]) * rc["scale"]
+
+    def _has_rd(self, res):
+        return (self.C_xbar_fid is not None and self._rd_cache is not None
+                and getattr(res, "xbar", None) is not None and getattr(res, "xwf", None) is not None)
+
+    def delta_rdn0(self, res):
+        """Realization-dependent shift of the noise bias, with zero mean over the calibration simulations (docs/iterative.md):
+
+            N_mc sum_i c_i (t_i[res] - <t_i>),
+
+        where t_i are the changes of the N0 of the residual-lensed model, over N0, when its covariance is scaled by the measured power
+        of the delensed fields relative to the mean of the calibration: of the signal fields (T and E, res.xwf), and of B (res.xbar), at
+        all l or below and above l_split.  The coefficients c_i = `rd_coef` are 1, or for B fitted in each band to the simulations
+        `rd_sims` of `calibrate_debias`.  Only the auto-spectra are used: TE is scaled with TT and EE.
+        Zero, with a warning, if the calibration or `res` has no delensed fields."""
+        return self._shift(res)
+
+    def _shift(self, res):
+        if not self._has_rd(res):
+            warnings.warn("no realization-dependent shift: " + ("the result" if self.C_xbar_fid is not None else "the calibration")
+                          + " has no delensed fields (use MAPResults of the final step, not arrays of phi)", UserWarning, stacklevel=3)
+            return np.zeros_like(self.N_mc)
+        return np.sum(self.rd_coef * self._rd_change(res), axis=0)
+
+    def _rd_coef_samples(self, change):
+        """Samples (n, n_bands), whose products summed over n are the covariance of the shift from the errors of the coefficients, for the
+        parts `change` of `_rd_change`"""
+        d = np.sum((self._rd_coef_jk - self._rd_coef_jk.mean(axis=0)) * change, axis=1)
+        return d * np.sqrt((len(d) - 1) / len(d))
 
     def calibration_covariance(self, res=None, *, rd=True, res_split=None, step=None):
         """Full-calibration delete-one jackknife band covariance matrix `(n_bands, n_bands)` for
@@ -750,11 +852,12 @@ class MAPDebiasCalibration:
                 deb0_lo = (raw_ref[None, :] - D_lo - M_raw_lo) / R_safe
                 full_ok = np.isfinite(self.R_pow_pair) & (self.R_pow_pair > 0)
 
-            if rd and self.C_xbar_fid is not None and self._rd_cache is not None and "drd_sim" in self._rd_cache:
+            t_res = self._rd_change(res) if rd and res is not None and self._has_rd(res) else None
+            if rd and self.C_xbar_fid is not None and self._rd_cache is not None:
                 drd_sim = self._rd_cache["drd_sim"]
                 srat = np.where(self.N_mc > 0, N_lo / np.where(self.N_mc > 0, self.N_mc, 1.0), 1.0)
-                if res is not None and getattr(res, "xbar", None) is not None and getattr(res, "xwf", None) is not None:
-                    drd_all = self.delta_rdn0(res)
+                if t_res is not None:
+                    drd_all = np.sum(self.rd_coef * t_res, axis=0)
                     off_fac = np.where(self.N_mc > 0, 1.0 + drd_all / np.where(self.N_mc > 0, self.N_mc, 1.0), 1.0)
                     deb_lo = deb0_lo - srat * (drd_all[None, :] + off_fac[None, :] * drd_sim / (n - 1.0))
                 elif res is None:
@@ -766,6 +869,9 @@ class MAPDebiasCalibration:
 
         diff = deb_lo - deb_lo.mean(axis=0, keepdims=True)
         cov = ((n - 1.0) / n) * (diff.T @ diff)
+        if t_res is not None and self._rd_coef_jk is not None:
+            d = self._rd_coef_samples(t_res)
+            cov = cov + d.T @ d                                    # (rd_sims are other simulations than those of N_mc)
         if np.any(bad):
             if np.any(bad & full_ok):
                 warnings.warn("calibration_covariance: non-positive leave-one-out normalization in bands "
@@ -783,9 +889,21 @@ class MAPDebiasCalibration:
 
     def rdn0(self, res=None, rd=True):
         """Calibrated MAP total noise bias `(N_bias, err)` (= N0^MAP + N1^MAP, plus the delensed realization-dependent
-        shift `delta_rdn0(res)` when `rd=True` and `res` has `.xbar`)."""
+        shift `delta_rdn0(res)` when `rd=True` and `res` has `.xbar`).  err is at fixed normalization, as `N_mc_err`: from
+        the scatter of the calibration simulations less their own shifts (as N_mc and the mean of the shifts are of the same simulations), and the errors of
+        coefficients from `rd_sims`.  Use `calibration_covariance(res)` for the error of the spectrum."""
+        if rd and res is not None and not self._has_rd(res):
+            return self.N_mc + self._shift(res), self.N_mc_err.copy()
         if rd and res is not None:
-            return self.N_mc + self.delta_rdn0(res), self.N_mc_err.copy()
+            change, N = self._rd_change(res), self.N_mc
+            shift = np.sum(self.rd_coef * change, axis=0)
+            var = np.full(len(N), np.nan)
+            if self.n_sims > 1:
+                fac = 1 + np.divide(shift, N, out=np.zeros_like(shift), where=N > 0)
+                var = (fac * (self._jk_cache["noise"] - self._rd_cache["drd_sim"])).var(axis=0, ddof=1) / self.n_sims
+            if self._rd_coef_jk is not None:
+                var = var + np.sum(self._rd_coef_samples(change) ** 2, axis=0)
+            return N + shift, np.sqrt(var)
         return self.N_mc.copy(), self.N_mc_err.copy()
 
     def debiased_spectrum(self, res, *, rd=True, mf_bias="auto", res_split=None, step=None):
@@ -801,7 +919,7 @@ class MAPDebiasCalibration:
         step = self._result_step(res, step)
         if res_split is not None and self.step != -1:
             raise ValueError("split-half solves require a final-step calibration (step=-1)")
-        bias, _ = self.rdn0(res, rd=rd)
+        bias = self.N_mc + self._shift(res) if rd and res is not None else self.N_mc
         if res_split is not None:
             res_a, res_b = res_split
             return self.raw_power(res_a, res_b, step=step) - bias
@@ -846,7 +964,8 @@ def empirical_response(mp, phis_hat, phis_in, phis_hat_b=None, W_ref=None, norm=
     `R_pow_pair = <C[phi_hat, phi_hat_b]> / <C[phi_in, phi_in]>` and its standard error `R_pow_pair_err`.
     When `W_ref` (a 1D per-L transfer function such as `IterativeLensing.W` or `mp.map_wiener(it=it)`) is provided,
     `phis_hat` is first divided per multipole by `W_ref` so the measured ratio is nearly flat across wide L bins,
-    and `W_cal = interp(cal_obs) * W_ref` is returned (per-L array to Lmax).
+    and `W_cal = cal_obs * W_ref` is returned (per-L array to Lmax, with the `cal_obs` of the band of each L, and
+    of the nearest band outside the edges).
     Entries of `phis_hat` / `phis_hat_b` may be MAPResult instances or phi arrays.
     A solver with tracers needs isotropic noise here: outside a mask the estimate is that of the tracers, not zero."""
     if mp.tracers is not None and not mp.noise.is_isotropic:
@@ -894,8 +1013,10 @@ def empirical_response(mp, phis_hat, phis_in, phis_hat_b=None, W_ref=None, norm=
         if edges is not None:
             ell_b = band_centers(mp, edges)
             ok = np.isfinite(ell_b) & np.isfinite(out["cal"]) & (out["cal"] > 0)
-            L_all = np.arange(mp.Lmax + 1, dtype=float)
-            cal_L = np.interp(L_all, ell_b[ok], out["cal"][ok]) if np.any(ok) else np.ones_like(L_all)
+            # One value in each band, as MAPDebiasCalibration.normalize applies.  Bands without a valid one take it from their neighbours.
+            cal_b = np.where(ok, out["cal"], np.interp(ell_b, ell_b[ok], out["cal"][ok]) if np.any(ok) else 1.0)
+            k = np.searchsorted(edges, np.arange(mp.Lmax + 1), side="right") - 1
+            cal_L = np.where(np.isfinite(cal_b), cal_b, 1.0)[np.clip(k, 0, len(cal_b) - 1)]
         else:
             cal_L = np.where(np.isfinite(out["cal"]) & (out["cal"] > 0), out["cal"], 1.0)[:mp.Lmax + 1]
         W_pad = np.zeros(mp.Lmax + 1)
@@ -939,7 +1060,7 @@ def empirical_response(mp, phis_hat, phis_in, phis_hat_b=None, W_ref=None, norm=
 
 
 def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_res=None, W_ref=None, norm="kappa",
-                     edges=None, fsky=None, mode="auto", step=-1):
+                     edges=None, fsky=None, mode="auto", step=-1, rd_sims=None):
     """Build a consistent `MAPDebiasCalibration` from fiducial simulations of the full MAP estimator.
 
     The simulations must have all the power of the real sky: `mp.simulate` stops the lenses at `mp.Lmax` and the
@@ -972,10 +1093,16 @@ def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_re
     mode : {"auto", "cross", "paired"}
         "auto" selects "paired" when `phis_hat_b` is provided on a pixel-noise (masked) solver, and "cross"
         otherwise (avoiding N0^2 variance in `R_pow_pair` on isotropic skies where `W_cal` is exact).
+    rd_sims : list, optional
+        Output of `rdn0_sims`, to calibrate the coefficients of the realization-dependent shift (otherwise 1, which is
+        usually enough; docs/iterative.md).
     """
     _no_tracers(mp, "calibrate_debias")
     if mode not in ("auto", "cross", "paired"):
         raise ValueError("mode must be 'auto', 'cross' or 'paired'")
+    if rd_sims is not None:
+        rd_sims = list(rd_sims)
+        _check_rd_sims(rd_sims)
     if mode == "paired" and phis_hat_b is None:
         raise ValueError("mode='paired' requires paired simulations `phis_hat_b` sharing `phis_in`")
     if mode == "auto":
@@ -1135,6 +1262,7 @@ def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_re
         power = 2
         jk_cache = dict(ak=ak, xk=xk, ik=ik, is_iso=mp.noise.is_isotropic, centered=False)
     N_mc = E.mean(axis=0)
+    jk_cache["noise"] = E
     if n_sims > 1:
         N_mc_err = E.std(axis=0, ddof=1) / np.sqrt(n_sims)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -1171,34 +1299,22 @@ def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_re
                       f"realization-dependent shift delta_rdn0 is unavailable for step={step}",
                       UserWarning, stacklevel=2)
 
-    rd_cache = None
+    if rd_sims is not None and C_xbar_fid is None:
+        raise ValueError("rd_sims needs MAPResults (not arrays of phi) as calibration simulations, and the final step")
+    rd_cache = coef = None
     if C_xbar_fid is not None:
         x_ref, fb_ref, Ctot_ref, Cresp_ref, _ = _map_biases(mp, it=it, spec_res=spec_res)
         R_ref = np.real(np.asarray(fb_ref.response(field="lens")))[:mp.Lmax + 1]
-        N0u_ref = np.real(np.asarray(fb_ref.N0u()))[:mp.Lmax + 1]
-        L = np.arange(mp.Lmax + 1, dtype=float)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            n0_L = np.where(R_ref > 0, N0u_ref * norm_factor(L, norm) / np.where(R_ref > 0, R_ref ** 2, 1.0), 0.0)
-        n0_band = bin_spectrum(mp, n0_L, edges)
-        fb_gain = _delensing_feedback_gain(mp, x_ref, Ctot_ref, Cresp_ref, R_ref, n0_L, W_ref_arr, norm, edges,
-                                           it=it, spec_res=spec_res)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            scale_rd = np.where((n0_band > 0) & (N_mc > 0), N_mc / np.where(n0_band > 0, n0_band, 1.0), 0.0) * fb_gain
-        scale_rd = np.where(np.isfinite(scale_rd), scale_rd, 0.0)
-        n0_cal_all = np.asarray([
-            _rd_eval_n0_band(mp, c_sp, C_xbar_fid, x_ref, Ctot_ref, Cresp_ref, R_ref, norm, edges)
-            for c_sp in xbar_specs
-        ], float)
-        n0_cal_mean = n0_cal_all.mean(axis=0)
-        if phis_hat_b is not None:
-            n0_cal_per_sim = 0.5 * (n0_cal_all[:n_sims] + n0_cal_all[n_sims:])
-        else:
-            n0_cal_per_sim = n0_cal_all
-        drd_sim = (n0_cal_per_sim - n0_cal_mean[None, :]) * scale_rd[None, :]
-        rd_cache = dict(Ctot=Ctot_ref, Cresp=Cresp_ref, x=x_ref, R=R_ref, n0_L=n0_L,
-                        n0_cal_mean=n0_cal_mean, feedback_gain=fb_gain, scale_rd=scale_rd, drd_sim=drd_sim)
+        n0_band = map_n0(mp, it=it, spec_res=spec_res, norm=norm, edges=edges)
+        l_split = None if rd_sims is None else rd_sims[0]["l_split"]
+        terms = ["signal"] * any(f in mp.fields for f in "TE") + (["B"] if l_split is None else ["B_low", "B_high"]) * ("B" in mp.fields)
+        rd_cache = dict(Ctot=Ctot_ref, Cresp=Cresp_ref, x=x_ref, R=R_ref, n0_band=n0_band, terms=terms, l_split=l_split)
+        t_all = np.array([_rd_terms(mp, c, C_xbar_fid, rd_cache, norm, edges) for c in xbar_specs])
+        rd_cache["mean"] = t_all.mean(axis=0)
+        rd_cache["scale"] = np.where(np.isfinite(N_mc) & (N_mc > 0), N_mc, 0.0)
+        coef = np.ones((len(terms), len(N_mc)))
 
-    return MAPDebiasCalibration(
+    cal = MAPDebiasCalibration(
         solver=mp,
         mode=mode_use,
         norm=norm,
@@ -1226,7 +1342,20 @@ def calibrate_debias(mp, phis_hat, phis_in, phis_hat_b=None, *, it=None, spec_re
         _jk_cache=jk_cache,
         _mf_free=(mp.mf != "mc" and all(hasattr(r, "phi") and getattr(r, "mf0", None) is None
                                        and getattr(r, "mf0_split", None) is None for r in all_sims)),
+        rd_coef=coef,
     )
+    if rd_sims is not None:
+        cal.rd_coef, cal._rd_coef_jk, cal.rd_check = _fit_rd_coef(cal, rd_sims)
+        bad = np.any((np.abs(cal.rd_coef - 1) > 1) | (cal.rd_coef_err > 0.5), axis=0)
+        if np.any(bad):
+            warnings.warn(f"calibrate_debias: the coefficients of the realization-dependent shift for {cal.rd_parts} are far from 1 or "
+                          f"uncertain in bands {np.flatnonzero(bad)} ({cal.rd_coef[:, bad].round(2)}, errors {cal.rd_coef_err[:, bad].round(2)}).  The response of the estimate then depends much on "
+                          "the noise (deep polarization at low lmax), and the shift removes the bias from other noise but adds "
+                          "scatter; or the runs are far from converged.  Compare with rd=False", UserWarning, stacklevel=2)
+    if rd_cache is not None:
+        t_all = np.sum((t_all - rd_cache["mean"]) * cal.rd_coef, axis=1) * rd_cache["scale"]
+        rd_cache["drd_sim"] = t_all if phis_hat_b is None else 0.5 * (t_all[:n_sims] + t_all[n_sims:])
+    return cal
 
 
 # ---------------------------------------------------------------------------
@@ -1244,10 +1373,13 @@ def map_rdn0(mp, res=None, data=None, *, cal=None, rd=True, it=None, spec_res=No
       2. **Analytic iterative semi-analytic RD-N0 (`cal=None`, isotropic skies only; requires `it` or `spec_res`):**
          Computes the semi-analytic RD-N0 of the residual-lensed-filter estimator matching `map_wiener(it=it)` (=
          `it.W`) from the measured data power spectrum (binned on populated multipole shells on flat and curved
-         skies). Adds the difference from the equally smoothed fiducial model to the residual covariance.
+         skies). Adds the difference from the equally smoothed fiducial model to the residual covariance: right for a
+         difference in the noise, but for one in the CMB or the lenses (also just their sample variance) the change of the lensed B
+         power is counted in full, although delensing removes most of it for deep polarization.  There is a warning if it
+         removes more than 30% of the B power of the data: use rd=False, or a calibration.
          Does not include N1 (add `it.N1(norm=norm)`, in the same bands: `bin_spectrum`).
-         Accurate to ~1-7% at >= 5 uK'; at 1 uK' EB it overestimates MAP noise by ~7-12% in N0 >~ C^phiphi bands
-         (use `calibrate_debias` for precision)."""
+         The N0 itself is accurate to ~1-7% at >= 5 uK'; at 1 uK' EB it overestimates MAP noise by ~7-12% in N0 >~ C^phiphi
+         bands (use `calibrate_debias` for precision)."""
     _no_tracers(mp, "rdn0", res)
     if cal is not None:
         _check_cal_args(cal, norm=norm, edges=edges)
@@ -1270,6 +1402,17 @@ def map_rdn0(mp, res=None, data=None, *, cal=None, rd=True, it=None, spec_res=No
         return n0, np.zeros_like(n0)
     d_prep = _prepare_data_arg(mp, data)
     x_res, fb_res, Ctot_res, Cresp_res, _ = _map_biases(mp, it=it, spec_res=spec_res)
+    if "B" in mp.fields:
+        # The change of the measured B power is taken as it is, although delensing removes most of any change in the lensed part.
+        # (mean over the modes with their squared signal to noise in the lensed B modes, which are those that matter)
+        l = np.flatnonzero(mp.noise.Ninv[:, 2, 2] > 0)
+        raw = mp._Clen_dat[l, 2, 2] + 1 / mp.noise.Ninv[l, 2, 2]
+        w = (2 * l + 1) * (mp._Clen_dat[l, 2, 2] / raw) ** 2
+        left = w @ (Ctot_res[l, 2, 2] / raw) / np.sum(w) if np.any(w) else 1.0
+        if left < 0.7:
+            warnings.warn(f"semi-analytic RD-N0: delensing removes {1 - left:.0%} of the B power of the data, which this correction, made from the spectra before "
+                          "delensing, does not know: it adds the scatter of the lensed B modes.  Use rd=False, or a calibration (cal=)",
+                          UserWarning, stacklevel=3)
     R_use = np.real(np.asarray(fb_res.response(field="lens")))[:mp.Lmax + 1]
     ell_edges = _dat_ell_edges(mp)
     if ell_edges[0] == 0:

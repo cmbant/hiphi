@@ -121,6 +121,30 @@ def test_operator_edge_cases_and_weighted_adjoint(curved):
     assert abs(lhs_f - rhs_f) < 1e-10 * abs(lhs_f)
 
 
+@pytest.mark.parametrize("lmax", [1, 4])
+def test_curved_area_jacobian(lmax):
+    """Differentiate the remapped unit vectors in both angular coordinates, including curl."""
+    op = CurvedLensingOp(12, band=40, nthreads=1)
+    rng = np.random.default_rng(7)
+    m = maps.packed_index(lmax)[1]
+    phi, om = (rng.normal(size=(2, len(m))) + 1j * rng.normal(size=(2, len(m)))) * (0.12 / (lmax + 1) ** 3)
+    phi[m == 0], om[m == 0] = phi[m == 0].real, om[m == 0].real
+    geom = op.grid.geom
+    J = op.jacobian(op.deflection(phi, om))
+
+    def position(dt, dp):
+        op._geom = dict(geom, theta=geom["theta"] + dt, phi0=geom["phi0"] + dp)
+        t, p = op.deflection(phi, om)["loc"].T
+        return np.stack([np.sin(t) * np.cos(p), np.sin(t) * np.sin(p), np.cos(t)], axis=-1)
+
+    h = 2e-5
+    xt = (position(h, 0) - position(-h, 0)) / (2 * h)
+    xp = (position(0, h) - position(0, -h)) / (2 * h)
+    area = np.sum(position(0, 0) * np.cross(xt, xp), axis=1)
+    np.testing.assert_allclose(J, area / np.repeat(np.sin(geom["theta"]), geom["nphi"].astype(int)), rtol=2e-9)
+    assert abs(op.grid.wpix @ J - 4 * np.pi) < 1e-12
+
+
 def test_thinned_grid():
     """The Gauss-Legendre grid thinned in longitude towards the poles (the default of CurvedLensingOp) has fewer
     points but the same quadrature of band-limited products to round-off, and gives the same lensing operator,

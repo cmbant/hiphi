@@ -176,8 +176,9 @@ class CurvedLensingOp:
                     is_zero=is_zero, _plm=plm, _olm=olm)
 
     def jacobian(self, st):
-        """Magnification Jacobian det(I + grad alpha) = (1 - kappa)^2 - |gamma|^2 + omega^2 on the grid (cached on st,
-        clamped to [0.2, 5.0] for positivity); D^T M_J = D^-1 up to band-edge truncation."""
+        """Area Jacobian of the geodesic remapping on the unit sphere, clamped to [0.2, 5.0] for
+        preconditioning. Without clipping, a one-to-one remapping preserves the integral weighted
+        by this Jacobian in the continuum. The projected discrete remap need not be isometric."""
         if "_J" in st:
             return st["_J"]
         plm, olm, lphi = st.get("_plm"), st.get("_olm"), st["lphi"]
@@ -185,17 +186,33 @@ class CurvedLensingOp:
             J = np.ones(len(self.grid.wpix))
         else:
             l = _alm_l(lphi).astype(float)
-            lap = self._synth(-l * (l + 1.0) * plm, 0, lphi)
-            omega = 0.0 if olm is None else 0.5 * self._synth(-l * (l + 1.0) * olm, 0, lphi)
+            J = self._synth(-0.5 * l * (l + 1.0) * plm, 0, lphi)   # half the divergence, overwritten below
+            omega = None if olm is None else self._synth(-0.5 * l * (l + 1.0) * olm, 0, lphi)
+            qu = None
             if lphi >= 2:
                 f2 = 0.5 * np.sqrt(np.maximum((l - 1.0) * l * (l + 1.0) * (l + 2.0), 0.0))
                 alm2 = (f2 * plm)[None] if olm is None else np.stack([f2 * plm, f2 * olm])
                 qu = ring_synthesis(np.ascontiguousarray(alm2, complex), 2, lphi, self._geom, nthreads=self.nthreads,
                                     mode="STANDARD" if olm is not None else "GRAD_ONLY")
-                g2 = qu[0] ** 2 + qu[1] ** 2
-            else:
-                g2 = 0.0
-            J = np.clip((1.0 + 0.5 * lap) ** 2 - g2 + omega ** 2, 0.2, 5.0)
+            # In a parallel-transported frame along the deflection, the Jacobi fields give
+            # diag(1, cos a) + diag(1, sin(a)/a) H, H the covariant derivative of the deflection.
+            # The spin-2 synthesis gives minus the traceless symmetric part of H.
+            for start in range(0, len(J), 65536):
+                sl = slice(start, start + 65536)
+                x, y = st["d1"][:, sl]
+                a2 = x * x + y * y
+                a = np.sqrt(a2)
+                t = J[sl]
+                det = t * t
+                if omega is not None:
+                    det += omega[sl] ** 2
+                shear = 0.0
+                if qu is not None:
+                    q, u = qu[:, sl]
+                    det -= q * q + u * u
+                    shear = (q * (x * x - y * y) + 2 * u * x * y) / np.where(a2 > 0, a2, 1.0)
+                J[sl] = np.cos(a) * (1 + t - shear) + np.sinc(a / np.pi) * (t + shear + det)
+            np.clip(J, 0.2, 5.0, out=J)
         st["_J"] = J
         return J
 
@@ -231,6 +248,7 @@ class CurvedLensingOp:
 
     def _synth_gen(self, alm, spin, lmax, st, epsilon=None, single_prec=False, mode="STANDARD"):
         eps = self.epsilon if epsilon is None else float(epsilon)
+        single_prec = bool(single_prec) and eps >= 1e-6
         cdtype = np.complex64 if single_prec else np.complex128
         alm = np.atleast_2d(np.ascontiguousarray(alm, cdtype))
         if spin == 0:
@@ -243,6 +261,7 @@ class CurvedLensingOp:
     def _adj_gen(self, m, spin, lmax, st, epsilon=None, single_prec=False, mode="STANDARD", **kw):
         """Adjoint of _synth_gen; a complex m of the working precision is rotated in place."""
         eps = self.epsilon if epsilon is None else float(epsilon)
+        single_prec = bool(single_prec) and eps >= 1e-6
         rdtype = np.float32 if single_prec else np.float64
         cdtype = np.complex64 if single_prec else np.complex128
         if spin == 0:
@@ -303,6 +322,8 @@ class CurvedLensingOp:
         (None where the input is None; B is produced from E and B).  Optional real-space pixel `weight` (e.g.
         Jacobian) multiplies the deflected map before projection.  grad_only_P=True ignores blm (e.g. when C^BB = 0)."""
         lu, ld = self.lmax_unl, self.lmax_dat
+        eps = self.epsilon if epsilon is None else float(epsilon)
+        single_prec = bool(single_prec) and eps >= 1e-6
         t = None
         if tlm is not None:
             m = self._synth_gen(_cut(tlm, lu), 0, lu, st, epsilon, single_prec=single_prec)
@@ -322,6 +343,8 @@ class CurvedLensingOp:
                 grad_only_P=False):
         """D(phi)^T: lensed-frame packed coefficients to lmax_dat -> unlensed-frame coefficients to lmax_unl."""
         lu, ld = self.lmax_unl, self.lmax_dat
+        eps = self.epsilon if epsilon is None else float(epsilon)
+        single_prec = bool(single_prec) and eps >= 1e-6
         w = self._pix_weight(st, weight, single_prec)
         t = None
         if tlm is not None:
@@ -357,8 +380,9 @@ class CurvedLensingOp:
         residual (to lmax_dat) and xwf the Wiener-filtered unlensed CMB (to lmax_unl); None for unused fields.  At
         phi = 0 it is the unnormalized estimator of maps.qe_alm with weights xwf = Cw xbar.  exact_geodesic includes the
         deviation of neighbouring geodesics (sin(alpha)/alpha) and the change of the spin-2 parallel transport across
-        the deflection, so that the gradient is exact for finite deflections.  The grid should have band >= lmax_dat +
-        lmax_unl + Lmax (as the products are then integrated exactly)."""
+        the deflection, so that the gradient differentiates the discrete remapping at finite deflection.
+        A grid with band >= lmax_dat + lmax_unl + Lmax integrates the products exactly at zero deflection.
+        At nonzero deflection the remapped field has no strict band limit."""
         Lmax = int(Lmax)
         if Lmax == 0:
             return np.zeros(1, complex), np.zeros(1, complex)
@@ -469,7 +493,7 @@ class CapLensingOp(CurvedLensingOp):
         return out
 
     def _diff(self, x, spin, st, weight, epsilon, single_prec, mode="STANDARD", mtop=None):
-        """P [w (lensed - unlensed)] of coefficients (1 or 2, n) to lmax_unl, to order m = mtop (default lmax_dat)"""
+        """Project weight * lensed - unlensed with the cap window to order m = mtop (default lmax_dat)."""
         lu, ld = self.lmax_unl, self.lmax_dat
         if st.get("is_zero", False) and weight is None:
             n = nalm(ld, ld if mtop is None else mtop)
@@ -484,6 +508,8 @@ class CapLensingOp(CurvedLensingOp):
     def forward(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False, grad_only_P=False):
         """As CurvedLensingOp.forward"""
         lu, ld = self.lmax_unl, self.lmax_dat
+        eps = self.epsilon if epsilon is None else float(epsilon)
+        single_prec = bool(single_prec) and eps >= 1e-6
         t = None
         if tlm is not None:
             x = np.asarray(_cut(tlm, lu), complex)
@@ -512,6 +538,8 @@ class CapLensingOp(CurvedLensingOp):
     def adjoint(self, st, tlm=None, elm=None, blm=None, weight=None, epsilon=None, single_prec=False, grad_only_P=False):
         """As CurvedLensingOp.adjoint"""
         lu, ld = self.lmax_unl, self.lmax_dat
+        eps = self.epsilon if epsilon is None else float(epsilon)
+        single_prec = bool(single_prec) and eps >= 1e-6
         t = None
         if tlm is not None:
             z = np.asarray(_cut(tlm, ld), complex)

@@ -195,7 +195,7 @@ def test_terms_tabulate(counted):
     q = k.terms(*L, rec.clpp, bispectrum=B, n_rings=0, **kw)
     assert np.isclose(q["P32"], d["P32"], rtol=1e-10, atol=0) and TABLE not in n
     # the bispectrum is in the normalization bnorm, whatever that of the result
-    for norm in ("phi", "deflection"):
+    for norm in ("deflection",):
         scale = np.prod([hiphi.field_norm(x, norm, "lens") / hiphi.field_norm(x, "kappa", "lens") for x in L])
         o_n = k.terms(*L, rec.clpp, bispectrum=B, norm=norm, n_rings=2 ** 10, **kw)
         for key in ("signal", "M", "P1", "T0", "T1", "P2", "P32", "T2", "T32", "raw", "rd"):

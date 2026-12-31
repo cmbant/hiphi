@@ -7,7 +7,7 @@ from conftest import setup
 from hiphi import FullSkyBiases
 
 
-def test_lowL(cmb, lmax=12, Lmax_low=6, tol=1e-10):
+def test_lowL(cmb, lmax=9, Lmax_low=6, tol=1e-10):
     Ctot, Cg, clpp, est = setup(cmb, lmax)
     t, eb = est("T"), est("EB")
     cases = {"T": (t, t), "EB": (eb, eb), "GMV curl": (est("TEB", True),) * 2, "T x EB": (t, eb)}

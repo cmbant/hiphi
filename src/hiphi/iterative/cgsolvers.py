@@ -32,7 +32,7 @@ def _solve_dual_pcg(A, M, b, noise, y0=None, tol=1e-6, maxiter=200):
     """Preconditioned CG for pixel-space dual SPD system A y = b; returns y, r, iterations, residuals.
 
     Monitors the M-energy residual norm sqrt(<r, M r> / <b, M b>) ~ sqrt((||du||^2 + ||dy||^2) / (||u||^2 + ||y||^2)),
-    which weights high-SNR signal modes and noise modes equally even when C/N >> 1."""
+    with equality for M = A^-1. Its accuracy as an error estimate depends on the preconditioner."""
     return _solve_dual(A, M, b, noise, y0, tol, maxiter, 0)[:4]
 
 
@@ -62,7 +62,7 @@ def _solve_dual(A, M, b, noise, y0, tol, maxiter, m_trunc, bnorm=None):
                     p = _axpy(p, -noise.pix_dot(z, Ad) / dAd, d)
             Ap = A(p)
             pAp = noise.pix_dot(p, Ap)
-            if not 0 < pAp < np.inf:
+            if not 0 < pAp < np.inf:                                  # (the last iterate and its residual stay)
                 break
             alpha = (noise.pix_dot(p, r) if m_trunc else rz) / pAp
             y, r = _axpy(y, alpha, p), _axpy(r, -alpha, Ap)
@@ -71,11 +71,10 @@ def _solve_dual(A, M, b, noise, y0, tol, maxiter, m_trunc, bnorm=None):
             z = M(r)
             rz_new = noise.pix_dot(r, z)
             if not 0 < rz_new < np.inf:
-                if noise.pix_dot(r, r) == 0:                          # (solved exactly)
-                    res.append(0.0)
+                res.append(0.0 if noise.pix_dot(r, r) == 0 else np.inf)  # (0: solved exactly)
                 break
             res.append(np.sqrt(rz_new) / bnorm)
-            if res[-1] < tol:
+            if res[-1] <= tol:
                 break
             if not m_trunc:
                 p = _axpy(z, rz_new / rz, p)
@@ -107,8 +106,8 @@ class _HarmonicError:
 def _solve_harm_pcg_energy(op, A, M, b, u0=None, tol=1e-6, maxiter=100, both_norms=True, return_residual=False):
     """Harmonic-space PCG monitoring the M-energy norm sqrt(<r, M r> / <b, M b>) and, when both_norms=True,
     also the preconditioned residual |M r| / |M b| and the whitened-residual xbar proxy |r| / |u| (since
-    S D^T (Xbar - Xbar*) = (u - u*) + r, controlling |r| / |u| ensures equal accuracy in Xbar as well as u
-    at high C/N without stalling on float64 roundoff).  Returns u, iterations, residuals (and r)."""
+    S D^T (Xbar - Xbar*) = (u - u*) + r). The last test helps catch errors hidden by M at high C/N.
+    Returns u, iterations, residuals (and r)."""
     # Keep OpenBLAS single-threaded during PCG so BLAS worker threads do not spin-wait against ducc0 / OpenMP.
     with _blas_single_thread():
         out = _harm_pcg_energy(op, A, M, b, u0, tol, maxiter, both_norms)
@@ -142,7 +141,7 @@ def _harm_pcg_energy(op, A, M, b, u0, tol, maxiter, both_norms):
         for it in range(1, maxiter + 1):
             Ap = A(p)
             pAp = _dot(op, p, Ap)
-            if not 0 < pAp < np.inf:
+            if not 0 < pAp < np.inf:                                  # (the last iterate and its residual stay)
                 break
             alpha = rz / pAp
             u += alpha * p
@@ -150,24 +149,26 @@ def _harm_pcg_energy(op, A, M, b, u0, tol, maxiter, both_norms):
             z = M(r)
             rz_new = _dot(op, r, z)
             if not _norm_ok(op, r, rz_new):
+                res.append(np.inf)
                 break
             e_cur = err(u, r, z, rz_new)
             # At extreme C/N (tol < 1e-8), refresh r = b - A(u) once upon reaching tol to eliminate float64 drift
-            if e_cur < tol and not both_norms and tol < 1e-8 and not refreshed:
+            if e_cur <= tol and tol < 1e-8 and not refreshed:
                 refreshed = True
                 r = b - A(u)
                 z = M(r)
                 rz_new = _dot(op, r, z)
                 if not _norm_ok(op, r, rz_new):
+                    res.append(np.inf)
                     break
                 e_cur = err(u, r, z, rz_new)
-                if e_cur >= tol:
+                if e_cur > tol:
                     res.append(e_cur)
                     p = z.copy()
                     rz = rz_new
                     continue
             res.append(e_cur)
-            if res[-1] < tol:
+            if res[-1] <= tol:
                 break
             if not rz > 0.0:
                 break
@@ -178,7 +179,8 @@ def _harm_pcg_energy(op, A, M, b, u0, tol, maxiter, both_norms):
 
 def _solve_harm_pcg_energy_batch(op, A_batch, M_batch, b_batch, tol=1e-6, maxiter=100, both_norms=True):
     """Solve K independent harmonic SPD systems A u_k = b_k simultaneously with batched preconditioner M_batch
-    and batched operator A_batch, using the exact same per-RHS stopping criterion as _solve_harm_pcg_energy.
+    and batched operator A_batch, with the stopping criterion of _solve_harm_pcg_energy for each RHS (but without its
+    recomputed residual at tol < 1e-8).
     Converged RHS drop out of the active set immediately so no extra work is performed on them."""
     K = len(b_batch)
     if K == 0:
@@ -211,9 +213,10 @@ def _solve_harm_pcg_energy_batch(op, A_batch, M_batch, b_batch, tol=1e-6, maxite
             for k, z in zip(still, M_batch(R[still])):
                 rz_new = _dot(op, R[k], z)
                 if not _norm_ok(op, R[k], rz_new):
+                    res[k].append(np.inf)
                     continue
                 res[k].append(errs[k](U[k], R[k], z, rz_new))
-                if res[k][-1] >= tol and rz[k] > 0.0:
+                if res[k][-1] > tol and rz[k] > 0.0:
                     P[k] = z + (rz_new / rz[k]) * P[k]
                     rz[k] = rz_new
                     active.append(k)
@@ -224,7 +227,8 @@ def _solve_harm_pcg(op, A, M, b, u0=None, tol=1e-6, maxiter=100):
     """PCG with the preconditioned residual |M r| / |M b| alone; returns u, iterations, residuals and r."""
     z = M(b)
     bnorm = np.sqrt(_dot(op, z, z))
-    if not np.isfinite(bnorm) or (bnorm == 0 and np.any(b)):
+    rz = _dot(op, b, z)
+    if not np.isfinite(bnorm) or (bnorm == 0 and np.any(b)) or not _norm_ok(op, b, rz):
         raise FloatingPointError("invalid preconditioned RHS norm")
     if u0 is None or bnorm == 0:
         u, r = np.zeros_like(b), b.copy()
@@ -232,25 +236,28 @@ def _solve_harm_pcg(op, A, M, b, u0=None, tol=1e-6, maxiter=100):
         u = np.array(u0, complex)
         r = b - A(u)
         z = M(r)
+        rz = _dot(op, r, z)
+        if not _norm_ok(op, r, rz):
+            return u, 0, [np.inf], r
     res = [np.sqrt(_dot(op, z, z)) / bnorm if bnorm > 0 else 0.0]
     it = 0
     if res[-1] > tol:
         p = z.copy()
-        rz = _dot(op, r, z)
         for it in range(1, maxiter + 1):
             Ap = A(p)
             pAp = _dot(op, p, Ap)
-            if not 0 < pAp < np.inf:
+            if not 0 < pAp < np.inf:                                  # (the last iterate and its residual stay)
                 break
             alpha = rz / pAp
             u += alpha * p
             r -= alpha * Ap
             z = M(r)
-            res.append(np.sqrt(_dot(op, z, z)) / bnorm)
-            if res[-1] < tol:
-                break
             rz_new = _dot(op, r, z)
-            if not (np.isfinite(rz_new) and rz > 0):
+            if not _norm_ok(op, r, rz_new):
+                res.append(np.inf)
+                break
+            res.append(np.sqrt(_dot(op, z, z)) / bnorm)
+            if res[-1] <= tol:
                 break
             p = z + (rz_new / rz) * p
             rz = rz_new

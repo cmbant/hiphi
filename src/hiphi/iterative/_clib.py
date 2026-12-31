@@ -31,9 +31,10 @@ def _get(name, setup):
 
 
 def _setup_hodlr(dll):
-    dll.hodlr_solve_forest.restype = ctypes.c_int
-    dll.apply_2x2_complex.restype = None
-    dll.apply_permode_curved.restype = None
+    i, p = ctypes.c_int, ctypes.c_void_p
+    dll.hodlr_solve_forest.restype, dll.hodlr_solve_forest.argtypes = i, [i] * 6 + [p] * 20
+    dll.apply_2x2_complex.restype, dll.apply_2x2_complex.argtypes = None, [i] * 3 + [p] * 8
+    dll.apply_permode_curved.restype, dll.apply_permode_curved.argtypes = None, [i, i, p, p, p]
 
 
 def _linalg_pointers():

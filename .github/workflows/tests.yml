@@ -40,14 +40,14 @@ jobs:
             $cc -O2 -mavx2 -mfma -Wall -Wextra -Werror -c $f -o "$RUNNER_TEMP/kernel.o"
           done; done
 
-      # CAMB 2.1.0 is not on PyPI yet: build a wheel once and keep it. For any CPU with AVX2 (not -march=native), as the
+      # CAMB 2.1.1 is not on PyPI yet: build a wheel once and keep it. For any CPU with AVX2 (not -march=native), as the
       # cached wheel is used on other machines. When it is released, remove these two steps and the wheel below.
       - name: Cached CAMB wheel
         id: camb
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/camb
-          key: camb-${{ runner.os }}-${{ runner.arch }}-7f7368006c3573e153fcf202235a04c96e6be95f
+          key: camb-${{ runner.os }}-${{ runner.arch }}-97d33d984b34d4e9484ce6a2cc652f2932a2c789
 
       - name: Build CAMB
         if: steps.camb.outputs.cache-hit != 'true'
@@ -55,7 +55,7 @@ jobs:
           CAMB_AVX2: "1"
         run: >
           pip wheel -q --no-deps -w "$RUNNER_TEMP/camb"
-          "camb @ git+https://github.com/cmbant/CAMB@7f7368006c3573e153fcf202235a04c96e6be95f"
+          "camb @ git+https://github.com/cmbant/CAMB@97d33d984b34d4e9484ce6a2cc652f2932a2c789"
 
       - name: Install
         run: |

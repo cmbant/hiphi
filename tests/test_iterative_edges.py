@@ -69,6 +69,7 @@ def test_continuation_and_pickle(spec):
     assert other.mf0_n == 2
     # solver, filter with its built preconditioner, and result survive pickling and give the same solution
     back = pickle.loads(pickle.dumps(res))
+    assert back.solver.wf.default_method == mp.cg_method
     assert back.mf0_n == 3 and np.array_equal(back.phi[-1], res.phi[-1])
     x, y = mp.wf.solve(None, mp.data(*d), tol=1e-8)[0], back.solver.wf.solve(None, back.solver.data(*d), tol=1e-8)[0]
     np.testing.assert_allclose(y, x, atol=1e-6 * np.max(np.abs(x)))

@@ -17,7 +17,18 @@ print(hiphi.config.NTHREADS)
 
 
 @pytest.mark.parametrize("value, n", [("3", 3), ("4,2", 4), ("", None), ("-2", None), ("0", None), ("x", None), (None, None)])
-def test_omp_num_threads(value, n):
+def test_omp_num_threads(value, n, monkeypatch):
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    if value is None:
+        monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("OMP_NUM_THREADS", value)
+    assert hiphi.config._default_nthreads() == (n or cpus)
+
+
+@pytest.mark.parametrize("value, n", [("4,2", 4), ("-2", None), (None, None)])
+def test_omp_num_threads_import(value, n):
+    """ducc0 does not accept all the values."""
     env = {k: v for k, v in os.environ.items() if k != "OMP_NUM_THREADS"} | ({} if value is None else {"OMP_NUM_THREADS": value})
     out = subprocess.run([sys.executable, "-c", THREADS], env=env, capture_output=True,
                          text=True, check=True).stdout
@@ -30,7 +41,7 @@ import multiprocessing, numpy as np, hiphi
 l = np.arange(1001.0)
 C = 1 / (l + 10) ** 2
 spec = {f"{a}_{b}": 0 * C if b == "TE" else C for a in ("len", "grad", "unl") for b in ("TT", "EE", "BB", "TE")} | {"pp": 1e-7 / (l + 1) ** 4}
-rec = hiphi.Reconstruction(hiphi.Experiment(30.0, 5.0, lmax_T=200, lmax_P=200), "T", spec=spec, Lmax=50)
+rec = hiphi.Reconstruction(hiphi.Experiment(30.0, 5.0, lmax_T=100, lmax_P=100), "T", spec=spec, Lmax=20)
 def f(n):
     if n:
         hiphi.set_nthreads(n)

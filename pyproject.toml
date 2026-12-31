@@ -26,9 +26,9 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "ducc0>=0.42", "threadpoolctl; sys
 Homepage = "https://github.com/cmbant/hiphi"
 
 [project.optional-dependencies]
-camb = ["camb>=2.1.0"]
-examples = ["camb>=2.1.0", "matplotlib", "jupyter"]
-test = ["pytest", "pytest-xdist", "camb>=2.1.0"]
+camb = ["camb>=2.1.1"]
+examples = ["camb>=2.1.1", "matplotlib", "jupyter"]
+test = ["pytest", "pytest-xdist", "camb>=2.1.1"]
 
 [tool.setuptools.dynamic]
 version = { attr = "hiphi.__version__" }

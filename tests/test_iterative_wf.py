@@ -171,13 +171,10 @@ def test_mean_field_curved_dense():
     Rmf = mf_response_curved(C, inv_cov(C, Ninv, fields), Lmax, fields)[0]
     h = 2e-3
     for L in (1, 2):
-        tot = 0.0
-        for k in np.flatnonzero(lp == L):
-            for ph in ((1,) if mp[k] == 0 else (1 / np.sqrt(2), 1j / np.sqrt(2))):
-                v = np.zeros(len(lp), complex)
-                v[k] = ph
-                tot += 0.5 * (np.linalg.slogdet(A(h * v))[1] - 2 * ld0 + np.linalg.slogdet(A(-h * v))[1]) / h ** 2
-        assert abs(Rmf[L] / (tot / (2 * L + 1)) - 1) < 2e-3
+        for m in (0, L):                                                                    # (the same for each mode)
+            v = np.where((lp == L) & (mp == m), 1 if m == 0 else 1 / np.sqrt(2), 0j)
+            want = 0.5 * (np.linalg.slogdet(A(h * v))[1] - 2 * ld0 + np.linalg.slogdet(A(-h * v))[1]) / h ** 2
+            assert abs(Rmf[L] / want - 1) < 2e-3
 
 
 def test_mean_field_flat_dense():
@@ -307,3 +304,102 @@ def test_legendre_functions_near_pole():
         ref = np.array(ref)
         new = new[ls - m, :, 0] * (1 if spin == 0 else -1)
         assert np.abs(ref).max() > 1 and np.abs(new - ref).max() < 1e-10
+
+
+def test_delens_measured_low_temperature():
+    """A noise-only T monopole or dipole still contributes to the inverse-variance filtered data."""
+    op = CurvedLensingOp(6, nthreads=1)
+    C = np.zeros((7, 3, 3))
+    C[2:, 0, 0] = 1
+    Ninv = np.zeros_like(C)
+    Ninv[:, 0, 0] = 1
+    wf = WienerFilter(op, C, Ninv, "T")
+    d = np.zeros((1, len(op.ells("dat"))), complex)
+    d[0, :4] = 1
+    _, xb, _, info = wf.solve(None, d, method="delens", tol=1e-10)
+    assert info["converged"]
+    np.testing.assert_allclose(xb, wf.solve_zero(d)[1], atol=1e-12)
+
+
+def test_inverse_noise_stops_at_data_band():
+    """Extra entries beyond lmax_dat must not change the extended harmonic preconditioner or the mean-field inputs."""
+    op = CurvedLensingOp(6, 8, nthreads=1)
+    C, Ninv = spectra(10, 10)
+    wf = WienerFilter(op, C, Ninv)
+    ref = WienerFilter(op, C, Ninv[:7])
+    np.testing.assert_array_equal(wf.noise.mean_Ninv_spec(), Ninv[:7])
+    np.testing.assert_array_equal(wf._get_M_iso_len().table, ref._get_M_iso_len().table)
+
+
+def test_batch_default_method():
+    """The fallback must return the same warm start as solve, here on the shorter data band."""
+    op = CurvedLensingOp(6, 8, nthreads=1)
+    C, Ninv = spectra(8, 6)
+    wf = WienerFilter(op, C, Ninv, "T", Clen=C)
+    d = np.ones((1, len(op.ells("dat"))), complex)
+    np.testing.assert_array_equal(wf.solve_zero_batch([d])[0][2], wf.solve(None, d)[2])
+
+
+def test_curved_single_prec_small_epsilon():
+    """CurvedLensingOp and CapLensingOp fall back to float64 when single_prec=True and epsilon < 1e-6."""
+    from hiphi.iterative import CapLensingOp
+    ld, lu = 12, 16
+    C, Ninv = spectra(lu, ld)
+    phi = ralm(8, 1e-4)
+    for op in (CurvedLensingOp(ld, lu, epsilon=1e-8, nthreads=1),
+               CapLensingOp(ld, 0.4, lu, epsilon=1e-8, nthreads=1)):
+        st = op.deflection(phi)
+        x = [ralm(lu, 1.0) for _ in range(3)]
+        y_sp = op.forward(st, *x, single_prec=True)
+        y_dp = op.forward(st, *x, single_prec=False)
+        for a, b in zip(y_sp, y_dp):
+            np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12)
+        z_sp = op.adjoint(st, *y_dp, single_prec=True)
+        z_dp = op.adjoint(st, *y_dp, single_prec=False)
+        for a, b in zip(z_sp, z_dp):
+            np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12)
+    op = CurvedLensingOp(ld, lu, epsilon=1e-8, nthreads=1)
+    st = op.deflection(phi)
+    wf = WienerFilter(op, C, Ninv, "TEB", Clen=C, prec_epsilon=1e-8)
+    d = np.stack([ralm(ld, 1.0) for _ in range(3)])
+    xw, xb, _, info = wf.solve(st, d, tol=1e-6, method="delens")
+    xw_w, xb_w, _, info_w = wf.solve(st, d, tol=1e-10, method="whitened")
+    assert info["converged"] and info_w["converged"]
+    assert np.linalg.norm(xw - xw_w) < 1e-5 * np.linalg.norm(xw_w)
+    assert np.linalg.norm(xb - xb_w) < 1e-5 * np.linalg.norm(xb_w)
+
+
+def test_isotropic_delens_zero_phi_grad_only_and_short_nunl():
+    """Isotropic dual validates N_unl length, skips deflection on zero phi, and matches whitened with C_BB=0."""
+    ld, lu = 12, 16
+    op = CurvedLensingOp(ld, lu, epsilon=1e-9, nthreads=1)
+    C, Ninv = spectra(lu, ld)
+    C[:, :, 2] = C[:, 2, :] = 0.0
+    Clen = C.copy()
+    Clen[2:ld + 1, 2, 2] = 0.1 * C[2:ld + 1, 1, 1]
+    with pytest.raises(ValueError, match="N_unl"):
+        WienerFilter(op, C, Ninv, "TEB", Clen=Clen, N_unl=np.ones((lu, 3, 3)))
+    wf = WienerFilter(op, C, Ninv, "TEB", Clen=Clen)
+    d = np.stack([ralm(ld, 1.0) for _ in range(3)])
+    # Zero deflection skips non-uniform transforms even when st is an explicit deflection(0)
+    st0 = op.deflection(np.zeros(len(op.ells("dat")), complex))
+    orig_fwd, orig_adj = op.forward, op.adjoint
+    called = []
+    op.forward = lambda *a, **kw: (called.append("fwd"), orig_fwd(*a, **kw))[1]
+    op.adjoint = lambda *a, **kw: (called.append("adj"), orig_adj(*a, **kw))[1]
+    try:
+        xw0, xb0, _, info0 = wf.solve(st0, d, tol=1e-10, method="delens")
+    finally:
+        op.forward, op.adjoint = orig_fwd, orig_adj
+    assert info0["converged"] and not called
+    xw_none, xb_none, _, _ = wf.solve(None, d, tol=1e-10, method="delens")
+    np.testing.assert_allclose(xw0, xw_none, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(xb0, xb_none, rtol=1e-12, atol=1e-12)
+    # Nonzero phi with grad_only_P=True (C_BB=0) matches whitened
+    st = op.deflection(ralm(8, 1e-3))
+    xw_w, xb_w, _, _ = wf.solve(st, d, tol=1e-11, method="whitened")
+    for meth in ("data", "delens"):
+        xw, xb, _, info = wf.solve(st, d, tol=1e-10, method=meth)
+        assert info["converged"]
+        assert np.linalg.norm(xw - xw_w) < 1e-8 * np.linalg.norm(xw_w)
+        assert np.linalg.norm(xb - xb_w) < 1e-8 * np.linalg.norm(xb_w)

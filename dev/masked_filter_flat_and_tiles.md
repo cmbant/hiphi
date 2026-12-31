@@ -2,19 +2,21 @@
 
 What was implemented for the flat sky (`iterative/flatstrip.py`) and for tiles on the sphere (`iterative/curvedtiles.py`), the
 measurements behind the choices, and what was tried and not used. The prototype scripts are in the git history. Flat-sky times
-here are from before the compiled kernels of `iterative/_flat.c`, which make the solves about twice as fast
-(current times: `docs/wiener_filter.md`).
+below are historical. Most predate the compiled kernels in `iterative/_flat.c`, and the `"delens"` measurements
+predate the positive-definite correction in [Sec. 3.2 of the masked filter notes](masked_filter_notes.md).
+See [the user guide](../docs/wiener_filter.md) for the current method selection.
 
-## 0. Outcome, and what an independent review changed
+## 0. First implementation, before tiles
 
 Implemented:
 - `_StripBlockPrecond`: one complex Hermitian block per l_y >= 0 over the l_x of the data band and over all active
   fields jointly (T, E, B: the TE correlation and the E-B coupling of the mask are exact, with no congruence),
   assembled from the circulant of the weight profile and stored as explicit inverses. Exact for a weight depending
   on one axis (2 iterations).
-- `_StripSweepPrecond`: x, y, x sweep of the strips of the column-wise and row-wise *peak* weights. With references
-  that dominate the weight each strip has spectrum in (0, 1] (up to 1.56 with the weak modes left out, below), so the sweep is SPD without damping (the plan's "mean
-  over observed pixels" would have needed damping).
+- `_StripSweepPrecond` applies the strips of the column and row *peak* weights in order x, y, x.
+  Because the reference weights dominate the true ones, each exact strip inverse times the system
+  has spectrum in (0, 1]. Omitting weak modes raises the upper bound to 1.56 for TE correlation alone
+  or 1.72 in general (see below). Both bounds are below 2, so the sweep is SPD without damping.
 - Flat `"dual_fcg"`: harmonic PCG with these at `phi = 0`, and at a lensed `phi` the perturbation FGMRES of the
   sphere (with its polarization delensing correction), which needed only three flat-specific changes. Without a
   patch edge the reference is the isotropic preconditioner, bounded as in Sec. 2.
@@ -51,8 +53,7 @@ Tried and not adopted (15 deg, n = 256, lmax 1500, `T`):
 - **Octagons and discs** with sweeps over all four directions: 150 to 300 iterations without convergence. Now
   explained, and solved with tiles: Secs. 0b and 0c.
 
-Open: footprints that are not rectangles or diamonds (Sec. 0b); real cos/sin blocks, per-field caps and HODLR for boxes where
-the dense complex blocks are too large.
+Sections 0b and 0c describe the extension to irregular footprints and the reduction in block memory.
 
 ## 0b. Reassessment: any footprint (prototype; the package version is in Sec. 0c)
 
@@ -142,10 +143,13 @@ only); a low-l Galerkin solve for a central hole (2.2 to 1.8 s).
 leaves uncoupled, so these solves also stop on |r| / |u|. Close to phi = 0 a warm start is slower than before (`TEB`:
 84 iterations against 15 for a deflection 0.05 of the true one).
 
-**Memory of the strip blocks.** Modes with S/N < 0.1 in power (per field, at the peak weight) are left out. The left-out part of
-the operator has norm e <= 0.2 (both T and E of a mode, fully correlated; close to 0.1 for CMB spectra). With the rest solved
-exactly, the product with the reference operator has eigenvalues at most 1 + e/2 + (e + e^2/4)^1/2 = 1.56, below the
-limit of 2 of the sweep. Blocks with S/N below 100 are in single precision (with a limit of 1e4, solves to 1e-9 take
+**Memory of the strip blocks.** Modes with S/N < 0.1 in power (per field, at the peak weight) are left out. The principal
+signal block on the omitted variables has norm e <= 0.2 for TE correlation alone. Even with all three
+fields correlated its trace per mode at uniform peak depth bounds e by 0.3. With the rest solved
+exactly, the preconditioned reference operator has eigenvalues at most
+$1+e/2+\sqrt{e+e^2/4}$, or 1.56 for e = 0.2 and 1.72 for e = 0.3, below the limit of 2 for the sweep.
+Indeed the diagonal blocks after symmetric preconditioning are the identity and a block bounded by
+$1+e$, with off-diagonal norm at most $\sqrt{e}$ by Cauchy-Schwarz on the signal term. Blocks with S/N below 100 are in single precision (with a limit of 1e4, solves to 1e-9 take
 twice the iterations). Old and new, 1.4' beam, PCG to 1e-6 at phi = 0:
 
 | | set-up | blocks | iterations |
@@ -163,8 +167,8 @@ as the global part.
 
 ## 0d. `cg_method="auto"` for polarization alone, and the number of MAP iterations
 
-**Depth variation without a cut.** By the bound of Sec. 2 the isotropic preconditioner bounds the condition number by the ratio R of
-the largest to the smallest weight, at any S/N. Whole `EB` MAP runs of 8 iterations (1 thread, other jobs running;
+**Depth variation without a cut.** At zero deflection, Sec. 2 bounds the condition number with an exact isotropic reference by the
+ratio R of largest to smallest weight at any S/N. Whole `EB` MAP runs of 8 iterations (1 thread, other jobs running;
 n = 160, 10 deg, 2' beam, lmax 1500, lmax_unl 2000 unless given; the final objective J agrees except in the 0.3
 muK-arcmin row, where neither method always converged):
 
@@ -180,12 +184,13 @@ muK-arcmin row, where neither method always converged):
 | 30, 1, lmax_unl = lmax | 1.7 s | 12.5 s |
 | 30, 1, lmax 2500, n = 256 | 10.4 s | 101.5 s |
 
-So "auto" takes `"whitened"` for R < 100. With a patch edge, holes or apodization (R infinite) it does not converge in 200
+The automatic choice is `"whitened"` when the minimum weight is at least 1% of the typical peak.
+For a Stokes matrix the comparison uses the smaller eigenvalue for the minimum and the larger for the peak. With a patch edge, holes or apodization (R infinite) it does not converge in 200
 iterations at 1 muK-arcmin, where `"delens"` takes 3 to 6 s a solve; `"dual_fcg"` needs a sixth of the iterations but 5 to 50 s.
 A cut along one direction is the exception, as one set of strip blocks describes it: `"dual_fcg"` takes 5, 9 and 31 s for `EB` MAP
 runs of 8 iterations with 5, 2 and 0.7 muK-arcmin in T, against 10, 27 and 117 s with `"delens"` (9, 13 and 67 s against 10, 23 and 131 s
-with 15 holes; n = 256, 15 deg, 2' beam, lmax 1500, lmax_unl 2000, 2 threads), so "auto" takes it there. On the sphere every iteration costs
-transforms that dominate, so fewer iterations win and deep `EB` always uses `"dual_fcg"`.
+with 15 holes; n = 256, 15 deg, 2' beam, lmax 1500, lmax_unl 2000, 2 threads), so the deep one-strip case uses `"dual_fcg"`.
+On the sphere the same solver is favoured for deep non-uniform EB up to the HEALPix band limit.
 The S/N in the rule uses the typical peak weight, so that a few very deep pixels do not change the choice.
 
 **L-BFGS on deep polarization** (1.4 muK-arcmin polarization noise, 1' beam, lmax 1000) takes 24 (`EB`) and 32 (`TEB`)
@@ -307,8 +312,8 @@ lmax deep inside the mask, which the taper of the interior term leaves out; with
 | compact holes | low-rank correction about the z axis, otherwise tiles | left to CG if small, otherwise tiles |
 | lensed `phi`, `T`/`TEB` | perturbation FGMRES about the cached `phi = 0` solution | the same |
 | lensed `phi`, deep masked `EB` | the same | `"delens"` (cheap iterations), `"dual_fcg"` for one cut |
-| depth variation without a mask, deep `EB` | `"dual_fcg"` | `"whitened"` |
-| mean-field simulations | batched (`solve_zero_batch`) | batched |
+| depth variation within a factor of 100, deep `EB` | `"dual_fcg"` | `"whitened"` |
+| zero-deflection mean-field simulations with blocks | batched except for disjoint caps | batched |
 | cap of the block memory | `ring_lmax` | none (up to 0.7 GB for `TEB` on 15 degrees at n = 512, lmax 3000; 3.4 GB for `EB` on 45 degrees; half of this with the compiled kernels) |
 
 Before this work the flat sky had none of the blocks: it failed on the patch edge (over 2000 iterations at 3 muK-arcmin), and
@@ -316,18 +321,22 @@ separately on depth variation (about 1900).
 
 ## 2. Depth variation
 
-**Depth variation is an artefact of the dual preconditioner, not a hard problem.** For any reference weight
+For a scalar reference weight
 $w_{\rm ref}$ with $r_{\min} \le w / w_{\rm ref} \le r_{\max}$ on the observed pixels, write $W = D\,W_{\rm ref}$
-($D^2 = w/w_{\rm ref}$). Then
+($D^2 = w/w_{\rm ref}$). Assume both weights vanish on the same mask and $r_{\min}>0$ on its
+complement. Let $K=W_{\rm ref} P B \mathcal D(\phi) C^{1/2}$ include the remapping at the trial lenses.
+Then
 
-- harmonic (whitened) form: $A = I + K^\dagger D^2 K$ with $K = W_{\rm ref} P B S^{1/2}$ lies between
+- harmonic (whitened) form: $A = I + K^\dagger D^2 K$ lies between
   $I + r_{\min} K^\dagger K$ and $I + r_{\max} K^\dagger K$, so the exact reference inverse gives
   $\kappa \le \max(1, r_{\max}) / \min(1, r_{\min})$;
 - dual form: $A = I + D (K K^\dagger) D = D\,(K K^\dagger + D^{-2})\,D$, so
   $M = D^{-1} (I + K K^\dagger)^{-1} D^{-1}$ gives the same bound, on observed pixels (the dual vector is zero on
   masked ones).
 
-Both hold at any S/N and any `phi`, on either sky. The present `_make_dual_woodbury_static` is instead
+Both bounds hold at any S/N on either sky if the reference is inverted at the same deflection.
+An isotropic diagonal inverse at zero deflection need not give this bound at nonzero deflection.
+Absorb the pixel areas into $P$ in the following comparison. The present `_make_dual_woodbury_static` is instead
 $I - \tilde\alpha P Q P^\dagger \tilde\alpha$ with $\tilde\alpha = D \le 1$ *inside*: an SPD Woodbury form, but not
 the inverse of anything close to $A$ where $\tilde\alpha < 1$ and the signal dominates. Measured:
 

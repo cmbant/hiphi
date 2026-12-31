@@ -27,16 +27,16 @@ from .harmonic import FIELDS
 
 
 class _StripBlockPrecond:
-    """Inverse of I + S^1/2 B^T P^T w_ref P B S^1/2 for reference weights w_T, w_P (inverse variance per pixel, as
+    """Inverse of I + S B^T P^T w_ref P B S for reference weights w_T, w_P (inverse variance per pixel, as
     ninv_T and the larger eigenvalue of the 2 x 2 weight of Q and U) that vary along one lattice direction only: axis 0 or 1 (profiles
     over that pixel index), 2 (over (i + j) mod n) or 3 (over (i - j) mod n), the last two for the diagonal edges of
     an octagonal reference.  S: PerMode square root of the signal covariance on the data band.  Acts on stacked
     (nf, n, n) Hermitian Fourier grids; modes outside the blocks are unchanged.
 
     To save memory (the blocks grow as (lmax box)^3), the fields of each mode with signal to noise S^2 w at the peak weight
-    below SNR_MIN are left out.  With e the norm of the left-out part of S^1/2 B^T P^T w P B S^1/2 (at most 2 SNR_MIN = 0.2,
-    for T and E of a mode fully correlated), and the other modes solved exactly, the product with the operator of the
-    reference weights has eigenvalues at most 1 + e/2 + (e + e^2/4)^1/2 <= 1.56, below the limit of 2 of the sweeps.
+    below SNR_MIN are left out. On the omitted variables, the norm e of S B^T P^T w P B S is bounded by the
+    trace per mode at uniform peak weight, at most 3 SNR_MIN = 0.3 (0.2 for TE correlation alone). Solving the
+    other modes exactly bounds the preconditioned eigenvalues by 1 + e/2 + (e + e^2/4)^1/2 <= 1.72, below 2.
     Blocks with a signal to noise below SNR_SINGLE are kept in single precision (with 1e4, rounding errors double the
     iterations of solves to a tolerance of 1e-9).  With the kernels of _flat.c only the upper triangles are kept.
 
@@ -185,7 +185,8 @@ class _StripBlockPrecond:
 class _StripSweepPrecond:
     """Symmetric multiplicative sweep of strip-block inverses, B_0 -> B_1 -> B_0, or with tiles T in the middle,
     B_0 -> B_1 -> T -> B_1 -> B_0.  With reference weights w_k >= w (the peak weight along each line) every B_k A has
-    spectrum in (0, 1.56] (1 if no modes were left out of the blocks), below 2, so the sweep is SPD without damping.  With E = (1 - B_0 A)(1 - B_1 A), of norm < 1 in the
+    spectrum in (0, 1.72] (upper bound 1 if no modes were left out of the blocks), so the sweep is SPD without damping.
+    With E = (1 - B_0 A)(1 - B_1 A), of norm < 1 in the
     A-norm, the sweep with tiles is 1 - E E* + E T A E* (E* the A-adjoint of E): SPD for any T >= 0, whatever its norm (the order
     T, B, T would need the norm of T A below 2)."""
 

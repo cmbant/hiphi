@@ -386,17 +386,17 @@ def _healpix_quad_ramp(noise):
 
 
 def _peak_depth_woodbury(op, noise, C, space, fields, M_low, middle):
-    """The preconditioner r -> M_low^{1/2} (1 - alpha_w P middle(Q, .) P^T alpha_w) M_low^{1/2} r of the pixel-space dual, where
-    alpha_w = W / sqrt(w_max) and Q = 1 - (1 + W_max^{1/2} C_hi W_max^{1/2})^{-1}, with C_hi the covariance on the coefficients of
-    `space` without the modes of M_low.  middle(Q, x) for coefficients x to lmax_dat."""
+    """M_low^{1/2} (I - alpha P middle(Q, ., lam) P^T alpha) M_low^{1/2} for the pixel dual.
+    alpha = W / sqrt(w_max), lam bounds the pixel quadrature Gram norm. With w^2 the peak inverse noise
+    spectrum times lam, Q = (I - (I + w C_hi w)^-1) / lam omits the modes of M_low."""
     lmax = int(op.lmax_dat if space == "dat" else op.lmax_unl)
     C_hi = PerMode(op, np.asarray(C, float)[:lmax + 1], space, fields)
     if M_low is not None and not M_low.active:
         M_low = None
     if M_low is not None:
         C_hi = M_low.without_low(C_hi)
-    # With lam >= ||sqrt(wpix) P R^1/2||^2 (pixel quadrature Gram norm), X = lam N_max C >= K^T K for K = W P R^1/2 C^1/2,
-    # so M = I - K (I + X)^-1 K^T >= (I + K K^T)^-1 > 0 (the Woodbury form with an over-estimated K^T K)
+    # Including the taper R in middle gives ||alpha P R^1/2||^2 <= lam. Hence a harmonic
+    # correction strictly below I / lam before tapering leaves a positive definite preconditioner.
     lam = noise.dual_quad_norm(_healpix_quad_ramp(noise))
     w = np.sqrt(lam * np.clip(np.einsum("kii->ki", PerMode(op, noise.max_Ninv_spec(lmax), space, fields).table), 0.0, None))
     eye = np.eye(C_hi.nf)
@@ -404,7 +404,7 @@ def _peak_depth_woodbury(op, noise, C, space, fields, M_low, middle):
 
     def M(r):
         x = r if M_low is None else M_low(r)
-        h = middle(Q, noise.unbeamed_adj(noise.apply_dual_alpha_pix(x)))
+        h = middle(Q, noise.unbeamed_adj(noise.apply_dual_alpha_pix(x)), lam)
         y = tuple(a - b for a, b in zip(x, noise.apply_dual_alpha_pix(noise.unbeamed_synth(h))))
         return y if M_low is None else M_low(y)
     return M
@@ -416,23 +416,27 @@ def _make_dual_woodbury_static(op, noise, C_dat, fields, M_low=None):
     if ramp is not None:
         ramp = ramp[_alm_l(int(op.lmax_dat))]
 
-    def middle(Q, x):
+    def middle(Q, x, lam):
         return Q(x) if ramp is None else Q(x) * ramp
     return _peak_depth_woodbury(op, noise, C_dat, "dat", fields, M_low, middle)
 
 
 def _make_dual_woodbury_delens(op, noise, C_unl, st, fields, M_low=None, prec_epsilon=1e-2, grad_only_P=False):
-    """Strictly linear SPD Jacobian-weighted delensing Woodbury preconditioner for pixel-space dual A_dual(phi):
-        M(r) = M_low^{1/2} (I - alpha_w P D_sqrtJ Q_unl D_sqrtJ^T P^T alpha_w) M_low^{1/2} r.
-    On curved skies, M_low^{1/2} removes the high-SNR l <= l_c plateau; on flat skies, M_low is omitted."""
+    """Symmetric delensing preconditioner for the pixel dual. Let D include the sqrt(J) weight,
+    F = lam Q and H = D F D^T. The discrete D need not be a contraction. Replace I - H by
+        (I - H)^2 + D F (I - F) D^T = I - H - D F (I - D^T D) F D^T.
+    This agrees for isometric D and is positive definite for any D: 0 <= F < I and a null
+    vector of the second term has H x = 0. The correction costs one extra remapping pair."""
     curved = _is_curved(op)
     ramp = _healpix_quad_ramp(noise)
     taper = 1.0 if ramp is None else np.sqrt(ramp)[_alm_l(int(op.lmax_dat))]
     sqrtJ = None if st is None or st.get("is_zero", False) else np.sqrt(op.jacobian(st))
-    # On curved skies, eps_p <= 1e-4 in float64 preserves strict positivity of I - K Q K^T
     eps_p = max(min(float(prec_epsilon), 1e-4) if curved else float(prec_epsilon), float(op.epsilon))
     kw = dict(weight=sqrtJ, epsilon=eps_p, grad_only_P=grad_only_P)
 
-    def middle(Q, x):
-        return _apply_D(op, st, Q(_apply_D(op, st, x * taper, fields, adjoint=True, **kw)), fields, **kw) * taper
+    def middle(Q, x, lam):
+        q = Q(_apply_D(op, st, x * taper, fields, adjoint=True, **kw))
+        h = _apply_D(op, st, q, fields, **kw)
+        correction = lam * (q - _apply_D(op, st, h, fields, adjoint=True, **kw))
+        return (h + _apply_D(op, st, Q(correction), fields, **kw)) * taper
     return _peak_depth_woodbury(op, noise, C_unl, "unl", fields, M_low if curved else None, middle)

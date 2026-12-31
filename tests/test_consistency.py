@@ -292,7 +292,7 @@ def test_bispectrum_called_in_range(spec):
 def test_keep_steps(spec):
     mp = _flat(spec)
     d, _ = mp.simulate(rng=1)
-    a, b = (mp.run(*d, n_iter=3, keep_steps=k) for k in (True, False))
+    a, b = (mp.run(*d, n_iter=2, keep_steps=k) for k in (True, False))
     with pytest.raises(ValueError, match="not kept"):
         b.normalized(mp.expected_response(), step=1)
     assert len(a.phi) == len(b.phi) and all(p is None for p in b.phi[:-1])

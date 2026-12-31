@@ -173,27 +173,33 @@ def _sim_noise_P(nP, rng):
 
 
 def _lanczos_max(apply, n, k=40, seed=12345):
-    """Largest eigenvalue of a symmetric PSD operator on R^n by k-step Lanczos (three-term recurrence, no stored
-    basis): the top Ritz value plus its residual bound beta_k |s_k|."""
+    """Estimate the largest eigenvalue of a symmetric PSD operator on R^n in blocks of k Lanczos steps.
+    The residual beta_k |s_k| bounds the distance of the top Ritz value to a nearby eigenvalue,
+    which need not be the largest."""
     rng = np.random.default_rng(seed)
     q = rng.standard_normal(n)
     q /= np.linalg.norm(q)
     q_prev = np.zeros(n)
     beta = 0.0
     alphas, betas = [], []
-    for _ in range(int(k)):
+    for i in range(1, 4 * k + 1):
         w = apply(q) - beta * q_prev
         a = float(q @ w)
         w -= a * q
         alphas.append(a)
         beta = float(np.linalg.norm(w))
         betas.append(beta)
-        if beta <= 1e-14 * max(abs(a), 1.0):
-            break
+        done = beta <= 1e-14 * max(abs(a), 1.0)
+        if done or i % k == 0:
+            T = np.diag(alphas) + np.diag(betas[:-1], 1) + np.diag(betas[:-1], -1)
+            theta, S = np.linalg.eigh(T)
+            residual = beta * abs(S[-1, -1])
+            if done or residual <= 1e-7 * max(theta[-1], 1.0):
+                return float(theta[-1] + residual)
         q_prev, q = q, w / beta
-    T = np.diag(alphas) + np.diag(betas[:-1], 1) + np.diag(betas[:-1], -1)
-    theta, S = np.linalg.eigh(T)
-    return float(theta[-1] + betas[-1] * abs(S[-1, -1]))
+    warnings.warn("the quadrature norm estimate has not converged, so the pixel preconditioner may lose positivity",
+                  RuntimeWarning, stacklevel=2)
+    return float(theta[-1] + residual)
 
 
 def _parse_beam(beam, lmax, name):
@@ -244,6 +250,7 @@ class IsotropicNoise:
         self.Ninv = np.asarray(Ninv, dtype=np.float64)
         if self.Ninv.ndim != 3 or self.Ninv.shape[1:] != (3, 3) or len(self.Ninv) < self.lmax_dat + 1:
             raise ValueError(f"Ninv has shape {self.Ninv.shape}, expected (lmax_dat + 1 = {self.lmax_dat + 1}, 3, 3)")
+        self.Ninv = self.Ninv[:self.lmax_dat + 1]                 # the data cut applies also to responses and preconditioners
         if not np.all(np.isfinite(self.Ninv)):
             raise ValueError("Ninv must be finite (zero for data that are not used)")
         asym = np.max(np.abs(self.Ninv - self.Ninv.swapaxes(-1, -2)), axis=(1, 2))
@@ -604,16 +611,30 @@ class CurvedPixelNoise:
         return out
 
     def dual_quad_norm(self, ramp=None):
-        """Upper estimate of ||sqrt(wpix) P R^1/2||^2 (P the unbeamed synthesis to lmax_dat, R an optional per-l
-        ramp), i.e. the largest eigenvalue of the pixel quadrature Gram matrix.  It is exactly 1 for an exact
-        quadrature (Gauss-Legendre with band >= 2 lmax_dat) but exceeds 1 on HEALPix (by ~1e-3 at lmax_dat = nside
-        and ~4% at lmax_dat = 2 nside), which would make the dual Woodbury preconditioners indefinite at high S/N;
-        they divide by this factor.  Computed once (40-step Lanczos per spin, cached)."""
+        """Upper estimate of ||sqrt(wpix) P R^1/2||^2, at least one (P the unbeamed synthesis to
+        lmax_dat, R an optional per-l taper). The dual Woodbury preconditioners divide by this
+        factor for positivity. At lmax_dat = 2 nside the excess over one for temperature on HEALPix
+        is about 9% at nside 4 and 4% at nside 32. Use a direct bound on fully sampled Gauss-Legendre
+        rings, otherwise a cached estimate from 40 to 160 Lanczos steps per spin."""
         key = None if ramp is None else hash(np.asarray(ramp, float).tobytes())
         cache = self.__dict__.setdefault("_quad_norm_cache", {})
         if key in cache:
             return cache[key]
         ld, nt = self.lmax_dat, self.nthreads
+        # With enough longitudes, GL weights integrate the squared synthesis exactly. The
+        # maximum ratio of actual to GL areas then bounds the Gram norm for either spin.
+        g = self.geom
+        nr = len(g["theta"]) if g is not None else 0
+        if nr > ld and np.all(g["nphi"] > 2 * ld) and np.array_equal(g["theta"], ducc0.misc.GL_thetas(nr)):
+            start = g["ringstart"].astype(int)
+            order = np.argsort(start)
+            peak = np.maximum.reduceat(self.wpix, start[order])
+            area = ducc0.misc.GL_weights(nr, 1) / g["nphi"]
+            lam = float(np.max(peak / area[order]))
+            if ramp is not None:
+                lam *= float(np.max(ramp[:ld + 1]))
+            cache[key] = max(1.0, lam)
+            return cache[key]
         sw = np.sqrt(self.wpix)
         r_alm = None if ramp is None else np.asarray(ramp, float)[:ld + 1][self._lidx]
         lam = 0.0

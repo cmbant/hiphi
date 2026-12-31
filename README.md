@@ -41,7 +41,7 @@ $env:DUCC0_FLAGS = "-static -fno-lto -Wa,-muse-unaligned-vector-move"
 pip install --no-binary ducc0 --no-cache-dir --force-reinstall --no-deps ducc0
 ```
 
-[CAMB](https://github.com/cmbant/CAMB) 2.1.0 or later is needed to calculate spectra; without it you can pass your own
+[CAMB](https://github.com/cmbant/CAMB) 2.1.1 or later is needed to calculate spectra; without it you can pass your own
 (`spec=`). The number of threads is `OMP_NUM_THREADS`, by default all, or `hiphi.set_nthreads(n)`; processes started by
 `fork` use one (on macOS use `spawn`, or set `VECLIB_MAXIMUM_THREADS=1`: its linear algebra can hang after a fork).
 
@@ -82,7 +82,7 @@ L, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))
 
 | | page | example notebook |
 |---|---|---|
-| Surveys, spectra, response, N0, N1, N2, N^(3/2), derivatives, model of iterative reconstruction | [docs/biases.md](https://github.com/cmbant/hiphi/blob/main/docs/biases.md) | [biases](https://github.com/cmbant/hiphi/blob/main/examples/biases.ipynb) |
+| Surveys, spectra, response, N0, N1, N2, N^(3/2), derivatives, likelihoods, model of iterative reconstruction | [docs/biases.md](https://github.com/cmbant/hiphi/blob/main/docs/biases.md) | [biases](https://github.com/cmbant/hiphi/blob/main/examples/biases.ipynb) |
 | Other fields, Hu-Okamoto pairs, bias hardening, different maps for the legs, shear, your own estimator | [docs/estimators.md](https://github.com/cmbant/hiphi/blob/main/docs/estimators.md) | [estimators](https://github.com/cmbant/hiphi/blob/main/examples/estimators.ipynb) |
 | Estimators on maps, RDN0, Monte Carlo N1, data splits, mean fields | [docs/simulations.md](https://github.com/cmbant/hiphi/blob/main/docs/simulations.md) | [simulations](https://github.com/cmbant/hiphi/blob/main/examples/simulations.ipynb) |
 | Bispectra of reconstructions and tracers | [docs/bispectra.md](https://github.com/cmbant/hiphi/blob/main/docs/bispectra.md) | [bispectra](https://github.com/cmbant/hiphi/blob/main/examples/bispectra.ipynb) |
@@ -99,6 +99,7 @@ The docstrings have the full lists of arguments. Notes on the development of the
 | module | contents |
 |---|---|
 | `reconstruction` | high level: `Reconstruction`, `CrossReconstruction` (`rec.cross(other)`), `IterativeLensing`, `cmb_derivatives`, `lensing_derivatives` |
+| `likelihood` | `rec.likelihood_data(edges, fsky=...)`: windows, biases, linear corrections and Gaussian covariance of a lensing power spectrum, and a dataset for Cobaya |
 | `tracers` | `LensingTracers`: other tracers of the lenses, for the iterative estimators |
 | `spectra` | `Experiment`, `camb_spectra`, `CambLensing` (partially delensed spectra), `matrices` (observed, response and perpendicular TEB matrices) |
 | `estimators`, `moments` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic`, `lensing`, `squeezed`, `Profile`, `inverse_filter`; shear and dilation from angular moments |

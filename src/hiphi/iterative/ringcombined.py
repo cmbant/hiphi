@@ -9,7 +9,18 @@ from ..maps import GLGrid, packed_index
 from ._threads import _get_ring_pool
 from .cgsolvers import _solve_harm_pcg_energy
 from .curvedtiles import TilePrecond
-from .harmonic import FIELDS, PerMode, _active_fields, _auto_l_mb_fields, _CurvedPrecond, _dot, _on_low_l, _peak_snr, _whitened
+from .harmonic import (
+    FIELDS,
+    PerMode,
+    _active_fields,
+    _auto_l_mb_fields,
+    _CurvedDatOp,
+    _CurvedPrecond,
+    _dot,
+    _on_low_l,
+    _peak_snr,
+    _whitened,
+)
 from .hodlr import _apply_2x2
 from .holes import _ring_index
 from .legendre import _cap_slepian_modes_z
@@ -452,27 +463,39 @@ class _CongruenceRingPrecond(_CurvedPrecond):
     SPD; equal to A0_len^{-1} where the signal dominates, differing by ~C_unl/C_len where the noise dominates."""
 
     def __init__(self, M_unl, op_d, noise, C_unl_dat, C_len_dat, fields):
-        self.M_unl, self.op_d, self.fields, self.active = M_unl, op_d, fields, True
-        self.ld = self.lu = self.l_low = ld = int(op_d.lmax_dat)
+        self.M_unl, self.op_d, self.fields = M_unl, op_d, fields
+        self.ld = self.lu = ld = int(op_d.lmax_dat)
+        self.active = bool(M_unl.active)
+        self.l_low = l_low = min(ld, int(M_unl.l_low))
         self.is_multi_axis = getattr(M_unl, "is_multi_axis", False)
         self.is_disjoint = getattr(M_unl, "is_disjoint", False)
-        S_u = PerMode(op_d, C_unl_dat[:ld + 1], "dat", fields).sqrt()
         self.S = S_l = PerMode(op_d, C_len_dat[:ld + 1], "dat", fields).sqrt()
         self.M_iso_d = S_l.one_plus_inv(PerMode(op_d, noise.mean_Ninv_spec("full"), "dat", fields))
+        if not self.active:
+            return
+        op_low = op_d if l_low == ld else _CurvedDatOp(op_d, l_low)
+        S_u = PerMode(op_low, C_unl_dat[:l_low + 1], "dat", fields).sqrt()
+        S_l_low = S_l if l_low == ld else PerMode(op_low, C_len_dat[:l_low + 1], "dat", fields).sqrt()
         nf = S_u.nf
         # D = S_u S_l^{-1}, and since S_u, S_l are symmetric, T = S_l^{-1} S_u = D^T
-        D = np.tile(np.eye(nf), (ld + 1, 1, 1))
-        for l, (Su, Sl) in enumerate(zip(S_u.table, S_l.table)):
+        D = np.tile(np.eye(nf), (l_low + 1, 1, 1))
+        for l, (Su, Sl) in enumerate(zip(S_u.table, S_l_low.table)):
             act = np.flatnonzero((np.diag(Su) > 0) & (np.diag(Sl) > 0))
             if len(act):
-                D[l][np.ix_(act, act)] = Su[np.ix_(act, act)] @ np.linalg.pinv(Sl[np.ix_(act, act)], rcond=1e-12)
-        li = _alm_l(ld)
+                # With perfect correlation the pseudo-inverse would annihilate a combination of active
+                # fields. Keep the original SPD preconditioner at that multipole.
+                ix = np.ix_(act, act)
+                U, L = Su[ix], Sl[ix]
+                ev = np.linalg.eigvalsh([U, L])
+                if np.all(ev[:, 0] > 1e-12 * ev[:, -1]):
+                    D[l][ix] = np.linalg.solve(L, U).T
+        li = _alm_l(l_low)
         # B modes with lensed but no unlensed power: the isotropic preconditioner, with B zero in D so that M_unl cannot mix it
         # into T and E
         self._m_iso_B = None
-        if "E" in fields and not np.any(C_unl_dat[:ld + 1, 2, 2] > 0) and np.any(C_len_dat[:ld + 1, 2, 2] > 0):
+        if "E" in fields and not np.any(C_unl_dat[:l_low + 1, 2, 2] > 0) and np.any(C_len_dat[:l_low + 1, 2, 2] > 0):
             D[:, -1, -1] = 0.0
-            self._m_iso_B = self.M_iso_d.table[:, -1, -1][li]
+            self._m_iso_B = self.M_iso_d.table[:l_low + 1, -1, -1][li]
         self._D, self._T = S_u._new(D), S_u._new(np.swapaxes(D, 1, 2))
         self._nthreads = max(1, int(noise.nthreads))
         self._clib = getattr(M_unl, "_clib", None)
@@ -490,14 +513,14 @@ class _CongruenceRingPrecond(_CurvedPrecond):
         return out
 
     def _solve(self, R):
-        out = self._congruence(self.M_unl.apply_dat_batch(self._congruence(R, False), M_iso_dat=self.M_iso_d), True)
+        out = self._congruence(self.M_unl._solve(self._congruence(R, False)), True)
         if self._m_iso_B is not None:
             out[:, -1] = self._m_iso_B * R[:, -1]
         return out
 
     def apply_batch(self, R):
         """R to lmax_dat or higher (e.g. MAPLensing.wf_qe with lmax_unl > lmax_dat, where C_len = 0 above lmax_dat)"""
-        return _on_low_l(R, self.ld, _lmax(R.shape[-1]), self._solve, np.copy)
+        return _on_low_l(R, self.ld, _lmax(R.shape[-1]), self.apply_dat_batch, np.copy)
 
     def factor_nbytes(self):
         return self.M_unl.factor_nbytes() if hasattr(self.M_unl, "factor_nbytes") else 0

@@ -143,6 +143,14 @@ class CapRingPrecond:
             return np.divide(a, x[ring], out=np.zeros(noise.npix), where=x[ring] > 0)
         self._gain_T = np.sqrt(relative(ninv[0], w[0])) if "T" in fields else None
         self._gain_P = _sqrt_ninv_P([None if a is None else relative(a, w[-1]) for a in noise.ninv_P]) if "E" in fields else None
+        obs = [self._gain_T > 0] if "T" in fields else []
+        if "E" in fields:
+            if noise.ninv_P[1] is None:
+                obs += [self._gain_P[0] > 0, self._gain_P[2] > 0]
+            else:
+                p_obs = (self._gain_P[0] > 0) | (self._gain_P[2] > 0)
+                obs += [p_obs, p_obs]
+        self._obs = np.stack(obs)
         gains = ([(self._gain_T, w[0])] if "T" in fields else []) + ([(self._gain_P[i], w[-1]) for i in (0, 2)] if "E" in fields else [])
         self.even = all(np.abs(a[x[ring] > 0] - 1).max(initial=0) < 1e-6 for a, x in gains) and (
             "E" not in fields or noise.ninv_P[1] is None)
@@ -291,7 +299,7 @@ class CapRingPrecond:
         rng = np.random.default_rng(0)
         x = gaussian_alm(self._Cl, rng=rng)
         s = self.noise.apply_ninv_sqrt_pix(self.noise.signal_to_data(np.stack([x["TEB".index(f)] for f in self.fields])))
-        self.apply_dual_bj([a + rng.standard_normal(len(a)) for a in s], maxiter_in=maxiter)
+        self.apply_dual_bj([a + np.where(m, rng.standard_normal(len(a)), 0.0) for a, m in zip(s, self._obs)], maxiter_in=maxiter)
         return self.inner < maxiter
 
     def factor_nbytes(self):
@@ -401,12 +409,15 @@ class CapRingPrecond:
     def apply_dual_bj(self, r_pix, maxiter_in=100):
         """(1 + W K W)^-1 r: tuple of maps"""
         r = np.stack(r_pix)
-        z = self.solve(r)
         self.inner = 0
         if self.even:
-            return tuple(z)
+            return tuple(self.solve(r))
+        obs = self._obs
+        x = np.where(obs, 0.0, r)                             # (unobserved pixels: A = I, unchanged)
+        r = np.where(obs, r, 0.0)
+        z = np.where(obs, self.solve(r), 0.0)
         dot = lambda a, b: sum(rdot(p, q) for p, q in zip(a, b))
-        x, p, rz = np.zeros_like(r), z.copy(), dot(r, z)
+        p, rz = z.copy(), dot(r, z)
         rz0 = rz
         if rz0 > 0:
             while rz > self.tol_inner * rz0 and self.inner < maxiter_in:
@@ -417,7 +428,7 @@ class CapRingPrecond:
                 a = rz / pAp
                 x += a * p
                 r = r - a * Ap
-                z = self.solve(r)
+                z = np.where(obs, self.solve(r), 0.0)
                 new = dot(r, z)
                 if not new > 0:
                     self.inner += 1
@@ -425,8 +436,8 @@ class CapRingPrecond:
                 p = z + (new / rz) * p
                 rz = new
                 self.inner += 1
-        elif rz0 < 0:
-            x = r
+        else:
+            x = x + r
         return tuple(x)
 
 
@@ -467,8 +478,9 @@ class CapDual:
     base: the preconditioner for phi = 0.  That on the plane (CapFlatPrecond) has the lensing for the present phi (skipped for
     temperature alone, where lensing hardly changes the covariance).
     With M0 the matrices between the rings for the lensed covariance C (a CapRingPrecond) and X = W P B,
-    M = M0 + M0 X [(C + N) Q (C + N) - (C + N)] X^T M0 for polarization, where Q = J D (C_unl + N)^-1 D^T J is the inverse covariance of the data by
-    delensing them (J: the Jacobian) and N the isotropic noise of the observed area plus the fraction residual of the lensed
+    M = M0 + M0 X [(C + N) Q (C + N) - (C + N)] X^T M0 for polarization on measured modes, where
+    Q = D_J (C_unl + N)^-1 D_J^T approximates the inverse covariance by delensing. D_J weights the remapped
+    samples by the Jacobian before projection. N is the isotropic noise of the observed area plus the fraction residual of the lensed
     B-mode power, for what this delensing leaves (at 1 muK-arcmin this saves a third of the iterations).  M0 alone has the average
     effect of the lensing, which is enough for temperature alone and not enough where lensed B modes are measured."""
 

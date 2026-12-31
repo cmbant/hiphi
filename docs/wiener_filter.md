@@ -1,39 +1,87 @@
 # Wiener filter methods and preconditioners
 
-Each iteration of `MAPLensing` solves for the Wiener-filtered CMB by conjugate gradients. The method and preconditioner
-are chosen automatically (`cg_method="auto"`, `prec="auto"`), and `mp.describe()` says which are used. This page is for
-understanding or overriding the choice. Derivations and tests are in `dev/masked_filter_notes.md` and
-`dev/masked_filter_flat_and_tiles.md`.
+Each evaluation of the MAP gradient needs the Wiener-filtered unlensed CMB and the inverse-variance filtered
+residual. For pixel data, write the observation as $d = P B D X + n$, where $D$ lenses the CMB, $B$ applies the
+beam and $P$ makes the pixel maps. With $S=C^{1/2}$ for the unlensed covariance $C$, $W=N_{\rm pix}^{-1/2}$
+and $K=W P B D S$, there are two equivalent systems.
+
+| Space | Equation | Outputs |
+|---|---|---|
+| Whitened harmonics | $(I+K^T K)u=K^T Wd$ | $X_{\rm WF}=S u$, $y=Wd-Ku$ |
+| Whitened pixels (dual) | $(I+K K^T)y=Wd$ | $u=K^T y$, $X_{\rm WF}=S u$ |
+
+In both cases $\bar X=B^T P^T W y$. The identity terms keep the systems positive definite even for masked
+pixels or zero unlensed B power. The preconditioner changes how quickly a solve converges. At finite tolerance
+the two systems can give different errors in $\bar X$ and hence in the gradient.
 
 ## Choice of method
 
-For isotropic noise, when the largest C_lensed / N at the cut of the used T or E data exceeds 30: `"delens"` (in data
-space, preconditioned with the lensing by `phi`) if polarization is used, or `"data"` (with the isotropic `(C_lensed +
-N)^-1`) for T alone. Otherwise `"whitened"`, in the unlensed frame.
+`MAPLensing` selects the solver and preconditioner with `cg_method="auto", prec="auto"`. Use `mp.describe()` to
+inspect the choice. A standalone `WienerFilter.solve(method=None)` uses `"whitened"`, except for nonsingular
+isotropic noise with `Clen`, where it uses `"data"`. Filters owned by `MAPLensing` inherit its choice.
 
-For pixel noise:
+For isotropic noise the data are already in harmonic space. If the largest lensed C/N at the last observed
+multipole of T or E exceeds 30, solve for $\bar X$ directly with the delensing preconditioner (`"delens"`) if
+polarization is used, or with the isotropic inverse lensed covariance (`"data"`) for T alone. Otherwise use
+`"whitened"`. A singular combination of measured fields requires `"whitened"` even at high C/N.
 
-- flat-sky `"EB"` with every pixel observed to at least 1% of the peak weight (smooth depth variation, no cut):
-  `"whitened"`, 2 to 10 times faster there than the two dual methods;
-- other shallow data: pixel-space dual `"data"` (peak-depth Woodbury with an exact low-l block);
-- other deep flat-sky `"EB"`: `"dual_fcg"` with strip blocks for a cut along one direction without large holes (2 to 4
-  times faster there), and the Jacobian-weighted delensing dual `"delens"` otherwise;
-- high-S/N flat-sky `"T"`/`"TEB"`: `"dual_fcg"` with strip-block and tile preconditioners (below);
-- high-S/N curved `"T"`, `"TEB"` and `"EB"`: `"dual_fcg"` (for `"EB"` on HEALPix maps with `lmax_dat > 2 nside`,
-  `"whitened"` if `lmax_unl = lmax_dat` and otherwise `"delens"`) with a per-m ring-block preconditioner
-  (`prec="multigrid"`/`"ring"`), also for beam-limited `T`/`TEB` cuts (ring-block `"whitened"` CG is equivalent at `phi
-  = 0` for one mask axis, but needs 100+ iterations, or fails, at a lensed `phi`). HEALPix maps need `nside` of at least `lmax / 2` there
-  (above 2.5 `nside` the solver warns), and an unmasked constant depth on HEALPix is treated as pixel noise, since its
-  quadrature is not exact.
+For pixel noise the selection uses the lensed T and E spectra and the beam. Let `cut` denote the largest C/N
+at the last measured multipole of each field, and `peak` the largest over all measured multipoles. Both use a
+typical peak inverse noise density (99th percentile of positive weights, maximum for fewer than 100 pixels,
+larger eigenvalue for polarization). The following rules apply in order within each group.
 
-The methods stop on different norms, so times at the same `cg_tol` do not compare them. For a survey mask of 40% of the sky with
+| Pixel data | Condition | Method |
+|---|---|---|
+| T or TEB | `cut <= 15` and `peak <= 1e4` | `"data"` |
+| T or TEB | otherwise | `"dual_fcg"` |
+| Flat EB | smaller eigenvalue everywhere at least 1% of typical peak | `"whitened"` |
+| Flat EB | one strip direction with no large gaps and either `cut > 15` or `peak > 1e5` | `"dual_fcg"` |
+| Curved EB | HEALPix above `2 nside`, equal data and unlensed bands | `"whitened"` |
+| Curved EB | non-uniform, HEALPix at or below `2 nside` or another grid, and either `cut > 15` or `peak > 1e4` | `"dual_fcg"` |
+| Remaining EB | `cut <= 15` | `"data"` |
+| Remaining EB | otherwise | `"delens"` |
+
+Small patches using `prec="cap"` and explicit `prec="ring"` or `"tiles"` on non-uniform curved maps select
+`"dual_fcg"` before these rules. Uniform depth counts as uniform only on an exact quadrature. For deep T or
+TEB on HEALPix use at least `lmax_dat / 2` for `nside`. The solver warns above `2.5 nside`.
+
+Pixel `"data"` uses a static Woodbury preconditioner at peak depth. It includes a low-multipole block when
+enabled and large enough, except on flat EB. At nonzero deflection `"delens"` includes a Jacobian-weighted
+remap with a correction for loss of orthogonality on the discrete grid. The correction costs a second pair
+of remappings. With the same quadrature bound as the static preconditioner, it keeps the preconditioner
+positive even when the remap amplifies some modes. On HEALPix and general ring grids the code estimates
+the bound numerically. See [Sec. 3.2 of the masked filter notes](../dev/masked_filter_notes.md).
+
+## Stopping and fallbacks
+
+`info["converged"]` compares the last entry of `info["residuals"]` to `tol` (`cg_tol` in `MAPLensing`).
+For residual $r=b-Ax$ and preconditioner $M$, the relative energy residual is
+$\sqrt{r^T M r/(b^T M b)}$. It measures the relative error in the $A$ norm exactly when $M=A^{-1}$.
+
+- Harmonic CG normally tests $\|M r\|/\|M b\|$. The whitened solve also tests the energy residual and
+  $0.2\|r\|/\|u\|$ (with a roundoff allowance) for pixel noise with temperature or curved blocks or tiles,
+  and when the preconditioner extends the noise beyond the data cut at nonzero deflection. The last test
+  helps detect errors hidden by very small preconditioner weights. These three tests also apply to the
+  harmonic `"dual_fcg"` solves at zero deflection.
+- Pixel CG and flexible CG test the energy residual. With an inner CG solve for $M$ this is a diagnostic
+  based on the current application of $M$. The perturbation solver below recomputes its harmonic residual
+  relative to the size of the zero-deflection solution.
+- At zero deflection, harmonic `"dual_fcg"` allows up to six times `cg_maxiter` (extra allowance capped at
+  1000 total). Without blocks, dual `"dual_fcg"` and the flat pixel dual methods allow up to 15 times
+  `cg_maxiter` (cap 1500). These allowances never reduce the requested limit.
+- At nonzero deflection, pixel `"delens"` can switch to the static preconditioner on breakdown. If either
+  `"data"` or `"delens"` misses the tolerance, flexible CG with inner static solves can use up to
+  `cg_maxiter` more steps. A switch starts a new residual history with the new preconditioner, appended to
+  the previous one. `MAPLensing` warns about unconverged solves.
+
+Compare timings at a fixed gradient error, since equal `cg_tol` can give different accuracies. For a survey mask of 40% of the sky with
 uneven depth, the time to an error of 0.16% in the gradient at `lmax=1000` (`TEB`, S/N per mode of 0.3 and 8 at `lmax`)
 is 1.6 times longer with `"data"` than with `"whitened"` at `phi = 0`, but 1.4 times shorter for the first at a lensed `phi`,
 where most of the time of `run()` goes. For deep `EB` at `lmax=400`, `"dual_fcg"` takes 1.7 times longer than
 `"whitened"` at `phi = 0`, and is 2.5 times faster at a lensed `phi`. For small problems with many mean-field simulations `"whitened"` can be faster overall, and is worth trying.
 
-`prec="iso"` is the isotropic preconditioner, which does not converge for sharp masks at high S/N. The solver warns when
-the Wiener filter does not reach `cg_tol`.
+`prec="iso"` can stall for sharp masks at high S/N. With `"dual_fcg"` it disables the blocks and uses
+flexible CG with inner static solves at nonzero deflection.
 
 ## Masks on the sphere: ring blocks
 
@@ -47,10 +95,12 @@ of the depth do not count (spin 0 for `T`, and pure-E spin 2 for `Q`/`U` when th
 HEALPix hole masks automatically switch to an orthonormal per-hole Karhunen-Loève low-rank basis with
 colatitude-clustered capacitance preserving cross-hole ring coupling). Two intersecting circular cuts, such as a tilted
 declination band intersected with a Galactic cut, use a two-axis multiplicative Schwarz sweep (with a corner correction
-for high-S/N `T`/`TEB`), and 2-6 separate roughly circular patches use a block-Jacobi preconditioner. For eligible
-curved ring solves with full-rank reference covariance and zero beam below multipole 2, at lensed `phi`, `"dual_fcg"`
+for high-S/N `T`/`TEB`), and 2-6 separate roughly circular patches use a block-Jacobi preconditioner. For non-disjoint
+block or tile solves with full-rank reference covariance and zero beam below multipole 2, at lensed `phi`, `"dual_fcg"`
 solves for the perturbation about the `phi = 0` solution by restarted flexible GMRES, with the `phi = 0` solution cached
-per data map (seeded by `qe_start`) and, for polarization, a delensing correction to the preconditioner. At `phi = 0`,
+per data map (seeded by `qe_start`). Deep polarization data can trigger a delensing correction to the
+preconditioner. With singular reference covariance or a failed reference solve it uses flexible CG with an
+inner harmonic solve. At `phi = 0`,
 Monte Carlo mean-field simulations (`mf="hybrid"`/`"mc0"`) are batched through the shared ring-block operator. Apodizing
 rotated cuts by 1-2 degrees avoids a HEALPix pixel-staircase slowdown.
 
@@ -99,7 +149,7 @@ axes (a rectangle or a diamond) uses the two strips of its peak weights in a sym
 part of the unobserved area (more than 5% of the bounding rectangle, or a hole of radius above 2 pi / l, with l the
 highest multipole of S/N above 1), overlapping square *tiles* of pixels around the edges and holes are added between the
 strips. Smaller holes and moderate depth variation are left to the conjugate gradients, which they slow little. At a
-lensed `phi` the solver is the perturbation FGMRES about `phi = 0` of the sphere. On a 15-degree box (n = 256, 4' beam,
+lensed `phi` the same conditions and fallback as on the sphere apply to perturbation FGMRES. On a 15-degree box (n = 256, 4' beam,
 lmax 1500, tolerance 1e-6, four cores):
 
 | footprint | fields, depth | set-up | `phi = 0` | lensed `phi` |
@@ -117,10 +167,12 @@ The set-up (for the unlensed and the lensed covariance) is done once per `MAPLen
 for `T` and 40 to 95 MB for `TEB` at this size, growing as the cube of `lmax * box` (1.7 GB for `EB` on a 45-degree box
 at 6 muK-arcmin and lmax 3000; twice this without a C compiler, when the solves also take 2 to 3 times as long); the
 tiles take 30 to 160 MB, growing with the length of the edges. For `T` on a disc at n = 512 and lmax 3000 the solves
-take 66 iterations (8 s) and 20 outer iterations (40 s). `prec="iso"` selects the earlier pixel-dual solver, which does
-not converge on high-S/N patches. Deep `"EB"` on a patch bounded along both axes keeps `"delens"`, whose iterations are
-cheap on the flat sky: it takes several times more of them but less time at a lensed `phi`. At `phi = 0`, mean-field
-simulations are batched as on the sphere.
+take 66 iterations (8 s) and 20 outer iterations (40 s). At high S/N, disabling these blocks
+with `prec="iso"` can prevent convergence. Deep EB on a patch bounded along both axes uses `"delens"` when
+`cut > 15`. For a simple binary mask, try `cg_method="data"` to avoid the remappings in the
+preconditioner. Compare the filtered maps at tighter tolerance and time a whole MAP run. With varying
+depth and warm starts, `"delens"` can still be faster. For a mask with many holes, also try `"dual_fcg"`.
+At `phi = 0`, `"dual_fcg"` with strips or tiles batches the mean-field simulations as on the sphere.
 
 ## Small patches
 

@@ -26,10 +26,12 @@ from ..estimators import (
     COMPS,
     MODULATIONS,
     _check_field,
+    _check_spectra_keys,
     _cov_blocks,
     _is_source,
     _output_lmax,
     _source_profile,
+    _spin_basis,
     _up_to_sign,
     conj_leg,
     cov_to_spin,
@@ -256,11 +258,7 @@ class FullSkyBiases:
             # That roundoff is made at separations far below 1 / L, where d^L_{SS'} -> delta_{SS'}: it is proportional
             # to L (L + 1), 2e-3 of the response at L = 2 for l = 300-4500, and is removed with its value at L = 1.
             R1 = self._response_L1(est, curl)
-            if est.terms and all(abs(t.S) == 1 for t in est.terms):
-                h = np.array([_h(t, self.Lmax + 1) for t in est.terms])
-                on = np.any(h != 0, axis=0)                  # (h_L may be cut to a range of L)
-                if on[1] and np.allclose((h * aL[1])[:, on], (h[:, 1:2] * aL)[:, on], rtol=1e-12, atol=0):
-                    R += np.where(on, (R1 - R[1]) * (aL / aL[1]) ** 2, 0)
+            R += (R1 - R[1]) * self._dipole_scale(est, aL)
             R[1] = R1
         R[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
         return R
@@ -294,9 +292,19 @@ class FullSkyBiases:
         r = wigner.wigc_many([(w * J, S, s) for (S, _), (_, Jm, Jp) in groups.items() for J, s in ((Jm, 1), (Jp, -1))], th, self.Lmax)
         return [(g[0], r[2 * i], r[2 * i + 1]) for i, g in enumerate(groups.values())]
 
-    def _response_L1(self, est, curl):
+    def _dipole_scale(self, est, aL):
+        """L dependence of the correction from the exact dipole. Correct only L = 1 for general h_L."""
+        if est.terms and all(abs(t.S) == 1 for t in est.terms):
+            h = np.array([_h(t, self.Lmax + 1) for t in est.terms])
+            on = np.any(h != 0, axis=0)
+            if on[1] and np.allclose((h * aL[1])[:, on], (h[:, 1:2] * aL)[:, on], rtol=1e-12, atol=0):
+                on[getattr(est, "sky_top", 2 * est.lmax) + 1:] = False
+                return np.where(on, (aL / aL[1]) ** 2, 0)
+        return np.arange(self.Lmax + 1) == 1
+
+    def _response_L1(self, est, curl, basis=None):
         """Lensing (or curl) response at L = 1 by the direct harmonic Wigner-3j sum over l1 and l2 = l1 - 1, l1,
-        l1 + 1 (the harmonic form of the real-space integral, checked against dense and 3j references in the tests)."""
+        l1 + 1. With basis, return its derivatives by retaining the coefficient of each spectrum and multipole."""
         lmax = self.lmax
         l = np.arange(lmax + 1)
         Cd, Cu = self.Cg if isinstance(self.Cg, tuple) else (self.Cg, self.Cg)
@@ -309,6 +317,8 @@ class FullSkyBiases:
         up = lambda ll, s: np.sqrt(np.maximum((ll - s) * (ll + s + 1.0), 0.0))
         dn = lambda ll, s: -np.sqrt(np.maximum((ll + s) * (ll - s + 1.0), 0.0))
         R, R_abs = 0.0j, 0.0
+        if basis is not None:
+            M = np.zeros((len(basis), lmax + 1), complex)
         for t in est.terms:
             h1 = _h(t, 2)[1]
             if h1 == 0:
@@ -324,24 +334,36 @@ class FullSkyBiases:
                 if not np.any(gs):
                     continue
                 par = (-1.0) ** (1 + l1 + l2)
+                weight = h1 * (2 * l1 + 1) * (2 * l2 + 1) / (4 * np.pi) * gs
                 val = np.zeros(len(l1), complex)
                 for a, wa in cWA.items():
                     for b, wb in cWB.items():
                         wab = np.asarray(wa)[l1] * np.asarray(wb)[l2]
                         if not np.any(wab):
                             continue
-                        cm1, cp1 = coupling(a, b, l2)
                         mm1 = aL * _w3j_1(-1, a, d, lmax)[l1] * dn(l2, a)
                         mp1 = aL * _w3j_1(1, a, d, lmax)[l1] * up(l2, a)
-                        d1 = 1j * (mm1 * cm1 + mp1 * cp1) if curl else mm1 * cm1 - mp1 * cp1
-                        cm2, cp2 = coupling(b, a, l1)
                         mm2 = aL * _w3j_1(-1, b, -d, lmax)[l2] * dn(l1, b)
                         mp2 = aL * _w3j_1(1, b, -d, lmax)[l2] * up(l1, b)
+                        if basis is not None:
+                            # Both helicities change equally when the perpendicular spectra stay fixed.
+                            w = weight * wab
+                            x = w * par * (1j * (mm1 + mp1) if curl else mm1 - mp1)
+                            y = w * (1j * (mm2 + mp2) if curl else mm2 - mp2)
+                            for k, u in enumerate(basis):
+                                M[k, l2] += u[COMPS.index(a), COMPS.index(-b)] * x
+                                M[k, l1] += u[COMPS.index(b), COMPS.index(-a)] * y
+                            continue
+                        cm1, cp1 = coupling(a, b, l2)
+                        cm2, cp2 = coupling(b, a, l1)
+                        d1 = 1j * (mm1 * cm1 + mp1 * cp1) if curl else mm1 * cm1 - mp1 * cp1
                         d2 = 1j * (mm2 * cm2 + mp2 * cp2) if curl else mm2 * cm2 - mp2 * cp2
                         val += wab * (par * d1 + d2)
-                c = h1 * (2 * l1 + 1) * (2 * l2 + 1) / (4 * np.pi) * gs * val
+                c = weight * val
                 R += np.sum(c)
                 R_abs += np.sum(np.abs(c))
+        if basis is not None:
+            return M
         # a response that vanishes by symmetry (curl T, E-E, B-B) leaves roundoff, which must not be normalized by
         return 0.0j if abs(R) <= 1e-13 * R_abs else R
 
@@ -445,6 +467,146 @@ class FullSkyBiases:
                 R[1] += 0.0 if abs(v1_tot) <= 1e-13 * r1_abs else v1_tot
         R[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
         return R
+
+    def response_matrix(self, spectra, est=None, field=None, bins=None, windows=None):
+        """dR_L / dC_l of the response R_L (as `response`) to each of the spectra ("TT", "EE", "BB", "TE") that it is
+        linear in: the gradient spectra for lensing and curl (the perpendicular spectra are not varied), the lensed
+        spectra for a modulation; zero for sources. Array (len(spectra), Lmax + 1, lmax + 1), or with bins, a function
+        that sums an array (n, lmax + 1) over l in bins, (len(spectra), Lmax + 1, number of bins).
+        windows: optionally left multiply each matrix by these weights (bands, Lmax + 1) over L. For a few bands
+        this takes O(bands lmax^2) work instead of O(Lmax lmax^2)."""
+        est = est or self.x
+        if est.lmax != self.lmax:
+            raise ValueError(f"estimator lmax = {est.lmax} does not match FullSkyBiases lmax = {self.lmax}")
+        spectra = _check_spectra_keys(spectra)
+        field = field or getattr(est, "field", None) or "lens"
+        _check_field(field)
+        bins = bins or (lambda a: a)
+        lmax, th, w = self.lmax, *self._beta_nodes()
+        nb = bins(np.zeros((1, lmax + 1))).shape[1]
+        nL = self.Lmax + 1
+        if windows is not None:
+            windows = np.asarray(windows)
+            if windows.ndim != 2 or windows.shape[1] != nL:
+                raise ValueError(f"windows must have shape (bands, {nL})")
+        out = np.zeros((len(spectra), nL if windows is None else len(windows), nb), complex)
+        if _is_source(field):
+            return out
+        l, L = np.arange(lmax + 1.0), np.arange(self.Lmax + 1.0)
+        U = _spin_basis(spectra)
+        up = {c: np.sqrt(np.maximum((l - c) * (l + c + 1), 0)) for c in COMPS}
+        dn = {c: np.sqrt(np.maximum((l + c) * (l - c + 1), 0)) for c in COMPS}
+        mod = MODULATIONS.get(field)
+        dipole = mod is None and self.Lmax >= 1
+        if dipole:
+            scale = self._dipole_scale(est, np.sqrt(L * (L + 1)))
+            R1 = bins(self._response_L1(est, field == "curl", U))
+            if windows is not None:
+                # W @ (R + scale * (R1 - R[1])) with the quadrature dipole subtracted from W.
+                w1 = windows @ scale
+                windows = windows.astype(np.result_type(windows, float))
+                windows[:, 1] -= w1
+                out += w1[None, :, None] * R1[:, None, :]
+        # R_L = sum of  h_L int dcos(beta) d^L_{S S'} f(beta) sum_l g_l C_l d^l_{s s'}:  the functions f, summed over equal h, g and spins
+        sums, vecs = {}, {}
+
+        def add(k, S, Sp, h, f, s, sp, g):
+            if not np.any(g) or not np.any(h):
+                return
+            if (S, Sp) < (-S, -Sp):                          # d^l_{m n} = (-1)^(m - n) d^l_{-m -n}
+                S, Sp, f = -S, -Sp, f * (-1.0) ** (S - Sp)
+            if (s, sp) < (-s, -sp):
+                s, sp, f = -s, -sp, f * (-1.0) ** (s - sp)
+            ids = []
+            for v in (h, g):
+                v = np.asarray(v, complex) + 0.0             # (no -0)
+                sg = -1.0 if v[np.argmax(np.abs(v))].real < 0 else 1.0
+                v, f = v * sg + 0.0, f * sg
+                ids.append(v.tobytes())
+                vecs[ids[-1]] = v
+            key = (s, sp), (S, Sp), ids[0], ids[1], k
+            sums[key] = sums.get(key, 0.0) + f
+
+        prof = {}
+
+        def W(s, c, v):
+            key = (s, c, v.dtype.char, v.tobytes())
+            if key not in prof:
+                prof[key] = wigner.wig(v, th, s, c)
+            return prof[key]
+        for t in est.terms:
+            cA, (sC, cC) = est.cW(t.A), conj_leg(t.B.s, est.cW(t.B))
+            h = _h(t, nL) * 2 * np.pi
+            h[getattr(est, "sky_top", 2 * est.lmax) + 1:] = 0
+            if mod is None:
+                h = h * np.sqrt(L * (L + 1)) / 2
+            # (the leg with the response spectra, the other one, whether the first is conjugated)
+            for s, cW, s0, c0, cj in ((t.A.s, cA, sC, cC, False), (sC, cC, t.A.s, cA, True)):
+                for c, v in c0.items():
+                    f = w * (W(s0, c, np.asarray(v)) if cj else np.conj(W(s0, c, np.asarray(v))))
+                    ic = COMPS.index(c)
+                    for k, m in enumerate(U):
+                        g = sum(m[COMPS.index(b), ic] * np.asarray(x) for b, x in cW.items()) * (2 * l + 1) / (4 * np.pi)
+                        g = np.conj(g) if cj else g
+                        if mod is not None:
+                            add(k, t.S, 0, h, f * (mod[c] if cj else np.conj(mod[c])), s, c, g)
+                            continue
+                        # J_-: conj(eth eta_C) and ethbar eta_A; J_+: conj(ethbar eta_C) and eth eta_A
+                        fp = 1j if field == "curl" else -1.0
+                        fm = 1j if field == "curl" else 1.0
+                        add(k, t.S, 1 if cj else -1, h, f * (fm if cj else fp), s, c - 1, -g * dn[c])
+                        add(k, t.S, -1 if cj else 1, h, f * (fp if cj else fm), s, c + 1, g * up[c])
+        # the terms with the same spins, h and function f (to a factor) need one matrix product
+        groups = {}
+        for (ss, SS, h, g, k), f in sums.items():
+            i = np.argmax(np.abs(f))
+            if f[i] == 0:
+                continue
+            lst = groups.setdefault(ss, {}).setdefault((SS, h), [])
+            f1 = f / f[i]
+            for f0, items in lst:
+                if np.allclose(f0, f1, rtol=0, atol=1e-13):
+                    break
+            else:
+                items = []
+                lst.append((f1, items))
+            items.append((k, f[i] * vecs[g]))
+        dL, acc = {}, {}
+        for ss, by_L in groups.items():
+            dl = wigner.d_table(lmax, th, *ss).T
+            for (SS, h), lst in by_L.items():
+                # Sum over L before the much larger product with dl for a bandpower likelihood.
+                key = SS if windows is None else (SS, h)
+                if key not in dL:
+                    D = wigner.d_table(self.Lmax, th, *SS)
+                    if windows is not None:
+                        wL = windows * vecs[h]
+                        D = (wL if np.any(wL.imag) else wL.real) @ D
+                    dL[key] = D
+                for f, items in lst:
+                    if windows is not None:
+                        P = (dL[key] * (f if np.any(f.imag) else f.real)) @ dl
+                        for k, g in items:
+                            out[k] += bins(P * g)
+                        continue
+                    for fr, ff in ((np.real(f), 1.0), (np.imag(f), 1j)):
+                        if not np.any(np.abs(fr) > 1e-15):
+                            continue
+                        P = (dL[key] * fr) @ dl
+                        for k, g in items:
+                            g = g * ff
+                            for part, gr in enumerate((g.real, g.imag)):
+                                if np.any(gr):
+                                    if (k, h, part) not in acc:
+                                        acc[k, h, part] = np.zeros_like(P)
+                                    acc[k, h, part] += P * gr
+        for (k, h, part), x in acc.items():
+            out[k] += (vecs[h] * (1j if part else 1.0))[:, None] * bins(x)
+        if dipole and windows is None:
+            for m, exact in zip(out, R1):
+                m += scale[:, None] * (exact - m[1])
+                m[1] = exact
+        return out
 
     def _xi_spec(self, A, cA, C, cC):
         """Spectrum of the correlation of the legs A of x and C of y, with kernel spectra (Estimator.cW) cA and cC"""

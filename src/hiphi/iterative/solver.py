@@ -1256,7 +1256,7 @@ class MAPLensing:
                           f"mean-field response do not allow for (use n >= {2 * int(np.ceil(top * box / (2 * np.pi))) + 1}, or "
                           "lower multipoles)", UserWarning, stacklevel=3)
 
-    def simulate(self, rng=None, phi=None, lmax_sim=None, Omega=None, Lmax_sim=None, splits=None):
+    def simulate(self, rng=None, phi=None, lmax_sim=None, Omega=None, Lmax_sim=None, splits=None, *, _scale=None):
         """Simulated data for this solver: a Gaussian unlensed CMB of the solver's spectra to lmax_sim (default
         lmax_unl; larger values include the power lensed in from beyond the solver's unlensed band, within the
         spectra and, on the flat sky, the grid), lensed by `phi` (default: a Gaussian realization of C^phiphi to
@@ -1330,13 +1330,14 @@ class MAPLensing:
         data = []
         for _ in range(1 if splits is None else splits):
             nz = self.noise.simulate_noise(rng)
-            out = [None, None, None]
-            for k, i in enumerate(used):
-                out[i] = sig[k] + (nz[k] if splits is None else np.sqrt(splits) * nz[k])
-            data.append(tuple(out))
+            for a, b in ((1, 1 if splits is None else np.sqrt(splits)),) if _scale is None else _scale:
+                out = [None, None, None]
+                for k, i in enumerate(used):
+                    out[i] = a * sig[k] + b * nz[k]
+                data.append(tuple(out))
         if phi.shape != self.keep.shape and Lmax_sim is not None:
             phi = truncate_alm(phi, self.Lmax)
-        return data[0] if splits is None else data, phi if Lmax_sim is None else np.where(self.keep, phi, 0)
+        return data[0] if splits is None and _scale is None else data, phi if Lmax_sim is None else np.where(self.keep, phi, 0)
 
     def _tracer_matrices(self, clpp):
         """The Gaussian model of the lenses and the tracers at each multipole (full sky) or |l| (flat sky) of the modes of phi, all from
@@ -1920,6 +1921,11 @@ class MAPLensing:
         """Simulation-calibrated MAP normalization and noise/RD-N0 model (debias.calibrate_debias)."""
         from .debias import calibrate_debias
         return calibrate_debias(self, phis_hat, phis_in, phis_hat_b=phis_hat_b, **kw)
+
+    def rdn0_sims(self, seeds, **kw):
+        """Simulations with another noise spectrum that calibrate the realization-dependent N0 (debias.rdn0_sims)."""
+        from .debias import rdn0_sims
+        return rdn0_sims(self, seeds, **kw)
 
     def rdn0(self, res=None, data=None, **kw):
         """Realization-dependent MAP noise bias (debias.map_rdn0); returns (rdn0, err)."""

@@ -486,6 +486,8 @@ class _Level:
             x = (dist / unit - EDGE[0]) / (EDGE[1] - EDGE[0])
             chi[k] = np.where(x > 0, 0.5 * (1 + erf(5 * (x - 0.5))), 0.0)
         chi *= np.repeat(ducc0.misc.GL_weights(lmax + 1, nph), nph)
+        if not np.any(chi):
+            return
         geom = dict(theta=th, nphi=np.full(lmax + 1, nph, np.uint64), phi0=np.zeros(lmax + 1),
                     ringstart=np.arange(lmax + 1, dtype=np.uint64) * np.uint64(nph))
         self.inn = _Rings(geom, self.spin, self.nc, lmax, self.nt, chi, single=True)

@@ -44,6 +44,22 @@ def teb_matrix(lmax, TT=None, EE=None, BB=None, TE=None, TB=None, EB=None):
     return M
 
 
+# The parity-even spectra varied in the response and N1. TE varies both off-diagonal entries.
+_TEB_INDEX = {"TT": (0, 0), "EE": (1, 1), "BB": (2, 2), "TE": (0, 1)}
+
+
+def _check_spectra_keys(spectra):
+    keys = [spectra] if isinstance(spectra, str) else list(spectra)
+    if set(keys) - set(_TEB_INDEX):
+        raise ValueError(f"spectra must be from {', '.join(_TEB_INDEX)}, not {keys}")
+    return keys
+
+
+def _spin_basis(spectra):
+    """Derivatives of the spin covariance matrix with respect to the parity-even TEB spectra."""
+    return [cov_to_spin(teb_matrix(0, **{k: [1.0]}))[0].real for k in spectra]
+
+
 def _used_fields(ests, data=None):
     """Boolean arrays (T, E, B) over l = 0..lmax: where any leg of the estimators `ests` uses the field (data: a data
     map for each estimator, to count only the legs made from it)."""

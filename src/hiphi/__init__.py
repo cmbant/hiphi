@@ -22,6 +22,8 @@ notebooks in examples/.
   Reconstruction  high-level: estimator, true response (with the perpendicular spectra), normalized N0 (and
                   semi-analytic RDN0), N1, N2, N2_M, N32, N32_cross and bispectrum kernels for an Experiment, with
                   CAMB spectra computed when none are given; IterativeLensing for analytic iterative biases
+  likelihood      LikelihoodData (Reconstruction.likelihood_data): windows, biases, linear corrections and covariance of the
+                  bands of a lensing power spectrum, with the model and a dataset for Cobaya
   LensingTracers  other tracers of the lenses (galaxies, CIB, an external reconstruction) for the iterative estimators
   maps            estimators on the sphere, simulations, realization-dependent N0, splits, Monte Carlo N1; flatsky
                   has the same for a periodic box
@@ -31,7 +33,7 @@ All low-level bias classes (FullSkyBiases, FlatSkyBiases, LensingBiases, FlatN2,
 estimators x, y with responses R^x, R^y (FullSkyBiases.response) the bias of the normalized cross spectrum is
 N_L / (R^x_L conj(R^y_L)).  Reconstruction, CrossReconstruction and IterativeLensing normalize by the true response.
 """
-from . import config, estimators, flatsky, fullsky, iterative, maps, spectra, wigner
+from . import config, estimators, flatsky, fullsky, iterative, likelihood, maps, spectra, wigner
 from .config import set_nthreads
 from .estimators import FIELDS, Estimator, Leg, Profile, Term, inverse_filter, lensing, quadratic, squeezed, teb_matrix
 from .flatsky import FlatKernels, FlatN2, FlatN32, FlatSkyBiases, TabulatedBispectrum
@@ -57,5 +59,5 @@ __version__ = "0.1.0"
 __all__ = ["FIELDS", "Estimator", "Leg", "Term", "Profile", "lensing", "quadratic", "moment", "squeezed", "inverse_filter", "teb_matrix",
            "FullSkyBiases", "FlatSkyBiases", "LensingBiases", "FlatN2", "FlatN32", "TabulatedBispectrum", "LensBispectrum", "FlatKernels", "Reconstruction",
            "CrossReconstruction", "IterativeLensing", "LensingTracers", "iterative_N0", "cmb_derivatives", "lensing_derivatives", "Experiment",
-           "CambLensing", "norm_factor", "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "flatsky", "fullsky", "iterative",
+           "CambLensing", "norm_factor", "field_norm", "l_nodes", "set_nthreads", "config", "estimators", "flatsky", "fullsky", "iterative", "likelihood",
            "maps", "spectra", "wigner"]

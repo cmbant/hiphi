@@ -113,6 +113,31 @@ def test_iterative_N1():
 
 
 @pytest.mark.medium
+def test_noise_derivatives():
+    """Against the residual lenses S = (1 - W)^2 C + W^2 N0[S] of a fixed delenser, for lenses of other power C, and the sum over bands."""
+    c = spectra.CambLensing(3000)
+    exp = hiphi.Experiment(delta_T=1.0, fwhm=1.0, lmin=30, lmax_T=600, lmax_P=600)
+    it = hiphi.IterativeLensing(exp, "EB", n_iter=8, camb=c, Lmax=600, Lmax_delens=600, unresolved_E=False)
+    dN0, none = it.noise_derivatives([0, 601], n1=False)
+    assert none is None and dN0.shape == (601, 1)
+    C, W, L = it.clpp[:601], it.W, np.arange(30, 601)
+
+    def noise(a):
+        S = it.clpp_res[:601]
+        for _ in range(8):
+            N = np.nan_to_num(hiphi.Reconstruction(exp, "EB", spec=c.spectra(S, gradgrad=False), Lmax=600).N0(norm="phi").real)
+            S = (1 - W) ** 2 * C * (1 + a) + W ** 2 * N
+        return N[L]
+    expected = np.log(noise(0.05) / noise(-0.05)) / 0.1
+    assert np.allclose(dN0[L, 0] / it.N0()[L].real, expected, rtol=0.02) and np.all(expected > 0.1)
+    parts = it.noise_derivatives([0, 150, 601], n1=False)[0]
+    assert np.allclose(parts.sum(1)[L], dN0[L, 0], rtol=0.01)
+    for bad in ([1], [5, 5], [-1, 3], [2.5, 10], [2, 10 ** 5]):
+        with pytest.raises(ValueError, match="edges"):
+            it.noise_derivatives(bad)
+
+
+@pytest.mark.medium
 def test_unresolved_E():
     """The B modes lensed from unmeasured E: against CAMB's lensed BB, and their effect on N0."""
     from hiphi.reconstruction import _UnresolvedB

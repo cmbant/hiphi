@@ -9,7 +9,7 @@ from .harmonic import PerMode, _apply_D, _dot, _extrapolate_noise, _is_curved, _
 class _PhiPerturbation:
     """Zero-cancellation phi = 0 perturbation FGMRES for a WienerFilter wf at the deflection state st (when S_len is full-rank on
     2..ld).  Write y(phi) = (b - K_0 u_0) + K_0 eta in harmonic dat space.  Then for ANY u_0,
-        A_dual(phi) y = b  <==>  (I + R(phi) H_0) eta = u_0 - R(phi)(S_len Xbar_0),
+        b - A_dual(phi) y = K_0 [u_0 - R(phi)(S_len Xbar_0) - (I + R(phi) H_0) eta],
     with H_0 = S_len N_eff^-1 S_len = G - I and R(phi) = S_len^-1 D C_unl D^T S_len^-1 ~ I.
     Right-preconditioning by G^-1 inside FGMRES evaluates w + R(phi)(H_0 w) with ZERO
     subtraction (no sqrt(C/N) cancellation), allowing loose inner PCG tolerances (~5e-3)
@@ -56,10 +56,11 @@ class _PhiPerturbation:
         Deep polarization delensing correction inside perturbation FGMRES:
         When C_unl^BB << C_len^BB and observed-sky lensed-B S/N > 0.3, the isotropic G^-1
         preconditioner misses the O(1) lensed-B and E-B covariance of D C_unl D^T.
-        Apply a mask-localized Jacobian-weighted delensing correction:
-          w0 = G^-1 v, q = N_eff^-1 S_len w0 (strictly zero inside the mask),
-          fs = (C_len + N_obs) q, md = M_J D (C_unl + N_unl)^-1 D^T M_J fs,
-          delta = S_len^-1 ((C_len + N_obs) md - fs),  w = w0 + G^-1 delta."""
+        Let D_J weight the remapped samples by J before projection, and Pi select the measured modes.
+        For first-solve residual r = v - G w0 the correction is
+          q = N_eff^-1 S_len w0, fs = Pi (C_len + N_obs) q,
+          md = D_J (C_unl + N_unl)^-1 D_J^T fs,
+          delta = S_len^-1 Pi ((C_len + N_obs) md - fs),  w = w0 + G^-1 (delta + r)."""
         op, op_d, noise, fields, wf = self.op, self.op_d, self.noise, self.fields, self.wf
         self.S_inv = self.S.pinv(rcond=1e-12)
         self.delens = False
@@ -110,11 +111,12 @@ class _PhiPerturbation:
         delta = self.S_inv((self.CN(md) - fs) * self.on)
         return w + _solve_harm_pcg_energy(self.op_d, self.G, self.M, delta + r, tol=self.tol1, **kw)[0]
 
-    def _start(self, d):
+    def _start(self, d, key):
         """(u_0, Xbar_0) at phi = 0, cached per data map; key on the exact data bytes, since a
         stale entry from another map would give a wrong y.  None if not accurate: it would inflate the perturbation."""
         wf, noise = self.wf, self.noise
-        key = wf._phi0_data_key(d)
+        if key is None:
+            key = wf._phi0_data_key(d)
         start = wf._phi0_pert_cache.pop(key, None)
         if start is None:
             b = self.S(noise.data_to_harm(d))
@@ -162,11 +164,11 @@ class _PhiPerturbation:
                 break
         return sum(a * z for a, z in zip(c, Z)), len(Z), broken
 
-    def solve(self, d, eta, tol, maxiter):
+    def solve(self, d, eta, tol, maxiter, key=None):
         """eta: the starting guess (used if its shape is right) or None.  Returns None if it cannot be used for these data, or
         else a dict with the solution (y, xbar, u, xwf, eta), its r_ninv_r, the iterations and the residuals, relative to the
         phi = 0 solution, of which the last is that of the solution.  It may have stopped without reaching tol."""
-        start = self._start(d)
+        start = self._start(d, key)
         if start is None:
             return None
         self._set_up(tol)

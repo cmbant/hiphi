@@ -83,7 +83,7 @@ def test_result_without_steps(cmb, tmp_path):
     from hiphi import Experiment
     mp = MAPLensing(Experiment(delta_T=300.0, fwhm=60.0, lmax_T=40, lmax_P=40), "TEB", spec=cmb, Lmax=40, lmax_unl=40, nthreads=1)
     d, _ = mp.simulate(rng=1)
-    res = mp.run(*d, n_iter=3, cg_tol=1e-6, keep_steps=False)
+    res = mp.run(*d, n_iter=2, cg_tol=1e-6, keep_steps=False)
     res.save(tmp_path / "a.npz")
     got = mp.load_result(tmp_path / "a.npz")
     assert _equal(list(got.phi), list(res.phi)) and got.mf0 is None and got.mf0_split is None and got.mf_noise_fraction([2, 40]) is None

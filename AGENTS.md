@@ -7,7 +7,7 @@ the modules, `docs/` the user guides, `examples/` the notebooks and `dev/` notes
 ## Setup and checks
 
 ```bash
-pip install -e .[test] pre-commit     # needs CAMB >= 2.1.0 and a C compiler
+pip install -e .[test] pre-commit     # needs CAMB >= 2.1.1 and a C compiler
 pre-commit install                    # lint on each commit
 pre-commit run --all-files
 OMP_NUM_THREADS=1 pytest -n auto -m "not slow and not medium"     # as the CI, a few minutes

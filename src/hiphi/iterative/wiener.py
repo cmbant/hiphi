@@ -20,9 +20,9 @@ Supported conjugate-gradient formulations:
     SPD peak-depth Woodbury preconditioner M_D3s (prec="iso") or its symmetric two-level low-l-Woodbury extension
     M_low^1/2 M_D3s(C_hi) M_low^1/2 (prec="twolevel"/"auto").
   * "delens": for isotropic noise, solves Cov Xbar = d in harmonic data space with the Jacobian-weighted delensing
-    preconditioner M_J = M_|J| D Q_unl D^T M_|J|; for pixel noise, solves the pixel-space dual with the SPD
-    Jacobian-weighted delensing Woodbury preconditioner (wrapped in M_low^1/2 on curved skies to remove the low-l
-    high-SNR plateau).
+    preconditioner D_J Q_unl D_J^T, where D_J weights the remapped samples by J before projection.
+    For pixel noise, the corrected Woodbury preconditioner uses sqrt(J) and is SPD under the quadrature
+    bound in coarse._peak_depth_woodbury. On curved skies it can include the low-l factor M_low^1/2.
   * "dual_fcg" (pixel noise): PCG in harmonic space at phi = 0, with the ring-block, strip-block or tile preconditioners, and at a
     lensed phi restarted flexible GMRES for the perturbation about that solution.  With prec="iso", and where these do not
     apply: truncated Flexible CG (Notay 2000) on the pixel-space dual A_dual(phi) y = W d, preconditioned by a capped inner PCG
@@ -209,13 +209,19 @@ class WienerFilter:
         self._ring_unl_cache = self._ring_len_cache = self._cap_plane_unl_cache = None
         self._flat_strip_cache = {}
         self._phi0_pert_cache = {}
+        self._warm_id = object()                         # a cached norm depends on this filter's preconditioner
         if noise.is_isotropic:
             if N_unl is None:
                 N_unl = _extrapolate_noise(Ninv_mean, lu, fields)
             else:
-                N_unl = np.asarray(N_unl, float)[:lu + 1]
+                N_unl = np.asarray(N_unl, float)
+                if len(N_unl) < lu + 1:
+                    raise ValueError(f"N_unl ends at l = {len(N_unl) - 1} < lmax_unl = {op.lmax_unl}")
+                N_unl = N_unl[:lu + 1]
             C_plus_N = C_arr[:lu + 1] + N_unl
-            C_plus_N[:2] = 0.0
+            # Project out the usual low-l cut only where it is actually imposed. In particular the
+            # monopole and dipole of T can have data even when their signal power is zero.
+            C_plus_N[:2][~np.any(Ninv_mean[:2], axis=(1, 2))] = 0.0
             self.Q_unl = PerMode(op, C_plus_N, "unl", fields).pinv()
             if Clen is not None:
                 Cl = PerMode(op, Clen, "dat", fields).table * keep[:, :, None] * keep[:, None, :]
@@ -223,11 +229,12 @@ class WienerFilter:
 
     def __getstate__(self):
         """Pickle the model and rebuild numerical preconditioners and solve caches on load."""
-        return dict(op=self.op, C=self._C_arr, fields=self.fields, Clen=self._Clen_arr,
+        return dict(op=self.op, C=self._C_arr, fields=self.fields, Clen=self._Clen_arr, default_method=self.default_method,
                     N_unl=self._N_unl_arg, prec_epsilon=self.prec_epsilon, noise=self.noise,
                     prec=self._requested_prec, chol_max=self._chol_max, ring_lmax=self._ring_lmax)
 
     def __setstate__(self, state):
+        self.default_method = state.pop("default_method", None)
         self.__init__(**state)
 
     def _get_M_iso_len(self):
@@ -371,11 +378,11 @@ class WienerFilter:
 
     @staticmethod
     def _phi0_data_key(d):
-        """Content hash of pixel data tuple `d` used to key the phi = 0 perturbation FGMRES cache."""
+        """Content hash for the phi = 0 perturbation solution and the flexible CG stopping norm."""
         hsh = hashlib.blake2b(digest_size=16)
         for xi in d:
             hsh.update(np.ascontiguousarray(xi).view(np.uint8))
-        return (len(d), hsh.hexdigest())
+        return tuple(np.asarray(x).dtype.str for x in d), hsh.digest()
 
     def _store_phi0(self, key, start):
         """Put start = (u, Xbar) at phi = 0 last in the LRU cache, of at most 32 maps and about 1 GB of harmonic vectors"""
@@ -458,7 +465,7 @@ class WienerFilter:
             if not out[3][-1] <= tol and out[2] < maxiter:       # (breakdown: continue with the other one, as solve() does)
                 out = _continued(out, _solve_dual_fcg(cap.A, base.clone_for_worker(1).apply_dual_bj, b, noise, y0=out[0], tol=tol,
                                                       maxiter=maxiter - out[2], m_trunc=6))
-            return self._dual_result(noise, None, b, out, tol, t0, K, nthreads=1)
+            return self._dual_result(noise, None, None, out, tol, t0, K, nthreads=1)
 
         with _blas_single_thread():
             parts = list(_get_ring_pool(nt).map(lambda i: [solve(caps[i], x) for x in rhs_list[i::nt]], range(nt)))
@@ -481,7 +488,7 @@ class WienerFilter:
         K = len(rhs_list)
         if K == 0:
             return []
-        method = method or self.default_method or "whitened"
+        method = self.default_method if method is None else method
         if not is_harm_signal and not noise.is_isotropic:
             for d in rhs_list:
                 self._check_pixel_data(d)
@@ -526,7 +533,7 @@ class WienerFilter:
         xbar = self.F0(d)
         return self.C(self._to_unl(xbar)), xbar
 
-    def _solve_phi0(self, d, u0, tol, maxiter, b_sig, t0):
+    def _solve_phi0(self, d, u0, tol, maxiter, t0):
         """Solution at phi = 0 with the harmonic system, and the pixel-space dual y that goes with it"""
         op, noise = self.op, self.noise
         op_d, S, M, _ = self._phi0_system()
@@ -547,10 +554,10 @@ class WienerFilter:
         y = noise.apply_ninv_sqrt_pix(r)
         del r, ri
         xbar = noise.adj_beam(noise.apply_ninv_sqrt_pix(y))
-        return (self._to_unl(x), xbar, _DualTagged(self._to_unl(u), dual_y=y, dual_b_sig=b_sig),
+        return (self._to_unl(x), xbar, _DualTagged(self._to_unl(u), dual_y=y),
                 _info(it, res, tol, t0, noise.pix_dot(y, y)))
 
-    def _dual_result(self, noise, st, b, solution, tol, t0, K=1, **kw):
+    def _dual_result(self, noise, st, b_sig, solution, tol, t0, K=1, **kw):
         """The results of solve() from those of a dual solver"""
         y, r, it, res, bnorm = solution
         xbar = noise.adj_beam(noise.apply_ninv_sqrt_pix(y), **kw)
@@ -559,7 +566,7 @@ class WienerFilter:
         # = 0.5*d^T Cov^-1 d - 0.5*e_y^T A_dual e_y (error O(tol^2 J), avoiding the +0.5*|r|^2 = O(SNR_max tol^2 J)
         # blowup of |y + r|^2 at high C/N!)
         r_ninv_r = noise.pix_dot(y, _axpy(y, 2.0, r))
-        return (self.S(u), xbar, _DualTagged(u, dual_y=y, dual_fcg_bnorm=bnorm, dual_b_sig=_signature(noise, b)),
+        return (self.S(u), xbar, _DualTagged(u, dual_y=y, dual_fcg_bnorm=bnorm if b_sig else None, dual_b_sig=b_sig),
                 _info(it, res, tol, t0, r_ninv_r, K))
 
     def _dual_start(self, st, d, b, b_sig, u0, noise):
@@ -569,13 +576,13 @@ class WienerFilter:
         y = getattr(u0, "_dual_y", None)
         if y is not None and [len(x) for x in y] == [len(x) for x in b]:      # (prec="cap" leaves out unobserved rings)
             return (tuple(np.asarray(a, dtype=np.float64) for a in y),
-                    getattr(u0, "_dual_fcg_bnorm", None) if getattr(u0, "_dual_b_sig", None) == b_sig else None)
+                    getattr(u0, "_dual_fcg_bnorm", None) if b_sig and getattr(u0, "_dual_b_sig", None) == b_sig else None)
         # Convert a whitened harmonic u0 to the corresponding pixel residual y0 = W (d - P B D S u0)
         x = _apply_D(self.op, st, self.S(np.asarray(u0, complex)), self.fields, grad_only_P=self._zero_B)
         return noise.apply_ninv_sqrt_pix(_axpy(d, -1.0, noise.signal_to_data(x))), None
 
     def _woodbury_precond(self, is_zero):
-        """Unconditionally SPD inner preconditioner of the dual: M(r) = r - K * PCG(A0_wh(Clen), M_ring, K^T r)"""
+        """Positive, generally nonlinear preconditioner M(r) = r - K * PCG(A0_wh(Clen), M_ring, K^T r)."""
         op_d, M, S, tol_in, _ = self._get_ring_len()
         if not getattr(M, "is_disjoint", False):
             return lambda r: _axpy(r, -1.0, _woodbury_correction(op_d, self.noise, S, M, r, tol_in, self._maxiter_in()))
@@ -609,11 +616,14 @@ class WienerFilter:
         # with ring, strip or tile preconditioners: at phi = 0 the harmonic system, but the dual for disjoint patches
         blocks = method == "dual_fcg" and not getattr(noise, "is_uniform", False) and self.prec_mode != "iso"
         harmonic = is_zero and blocks and not (curved and self._get_ring_unl().is_disjoint)  # (set up before the large maps)
-        b = noise.apply_ninv_sqrt_pix(d)
-        b_sig = _signature(noise, b)
         if harmonic:
-            del b
-            return self._solve_phi0(d, u0, tol, maxiter, b_sig, t0)
+            return self._solve_phi0(d, u0, tol, maxiter, t0)
+        b = noise.apply_ninv_sqrt_pix(d)
+        # Only reuse |b|_M for the same data and filter. Disjoint patches can use different spectra at zero and nonzero
+        # phi. The cap preconditioner depends on the deflection, but this norm hardly does (below 0.1%).
+        b_sig = None
+        if method == "dual_fcg":
+            b_sig = self._warm_id, is_zero, self._phi0_data_key(d)
 
         def A(y):
             if cap is not None:
@@ -629,7 +639,7 @@ class WienerFilter:
             return _solve_dual_fcg(A, M, b, noise, y0=y0, tol=tol, maxiter=n, m_trunc=m_trunc, bnorm_cached=bnorm)
 
         def M_static(r):
-            """The static dual Woodbury preconditioner in an inner solution at phi = 0 (always SPD with dual_quad_norm)"""
+            """Approximate inverse at phi = 0 by PCG with the static Woodbury preconditioner."""
             dc = self._ensure_dual_cache()
             return _solve_dual_pcg(dc["A0_dual_len"], dc["M_static_len"], r, noise, tol=0.1, maxiter=15)[0]
 
@@ -648,8 +658,7 @@ class WienerFilter:
                 out = pcg(_make_dual_woodbury_delens(op, noise, self._C_arr, st, fields, M_low=dc["M_low_unl"],
                                                      prec_epsilon=self.prec_epsilon, grad_only_P=go), y0, maxiter)
                 if not out[3][-1] <= tol and out[2] < maxiter:
-                    # Breakdown (r.M r <= 0): the delensing Woodbury form is SPD only while the Jacobian-weighted remap
-                    # has norm <= 1, which very large deflections can violate; continue with the static preconditioner
+                    # Numerical breakdown, e.g. from cancellation at extreme C/N: try the static preconditioner
                     out = _continued(out, pcg(dc["M_static_len"], out[0], maxiter - out[2]))
             if not is_zero and not out[3][-1] <= tol:
                 # The static and delensing preconditioners can stall at a lensed phi (sharp masks at high S/N) where the
@@ -658,10 +667,10 @@ class WienerFilter:
         elif not blocks:
             out = fcg(M_static, y0, maxiter, bnorm=bnorm)
         else:
-            if cap is None and not getattr(self._get_ring_len()[1], "is_disjoint", False) and b_sig[0] != 0.0:
+            if cap is None and not getattr(self._get_ring_len()[1], "is_disjoint", False) and any(np.any(x) for x in b):
                 pert = _PhiPerturbation(self, st, self._maxiter_in())
-                eta = getattr(u0, "_pert_eta", None) if getattr(u0, "_dual_b_sig", None) == b_sig else None
-                p = pert.solve(d, eta, tol, maxiter) if pert.applies() else None
+                eta = getattr(u0, "_pert_eta", None) if b_sig and getattr(u0, "_dual_b_sig", None) == b_sig else None
+                p = pert.solve(d, eta, tol, maxiter, key=b_sig[2]) if pert.applies() else None
                 if p is not None:
                     it, res = p["iters"], p["residuals"]
                     if res[-1] <= tol or it >= maxiter:
@@ -670,7 +679,7 @@ class WienerFilter:
                     # |b| in the norm of this static fallback preconditioner is not cached: a later warm start
                     # with the CG-Woodbury preconditioner must not reuse it for its stopping test
                     out = _continued((p["y"], None, it, res, None), fcg(M_static, p["y"], maxiter - it))
-                    return self._dual_result(noise, st, b, out, tol, t0)
+                    return self._dual_result(noise, st, b_sig, out, tol, t0)
             out = fcg(self._woodbury_precond(is_zero) if cap is None else cap.M, y0, maxiter, m_trunc=8, bnorm=bnorm)
             if not out[3][-1] <= tol and out[2] < maxiter:
                 # Breakdown or stagnation of the CG-Woodbury FCG: continue from the current iterate with the static
@@ -678,7 +687,7 @@ class WienerFilter:
                 # (the cached |b|_M stays that of the primary preconditioner, which warm starts reuse)
                 M = M_static if cap is None else self._get_cap_prec().apply_dual_bj
                 out = _continued(out, fcg(M, out[0], maxiter - out[2]))
-        return self._dual_result(noise, st, b, out, tol, t0)
+        return self._dual_result(noise, st, b_sig, out, tol, t0)
 
     def _check_pixel_data(self, d):
         nf = len(FIELDS[self.fields])
@@ -691,19 +700,16 @@ class WienerFilter:
         """X_WF (unl space), Xbar (dat space), u and info for data d at deflection state st (pass st=None for
         phi = 0, skipping the lensing transforms).
 
-        tol: relative residual.  Isotropic noise, and pixel-noise "whitened" with polarization alone unless the
-        preconditioner is a ring-block one: |M r| / |M b| (the relative error of Xbar is then up to about 100 tol for
-        the pixel noise).  Other "whitened" solves, those at a lensed phi with lmax_unl > lmax_dat and an isotropic,
-        (flat) two-level or multigrid preconditioner included, and "dual_fcg" at phi = 0: the largest of that, of the
-        M-energy residual sqrt(<r, M r> / <b, M b>) and of 0.2 |r| / |u|, an upper estimate of the error of Xbar.
-        "data" and "delens" with pixel noise: the M-energy residual.  Perturbation solves of "dual_fcg" at a lensed
-        phi: the residual relative to the phi = 0 solution.  u0: starting guess (u of a previous solution with a
-        compatible method); method: "whitened", "data", "delens", or (pixel noise) "dual_fcg"; None: default_method if
-        set, as in the filters of MAPLensing.  For pixel noise, info also carries r_ninv_r = r_pix^T N_pix^-1 r_pix;
-        at phi = 0 "dual_fcg" (and every dual method on the flat sky) runs single-level PCG (no lensing transforms)
-        with up to min(1500, 15 maxiter) iterations (min(1000, 6 maxiter) with ring blocks, strip blocks or tiles);
-        "data" and "delens" that do not reach tol at a lensed phi continue as "dual_fcg" for up to maxiter more
-        iterations."""
+        method: "whitened", "data", "delens", or (pixel noise) "dual_fcg". None uses default_method if set
+        (as by MAPLensing), otherwise "data" for nonsingular isotropic noise with Clen and "whitened" elsewhere.
+        u0: starting guess (u of a previous solution with a compatible method).
+
+        tol: relative residual, not a bound on the error in Xbar. Harmonic CG uses |M r| / |M b|. For pixel noise
+        with T or curved blocks/tiles, extended whitened preconditioners and harmonic "dual_fcg" solves it also
+        tests sqrt(<r, M r> / <b, M b>) and 0.2 |r| / |u| (with a roundoff allowance). Pixel dual CG tests the
+        square root alone. Perturbation solves test the harmonic residual relative to the phi = 0 solution.
+        For pixel noise info["r_ninv_r"] is the data term for noise.data_quad, including the dual residual
+        correction for an inexact dual solve. See docs/wiener_filter.md for iteration limits and fallbacks."""
         op, fields, noise = self.op, self.fields, self.noise
         t0 = time.time()
         if not noise.is_isotropic:
@@ -727,7 +733,7 @@ class WienerFilter:
         else:
             u, it, res, r = self._solve_isotropic_dual(st, d, u0, tol, maxiter, method)
             xbar = u
-            xwf = self.C(_apply_D(op, st, xbar, fields, adjoint=True))
+            xwf = self.C(_apply_D(op, st, xbar, fields, adjoint=True, grad_only_P=self._zero_B))
         info = _info(it, res, tol, t0, r_ninv_r)
         if noise.is_isotropic:
             # 1/2 d.xbar is first order in the CG error; with this term it is the variational value of the quadratic
@@ -744,15 +750,18 @@ class WienerFilter:
                 raise ValueError("method='data' needs Clen")
             M = self.P
         else:
-            kw = dict(weight=None if st is None else op.jacobian(st), epsilon=self.prec_epsilon,
-                      single_prec=getattr(op, "single_prec_ok", False) and tol >= 1e-6)
+            kw = dict(weight=None if st is None or st.get("is_zero", False) else op.jacobian(st),
+                      epsilon=self.prec_epsilon, single_prec=getattr(op, "single_prec_ok", False) and tol >= 1e-6)
 
             def M(r):
                 y = _apply_D(op, st, r * mask, fields, adjoint=True, **kw)
                 return _apply_D(op, st, self.Q_unl(y), fields, **kw) * mask
 
+        go = self._zero_B
+
         def A(x):
-            return _apply_D(op, st, self.C(_apply_D(op, st, x, fields, adjoint=True)), fields) * mask + self.N(x)
+            return _apply_D(op, st, self.C(_apply_D(op, st, x, fields, adjoint=True, grad_only_P=go)),
+                            fields, grad_only_P=go) * mask + self.N(x)
 
         return _solve_harm_pcg(op, A, M, d * mask, None if u0 is None else np.asarray(u0, complex) * mask, tol, maxiter)
 
@@ -779,11 +788,6 @@ class WienerFilter:
         if extended or (not noise.is_isotropic and ("T" in fields or isinstance(M, _CurvedPrecond))):
             return _solve_harm_pcg_energy(op, A, M, b, u0=u0, tol=tol, maxiter=maxiter, return_residual=True)
         return _solve_harm_pcg(op, A, M, b, u0, tol, maxiter)
-
-
-def _signature(noise, b):
-    """Identifies the whitened data b in warm starts"""
-    return noise.pix_dot(b, b), len(b)
 
 
 def _maxiter_phi0(maxiter):

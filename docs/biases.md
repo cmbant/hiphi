@@ -104,20 +104,146 @@ T and 50 s for GMV on two threads.
 
 ## Dependence on the spectra
 
-- `hiphi.cmb_derivatives(rec, edges)`: derivatives of ln R^2 (the response squared, as it enters the power spectrum) and of
-  N1 with respect to the CMB spectra in bands of `l(l+1) C_l / 2 pi`, for a fixed estimator and normalization, to
-  marginalize over the CMB spectra in a lensing likelihood. `n1=False` is much faster.
-- `hiphi.lensing_derivatives(rec, edges, camb)`: total derivatives of ln R^2 and N1 with respect to ln C^phiphi in bands of
-  the lens multipole, for `camb` a `hiphi.CambLensing` with the model of the spectra. Unlike `rec.N1(matrix=True)` they
-  include the change of the lensed gradient spectra.
-- `Reconstruction(exp, est=rec.est, spec=other)`: the biases of the same estimator for a sky with other spectra.
+- `dlnR, dN1 = hiphi.cmb_derivatives(rec)` holds the estimator, filter and normalization fixed. Each dictionary has
+  arrays indexed by reconstruction multipole L and CMB multipole l, starting at zero. They differentiate ln |R|^2
+  (ln of the response product for a cross-spectrum) and normalized N1 in `D_l = l(l+1) C_l / (2 pi)`. For lensing,
+  these are **gradient** spectra, with the perpendicular spectra held fixed. The TB estimator also needs TE because
+  deflection converts E to B. `edges=` sums columns for changes constant in D within each half-open band.
+- The response derivative is a full-sky integral. `rec.full.response_matrix("TE")`, for example, returns the
+  unnormalized derivative of R in **raw** TE, with shape (1, Lmax + 1, lmax + 1). Pass `windows=` to sum over L
+  inside the integral. Use `n1=False` in `cmb_derivatives` to skip N1, which takes most of the time: at lmax
+  2000 on four threads all the derivatives take 8 s for T and 60 s for GMV (about three N1), and 1 s and 12 s without.
+- The CMB derivative of N1 uses a flat-sky grid even with `flat=False`. The latter selects the full-sky N1 for
+  rescaling the rows, except near cancellations. Single columns can be noisy. Check convergence in grid spacing
+  `dl` and interpolation step `step` for narrow features, low L, or a small cross-bias. See [validation](validation.md).
+- `rec.N1(matrix=True)` differentiates N1 in raw C^phiphi at fixed gradient spectra, and `cmb_derivatives` is at
+  fixed C^phiphi. Their contributions add, as in `LikelihoodData.theory`, for the total changes in C^phiphi and in the
+  lensed CMB. In contrast, `hiphi.lensing_derivatives(rec, edges)` gives total derivatives of ln |R|^2 and N1
+  in ln C^phiphi with the unlensed CMB fixed. It already includes both effects, so adding either would count it twice.
+- `Reconstruction(exp, est=rec.est, spec=other)` uses the same estimator on a different sky. It normalizes by the
+  **new** response. To compare with the original normalization, multiply its auto-spectrum including N1 by
+  `abs(R_new / R_fid)**2` where the fiducial response is nonzero.
+
+### Likelihood
+
+For a lensing reconstruction or a cross-spectrum of two lensing reconstructions, use bands with
+`edges[b] <= L < edges[b+1]`. All lensing spectra below are raw convergence spectra from L = 0.
+
+```python
+d = rec.likelihood_data([8, 40, 100, 200, 300, 450, 700, 1000], fsky=0.4)
+data = d.bandpowers(cl_hat, N0=rdn0)              # subtract RDN0 and the fiducial N1
+model = d.theory(clkk, cmb)                       # raw lensed C_l in muK^2, e.g. {"TT": ..., "EE": ..., "TE": ...}
+chi2 = (data - model) @ np.linalg.solve(d.cov, data - model)
+d.save_cmblikes("mydata/lensing", data)           # mydata/lensing.dataset for Cobaya CMBlikes
+```
+
+For a model covering all the lens modes, the prediction to first order around the fiducial model is
+
+```python
+delta_clkk = clkk[:len(d.clkk_n1)] - d.clkk_n1
+model = d.bin(clkk) + d.dkk @ delta_clkk + d.cmb_correction(cmb)
+```
+
+- `d.dkk` is the sum of `d.dN1_dkk`, at fixed CMB spectra, and `d.dgrad_dkk` (below). It includes lens
+  multipoles beyond the measured bands. Supply `clkk` to at least Lmax and preferably
+  the length of `d.clkk_n1` (through twice the largest CMB multipole). Omitted higher modes stay fiducial, with a
+  warning if they matter.
+- `d.dcmb` combines the response derivative times **fiducial** C^kappakappa (`d.dprimary_dcmb`) and the N1
+  derivative (`d.dN1_dcmb`). The correction contracts these matrices with changes in the **D_l** of the lensed TT, EE
+  and TE. The estimator responds to the gradient spectra, so `d.dgrad_dkk` adds the change of the gradient less that of
+  the lensed spectra with C^kappakappa, and all of the change of gradient BB (from CAMB's derivatives at fixed unlensed
+  CMB). It is the same with measured or fiducial CMB spectra. These are partial derivatives, so the lensing of the CMB
+  is not counted twice. Second-order terms, the perpendicular spectra and the model dependence of N2 and N^(3/2) are left
+  out. In the [tests](validation.md) at lmax 3500 the error is below 0.25% for a change of
+  (Omega_c h^2, H0) or 10% more lensing, and 0.7% for 5% more A_s, mostly of second order.
+- `likelihood_data` is for quadratic estimators, and raises an error for the steps of `IterativeLensing`, whose response, N0
+  and N1 depend on C^phiphi through the residual lenses: see [Dependence on C^phiphi](#model-of-iterative-reconstruction) for
+  the MAP estimate. It needs the unlensed spectra (`unl_TT`, `unl_EE`, `unl_TE`) and CAMB.
+- RDN0 removes the first-order change in disconnected noise. The default `N0=None` subtracts fiducial N0, useful
+  for forecasts. A fixed N0 subtraction on real data leaves an extra model dependence. Use `bias=` for additional
+  fixed biases such as N2 and N^(3/2), interpolated to L = 0..Lmax.
+- `d.windows` are normalized weights within each band. The default C^kappakappa / variance minimizes variance
+  for an amplitude of the fiducial shape. `d.cov` is a Gaussian forecast for real reconstructions with independent
+  multipoles and an fsky mode count. For survey data use simulation covariance and account separately for masks,
+  filtering, transfer functions, foregrounds and correlations with other spectra. These weights do not model
+  mode coupling. A cross-spectrum here is between two lensing estimates.
+
+The realized CMB on the observed sky differs from the theory spectra, and changes the response and N1 of all the bands
+together. RDN0 does not remove this. **With theory CMB spectra in the model, `d.cov` is therefore too small**, and the
+bands are correlated with the measured CMB spectra. Correcting with the CMB spectra measured on the same maps removes both to
+leading order. So also in a joint fit, multiply the likelihood of the CMB spectra by that of the bands with `marginalize=True, cmb=cmb_hat,
+same_sky=True` (below). The alternative is the full covariance of the bands and CMB spectra from simulations.
+The spectra `cmb_hat` should have the calibration of the maps of the lensing: its error enters the prediction as that of the signal
+and N1 in the data, and cancels to first order.
+
+For lensing alone, marginalizing over Gaussian CMB spectra shifts both the prediction and covariance
+(as in the lensing-only likelihood of [Planck 2018 VIII](https://arxiv.org/abs/1807.06210)). With measured noise- and foreground-subtracted
+CMB spectra `cmb_hat` in raw units and their covariance `V` in D units, use
+
+```python
+model = d.theory(clkk, cmb_hat)                   # keep cmb_hat fixed as clkk varies
+cov = d.cov + d.cmb_covariance(V)
+d.save_cmblikes("mydata/lens_only", data, marginalize=True, cmb=cmb_hat, cmb_cov=V)
+```
+
+Order V by the keys of `d.dcmb`, then by l from zero. For binned CMB data, propagate the same interpolation or
+smoothing model through the mean and covariance. Omitting `cmb` centers the correction on the fiducial spectra.
+Omitting `cmb_cov` uses `d.cov_cmb`, a Gaussian estimate for the same sky fraction and least noisy maps used for
+each field, with independent multipoles. Errors of calibration and foregrounds are correlated between multipoles and can
+matter more. These terms are only added to the default covariance, not to one from simulations (`cov=`).
+
+The remaining covariance of the lensing and CMB spectra is neglected. RDN0 removes the part from the disconnected noise, and
+the measured CMB spectra that from the response. The part from the lenses is negligible for Planck
+([Schmittfull et al. 2013](https://arxiv.org/abs/1308.0286)), but for CMB-S4 neglecting all the covariance can underestimate
+some parameter errors by tens of percent ([Peloton et al. 2017](https://arxiv.org/abs/1611.01446)).
+
+If `cmb` is measured on the same sky, `cmb_covariance` adds too much. The reconstruction responds to the same realized
+CMB, so its sample variance cancels in the difference. For one field with signal C and noise N, a fraction
+N (C + 2N) / (2 (C + N)^2) of the CMB variance at each l remains. `d.cov_cmb_same_sky` is this part for all the fields,
+for spectra from the same maps as the lensing (with these noise levels, multipoles and sky area):
+
+```python
+cov = d.cov + d.cov_cmb_same_sky
+d.save_cmblikes("mydata/lens_only", data, marginalize=True, cmb=cmb_hat, same_sky=True)
+```
+
+This corrects only the CMB term. `d.cov` is that of a Gaussian reconstruction with independent multipoles, but the estimate is
+quadratic in the CMB, and its noise at different L comes from the same CMB modes. This gives a small positive correlation
+of all the bands, important only for wide bands or the total amplitude: in [simulations](validation.md) at lmax 3500 the
+error of the lensing amplitude is 13-19% larger than from `d.cov` with measured CMB spectra, and 15-33% with theory spectra.
+The known terms that RDN0 leaves, each a few percent of the variance of a wide band, are
+
+- the non-Gaussianity of the noise for a Gaussian CMB: the connected contractions of the eight fields;
+- the product of a lens mode and noise in one spectrum, with the CMB correlated by the same mode in the other (the
+  counterpart of the type B trispectrum of [Peloton et al. 2017](https://arxiv.org/abs/1611.01446));
+- the correlation of the noise at L and L' by the lens mode L - L', as the CMB is anisotropic for fixed lenses;
+- the sample variance of the lenses in N1, `(W + dkk) V (W + dkk)^T - W V W^T` with W the windows and V = 2 C^2 / ((2L +
+  1) fsky), about 1%.
+
+For real data use the covariance of simulations treated as the data, each with its own RDN0 and measured CMB spectra:
+
+```python
+x = [d.bandpowers(cl, N0=rdn0) - d.cmb_correction(cmb) for cl, rdn0, cmb in sims]
+d.save_cmblikes("mydata/lens_only", data, cov=np.cov(x, rowvar=False), marginalize=True, cmb=cmb_hat, same_sky=True)
+```
+
+A `cov` given to `save_cmblikes` is the total covariance: nothing is added to it, except the term of `cmb_cov` if that is also
+given. Keep the correlations between the bands if it is smoothed (they are broad and positive), and allow for
+the finite number of simulations in its inverse (Hartlap et al. 2007, Sellentin & Heavens 2016).
+
+The writer needs at least two bands with zero weight below L = 2. It converts convergence to Cobaya PP units
+by multiplying by 2/pi. In a joint fit, `calibration="A_planck"` implements the convention of dividing model
+CMB spectra by a common map calibration y squared in the linear correction. To first order in y - 1 this is the 1/y^4
+scaling of signal + N1, to about 2% (BB and the perpendicular spectra are fixed, and the lensed spectra stand for the
+gradient ones). Supply the parameter and its prior in Cobaya. It does not model separate calibrations of polarization
+or of different maps.
 
 ## Model of iterative reconstruction
 
 `hiphi.IterativeLensing(exp, fields, n_iter=4)` is the usual analytic model of iterative (MAP) reconstruction. Each step
 rebuilds the estimator, filter and true response from the CMB lensed only by the residual C^phiphi (1 - W), with W =
 C^phiphi / (C^phiphi + N0) of the previous step, and the lensing B modes from E modes that the survey does not measure,
-which cannot be removed (`unresolved_E=False` leaves them out: N0 is then 12-17% too low for EB at 1.4 muK-arcmin and
+which cannot be removed (`unresolved_E=False` leaves them out: N0 is then 10-14% too low for EB at 1 muK-arcmin, 1.4 in polarization, and
 lmax 1000, and 2% at lmax 2000).
 
 ```python
@@ -135,6 +261,22 @@ reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lma
 to include external tracers of the lenses ([iterative.md](iterative.md#other-tracers-of-the-lenses)), and call `it.rho2()`
 for the squared correlation of the combined estimate with the true lenses (with N0 + N1 by default).
 There is no N^(3/2) or bispectrum of the lenses for this model (`N32`, `bispectrum` are of a `Reconstruction`).
+
+**Dependence on C^phiphi.** A likelihood needs the change of the spectrum of the MAP estimate for a sky with another C^phiphi, with the solver
+and normalization fixed. For C^phiphi (1 + a) the residual lenses, `(1 - W) phi` and `W` times the noise of the estimate, change by
+
+    dS = (1 - W)^2 a C^phiphi + W^2 dN0,
+
+where dN0 is due to dS in turn. So the noise changes even where W is close to 1.
+
+- With a fixed noise bias (`N_mc`, or N0 + N1), the mean spectrum changes by a C^phiphi + dN0 + dN1, from `dN0, dN1 = it.noise_derivatives(edges)`
+  for a in bands of lens multipoles. The noise is lensing B modes to a large part: d ln N0 / d ln C^phiphi is 0.4 for EB at 0.7 muK-arcmin (1 in
+  polarization) and lmax 2000, and 0.4-0.5 at 1.55 muK-arcmin (2.2 in polarization) with a beam of 30 arcmin and lmax 1000.
+- With the [realization-dependent noise](iterative.md#realization-dependent-noise-of-the-map-estimate) of the MAP estimate most of this is subtracted.
+  What is left is of the order of N1. One part of it is the N1 of the first term, `mat @ (a (1 - W) C^phiphi)` for `mat = it.N1(matrix=True)[1]`, which
+  already has one factor 1 - W, with W = 0 for the lenses above `Lmax_delens`. Other terms are as large: for 10% more lensing in the case with a beam
+  of 30 arcmin this part is 0.3% of N, of 0.9% left in simulations. For the likelihood measure what is left in paired simulations with different
+  lensing power.
 
 ## Lower level
 

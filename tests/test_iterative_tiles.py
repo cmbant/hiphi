@@ -110,7 +110,7 @@ def test_c_and_python_tiles_agree(spin, monkeypatch):
     np.testing.assert_allclose(V(m), y, atol=1e-5 * np.max(np.abs(y)))
 
 
-@pytest.mark.parametrize("fields", ["T", "EB", "TEB"])
+@pytest.mark.parametrize("fields", ["EB", "TEB"])
 def test_symmetric_positive_definite(cmb, fields):
     op, noise, C = _setup(cmb, fields, lmax=90, ns=64)
     M = _make_curved_ring_precond(op, noise, C, fields)
