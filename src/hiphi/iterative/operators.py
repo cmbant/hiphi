@@ -594,6 +594,7 @@ class FlatLensingOp:
         self.B_dat, self.B_unl, self._all = (Band(b, self.nthreads) for b in (self.band_dat, self.band_unl, ~nyq))
         self._nu = min(self.n, 2 * self.B_unl.kmax + 2)
         self._zero = np.zeros((self.n, self.n), complex)
+        self._B_phi = {}                                                           # the modes of the undeflected gradients, for each Lmax
 
     # ---- helpers -----------------------------------------------------------------------------------------------
     @staticmethod
@@ -674,7 +675,10 @@ class FlatLensingOp:
         """box^-2 sum_l c(l) exp(i l.x) at the deflected points x, for l in the band lmax_unl and c = w a, or w e2 (a + i b)."""
         eps = self.epsilon if epsilon is None else float(epsilon)
         single_prec = single_prec and eps >= 1e-6                                 # (the limit of ducc0 for single precision)
-        sub = self.B_unl.scatter(self._nu, a, b, w=w, e2=e2, factor=1 / self.box ** 2, single=single_prec)
+        on_grid = st.get("is_zero", False) and self.m > 2 * self.B_unl.kmax
+        sub = self.B_unl.scatter(self.m if on_grid else self._nu, a, b, w=w, e2=e2, factor=1 / self.box ** 2, single=single_prec)
+        if on_grid:                                                               # undeflected: the points are those of the grid
+            return ducc0.fft.c2c(sub, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads, out=sub).ravel()
         pair = self._plans(st, eps, single_prec)
         if pair is not None:
             return pair[0].u2nu(grid=sub, forward=False)
@@ -686,8 +690,11 @@ class FlatLensingOp:
         eps = self.epsilon if epsilon is None else float(epsilon)
         single_prec = single_prec and eps >= 1e-6                                 # (the limit of ducc0 for single precision)
         pts = np.ascontiguousarray(v, np.complex64 if single_prec else np.complex128)
-        pair = self._plans(st, eps, single_prec)
-        if pair is not None:
+        on_grid = st.get("is_zero", False) and self.m > 2 * self.B_unl.kmax
+        pair = None if on_grid else self._plans(st, eps, single_prec)
+        if on_grid:
+            sub = ducc0.fft.c2c(pts.reshape(self.m, self.m), axes=(0, 1), forward=True, inorm=0, nthreads=self.nthreads)
+        elif pair is not None:
             sub = pair[1].nu2u(points=pts, forward=True)
         else:
             sub = ducc0.nufft.nu2u(points=pts, coord=self._coord(st, single_prec), forward=True, epsilon=eps, nthreads=self.nthreads,
@@ -742,22 +749,35 @@ class FlatLensingOp:
         """Gradient (g_phi, g_Omega) (n x n, modes to Lmax) of Q = <xbar, D(phi, Omega) xwf> in the Riesz sense
         dQ = flat_dot(g, d phi) (CurvedLensingOp.grad_qd); the m x m grid should resolve lmax_dat + lmax_unl + Lmax
         (band)."""
+        keep, on_grid = self.band_phi(Lmax), st.get("is_zero", False) and self.m > 2 * self.B_unl.kmax
+        B_phi, m = self._all, self.m
+        if on_grid:                                                              # undeflected: a smaller grid resolves the products
+            if Lmax not in self._B_phi:
+                self._B_phi[Lmax] = Band(keep | ((self.lx == 0) & (self.ly == 0)), self.nthreads)
+            B_phi = self._B_phi[Lmax]
+            k = self.B_dat.kmax, self.B_unl.kmax, B_phi.kmax
+            m = min(m, ducc0.fft.good_size(max(sum(k), 2 * max(k)) + 1, True))
+
+        def grad(a, b=None, **kw):
+            if not on_grid:
+                return self._u2nu(st, a, b, **kw)
+            x = self.B_unl.scatter(m, a, b, factor=f, **kw)
+            return ducc0.fft.c2c(x, axes=(0, 1), forward=False, inorm=0, nthreads=self.nthreads, out=x).ravel()
         tb, eb_, bb = xbar
         tw, ew, bw = xwf
-        vx, vy = np.zeros(self.m * self.m), np.zeros(self.m * self.m)
+        vx, vy = np.zeros(m * m), np.zeros(m * m)
         f = 1 / self.box ** 2
         if tb is not None and tw is not None:
-            Tbar = self.B_dat.real(self.m, tb, factor=f).ravel()
-            g = self._u2nu(st, tw, e2=1j * self.lx - self.ly)                        # dT/dx + i dT/dy
+            Tbar = self.B_dat.real(m, tb, factor=f).ravel()
+            g = grad(tw, e2=1j * self.lx - self.ly)                                  # dT/dx + i dT/dy
             vx += Tbar * g.real
             vy += Tbar * g.imag
         if (eb_ is not None or bb is not None) and (ew is not None or bw is not None):
-            Pbar = self.B_dat.real_pol(self.m, self._zero if eb_ is None else eb_, bb, self.e2, factor=f).ravel()
+            Pbar = self.B_dat.real_pol(m, self._zero if eb_ is None else eb_, bb, self.e2, factor=f).ravel()
             for v, l in ((vx, self.lx), (vy, self.ly)):
-                g = self._u2nu(st, self._zero if ew is None else ew, bw, w=l, e2=self.e2)     # (without the factor i)
-                v += Pbar.imag * g.real - Pbar.real * g.imag                                  # Re(conj(Pbar) i g)
-        Vx, Vy = self._fourier(vx), self._fourier(vy)
-        keep = self.band_phi(Lmax)
+                g = grad(self._zero if ew is None else ew, bw, w=l, e2=self.e2)      # (without the factor i)
+                v += Pbar.imag * g.real - Pbar.real * g.imag                         # Re(conj(Pbar) i g)
+        Vx, Vy = (B_phi.fourier(v.reshape(m, m), factor=(self.box / m) ** 2) for v in (vx, vy))
         gp = np.where(keep, -1j * (self.lx * Vx + self.ly * Vy), 0)
         gc = np.where(keep, -1j * (-self.ly * Vx + self.lx * Vy), 0)
         return gp, gc

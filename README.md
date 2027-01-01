@@ -84,7 +84,7 @@ L, rho = mp.correlation(res.phi[-1], phi_in, edges=np.arange(100, 3001, 100))
 |---|---|---|
 | Surveys, spectra, response, N0, N1, N2, N^(3/2), derivatives, likelihoods, model of iterative reconstruction | [docs/biases.md](https://github.com/cmbant/hiphi/blob/main/docs/biases.md) | [biases](https://github.com/cmbant/hiphi/blob/main/examples/biases.ipynb) |
 | Other fields, Hu-Okamoto pairs, bias hardening, different maps for the legs, shear, your own estimator | [docs/estimators.md](https://github.com/cmbant/hiphi/blob/main/docs/estimators.md) | [estimators](https://github.com/cmbant/hiphi/blob/main/examples/estimators.ipynb) |
-| Estimators on maps, RDN0, Monte Carlo N1, data splits, mean fields | [docs/simulations.md](https://github.com/cmbant/hiphi/blob/main/docs/simulations.md) | [simulations](https://github.com/cmbant/hiphi/blob/main/examples/simulations.ipynb) |
+| Estimators on maps, RDN0, Monte Carlo N1, data splits, mean fields, masks and uneven depth | [docs/simulations.md](https://github.com/cmbant/hiphi/blob/main/docs/simulations.md) | [simulations](https://github.com/cmbant/hiphi/blob/main/examples/simulations.ipynb) |
 | Bispectra of reconstructions and tracers | [docs/bispectra.md](https://github.com/cmbant/hiphi/blob/main/docs/bispectra.md) | [bispectra](https://github.com/cmbant/hiphi/blob/main/examples/bispectra.ipynb) |
 | Iterative (MAP) reconstruction and its debiasing | [docs/iterative.md](https://github.com/cmbant/hiphi/blob/main/docs/iterative.md) | [iterative](https://github.com/cmbant/hiphi/blob/main/examples/iterative.ipynb) |
 | Masks, anisotropic noise, small patches | [docs/iterative.md](https://github.com/cmbant/hiphi/blob/main/docs/iterative.md#masks-and-anisotropic-noise) | [masks and patches](https://github.com/cmbant/hiphi/blob/main/examples/masks_and_patches.ipynb), [a survey](https://github.com/cmbant/hiphi/blob/main/examples/survey.ipynb) |
@@ -99,7 +99,8 @@ The docstrings have the full lists of arguments. Notes on the development of the
 | module | contents |
 |---|---|
 | `reconstruction` | high level: `Reconstruction`, `CrossReconstruction` (`rec.cross(other)`), `IterativeLensing`, `cmb_derivatives`, `lensing_derivatives` |
-| `likelihood` | `rec.likelihood_data(edges, fsky=...)`: windows, biases, linear corrections and Gaussian covariance of a lensing power spectrum, and a dataset for Cobaya |
+| `likelihood` | `rec.likelihood_data(edges, fsky=...)`: windows, biases, linear corrections and covariance (Gaussian, or from simulations) of a lensing power spectrum, and a dataset for Cobaya |
+| `patches` | `PatchReconstruction`: normalization, N0, N1, variance and likelihood for uneven depth and a mask |
 | `tracers` | `LensingTracers`: other tracers of the lenses, for the iterative estimators |
 | `spectra` | `Experiment`, `camb_spectra`, `CambLensing` (partially delensed spectra), `matrices` (observed, response and perpendicular TEB matrices) |
 | `estimators`, `moments` | `Leg`, `Term`, `Estimator`: general separable estimators; `quadratic`, `lensing`, `squeezed`, `Profile`, `inverse_filter`; shear and dilation from angular moments |
@@ -107,7 +108,7 @@ The docstrings have the full lists of arguments. Notes on the development of the
 | `flatsky` | `FlatSkyBiases` (response, N0, RDN0, N1), `FlatN2`, `FlatN32`, `FlatKernels` (bispectrum kernels, N2_M), and estimators on a periodic box |
 | `lens_bispectrum` | `LensBispectrum`: non-linear structure and post-Born lensing, and the bispectrum of the field rotation |
 | `maps` | estimators on the sphere, simulations, RDN0, Monte Carlo N1, splits; `CapGrid`, `CapTransform`, `rotate_alm` for small patches |
-| `iterative` | `MAPLensing`, lensing operators, pixel noise models, Wiener filters, mean fields, debiasing |
+| `iterative` | `MAPLensing`, `QuadraticLensing` (quadratic estimates from maps of uneven depth, and their debiased spectra), lensing operators, pixel noise models, Wiener filters, mean fields, debiasing |
 | `wigner` | one-dimensional Wigner transforms |
 
 ## Tests

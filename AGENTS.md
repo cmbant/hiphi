@@ -8,11 +8,12 @@ the modules, `docs/` the user guides, `examples/` the notebooks and `dev/` notes
 
 ```bash
 pip install -e .[test] pre-commit     # needs CAMB >= 2.1.1 and a C compiler
-pre-commit install                    # lint on each commit
-pre-commit run --all-files
+pre-commit install                    # lint on each commit (only in the repository of hiphi alone)
+pre-commit run --files $(git ls-files)
 OMP_NUM_THREADS=1 pytest -n auto -m "not slow and not medium"     # as the CI, a few minutes
 ```
 
+- Do not use `pre-commit run --all-files`: where this is a directory of a larger repository, it also changes the files outside it.
 - After changing code, also run the `medium` and `slow` tests of the part changed (`pytest tests/test_n32.py`).
 - An edited `.c` file is recompiled at the next import, into `~/.cache/hiphi` (`HIPHI_CACHE`); `pip install -e .` rebuilds it.
 - The CI (`.github/workflows/tests.yml`) runs the lint and the fast tests on the oldest and latest Python.

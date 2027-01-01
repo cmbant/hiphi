@@ -144,7 +144,7 @@ def spin_components(T, E, B):
             -2: -(np.asarray(E) - 1j * np.asarray(B))}
 
 
-def teb_from_maps(T, Q, U, box):
+def teb_from_maps(T, Q, U, box, nthreads=None):
     """Fourier coefficients (T, E, B) in the module conventions, as qe_flat takes them, of the maps T, Q, U ((n, n) arrays with
     axes (x, y); T, or Q and U, may be None, as then are the coefficients) on a periodic box of side `box` radians.  Q + iU =
     -box^-2 sum_l (E + iB)(l) exp(2 i phi_l) exp(i l.n), as in iterative.FlatPixelNoise: Q and U of a small patch of a HEALPix map
@@ -156,7 +156,7 @@ def teb_from_maps(T, Q, U, box):
     if not given or given[0].ndim != 2 or len(set(given[0].shape)) != 1 or any(a.shape != given[0].shape for a in given):
         raise ValueError("T, Q and U must be (n, n) arrays")
     n = len(given[0])
-    fft = lambda a: ducc0.fft.c2c(np.asarray(a, complex), nthreads=config.NTHREADS) * (box / n) ** 2
+    fft = lambda a: ducc0.fft.c2c(np.asarray(a, complex), nthreads=nthreads or config.NTHREADS) * (box / n) ** 2
     t = None if T is None else fft(T)
     if Q is None:
         return t, None, None
@@ -165,7 +165,7 @@ def teb_from_maps(T, Q, U, box):
     return t, q * c + u * s, u * c - q * s
 
 
-def maps_from_teb(T, E, B, box):
+def maps_from_teb(T, E, B, box, nthreads=None):
     """The maps (T, Q, U) of Fourier coefficients T, E, B: the inverse of teb_from_maps, apart from the Nyquist row and column of
     the polarization for even n, which are left out.  T, or E and B together, may be None."""
     if (E is None) != (B is None):
@@ -174,7 +174,7 @@ def maps_from_teb(T, E, B, box):
     if not given or given[0].ndim != 2 or len(set(given[0].shape)) != 1 or any(a.shape != given[0].shape for a in given):
         raise ValueError("T, E and B must be (n, n) arrays")
     n = len(given[0])
-    ifft = lambda a: ducc0.fft.c2c(np.asarray(a, complex), forward=False, nthreads=config.NTHREADS).real / box ** 2
+    ifft = lambda a: ducc0.fft.c2c(np.asarray(a, complex), forward=False, nthreads=nthreads or config.NTHREADS).real / box ** 2
     t = None if T is None else ifft(T)
     if E is None:
         return t, None, None

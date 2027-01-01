@@ -71,6 +71,13 @@ def test_flat_identity_adjoint_direct():
     Y = op.forward(op.deflection(np.zeros((n, n), complex)), *X)
     for x, y in zip(X, Y):
         assert np.abs(y - np.where(op.band_dat, x, 0)).max() < 1e-10 * np.abs(x).max()
+    # the FFTs without a deflection are the same as the general transforms
+    st = op.deflection(np.zeros((n, n), complex))
+    gen = dict(st, is_zero=False)
+    for a, b in ((op._u2nu(st, X[1], X[2], w=op.lx, e2=op.e2), op._u2nu(gen, X[1], X[2], w=op.lx, e2=op.e2)),
+                 (op.adjoint(st, *X), op.adjoint(gen, *X)), (op.grad_qd(st, X, X, 30), op.grad_qd(gen, X, X, 30))):
+        for u, v in zip(a, b):
+            assert np.abs(u - v).max() < 1e-10 * np.abs(v).max()
     phi, om = rflat(3e-9), rflat(3e-9)
     for o in (None, om):
         st = op.deflection(phi, o)

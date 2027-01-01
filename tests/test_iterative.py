@@ -113,6 +113,50 @@ def test_iterative_N1():
 
 
 @pytest.mark.medium
+def test_noise_correction(monkeypatch):
+    """The change of the residual B modes from the one-crossing term against its sum over lens wavevectors on a lattice."""
+    lmax, dl = 600, 20.0
+    it = hiphi.IterativeLensing(hiphi.Experiment(1.0, 1.0, lmin=30, lmax_T=lmax, lmax_P=lmax), "EB", Lmax=lmax, n_iter=6)
+    b, rec = it._crossed_BB(), it.steps[-1]
+    F, CE = rec.est.filter(), np.real(rec.Cresp)[:, 1, 1]
+    CE, FB = CE ** 2 * F[:, 1, 1], F[:, 2, 2]
+    k = dl * (np.arange(-60, 61) + 0.0)
+    Lv = np.array(np.meshgrid(k, k)).reshape(2, -1)                                        # all |L| < 2 lmax
+    at = lambda c, v: np.interp(np.hypot(*v), np.arange(len(c)), c, right=0)
+    cross, dot = lambda p, q: p[0] * q[1] - p[1] * q[0], lambda p, q: p[0] * q[0] + p[1] * q[1]
+    # the B modes at l from E modes at p and lenses at l - p: p.(l - p) sin 2(angle of p - angle of l)
+    g = lambda l, p: dot(p, l - p) * 2 * cross(l, p) * dot(l, p) / np.maximum(dot(l, l) * dot(p, p), 1e-9)
+    for l0 in (90, 330, 450):
+        l = np.array([l0, 0.0]).reshape(2, 1)
+        q = at(it.clpp_res, Lv) * (np.hypot(*Lv) >= 2) * at(CE, l - Lv) * g(l, l - Lv)
+        i = np.flatnonzero(q)
+        a, c = Lv[:, i][:, :, None], Lv[:, i][:, None]                                     # L and L'; the other B modes at L + L' - l
+        l2 = a + c - l[:, :, None]
+        d = -np.einsum("i,j,ij", q[i], q[i], at(FB, l2) * g(l2, c - l[:, :, None]) * g(l2, a - l[:, :, None])) * (dl / (2 * np.pi)) ** 4
+        assert np.isclose(b[l0], d / it.spec["len_BB"][l0], rtol=0, atol=0.04 * np.abs(b).max()), (l0, b[l0], d / it.spec["len_BB"][l0])
+    monkeypatch.setattr(it, "_crossed_BB", lambda: b)                                      # (takes most of the time)
+    dN, dBB = it.noise_correction()
+    # the noise with N1 is higher, but less than for independent residual lenses, and the B modes are lower in total
+    L = np.arange(50, lmax + 1)
+    N0, N1 = np.real(it.N0())[L], np.real(it.N1(flat=True))[L]
+    assert np.all((dN[L] < 0) & (dN[L] > -0.5 * N1)) and np.isclose(np.mean(dN[L] / N0), -0.0175, rtol=0.05, atol=0), np.mean(dN[L] / N0)
+    assert np.all((dBB[30:] < 0) & (dBB[30:] > (b * it.spec["len_BB"][:lmax + 1])[30:])) and len(dBB) == lmax + 1
+    assert np.array_equal(it.rho2(N1=np.real(it.N1(flat=True)) + dN) > it.rho2(), np.arange(lmax + 1) > 1)
+    e = hiphi.Experiment(6.0, 1.4, lmax_T=200, lmax_P=200)
+    for fields, kw, match in (("T", {}, "EB"), ("EB", dict(n_iter=0), "n_iter"), ("EB", dict(solver_lmax_unl=300), "solver_lmax_unl"),
+                              ("EB", dict(weights="len"), "weights")):
+        with pytest.raises(ValueError, match=match):
+            hiphi.IterativeLensing(e, fields, **{"n_iter": 1, "camb": it.camb, **kw}).noise_correction()
+    # with Lmax_delens beyond the largest L of the pairs, and with perp_weights
+    a, c = (hiphi.IterativeLensing(e, "EB", Lmax=200, Lmax_delens=Ld, n_iter=2, camb=it.camb)._crossed_BB() for Ld in (400, 800))
+    assert np.allclose(a, c, rtol=1e-6, atol=1e-12) and a[0] == 0 and a[1] == 0
+    bp = hiphi.IterativeLensing(e, "EB", Lmax=200, n_iter=1, camb=it.camb, perp_weights=True)._crossed_BB()
+    assert np.all(np.isfinite(bp)) and bp[0] == 0 and bp[1] == 0
+    low = hiphi.Experiment(1.0, 1.4, lmin=2, lmax_T=100, lmax_P=10)                                   # (few multipoles)
+    assert np.all(np.isfinite(hiphi.IterativeLensing(low, "EB", Lmax=20, n_iter=1, camb=it.camb)._crossed_BB()))
+
+
+@pytest.mark.medium
 def test_noise_derivatives():
     """Against the residual lenses S = (1 - W)^2 C + W^2 N0[S] of a fixed delenser, for lenses of other power C, and the sum over bands."""
     c = spectra.CambLensing(3000)

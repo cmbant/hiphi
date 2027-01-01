@@ -81,3 +81,58 @@ within each group. `MAPLensing.simulate(rng, phi=phi)` makes such skies.
 It contains all orders in the lenses, so at second order also the pair bias `rec.N2` (but not `rec.N2_M`, since the two
 skies do not share the CMB). The lenses must reach `2 lmax`, the modes that source N1, or the comparison is with
 `rec.N1(clpp=...)` for the simulated lensing power. For polarization the unlensed CMB should reach well beyond `lmax`.
+
+## Masks and uneven depth
+
+`hiphi.iterative.QuadraticLensing` makes the quadratic estimates of masked maps with uneven noise, and their debiased power
+spectra, as for the [Planck PR4 lensing](https://arxiv.org/abs/2206.07773). It takes the noise model and the filter of a `MAPLensing` solver
+([masks and noise](iterative.md#masks-and-anisotropic-noise)), on the full sky, a small patch or a flat box:
+
+```python
+from hiphi.iterative import MAPLensing, QuadraticLensing
+
+mp = MAPLensing(spec=spec, Lmax=2000, noise=noise)          # the sky, bands, mask, depth and beams
+qe = QuadraticLensing(mp)                                   # filter="kappa" (the default) or "cmb"
+
+x = qe.filter(t=T, q=Q, u=U)                                # the data, filtered with the inverse of their covariance
+sims = np.lib.format.open_memmap("filtered.npy", "w+", x.dtype, (200, *x.shape))         # or a list, if they fit in memory
+phis = []                                                   # the lenses, to Lmax
+for i in range(len(sims)):
+    maps_i, phi_i = mp.simulate(i, lmax_sim=lmax + 1000, Lmax_sim=lmax + 1000)
+    sims[i] = qe.filter(*maps_i)
+    phis.append(phi_i)
+
+d = qe.patches.likelihood_data(edges)                       # windows, N1, model and Gaussian covariance: docs/biases.md
+bands = qe.bandpowers(x, sims, d)                           # less the mean field, RDN0 and N1
+cov = qe.simulated_cov(sims, d, n_data=len(sims))           # the simulations treated as the data, with their own mean field and RDN0
+A = cov.mean / d.bin(d.clkk)                                # what the normalization neglects
+data, C = bands / A, cov.cov / np.outer(A, A)               # for the model d.theory()
+R, err = qe.mc_response(sims, phis, d)                      # A is about R ** 2: a check, or for bands that are noise
+```
+
+- `qe.patches`, a [`PatchReconstruction`](biases.md#masks-and-uneven-depth), normalizes the spectra. It neglects the edges of the
+  mask. The correction for them is `A`, the mean of the debiased bands of the simulations over the C^kappakappa of their lenses (the "Monte Carlo
+  correction" of Planck): in [tests](validation.md#quadratic-estimates-from-masked-maps) a few per cent below 1, and more for the lowest bands of small
+  patches. From n simulations its error adds a fraction 1 / n to the variance of a band. `mc_response` is the mean response from the cross-spectra with the lenses of the
+  simulations, which has a smaller error where the noise dominates. Its square leaves out the variation of the response over the area and the coupling of modes by the mask.
+  The correction for the cross-spectrum with another tracer is from `cross_power` with the lenses.
+- `likelihood_data` takes 0.5 (T), 1.5 (EB) or 2.5 minutes (TEB) on four cores at lmax 3500-4000 for each depth in `qe.patches.nodes`, at most `n1_nodes` = 3, or more
+  if the ratio of the depths of T and P varies or some areas have only one of them. `QuadraticLensing(mp, n1_nodes=1)` is faster. Save `d` with `pickle`.
+- `estimate`, `mean_field` (from two halves of the simulations, one for each side of a spectrum, so that their noise adds no bias),
+  `power`, `cross_power` and `rdn0` are the parts of `bandpowers`, also for bands given by their edges. As in all lensing reconstructions L = 1, which is dominated by
+  the motion of the Earth, and the lowest few L, by the mean field, should not be used.
+- On the sphere `Lmax` can be larger than the `lmax` of the data. Where their pixels do not resolve products of fields to `Lmax` (beyond 2.44
+  nside for HEALPix and B / 2 for a Gauss-Legendre grid of band B), the kappa-filter interpolates the noise linearly to a finer grid. This needs maps on rings: a `PatchPixelNoise` made from a
+  list of points uses its own pixels, with a warning if they are too large. The sharp edge of a mask is smoothed by the size of a pixel, so apodize it.
+  For most of the sky the finer grid is large: 75 million pixels for nside 1536 and `Lmax` 5000, with 1.8 GB for its three maps (one for `"cmb"`, only if `mc_response`
+  is used) and a peak of about 5 GB. These are 2.5 times larger if some of the rings with data are isolated or in narrow strips.
+- The kappa-filter gives less weight to noisy areas only where the noise dominates, so it uses more of the sky at low L. For
+  wavelengths of more than about a third of the width of the patch it can be worse than `"cmb"`, as it gives more weight to the edges.
+- `simulated_cov` needs an RDN0 for each simulation. As for PR4 it takes only `n_rd` (16) others for each, and divides the variance by the known
+  excess from their number, so it costs `1 + n_rd / 2` estimates per simulation and no more
+  filtering. The RDN0 of the data also has noise: from n simulations, 6 / n times the variance of N0 alone, which `n_data` adds. `qe.mc_n1` has the N1 from pairs of simulations with the same lenses.
+- A filtered sky (T, E, B) has 0.3 GB at lmax 5000 on the sphere, and only two of them are read at a time. `simulated_cov` keeps the modes of one map of the lenses for each simulation in memory.
+- The simulations need the lenses and the unlensed CMB well beyond lmax, since they make some of the lensed power below it: without, the
+  N0 of EB at 5 muK-arcmin is 5% too low.
+- For T from the ground use the real noise spectrum, in the beam of the noise model: with white noise at all l, the filter of T and
+  polarization can take minutes instead of seconds for each map.

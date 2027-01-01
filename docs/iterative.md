@@ -260,8 +260,7 @@ the calibration simulations,
 delta_rdn0 = N_mc (c_S (t_S - <t_S>) + c_B (t_B - <t_B>)),    t_S = N0[r_S, 1] / N0,    t_B = (N0[r_S, r_B] - N0[r_S, 1]) / N0
 ```
 
-with averages over the calibration simulations. TE is taken to change with TT and EE. There are no simulations at the lenses of the estimate as in
-the estimator of Legrand & Carron (2022, 2023), `4 <ds> - 2 <ss>`.
+with averages over the calibration simulations. TE is taken to change with TT and EE. There are no simulations at the lenses of the estimate.
 
 **The coefficients are 1** unless they are calibrated. This is the result of a linear model of the MAP estimate (known E modes, neglecting terms of
 the order of N1). There is no factor for the feedback of delensing, `N0` to residual lenses to residual B modes, since the power of `xbar` already
@@ -312,6 +311,12 @@ cal.rd_check                                                          # changes 
   In a test with a mask and varying depth (EB, about 3 muK-arcmin, lmax 1000), an error of the pattern of 22% (rms) that follows the depth changes the
   spectrum by 5-7% of N at L < 400, of which 3-6% is left with the shift. The simulations need the right noise map.
 - The calibration simulations must be MAPResults (the shift needs their fields), not arrays of `phi`: otherwise it is zero, with a warning.
+
+**Monte Carlo alternatives.** Legrand & Carron (2022, 2023) use `4 <C[d, s]> - 2 <C[s, s']>`, with new simulations `s` of the CMB and noise at the lenses estimated
+from the data `d`, filtered with these lenses. The MAP results of the calibration simulations can be used instead, without more filtering. Neither is in hiphi, as they are
+not clearly better: for the cases of the table with 10% more noise both leave 0.2-0.9, and the spectra 0.2-1.2 with coefficients of 1 and 0.1-0.2 with `rd_sims` in the table. Both have
+Monte Carlo noise, and the first needs of order 16 Wiener filters for every data map, and simulations to calibrate its mean. It is
+also wrong for noise in the E modes if these are noisy (1.55 muK-arcmin and 30', 20% more noise at l > 600 only: 2.6 is left of 2.4, and 0.5 with the spectra).
 
 **In a likelihood.** For given E modes the mean of `|phi_hat|^2` is C^phiphi less the posterior variance, which depends on the power of the E modes that
 are there: the signal part follows this, with a smaller change of the B part of the opposite sign. The inverse of the curvature of the posterior at the MAP point does

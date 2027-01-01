@@ -27,6 +27,7 @@ from copy import copy
 from itertools import pairwise
 
 import numpy as np
+from scipy.interpolate import CubicSpline
 
 from . import spectra as _spectra
 from .estimators import (
@@ -1407,7 +1408,8 @@ class IterativeLensing:
     (with those from unmeasured E to l = lmax_P) and spec["pp_res"] the residual lensing spectrum, for n_iter > 0)."""
 
     def __init__(self, exp, fields="TEB", n_iter=4, camb=None, Lmax=None, spec_lmax=None, camb_pars=None,
-                 Lmax_delens=None, unresolved_E=True, solver_lmax_unl=None, tracers=None, **kw):
+                 Lmax_delens=None, unresolved_E=True, solver_lmax_unl=None, tracers=None, _crossed=None, **kw):
+        # _crossed: relative changes (a_L, b_l) of the inverse noise and of the residual B power in each iteration (noise_correction)
         if n_iter < 0:
             raise ValueError(f"n_iter must be >= 0, not {n_iter}")
         if camb is not None and spec_lmax is not None:
@@ -1459,7 +1461,7 @@ class IterativeLensing:
                 break
             # inverse noise of the estimate with the E modes above lmax_P that a solver recovers (R), and the tracers
             with np.errstate(divide="ignore", invalid="ignore"):
-                p = np.where(n0 > 0, 1.0 / n0, 0.0) + R + self._Next_inv
+                p = np.where(n0 > 0, (1.0 if _crossed is None else 1.0 + _crossed[0]) / n0, 0.0) + R + self._Next_inv
             W = clpp[:Ld + 1] * p / (1 + clpp[:Ld + 1] * p)
             W[L < 2] = 0
             self.Ws.append(W)
@@ -1476,6 +1478,9 @@ class IterativeLensing:
                     R = 0.0
                 elif np.ndim(R) and len(R) < Ld + 1:
                     R = np.pad(R, (0, Ld + 1 - len(R)))
+            if _crossed is not None:
+                b = _crossed[1]
+                spec = {**spec, "len_BB": spec["len_BB"] * np.append(1.0 + b, np.ones(len(spec["len_BB"]) - len(b)))}
         self.rec, self.spec, self.Lmax, self.Lmax_delens = self.steps[-1], spec, Lmax, Ld
         self.W = self.Ws[-1]
 
@@ -1578,6 +1583,72 @@ class IterativeLensing:
                 if n1:
                     out[1, :, b] += sign * np.real(it.N1(norm=norm, **kw)) / (2 * step)
         return out[0], out[1] if n1 else None
+
+    def noise_correction(self, norm="kappa"):
+        """(dN, dBB): the corrections of the noise N0 + N1 of the estimate, L = 0..Lmax, and of the residual lensing B modes spec["len_BB"],
+        l = 0..lmax_P, because the lenses are measured from the CMB that they delens.  For converged iterations (it takes the feedback of
+        at least 8) of estimators with EB pairs and the default weights, and small residual lenses.  It takes about a minute for EB at
+        lmax 4000 on four cores.
+
+        The model takes the residual lenses to be independent of the CMB.  But the lens modes to which the observed E modes respond
+        weakly have the largest errors, and for the same reason they make few B modes.  So the residual B modes have less power than those
+        of independent lenses with the same spectrum.  For known E modes, and B modes linear in the lenses, the inverse of the noise
+        averages over the E modes: N0 has all the planar contractions of the E modes, and N1 is one of the two with one crossing.
+        The other is the change of the residual B modes
+
+            dBB_l = -d/dF_l [1/2 sum_L (2L + 1) C^phiphi,res_L N1_L / N0_L^2] / (2l + 1),    F the filter of the B modes.
+
+        The noise of both changes the residual lenses, and that the B modes and N0 in turn, here to first order in the crossing:
+        about 2.4% of N0 for EB at 1 muK-arcmin.  With N1 added to N0 in the iterations, but not dBB, the noise is too high.
+        The noise is N0 + N1 + dN, for rho2(N1=it.N1(flat=True) + dN).  spec["len_BB"] + dBB is the power that enters the filter: B modes delensed
+        with the same B modes that are used for the lenses also have the internal-delensing bias.  With T, N1 is that of all the
+        pairs, and the changes of the residual T and E power (and from BB pairs) are left out."""
+        if len(self.steps) == 1:
+            raise ValueError("noise_correction is for the iterated estimate (n_iter > 0)")
+        if self._args["solver_lmax_unl"] is not None:
+            raise ValueError("noise_correction is for the model with all lenses, without solver_lmax_unl")
+        if self._args.get("weights") not in (None, "grad"):
+            raise ValueError("noise_correction is for the default weights")
+        rec, lP = self.steps[-1], min(self._args["exp"].lmax_P, self.rec.lmax)
+        b = self._crossed_BB()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            N0 = np.real(rec.N0(norm="phi"))
+            a = -np.where(N0 > 0, np.real(rec.N1(norm="phi", clpp=self.clpp_res, flat=True)) / N0, 0.0)
+        # to first order in both, with more iterations than for the noise itself, as differences converge more slowly
+        dN, dBB, step = 0.0, 0.0, 0.05
+        for s in (step, -step):
+            it = IterativeLensing(**self._args, n_iter=max(8, len(self.Ws)), camb=self.camb, Lmax=self.Lmax, Lmax_delens=self.Lmax_delens,
+                                  tracers=self.tracers, _crossed=(s * a, s * b))
+            dN = dN + np.real(it.N0(norm=norm)) / (2 * s)
+            dBB = dBB + it.spec["len_BB"][:lP + 1] / (2 * s)
+        return dN, dBB
+
+    def _crossed_BB(self, n=10):
+        """The dBB of noise_correction for the given residual lenses, relative to spec["len_BB"], at l = 0..lmax of the reconstruction: linear in
+        l between n points to lmax_P, and constant below the first.  From the derivatives for hat functions of l, with N1 on a grid that
+        resolves them."""
+        pairs = field_pairs(self._args["fields"], self._args.get("pairs"))
+        if (1, 2) not in pairs:
+            raise ValueError("the noise correction needs EB pairs")
+        rec, G, lP = self.steps[-1], self.clpp_res, min(self._args["exp"].lmax_P, self.rec.lmax)
+        l_other = max(lP, self._args["exp"].lmax_T if (0, 2) in pairs else 0)
+        top = min(lP + min(l_other, rec.lmax), len(G) - 1)                             # largest L where EB/TB has a response
+        if rec.Lmax < top:                                                             # (also the lenses that are not reconstructed)
+            kw = {k: v for k, v in self._args.items() if k not in ("unresolved_E", "solver_lmax_unl")}
+            rec = Reconstruction(**kw, spec=rec.spec, Lmax=top)
+        l, L = np.arange(rec.lmax + 1), np.unique(np.linspace(0, top, 25).astype(int))
+        n = min(n, max(lP // 2, 1))
+        hats, x = np.array([np.interp(l, np.linspace(lP / n, lP, n), e, right=0) for e in np.eye(n)]), []
+        hats[:, :2] = 0
+        Cperp = _spectra.matrices(rec.spec, rec.lmax, perp=True)[2] if self._args.get("perp_weights") else None
+        for h in hats:
+            F = rec.est.filter().copy()
+            F[:, 2, 2] = h
+            y = quadratic(rec.lmax, rec.Cresp, F, "lens", pairs=["EB"] + ["TB"] * ((0, 2) in pairs), Cperp=Cperp, Lmax=top)
+            flat = FlatSkyBiases(rec.est, y, rec.Ctot, rec.Cresp, Cperp=rec.Cperp, Lmax=top, Clen=rec.Clen)
+            n1 = np.append(np.real(flat.N1u_points(L[1:-1], G, dl=lP / 100)), 0)
+            x.append(-CubicSpline(L, np.append(0, (2 * L[1:] + 1) * G[L[1:]] * n1)).integrate(0, L[-1]))
+        return np.linalg.solve(hats * (2 * l + 1) * self.spec["len_BB"][:rec.lmax + 1] @ hats.T, x) @ hats
 
     def _ensure_gradgrad(self, step, f2):
         """Return (rec, clpp_res) for `step`, populating rec.spec['gradgrad'] via CAMB when f2 != 'grad'."""

@@ -1,10 +1,13 @@
 """The likelihood of the lensing power spectrum."""
+import pickle
 from itertools import pairwise
 
 import numpy as np
 import pytest
 
 import hiphi
+from hiphi.flatsky.covariance import _BandSimulations
+from hiphi.flatsky.maps import lgrid
 from hiphi.likelihood import LikelihoodData
 from hiphi.spectra import camb_spectra
 
@@ -40,6 +43,208 @@ def test_model(cmb, data):
     assert np.allclose(short, d.theory(continued, other), rtol=1e-12, atol=0)
 
 
+def test_second_order(cmb, data):
+    """The products of the changes, for the CMB 2% and the lenses 20% higher, against the response and N1 of the same estimator."""
+    r, d = data
+    other = {k: v * (1.0 if k in ("pp", "kk") else 1.02) for k, v in cmb.items()}
+    kk = 1.2 * cmb["kk"]
+    q = hiphi.Reconstruction(r.exp, est=r.est, spec=other, Lmax=300)
+    want = d.bin(1.02 ** 2 * (kk[:301] + 1.2 * q.N1(flat=True)) - d.N1)       # response^2 (C_L + N1 with the response of the other spectra)
+    err = [np.max(np.abs(d.theory(kk, other, order=i) - want) / d.bin(d.clkk)) for i in (1, 2)]
+    assert err[1] < 0.1 * err[0] and 0.01 < err[0] < 0.02, err
+    # a change of the shape: the mixed second derivative, with N1 linear in the lenses and quadratic in the CMB
+    u = 0.2 * np.tanh((np.arange(len(cmb["kk"])) - 100) / 25)
+    pp = (1 + u) * cmb["pp"]
+    exact = d.bin(2 * 0.02 * (u * cmb["kk"])[:301] + 2 * 0.02 * (r.N1(clpp=pp, flat=True) - r.N1(flat=True)))
+    s = {(i, j): d.theory((1 + i * u) * cmb["kk"], {k: (1 + 0.02 * j) * v for k, v in cmb.items()}) for i in (-1, 1) for j in (-1, 1)}
+    mixed = (s[1, 1] - s[1, -1] - s[-1, 1] + s[-1, -1]) / 4
+    assert np.allclose(mixed, exact, rtol=0, atol=0.12 * np.abs(exact).max()), (mixed / d.theory(), exact / d.theory())
+    assert np.allclose(d.theory(kk), d.theory(kk, order=1), rtol=1e-3, atol=0)                      # little for a change of one of them
+    assert np.allclose(d.theory(cmb=other), d.theory(cmb=other, order=1), rtol=1e-12, atol=0)
+    with pytest.raises(ValueError, match="order"):
+        d.theory(order=3)
+
+
+def test_simulated_cov(cmb):
+    """Simulations of the reconstruction at low lmax: polarization with the lenses above the noise, so that the mean tests the biases."""
+    e = hiphi.Experiment(delta_T=0.5, fwhm=1.4, lmin=30, lmax_T=600, lmax_P=600)
+    r = hiphi.Reconstruction(e, "EB", spec=cmb, Lmax=300)
+    d = r.likelihood_data([40, 100, 180, 300], fsky=0.4, weights="uniform", **COARSE)
+    box = np.radians(20.0)
+    s = d.simulated_cov(120, box=box, seed=1, nthreads=1)
+    assert np.allclose(s.cov, s.cov.T, rtol=0, atol=1e-9 * s.cov.max()) and s.n_sims == 120 and np.array_equal(s.gaussian, d.cov)
+    ratio = np.diag(s.cov) / np.diag(d.cov)
+    assert np.all(np.abs(ratio - 1.15) < 4 * np.sqrt(2 / 119)), ratio
+    assert np.all(s.mean_error < 0.08 * d.theory()) and np.all(np.abs(s.mean - d.theory()) < 4 * s.mean_error), (s.mean / d.theory())
+    b = d.simulated_cov(4, box=box, seed=1, nthreads=2)                                      # the same for any number of threads or simulations
+    assert np.allclose(b.samples, s.samples[:4], rtol=1e-8, atol=0) and np.allclose(b.samples_same_sky, s.samples_same_sky[:4], rtol=1e-8, atol=0)
+    a, err = s.amplitude_error(d.bin(d.clkk))
+    assert abs(a - 1.1) < 4 * err and np.isclose(err, a / np.sqrt(238))
+    copy = pickle.loads(pickle.dumps(d))
+    assert np.array_equal(copy.theory(1.1 * cmb["kk"], cmb), d.theory(1.1 * cmb["kk"], cmb))
+    with pytest.raises(ValueError, match="pickled"):
+        copy.simulated_cov(10)
+    for kw, match in ((dict(mask=np.ones((3, 4))), "mask"), (dict(depth=-np.ones((4, 4))), "depth")):
+        with pytest.raises(ValueError, match=match):
+            d.simulated_cov(10, box=box, **kw)
+    with pytest.raises(ValueError, match="radians"):
+        d.simulated_cov(10, box=20)
+    with pytest.raises(ValueError, match="no modes"):
+        d.simulated_cov(10, box=0.02)
+
+
+@pytest.mark.medium
+def test_simulated_te(cmb):
+    """The correction for the measured spectra has TE also where only T is in the filter, and another bias changes only the scale."""
+    e = hiphi.Experiment(0.5, 1.4, lmin=30, lmax_T=400, lmax_P=200)
+    r = hiphi.Reconstruction(e, "TEB", spec=cmb, Lmax=250)
+    d = r.likelihood_data([40, 120, 251], weights="uniform", **COARSE)
+    # another bias is not in the simulations: the relative covariance is the same, and so is the mean
+    c = r.likelihood_data(d.edges, weights="uniform", bias=0.5 * d.N0, **COARSE)
+    u, b = (x.simulated_cov(4, box=np.radians(20.0), seed=1, nthreads=1) for x in (c, d))
+    scale = np.sqrt(np.diag(c.cov) / np.diag(d.cov))
+    assert np.allclose(u.cov / c.cov.max(), b.cov / c.cov.max() * np.outer(scale, scale),
+                       rtol=1e-6, atol=0) and np.allclose(u.mean, b.mean, rtol=1e-6, atol=0) and np.all(scale > 1.01)
+    b = _BandSimulations(d, d.rec, d.N1, np.radians(20.0), None, None, None)
+    y = np.zeros(401)
+    y[b.le[-2]:b.le[-1]] = 0.1 * b.scale["TE"][b.le[-2]:b.le[-1]]
+    r = np.zeros((len(b.keys), len(b.le) - 1))
+    r[b.keys.index("TE"), -1] = 0.1
+    want = d.cmb_correction({**cmb, "len_TE": cmb["len_TE"][:401] + y})
+    assert b.le[-2] >= 200 and np.any(want != 0) and np.allclose(b.cm @ r.ravel(), want, rtol=1e-8, atol=0) and np.all(b.rd @ r.ravel() == 0)
+
+
+def test_zero_prior(cmb):
+    """A band without fiducial lenses keeps the linear model."""
+    pp, kk = cmb["pp"].copy(), cmb["kk"].copy()
+    pp[60:100] = kk[60:100] = 0
+    r = hiphi.Reconstruction(hiphi.Experiment(6.0, 1.4, lmin=20, lmax_T=200, lmax_P=200), "T", spec=dict(cmb, pp=pp, kk=kk), Lmax=150)
+    d = r.likelihood_data([20, 60, 100, 151], weights="uniform", **COARSE)
+    assert np.array_equal(d.theory(d.clkk_n1), d.theory()) and d.theory()[1] == 0
+    x = d.clkk_n1 + 1e-8
+    assert np.all(np.isfinite(d.theory(x, cmb))) and np.isclose(d.theory(x)[1], d.theory(x, order=1)[1], rtol=1e-12)
+
+
+@pytest.mark.medium
+def test_simulated_cov_cuts(cmb):
+    """Different ranges of T and P, by the cuts or the noise, and an estimator without E, whose B modes come from it."""
+    box, lim = np.radians(20.0), dict(weights="uniform", **COARSE)
+    N = hiphi.Experiment(0.5, 1.4).noise(400)
+    inf = np.where(np.arange(401) > 200, np.inf, N[0])
+    s = []
+    for e in (hiphi.Experiment(0.5, 1.4, lmin=30, lmax_T=200, lmax_P=400),
+              hiphi.Experiment(0.5, 1.4, N_T=inf, N_P=N[1], lmin=30, lmax_T=400, lmax_P=400)):
+        d = hiphi.Reconstruction(e, "TEB", spec=cmb, Lmax=250).likelihood_data([40, 120, 251], **lim)
+        s.append(d.simulated_cov(30, box=box, seed=2))
+    assert np.allclose(s[0].samples, s[1].samples, rtol=1e-6, atol=0)
+    assert np.allclose(s[0].samples_same_sky, s[1].samples_same_sky, rtol=1e-3, atol=0)
+    assert np.all(np.abs(s[0].mean - d.theory()) < 4 * s[0].mean_error + 0.03 * d.theory()), s[0].mean / d.theory()
+    e = hiphi.Experiment(0.5, 1.4, lmin=30, lmax_T=600, lmax_P=600)
+    d = hiphi.Reconstruction(e, pairs="TB", spec=cmb, Lmax=250).likelihood_data([40, 251], **lim)
+    t = d.simulated_cov(40, box=box, seed=2)
+    assert np.all(np.abs(t.mean - d.theory()) < 4 * t.mean_error) and np.all(t.mean_error < 0.2 * d.theory())
+    assert not np.allclose(t.samples, t.samples_same_sky, rtol=1e-6, atol=0)                  # (that of the measured TE)
+
+
+def test_simulated_cov_setup(cmb):
+    """The derivatives of N0 for the windows, and bands beyond the unlensed CMB, which need a finer grid"""
+    e = hiphi.Experiment(6.0, 1.4, lmin=20, lmax_T=180, lmax_P=200)
+    W = np.zeros((2, 401))
+    W[0, 10], W[1, 20:350] = 1, 1 / 330
+    for kw in ({}, dict(joint=False)):
+        r = hiphi.Reconstruction(e, "TEB", spec=cmb, Lmax=400, **kw)
+        keys = ["TT", "EE", "BB", "TE"]
+        R, N0, half = np.abs(r._response()), r.N0(), np.arange(401.0) * np.arange(1, 402) / 2
+        R[0] = half[0] = 1
+        M = r.full.N0_matrix(keys, W * (half / R) ** 2)
+        C = {k: np.real(r.Ctot)[:, "TEB".index(k[0]), "TEB".index(k[1])] for k in keys}
+        for m, k in zip(M, keys):
+            x = 0.1 * np.abs(C[k]) * (np.arange(201) > 90)
+            assert np.allclose(m @ x, W @ np.real(r.RDN0({**C, k: C[k] + x}) - N0), rtol=1e-8, atol=0), k
+    r = hiphi.Reconstruction(e, "EB", spec=cmb, Lmax=400)
+    d = r.likelihood_data([20, 150, 350], fsky=0.4, **COARSE)
+    s = _BandSimulations(d, r, d.N1, np.radians(20.0), 250, None, None)
+    assert (s.n // 2 - 1) * 2 * np.pi / s.box > 350
+    with pytest.raises(ValueError, match="mask must"):
+        d.simulated_cov(10, mask=np.zeros((8, 8)))
+    assert r.full.N0_matrix([], W).shape == (0, 2, 201) and r.full.N0_matrix(["EE"], W[:0]).shape == (1, 0, 201)
+
+
+def test_simulated_cov_edges(cmb):
+    """RDN0 in the last band, of maps without noise, and bands without modes or pairs of modes"""
+    def sims(lmin, lmax, Lmax, edges, box, mask=None, depth=None, lu=None, dT=6.0):
+        r = hiphi.Reconstruction(hiphi.Experiment(dT, 1.4, lmin=lmin, lmax_T=lmax), "T", spec=cmb, Lmax=Lmax)
+        d = r.likelihood_data(edges, fsky=0.4, **COARSE)
+        return r, _BandSimulations(d, r, d.N1, np.radians(box), lu or lmax + 100, mask, depth)
+
+    def rdn0(r, s, depth=None):
+        """The change for 1% more TT in an annulus, by interpolation of RDN0 as of N0"""
+        on = (np.arange(r.lmax + 1) >= s.le[-2]) & (np.arange(r.lmax + 1) < s.le[-1])
+        C, L, t = np.real(r.Ctot)[:, 0, 0], np.arange(r.Lmax + 1), (np.hypot(*lgrid(s.n, s.box)) - 0.5)[s.sel]
+        x = np.real(r.RDN0({"TT": C * (1 + 0.01 * on)}, depth=depth) - r.N0(depth=depth))
+        k = s.keys.index("TT") * (len(s.le) - 1) + len(s.le) - 2
+        return 0.01 * s.rd[:, k], s.W @ np.interp(t, L, x)
+    r, s = sims(2, 60, 119, [90, 120], 24)
+    assert np.allclose(*rdn0(r, s), rtol=1e-6, atol=0)
+    x = np.linspace(0, 1, 16)[:, None] * np.ones(16)
+    r, s = sims(20, 200, 200, [40, 120, 201], 20, x, 1 + x, dT=0.0)
+    assert np.allclose(*rdn0(r, s), rtol=1e-6, atol=0)
+    with pytest.raises(ValueError, match="no modes"):
+        sims(2, 60, 44, [43, 45], 16)                                       # (modes at Lmax + 1 / 2 exactly)
+    for args in ((31, 35, 57, [35, 58], 20), (106, 108, 120, [70, 74], 20, 108), (72, 73, 120, [100, 103], 360 / 17.95)):
+        with pytest.raises(ValueError, match="no pairs"):
+            sims(*args[:5], lu=args[5] if len(args) > 5 else None)
+
+
+@pytest.mark.medium
+def test_simulated_cov_mask(cmb):
+    """With a mask and a depth map, whose mean field is subtracted, and for the patches of an uneven depth."""
+    e = hiphi.Experiment(delta_T=0.5, fwhm=1.4, lmin=30, lmax_T=600, lmax_P=600)
+    r = hiphi.Reconstruction(e, "EB", spec=cmb, Lmax=300)
+    d = r.likelihood_data([40, 180, 300], fsky=0.4, weights="uniform", **COARSE)
+    box, tot = np.radians(15.0), d.bin(d.clkk + d.N0 + d.N1)
+    a = d.simulated_cov(12, box=box, seed=3)
+    b = d.simulated_cov(12, box=box, seed=3, depth=np.ones((8, 8)))                          # the same simulations, less a mean field that is noise
+    assert np.all(np.abs(a.mean - b.mean) < 0.4 * tot / 12)
+    x = (np.arange(32) + 0.5) / 32 - 0.5
+    m = np.cos(np.pi * x)[:, None] ** 2 * np.cos(np.pi * x) ** 2
+    s = d.simulated_cov(80, box=np.radians(40.0), seed=4, mask=m, depth=np.exp(np.sin(2 * np.pi * x))[:, None] * np.ones(32))
+    assert np.all(np.abs(s.mean / d.theory() - 1) < 4 * s.mean_error / d.theory() + 0.03), (s.mean / d.theory(), s.mean_error / d.theory())
+    assert np.all(np.abs(np.diag(s.cov) / np.diag(d.cov) - 1.2) < 4 * np.sqrt(2 / 79)), np.diag(s.cov) / np.diag(d.cov)
+    p = hiphi.PatchReconstruction(e, [0.2, 0.2], [0.5, 1e9], "EB", spec=cmb, Lmax=300).likelihood_data(d.edges, weights="uniform", **COARSE)
+    q = p.simulated_cov(12, box=box, seed=3)
+    assert np.allclose(np.diag(q.cov) / np.diag(p.cov), np.diag(a.cov) / np.diag(d.cov), rtol=0.03, atol=0)
+    with pytest.raises(ValueError, match="mask and depth"):
+        p.simulated_cov(10, mask=m)
+
+
+def test_sample_cov(cmb, data):
+    """Your own simulations, treated as the data: Gaussian bands with a known covariance, N0 and CMB spectra."""
+    _, d = data
+    rng = np.random.default_rng(2)
+    n, var = 3000, np.where(np.arange(301) > 7, d.variance, 0)
+    dN = 0.02 * d.N0 * rng.normal(size=(n, 1))                                                    # a common change of N0, known for each
+    x = d.clkk + d.N0 + d.N1 + dN + np.sqrt(var) * rng.normal(size=(n, 301))
+    c = d.sample_cov(x, d.N0 + dN)
+    assert np.allclose(c.mean, d.theory(), rtol=0, atol=4 * c.mean_error.max())
+    assert np.all(np.abs(c.cov - d.cov) < 5 * c.error()) and np.allclose(c.error()[0, 0], d.cov[0, 0] * np.sqrt(2 / n), rtol=0.1, atol=0)
+    assert np.isclose(c.hartlap, (n - 4 - 2) / (n - 1)) and abs(c.amplitude_error(d.theory())[0] - 1) < 0.07
+    assert np.all(np.diag(d.sample_cov(x).cov) > np.diag(c.cov))                                   # the fixed N0 adds the common change
+    y = rng.normal(size=20) * 0.01
+    s = d.sample_cov(x[:20], cmb=[{"TT": (1 + z) * cmb["len_TT"]} for z in y])
+    assert np.allclose(s.samples - s.samples_same_sky, [d.cmb_correction({"TT": (1 + z) * cmb["len_TT"]}) for z in y], rtol=1e-9, atol=1e-20)
+    with pytest.raises(ValueError, match="same number"):
+        d.sample_cov(x[:20], x[:10])
+    with pytest.raises(ValueError, match="measured CMB"):
+        _ = c.cov_same_sky
+    with pytest.raises(ValueError, match="three"):
+        d.sample_cov(x[:2])
+    with pytest.warns(RuntimeWarning, match="usable inverse"):
+        c = d.sample_cov(x[:5])
+    with pytest.raises(ValueError, match="inverse"):
+        _ = c.hartlap
+
+
 @pytest.mark.medium
 def test_gradient_spectra():
     """The change of the gradient spectra with C^kappakappa for the same unlensed CMB, where the lensed spectra are a worse proxy."""
@@ -58,11 +263,13 @@ def test_gradient_spectra():
             o["pp"], o["kk"] = pp[:4001], spec["kk"] * (1 + sg)
             q = hiphi.Reconstruction(e, est=r.est, spec=o, Lmax=300)
             g = np.divide(q.response(), r.response(), out=np.zeros(301), where=r.response() > 0) ** 2
-            s.append((d.bin(g * (d.clkk + q.N1(flat=True) / (1 + sg))), d.cmb_correction(o)))         # (without the direct part)
-        want, lensed = ((a - b) / (2 * x) for a, b in zip(*s))
+            s.append((d.bin(g * (d.clkk + q.N1(flat=True) / (1 + sg))), d.cmb_correction(o),       # (without the direct part)
+                      d.bin(g * d.clkk), d._shift(d.dprimary_dcmb, o)))                      # and the response alone
+        want, lensed, response, primary = ((a - b) / (2 * x) for a, b in zip(*s))
         got = lensed + d.dgrad_dkk @ d.clkk_n1
         err = [np.max(np.abs(a - want) / d.bin(d.clkk)) for a in (got, lensed)]
         assert err[0] < 2e-3 and err[0] < 0.33 * err[1], (f, err)
+        assert np.allclose(primary + d._dprimary_dkk @ d.clkk_n1, response, rtol=0, atol=2e-3 * d.bin(d.clkk)), f
 
 
 def test_bands(data):
@@ -223,7 +430,7 @@ def test_cmblikes(cmb, data, tmp_path):
     assert order == ["TT", "PP"]
     got += [sum(w[:, 1 + i] @ D[k][w[:, 0].astype(int)] for i, k in enumerate(order)) for w in read("linear_correction_bin_window_files")]
     got -= np.loadtxt(tmp_path / ini["linear_correction_fiducial_file"])[:, 1]
-    assert np.allclose(got, 2 / np.pi * d.theory(other["kk"], other), rtol=1e-6, atol=0)
+    assert np.allclose(got, 2 / np.pi * d.theory(other["kk"], other, order=1), rtol=1e-6, atol=0)
     hat = np.loadtxt(tmp_path / ini["cl_hat_file"])
     assert np.allclose(hat[:, 4], 2 / np.pi * d.bin(d.clkk), rtol=1e-7, atol=0)
     assert np.allclose(np.loadtxt(tmp_path / ini["covmat_fiducial"]), (2 / np.pi) ** 2 * d.cov, rtol=1e-7, atol=0)
@@ -305,6 +512,6 @@ def test_cobaya(cmb, data, tmp_path):
         d.save_cmblikes(root, **kw)
         like = CMBlikes({"dataset_file": str(root) + ".dataset"})
         got = like.log_likelihood(dls, A_planck=1.01)
-        diff = d.theory(kk, {"TT": tt if marginalize else tt / 1.01 ** 2}) - d.theory()
+        diff = d.theory(kk, {"TT": tt if marginalize else tt / 1.01 ** 2}, order=1) - d.theory()
         want = -0.5 * diff @ np.linalg.solve(d.cov + marginalize * d.cov_cmb, diff)
         assert np.isclose(got, want, rtol=1e-10, atol=0)

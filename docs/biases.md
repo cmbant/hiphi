@@ -153,9 +153,12 @@ model = d.bin(clkk) + d.dkk @ delta_clkk + d.cmb_correction(cmb)
   and TE. The estimator responds to the gradient spectra, so `d.dgrad_dkk` adds the change of the gradient less that of
   the lensed spectra with C^kappakappa, and all of the change of gradient BB (from CAMB's derivatives at fixed unlensed
   CMB). It is the same with measured or fiducial CMB spectra. These are partial derivatives, so the lensing of the CMB
-  is not counted twice. Second-order terms, the perpendicular spectra and the model dependence of N2 and N^(3/2) are left
-  out. In the [tests](validation.md) at lmax 3500 the error is below 0.25% for a change of
-  (Omega_c h^2, H0) or 10% more lensing, and 0.7% for 5% more A_s, mostly of second order.
+  is not counted twice. The perpendicular spectra and the model dependence of N2 and N^(3/2) are left
+  out.
+- `d.theory` adds the largest terms of second order: the products of the changes of the response from the CMB with those of C^kappakappa and
+  of N1 from the lenses, in each band. `order=1` leaves them out, which is the linear form above and that of the files for Cobaya. In the
+  [tests](validation.md) at lmax 3500 its error is 0.7% for 5% more A_s, where the default has 0.1-0.2%, and below 0.1% for a
+  change of (Omega_c h^2, H0).
 - `likelihood_data` is for quadratic estimators, and raises an error for the steps of `IterativeLensing`, whose response, N0
   and N1 depend on C^phiphi through the residual lenses: see [Dependence on C^phiphi](#model-of-iterative-reconstruction) for
   the MAP estimate. It needs the unlensed spectra (`unl_TT`, `unl_EE`, `unl_TE`) and CAMB.
@@ -220,15 +223,29 @@ The known terms that RDN0 leaves, each a few percent of the variance of a wide b
 - the sample variance of the lenses in N1, `(W + dkk) V (W + dkk)^T - W V W^T` with W the windows and V = 2 C^2 / ((2L +
   1) fsky), about 1%.
 
-For real data use the covariance of simulations treated as the data, each with its own RDN0 and measured CMB spectra:
+`d.simulated_cov()` has all of these, from flat-sky simulations of the same estimator on a small box, scaled to the survey by its
+Gaussian errors. This assumes that the covariance relative to the Gaussian one does not depend on the area, a mask or uneven depth, which is
+[approximately true](validation.md):
 
 ```python
-x = [d.bandpowers(cl, N0=rdn0) - d.cmb_correction(cmb) for cl, rdn0, cmb in sims]
-d.save_cmblikes("mydata/lens_only", data, cov=np.cov(x, rowvar=False), marginalize=True, cmb=cmb_hat, same_sky=True)
+s = d.simulated_cov(400)                          # box= (radians), mask=, depth= for others than a uniform periodic box of 10 degrees
+s.amplitude_error(d.theory(), same_sky=True)      # (ratio to that of d.cov, error): how much it matters
+d.save_cmblikes("mydata/lens_only", data, cov=s.cov_same_sky, marginalize=True, cmb=cmb_hat, same_sky=True)      # s.cov with theory spectra
 ```
 
-A `cov` given to `save_cmblikes` is the total covariance: nothing is added to it, except the term of `cmb_cov` if that is also
-given. Keep the correlations between the bands if it is smoothed (they are broad and positive), and allow for
+400 simulations take 12 s (T) on four cores at lmax 3500, and give the variances to 7%. It still leaves out foregrounds, transfer
+functions, and the coupling of the bands by the real mask. For real data use your own simulations, treated as the data, each with its own RDN0 and measured
+CMB spectra (in the units of `cmb_correction`):
+
+```python
+s = d.sample_cov(cl_sims, N0=rdn0_sims, cmb=cmb_sims)        # the same object; or QuadraticLensing.simulated_cov, from maps
+```
+
+`s.cov` and `s.cov_same_sky` are for theory and measured CMB spectra, with the errors `s.error()` of the finite number of simulations and
+the factor `s.hartlap` of the inverse. `s.mean` is that of the debiased bands: compare it to `d.bin` of the lenses of the simulations.
+It includes the biases of higher order in the lenses, which for T at 6 muK-arcmin and lmax 3500 are about 1% at L = 200 and 3% at L = 1000 (`rec.N2` and
+`rec.N2_M`): give them as `bias=` if they matter. A `cov` given to `save_cmblikes` is the total covariance: nothing is added to it, except
+the term of `cmb_cov` if that is also given. Keep the correlations between the bands if it is smoothed (they are broad and positive), and allow for
 the finite number of simulations in its inverse (Hartlap et al. 2007, Sellentin & Heavens 2016).
 
 The writer needs at least two bands with zero weight below L = 2. It converts convergence to Cobaya PP units
@@ -237,6 +254,52 @@ CMB spectra by a common map calibration y squared in the linear correction. To f
 scaling of signal + N1, to about 2% (BB and the perpendicular spectra are fixed, and the lensed spectra stand for the
 gradient ones). Supply the parameter and its prior in Cobaya. It does not model separate calibrations of polarization
 or of different maps.
+
+### Masks and uneven depth
+
+`rec.N0(depth=...)` has the N0 of maps of uneven depth and a mask with one isotropic filter. `PatchReconstruction` has all of
+the quantities above for this and for the optimal filters, as averages over independent patches of uniform depth
+([Mirmelstein, Carron & Lewis 2019](https://arxiv.org/abs/1909.02653)). In patch p, with a fraction f_p of the sky, the
+estimate of kappa is multiplied by a weight w_p,L that depends on the filter:
+
+| `filter` | weight w_p |
+|---|---|
+| `"isotropic"` | m_p^2, for maps multiplied by a mask m and one filter for the mean depth |
+| `"cmb"` | R_p / mean(R): the maps are filtered with the inverse of their covariance, with the noise of each pixel, and the estimate is divided by one response |
+| `"kappa"` | C / (C + N_p) R_p / Rbar_p: as `"cmb"`, but a second Wiener filter normalizes the estimate and weights it by the signal-to-noise of the lenses. Rbar_p and N_p are the means of R_p and N0_p at `Leff` = 40-90 |
+
+The power spectrum of the weighted estimate is divided by the effective area `A_L = sum_p f_p w_p^2` (`.area`). Then with the N0 and N1 of
+each patch,
+
+```
+N0 = sum_p f_p w_p^2 N0_p / A,      Var(C_L) = 2 / (2L + 1) sum_p f_p w_p^4 (C + N0_p + N1_p)^2 / A^2
+```
+
+and N1, the templates and the matrices of the likelihood are averages like N0. `"cmb"` weights the area by the
+inverse noise variance, so where the lenses are above the noise it throws away area. For equal areas at noise variances spread evenly in the
+log over a factor of 11, the variance of the kappa-filter at L = 50 is 0.68 of that of `"cmb"` for EB at 5 muK-arcmin (lmax 4000), 0.80 for TEB and 0.96 for T, and
+they are equal to 2% at L > 800.
+
+```python
+p = hiphi.PatchReconstruction.from_maps(exp, var, mask, "TEB", wpix=pixel_areas)     # exp: the mean depth; var: relative noise variance of the pixels
+p = hiphi.PatchReconstruction(exp, fsky=[0.05, 0.2], depth=[0.3, 1.5], fields="TEB")  # two areas of different depth
+N0, fsky_eff = p.N0(), p.fsky_eff
+d = p.likelihood_data(edges)                       # as above, for the bands of the filtered estimate
+```
+
+Pixels are grouped by the depths of T and P (areas with only one of them apart), and N1 and the matrices of the likelihood are calculated for
+`n1_nodes` = 3 depths and interpolated. The template of a foreground is the average of that of each patch, here point sources for
+an estimator of `"T"`, with the spectrum of the bias in kappa for a source trispectrum S^4 constant in L:
+
+```python
+L = np.arange(p.Lmax + 1)
+Ts = p.average(lambda r: np.abs(r.response("src") / r.response()) ** 2 * (L * (L + 1)) ** 2 / 4)
+model = d.theory(clkk, cmb) + S4 * d.bin(Ts)        # or add sigma^2 of a Gaussian prior on S4: cov + sigma2 * np.outer(d.bin(Ts), d.bin(Ts))
+```
+
+The patches neglect the edges of the mask and changes of the depth within the width of the CMB filters, which matter most at low L
+(see [validation](validation.md#quadratic-estimates-from-masked-maps)): the response in simulations gives the correction. `hiphi.iterative.QuadraticLensing` makes the estimates from maps, and has the
+`PatchReconstruction` for their noise: see [Masks and uneven depth](simulations.md#masks-and-uneven-depth).
 
 ## Model of iterative reconstruction
 
@@ -260,6 +323,12 @@ the bare last step with the full C^phiphi: for deep polarization it is up to an 
 reconstructions that delens the CMB go to `Lmax_delens` (default max(Lmax, 2 lmax)). Pass `tracers=hiphi.LensingTracers(...)`
 to include external tracers of the lenses ([iterative.md](iterative.md#other-tracers-of-the-lenses)), and call `it.rho2()`
 for the squared correlation of the combined estimate with the true lenses (with N0 + N1 by default).
+
+For deep polarization N0 + N1 is too high, by 2-4% for EB at 1-0.5 muK-arcmin and lmax 2000, and there the power of the residual B modes in the filter is 4-8% below `it.spec["len_BB"]` at l < 1000. The
+model has residual lenses that are independent of the CMB, but the lens modes with the largest errors are those that make few B modes from the E modes
+of the observed sky. `dN, dBB = it.noise_correction()` has the corrections of both to first order, from the pairings of the E modes with one
+crossing (N1 is the other one). The noise is N0 + N1 + dN, for example in `it.rho2(N1=it.N1(flat=True) + dN)`, and the residual B modes are
+`it.spec["len_BB"][:len(dBB)] + dBB`, without the internal-delensing bias of the same data ([validation](validation.md#map-reconstruction)). Do not add N1 to N0 in the iterations without dBB: it is worse than leaving out both.
 There is no N^(3/2) or bispectrum of the lenses for this model (`N32`, `bispectrum` are of a `Reconstruction`).
 
 **Dependence on C^phiphi.** A likelihood needs the change of the spectrum of the MAP estimate for a sky with another C^phiphi, with the solver

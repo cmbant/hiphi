@@ -427,6 +427,7 @@ class CurvedPixelNoise:
                               self.beam_T if "T" in self.fields else None, self.beam_P if "E" in self.fields else None,
                               self.fields, noise.wpix, self.nthreads, centre)
         new.npix_map = self.npix
+        new.rings = noise.geom, noise.wpix, new.sel
         if sel is not None:
             new.sel = new.sel + sel.start if isinstance(sel, slice) else sel[new.sel]
         return new
@@ -1080,6 +1081,8 @@ class PatchPixelNoise(CurvedPixelNoise):
 
     CurvedPixelNoise.at_pole() makes this from a noise model on the sphere."""
 
+    rings = None             # the rings (geometry, solid angles) that the pixels are from, and their indices there
+
     def __init__(self, theta, phi, lmax_dat, ninv_T=None, ninv_P=None, beam_T=None, beam_P=None, fields="TEB", wpix=None,
                  nthreads=None, centre=None):
         if fields not in FIELDS:
@@ -1126,6 +1129,14 @@ class PatchPixelNoise(CurvedPixelNoise):
 
     def angles(self):
         return self._loc[:, 0], self._loc[:, 1]
+
+    def sky_angles(self, theta, phi):
+        """The colatitude and longitude on the sky of points in the frame of the patch"""
+        x, y, z = np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)
+        lon, lat = self.centre
+        s, c = np.sin(lat), np.cos(lat)
+        u, w = s * x + c * z, s * z - c * x
+        return np.arctan2(np.hypot(u, y), w), lon + np.arctan2(y, u)
 
     def to_sky(self, alm):
         """Packed coefficients of a scalar field (phi, kappa), or of E or B, turned from the frame of the patch to that of the sky"""

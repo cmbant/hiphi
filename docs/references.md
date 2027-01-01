@@ -35,6 +35,11 @@ Please cite the papers behind the parts you use, as well as `hiphi`.
 - C. Dvorkin & K. M. Smith, PRD 79, 043003 (2009), [0812.1566](https://arxiv.org/abs/0812.1566): patchy screening
   (`"tau"`) and the realization-dependent N0; M. Kamionkowski, PRL 102, 111302 (2009),
   [0810.1286](https://arxiv.org/abs/0810.1286): polarization rotation (`"rot"`).
+- M. Mirmelstein, J. Carron & A. Lewis, PRD 100, 123509 (2019), [1909.02653](https://arxiv.org/abs/1909.02653): optimal
+  filtering for uneven depth, the kappa-filter, and the normalization, N0 and variance as averages over patches
+  (`PatchReconstruction`, `QuadraticLensing`); J. Carron, M. Mirmelstein & A. Lewis, JCAP 09 (2022) 039,
+  [2206.07773](https://arxiv.org/abs/2206.07773): their use for the Planck PR4 lensing, with the N1 and the linear corrections of
+  the likelihood averaged in the same way, and the covariance from simulations with a noisy RDN0 of few simulations each.
 - K. T. Story et al., ApJ 810, 50 (2015), [1412.4760](https://arxiv.org/abs/1412.4760): N1 from pairs of simulations
   with the same lenses.
 - M. S. Madhavacheril et al., JCAP 05 (2021) 028, [2011.02475](https://arxiv.org/abs/2011.02475): power spectra without

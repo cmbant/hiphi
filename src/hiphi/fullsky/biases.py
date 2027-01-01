@@ -633,7 +633,27 @@ class FullSkyBiases:
         Each distinct correlation function is transformed once, and the products for the pairs of terms (t, u) with the same spins
         and the same h_t conj(h_u), up to a sign and with d^L_{-S -S'} = (-1)^(S - S') d^L_{S S'}, are added before the transform
         to L.  For an auto spectrum the pairs (t, u) and (u, t) give complex conjugates."""
+        groups, cf, xi_spec, _ = self._n0_terms()
         th, w = self._beta_nodes()
+        keys, n = list(groups), self.Lmax + 1
+        sums = wigner.wigc_many([(w * sum(s * (cf[a] * cf[b] + cf[c] * cf[d]) for s, _, _, a, b, c, d in groups[k][1]), k[0], k[1])
+                                 for k in keys], th, self.Lmax)
+        out = np.zeros(n, complex)
+        for k, I in zip(keys, sums):
+            (S1, S2, twice, _), (hh, pairs) = k, groups[k]
+            I = I.astype(complex)
+            if S1 == S2 == 1 and n > 1:
+                I[1:] += sum(s * self._n0_L1(t, u, xi_spec) for s, t, u, *_ in pairs) - I[1]    # roundoff at small separations, as in `response`
+            I = hh * 2 * np.pi * I
+            out += 2 * I.real if twice else I
+        out[min(getattr(e, "sky_top", 2 * e.lmax) for e in (self.x, self.y)) + 1:] = 0
+        return out
+
+    def _n0_terms(self):
+        """For N0u: the pairs of terms with the same spins and the same h_t conj(h_u), {(S, S', twice, _): (h_t conj(h_u), [(sign, t, u,
+        four indices)])}, the correlation functions of the legs (t.A, u.A), (t.B, u.B), (t.A, u.B) and (t.B, u.A) for the indices, and the
+        function for the spectrum of two legs, and whether N0u is that of an auto-spectrum"""
+        th = self._beta_nodes()[0]
         x, y, n = self.x, self.y, self.Lmax + 1
         same = x is y and all(np.array_equal(c, self.Ct[j][i].conj().swapaxes(-1, -2))
                               for i, row in enumerate(self.Ct) for j, c in enumerate(row))
@@ -665,20 +685,56 @@ class FullSkyBiases:
                 s, hh = _up_to_sign(hh)
                 g = groups.setdefault((S1, S2, same and j > i, hh.tobytes()), [hh, []])
                 g[1].append((s * sign, t, u, xi(t.A, u.A), xi(t.B, u.B), xi(t.A, u.B), xi(t.B, u.A)))
-        cf = wigner.wig_many(jobs, th)
-        keys = list(groups)
-        sums = wigner.wigc_many([(w * sum(s * (cf[a] * cf[b] + cf[c] * cf[d]) for s, _, _, a, b, c, d in groups[k][1]), k[0], k[1])
-                                 for k in keys], th, self.Lmax)
-        out = np.zeros(n, complex)
-        for k, I in zip(keys, sums):
-            (S1, S2, twice, _), (hh, pairs) = k, groups[k]
-            I = I.astype(complex)
-            if S1 == S2 == 1 and n > 1:
-                I[1:] += sum(s * self._n0_L1(t, u, xi_spec) for s, t, u, *_ in pairs) - I[1]    # roundoff at small separations, as in `response`
-            I = hh * 2 * np.pi * I
-            out += 2 * I.real if twice else I
-        out[min(getattr(e, "sky_top", 2 * e.lmax) for e in (x, y)) + 1:] = 0
-        return out
+        return groups, wigner.wig_many(jobs, th), xi_spec, same
+
+    def N0_matrix(self, spectra, windows):
+        """windows @ dN0u_L / dC_l for the total spectra C_l of the maps ("TT", "EE", "BB", "TE"), with windows (bands, Lmax + 1) over L:
+        an array (len(spectra), bands, lmax + 1).  The correction of N0u for the roundoff at
+        small separations is left out: it is 3e-5 of N0 at L = 2 for lmax 3000, and 1e-6 at L = 10."""
+        windows = np.asarray(windows, float)
+        if windows.ndim != 2 or windows.shape[1] != self.Lmax + 1:
+            raise ValueError(f"windows must have shape (bands, {self.Lmax + 1})")
+        x, y, n_b, (th, w), (groups, cf, _, same) = self.x, self.y, len(windows), self._beta_nodes(), self._n0_terms()
+        U = _spin_basis(_check_spectra_keys(spectra))
+        if not len(U) or not n_b:
+            return np.zeros((len(U), n_b, self.lmax + 1))
+        cx, cy = ({id(leg): e.cW(leg) for t in e.terms for leg in (t.A, t.B)} for e in (x, y))
+        legs, kinds, F = {}, {}, {}
+
+        def kind(A, C):
+            """The derivative of the spectrum of two legs: the key of one in kinds, (spins, derivative), that is the same up to a factor, and this factor"""
+            key = id(A), id(C)
+            if key not in legs:
+                c = np.zeros((len(U), self.lmax + 1), complex)
+                for a, va in cx[key[0]].items():
+                    for b, vb in cy[key[1]].items():
+                        c += np.array([u[COMPS.index(a), COMPS.index(b)] for u in U])[:, None] * (va * np.conj(vb))
+                m, n, e = A.s, C.s, (-1.0) ** (A.s - C.s)                           # d^l_{m n} = d^l_{-n -m} = e d^l_{-m -n} = e d^l_{n m}
+                m, n, e = max((m, n, 1.0), (-n, -m, 1.0), (-m, -n, e), (n, m, e))
+                f = c.flat[np.argmax(np.abs(c))]
+                c = c / f if f else c
+                k = m, n, (np.round(c, 11) + 0.0).tobytes()
+                kinds.setdefault(k, (m, n, c))
+                legs[key] = k, e * f
+            return legs[key]
+        windows = np.where(np.arange(self.Lmax + 1) > min(getattr(e, "sky_top", 2 * e.lmax) for e in (x, y)), 0, windows)
+        pre = 8 * np.pi ** 2 / (2 * np.arange(self.Lmax + 1.0) + 1)
+        D = wigner.wig_many([(pre * h * hh, S1, S2) for (S1, S2, *_), (hh, _) in groups.items() for h in windows], th)
+        for i, ((_, _, twice, _), (_, pairs)) in enumerate(groups.items()):
+            G = {}
+            for s, t, u, *c in pairs:
+                for A, C, j in ((t.A, u.A, c[1]), (t.B, u.B, c[0]), (t.A, u.B, c[3]), (t.B, u.A, c[2])):
+                    k, f = kind(A, C)
+                    if f:
+                        G[k] = G.get(k, 0) + s * f * (1 + twice) * cf[j]
+            for k, v in G.items():
+                F[k] = F.get(k, 0) + np.asarray(D[i * n_b:(i + 1) * n_b]) * (w * v)
+        out = np.zeros((len(U), n_b, self.lmax + 1), complex)
+        I = wigner.wigc_many([(f, *k[:2]) for k, v in F.items() for f in v], th, self.lmax)
+        for i, k in enumerate(F):
+            out += kinds[k][2][:, None] * np.asarray(I[i * n_b:(i + 1) * n_b])
+        out *= (2 * np.arange(self.lmax + 1) + 1) / (4 * np.pi)
+        return out.real if same else out
 
     # ---- N1 ------------------------------------------------------------------------------
     def N1u_exact(self, clpp, Lpmax=None, nbeta=None, matrix=False):

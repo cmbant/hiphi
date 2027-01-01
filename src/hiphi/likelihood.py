@@ -1,6 +1,6 @@
 """The ingredients of a Gaussian likelihood for the lensing power spectrum of a quadratic estimator: windows of the
-bands, fiducial spectra and biases, the linear dependence of the bands on C^kappakappa and the lensed CMB spectra, and
-their Gaussian covariance.
+bands, fiducial spectra and biases, the dependence of the bands on C^kappakappa and the lensed CMB spectra, and
+their covariance, Gaussian or from simulations.
 
 The estimator (weights, filter and normalization) is fixed, and only the sky changes with the model.  The mean spectrum
 less N0 (RDN0) and the fiducial N1 is, to first order in the changes d of the spectra from the fiducial model,
@@ -14,9 +14,15 @@ the CMB is not counted twice. The changes of G are from those of the lensed spec
     dG^X = dD^X + sum_L' (dG^X / dC_L' - dD^X / dC_L') dC_L' for TT, EE, TE;    dG^BB = sum_L' (dG^BB / dC_L') dC_L',
 
 with CAMB's derivatives for fixed unlensed spectra. This leaves out the difference of the changes in G and D from the
-unlensed spectra, and the perpendicular gradient spectra. See docs/biases.md for tests."""
+unlensed spectra, and the perpendicular gradient spectra. The largest terms of second order are the products of the change
+of the response with that of C_L, and of the change of N1 from the CMB with that from the lenses (theory(order=2)).  See
+docs/biases.md for tests.
+
+For uneven depth (PatchReconstruction) the biases and the derivatives are their means over patches of homogeneous depth with the
+weights of the patches in the measured spectrum, as in the likelihood of the Planck PR4 lensing (arXiv:2206.07773)."""
 import os
 import warnings
+from dataclasses import dataclass
 from itertools import pairwise
 
 import numpy as np
@@ -24,6 +30,7 @@ from scipy.interpolate import CubicSpline
 
 from .estimators import _TEB_INDEX
 from .hybrid import l_nodes
+from .patches import PatchReconstruction
 from .reconstruction import CrossReconstruction, _check_edges, _cmb_derivatives, _used_spectra
 from .spectra import _multipole, lensing_changes
 
@@ -62,26 +69,104 @@ def _cmb_noise(recs, lmax):
     return np.where(np.isfinite(active), active, available)
 
 
-def _gradient_dkk(spec, dgrad, clkk):
-    """(bands, len(clkk)): the derivative of the bands in C^kappakappa_L through the lensed gradient spectra for fixed lensed
-    ones (BB: through all of it), from those in l(l+1) C_l / 2pi of the gradient spectra, {"TT": (bands, lmax + 1), ...}.
+def _gradient_dkk(spec, dgrads, clkk):
+    """(bands, len(clkk)) for each of dgrads: the derivative of the bands in C^kappakappa_L through the lensed gradient spectra for
+    fixed lensed ones (BB: through all of it), from those in l(l+1) C_l / 2pi of the gradient spectra, {"TT": (bands, lmax + 1), ...}.
     It is smooth in L, and joined by a spline."""
     kn = l_nodes(2, len(clkk) - 1, ratio=1.12, step=25)
     kn = kn[clkk[kn] > 0]
     w = np.zeros((len(kn), len(clkk)))
     w[np.arange(len(kn)), kn] = 1 / clkk[kn]
-    l = np.arange(next(iter(dgrad.values())).shape[1])
+    l = np.arange(next(iter(dgrads[0].values())).shape[1])
     d = lensing_changes(spec, len(l) - 1, w)
     f = (l * (l + 1) / (2 * np.pi))[:, None]
-    v = sum(a @ (f * (d["grad_" + k] - (d["len_" + k] if k != "BB" else 0))) for k, a in dgrad.items())
-    out = np.zeros((len(v), len(clkk)))
-    out[:, 2:] = CubicSpline(np.log(kn), v, axis=1)(np.log(np.arange(2, len(clkk))))
+    out = []
+    for dgrad in dgrads:
+        v = sum(a @ (f * (d["grad_" + k] - (d["len_" + k] if k != "BB" else 0))) for k, a in dgrad.items())
+        out.append(np.zeros((len(v), len(clkk))))
+        out[-1][:, 2:] = CubicSpline(np.log(kn), v, axis=1)(np.log(np.arange(2, len(clkk))))
     return out
 
 
+@dataclass
+class SimulatedCovariance:
+    """Covariance of the bands of a lensing power spectrum from simulations, for LikelihoodData.save_cmblikes(cov=) and others.
+
+    samples: (n_sims, bands) the debiased bands of each simulation, less its realization-dependent N0 and the fiducial N1.
+    samples_same_sky: the same less the correction for its measured CMB spectra (LikelihoodData.cmb_correction), or None.
+    gaussian: (bands, bands) the Gaussian covariance of the survey for fixed CMB spectra, LikelihoodData.cov.
+    scale: (bands,) factors of the deviations of the samples from their mean, for the survey.
+
+    cov: the covariance for the survey with the theory CMB spectra in the model, and cov_same_sky with those measured from the same
+    maps.  Both are total covariances.  mean: that of the debiased bands, for a check of the biases.
+
+    The errors (mean_error, error, amplitude_error) and hartlap are those of independent and nearly Gaussian samples.  The samples of
+    QuadraticLensing.simulated_cov share simulations in their mean fields and RDN0, so there they are only a guide: repeat it for
+    parts of the simulations."""
+    samples: np.ndarray
+    samples_same_sky: np.ndarray
+    gaussian: np.ndarray
+    scale: np.ndarray
+
+    def __post_init__(self):
+        if len(self.samples) < 3:
+            raise ValueError("a covariance needs at least three simulations")
+        if len(self.samples) < self.samples.shape[1] + 3:
+            warnings.warn(f"{len(self.samples)} simulations for {self.samples.shape[1]} bands: their covariance has no usable inverse",
+                          RuntimeWarning, stacklevel=3)
+
+    def _cov(self, x):
+        if x is None:
+            raise ValueError("the covariance for measured CMB spectra needs those of the simulations")
+        return np.atleast_2d(np.cov(x, rowvar=False)) * self.scale * self.scale[:, None]
+
+    @property
+    def n_sims(self):
+        return len(self.samples)
+
+    @property
+    def mean(self):
+        """Mean of the samples"""
+        return self.samples.mean(axis=0)
+
+    @property
+    def mean_error(self):
+        """Standard error of the mean"""
+        return self.samples.std(axis=0, ddof=1) / np.sqrt(self.n_sims)
+
+    @property
+    def cov(self):
+        return self._cov(self.samples)
+
+    @property
+    def cov_same_sky(self):
+        return self._cov(self.samples_same_sky)
+
+    def error(self, same_sky=False):
+        """Standard error of each element of cov (or cov_same_sky) from the finite number of simulations"""
+        c = self._cov(self.samples_same_sky if same_sky else self.samples)
+        return np.sqrt((c ** 2 + np.outer(np.diag(c), np.diag(c))) / (self.n_sims - 1))
+
+    @property
+    def hartlap(self):
+        """(n - bands - 2) / (n - 1), the factor of the inverse of cov for an unbiased inverse covariance (Hartlap et al. 2007)"""
+        if self.n_sims < self.samples.shape[1] + 3:
+            raise ValueError(f"{self.n_sims} simulations are too few for the inverse covariance of {self.samples.shape[1]} bands")
+        return (self.n_sims - self.samples.shape[1] - 2) / (self.n_sims - 1)
+
+    def amplitude_error(self, signal, same_sky=False):
+        """(ratio, error): the scatter of the amplitude of the spectrum with the bands `signal`, e.g. d.bin(d.clkk), relative to
+        that for the Gaussian covariance of the survey, with its inverse-variance weights.  It shows how much correlated bands
+        matter."""
+        g = self.gaussian
+        w = np.linalg.solve(g, np.asarray(signal, float))
+        r = np.sqrt(w @ self._cov(self.samples_same_sky if same_sky else self.samples) @ w / (w @ g @ w))
+        return float(r), float(r / np.sqrt(2 * (self.n_sims - 1)))
+
+
 class LikelihoodData:
-    """Made by Reconstruction.likelihood_data and CrossReconstruction.likelihood_data.  Spectra are of kappa; arrays
-    over L or l start from 0.
+    """Made by the method likelihood_data of Reconstruction, CrossReconstruction and PatchReconstruction.  Spectra are of kappa;
+    arrays over L or l start from 0.
 
     edges, L: the bands edges[b] <= L < edges[b + 1], and their mean multipoles (with the windows)
     windows: (bands, Lmax + 1), the weights of the multipoles in each band, of sum 1; zero where the estimator has no
@@ -104,8 +189,9 @@ class LikelihoodData:
         then cancels to leading order in bandpowers() - cmb_correction(measured spectra)"""
 
     def __init__(self, rec, edges, fsky=1.0, weights="variance", bias=None, flat=True, *, dl=None, step=None):
-        cross = isinstance(rec, CrossReconstruction)
-        recs = (rec.a, rec.b) if cross else (rec,)
+        cross, patches = isinstance(rec, CrossReconstruction), isinstance(rec, PatchReconstruction)
+        parts = rec._parts() if patches else [(1.0, rec)]              # (share of the spectrum at each L, Reconstruction)
+        recs = (rec.a, rec.b) if cross else tuple(r for _, r in parts)
         if any(r.field != "lens" for r in recs):
             raise ValueError("likelihood_data is for estimators of lensing (field='lens')")
         if "pp_res" in rec.spec:
@@ -116,8 +202,12 @@ class LikelihoodData:
             raise ValueError(f"the edges must be from 1 to Lmax + 1 = {rec.Lmax + 1}")
         if not 0 < fsky <= 1:
             raise ValueError(f"fsky must be in (0, 1], not {fsky}")
-        self.fsky, self.spec = fsky, rec.spec
-        m = rec._m if cross else rec
+        if patches:                                            # (of the modes, where the lenses have the most signal)
+            f = rec.fsky_eff[min(40, rec.Lmax):min(90, rec.Lmax) + 1]
+            f = f if np.any(f > 0) else rec.fsky_eff
+            fsky = float(f[f > 0].mean())
+        self.fsky, self.spec, self.rec, self.flat = fsky, rec.spec, rec, flat
+        m = rec._m if cross else recs[0]
         n, L = rec.Lmax + 1, np.arange(rec.Lmax + 1)
         if bias is not None and np.shape(bias) != (n,):
             raise ValueError(f"bias must be an array over L = 0..Lmax = {rec.Lmax}")
@@ -134,21 +224,26 @@ class LikelihoodData:
             raise ValueError(f"C^phiphi ends at L = {len(Lp) - 1} < Lmax = {rec.Lmax}")
         self.clkk = clkk[:n]
         self.N0 = np.real(rec.N0())
-        N1, dN1 = rec.N1(matrix=True, flat=flat)
-        self.N1 = np.real(N1)
+        N1s, dN1s = rec._N1_nodes(flat, matrix=True) if patches else ([a] for a in rec.N1(matrix=True, flat=flat))
+        self.N1 = np.real(sum(s * a for (s, _), a in zip(parts, N1s)))
         self.bias = self.N1.copy()
         if bias is not None:
             self.bias = self.bias + bias
 
         # Gaussian variance of the spectrum at each L
-        if cross and (rec.a is not rec.b or rec.separate_maps):
+        if patches:
+            var = rec.variance(0.0 if bias is None else bias, flat=flat)
+        elif cross and (rec.a is not rec.b or rec.separate_maps):
             auto = [self.clkk + np.real(r.N0()[:n] + r.N1(flat=flat, Lmax=rec.Lmax))
                     for r in (recs[:1] if rec.a is rec.b else recs)]
             var = (auto[0] * auto[-1] + (self.clkk + self.N0 + self.bias) ** 2)
         else:
             var = 2 * (self.clkk + self.N0 + self.bias) ** 2
-        var = var / ((2 * L + 1) * fsky)
-        seen = np.all([np.abs(r._response()[:n]) > 0 for r in recs], axis=0)          # there the estimate is zero
+        if not patches:
+            var = var / ((2 * L + 1) * fsky)
+        # elsewhere the estimate is zero
+        seen = np.isfinite(var) & (rec.area > 0 if patches else np.all([np.abs(r._response()[:n]) > 0 for r in recs], axis=0))
+        var = np.where(seen, var, 0.0)
         self.variance = np.where(seen, var, np.inf)
         if isinstance(weights, str):
             w = np.divide(self.clkk, var, out=np.zeros(n), where=var > 0) if weights == "variance" else np.ones(n)
@@ -167,14 +262,17 @@ class LikelihoodData:
         self.cov = (self.windows * var) @ self.windows.T
 
         # linear dependence on the model
-        self.clkk_n1 = clkk[:dN1.shape[1]]
-        k = np.arange(dN1.shape[1])
-        self.dN1_dkk = (self.windows @ dN1.real) * np.divide(4.0, (k * (k + 1.0)) ** 2, out=np.zeros(len(k)), where=k > 0)
-        del dN1
+        k = np.arange(dN1s[0].shape[1])
+        self.clkk_n1 = clkk[:len(k)]
+        self.dN1_dkk = (sum((self.windows * s) @ a.real for (s, _), a in zip(parts, dN1s))
+                        * np.divide(4.0, (k * (k + 1.0)) ** 2, out=np.zeros(len(k)), where=k > 0))
+        del dN1s
         used = _used_spectra(recs)
-        dR, dN = _cmb_derivatives(rec, None, used, "kappa", True, flat, None, N1=N1,
-                                  windows=self.windows, clkk=self.clkk, dl=dl, step=step)
-        self.dgrad_dkk = _gradient_dkk(rec.spec, {s: (dR[s] + dN[s]).real for s in used}, self.clkk_n1)
+        d = [_cmb_derivatives(r, None, used, "kappa", True, flat, None, N1=a, windows=self.windows * s, clkk=self.clkk, dl=dl, step=step)
+             for (s, r), a in zip(parts, N1s)]
+        dR, dN = ({x: sum(a[i][x] for a in d) for x in used} for i in (0, 1))
+        self.dgrad_dkk, self._dprimary_dkk = _gradient_dkk(rec.spec, [{s: (dR[s] + dN[s]).real for s in used}, {s: dR[s].real for s in used}],
+                                                           self.clkk_n1)                     # (the second of the response alone)
         self.dkk = self.dN1_dkk + self.dgrad_dkk
         spectra = [s for s in used if s != "BB"]             # (lensed BB is a poor proxy of the gradient spectrum)
         self.dprimary_dcmb = {s: dR[s].real for s in spectra}
@@ -184,7 +282,7 @@ class LikelihoodData:
         if not spectra:
             self.cov_cmb = self.cov_cmb_same_sky = np.zeros_like(self.cov)
             return
-        N = _cmb_noise(recs, rec.lmax)
+        N = _cmb_noise((rec._mean_rec(),) if patches else recs, rec.lmax)
         for i, field in enumerate("TE"):
             missing = ~np.isfinite(N[i])
             if any(np.any(d[:, missing]) for k, d in self.dcmb.items() if field in k):
@@ -205,6 +303,10 @@ class LikelihoodData:
         # is -X_a n_b, taken as symmetric in a and b (for TE; the parts from lensing T and E differ slightly)
         same = all(r.one_map for r in recs) and not (cross and rec.separate_maps)
         self.cov_cmb_same_sky = (wick(C, N) + wick(N, C) + 2 * wick(N, N)) / 4 if same else None
+
+    def __getstate__(self):
+        """Without the reconstruction, which cannot be pickled and only simulated_cov needs"""
+        return self.__dict__ | {"rec": None}
 
     def cmb_covariance(self, cov):
         """The covariance of the bands from that of the measured CMB spectra D_l, for the spectra in the order of
@@ -235,27 +337,96 @@ class LikelihoodData:
         N0 (default the fiducial one; for data its realization-dependent version, rec.RDN0) and the fiducial biases"""
         return self.bin(cl) - self.bin(self.N0 if N0 is None else N0) - self.bin(self.bias)
 
-    def theory(self, clkk=None, cmb=None):
+    def theory(self, clkk=None, cmb=None, order=2):
         """The mean of bandpowers() for a model with C^kappakappa_L = clkk and the lensed CMB spectra cmb, a dict of raw
         C_l in muK^2 with the keys of self.dcmb (TT, EE, TE or len_TT, ...). Omit either argument to use its
         fiducial value. Give clkk to at least Lmax. Beyond its end the corrections use the fiducial spectrum
-        (with a warning if that part of them is more than 0.5% of a band); the length of self.clkk_n1 has it all."""
+        (with a warning if that part of them is more than 0.5% of a band); the length of self.clkk_n1 has it all.
+
+        order=1: linear in the changes of the spectra, as the dataset of save_cmblikes.  order=2 (the default) also has the products of
+        the changes of C^kappakappa with those of the CMB, band by band, for a change of N1 with the CMB in proportion to that of the
+        squared response: exact for these products if all the CMB spectra change by the same factor.  For 5% more A_s they are 0.7% of
+        the bands.  The squares of the changes of the CMB are left out."""
+        if order not in (1, 2):
+            raise ValueError(f"order must be 1 or 2, not {order!r}")
         if clkk is not None and np.ndim(clkk) != 1:
             raise ValueError("clkk must be a one-dimensional spectrum")
-        out = self.bin(self.clkk if clkk is None else clkk)
-        if clkk is not None:
-            n = min(len(clkk), len(self.clkk_n1))
-            fixed = self.dkk[:, n:] @ self.clkk_n1[n:]
-            if np.any(np.abs(fixed) > 5e-3 * np.abs(self.bin(self.clkk))):
-                warnings.warn(f"clkk ends at L = {n - 1}: the correction from the lenses at L = {n}-{len(self.clkk_n1) - 1}, up to "
-                              f"{np.max(np.abs(fixed / self.bin(self.clkk))):.1%} of the bands, is that of the fiducial "
-                              "spectrum", RuntimeWarning, stacklevel=2)
-            out = out + self.dkk[:, :n] @ (np.asarray(clkk, float)[:n] - self.clkk_n1[:n])
-        return out if cmb is None else out + self.cmb_correction(cmb)
+        fid = self.bin(self.clkk)
+        out = fid if clkk is None else self.bin(clkk)
+        cmb_shift = 0.0 if cmb is None else self.cmb_correction(cmb)
+        if clkk is None:
+            return out + cmb_shift
+        n = min(len(clkk), len(self.clkk_n1))
+        fixed = self.dkk[:, n:] @ self.clkk_n1[n:]
+        if np.any(np.abs(fixed) > 5e-3 * np.abs(fid)):
+            warnings.warn(f"clkk ends at L = {n - 1}: the correction from the lenses at L = {n}-{len(self.clkk_n1) - 1}, up to "
+                          f"{np.max(np.abs(fixed / fid)):.1%} of the bands, is that of the fiducial "
+                          "spectrum", RuntimeWarning, stacklevel=2)
+        dk = np.asarray(clkk, float)[:n] - self.clkk_n1[:n]
+        if order == 2:
+            if not hasattr(self, "_dprimary_dkk"):
+                raise AttributeError("this LikelihoodData was saved by an earlier version, without the terms of order=2: make it again with "
+                                     "likelihood_data, or use order=1")
+            # 2 d ln R, times the changes of the signal and of the N1 of its lenses, which is quadratic in the CMB spectra as R^2 is
+            dlnR2 = self._dprimary_dkk[:, :n] @ dk + (0 if cmb is None else self._shift(self.dprimary_dcmb, cmb))
+            dlnR2 = np.divide(dlnR2, fid, out=np.zeros_like(fid), where=fid > 0)
+            out = out + dlnR2 * (out - fid + self.dN1_dkk[:, :n] @ dk)
+        return out + self.dkk[:, :n] @ dk + cmb_shift
+
+    def _shift(self, d, cmb):
+        """The bands for derivatives d and the change of the CMB spectra from the fiducial ones to cmb"""
+        return sum((a @ (_Dl(cmb, k, a.shape[1]) - self._Dl[k]) for k, a in d.items()), np.zeros(len(self.L)))
 
     def cmb_correction(self, cmb):
         """Shift of the predicted bands for CMB spectra cmb (as in theory) relative to the fiducial ones."""
-        return sum((d @ (_Dl(cmb, k, d.shape[1]) - self._Dl[k]) for k, d in self.dcmb.items()), np.zeros(len(self.L)))
+        return self._shift(self.dcmb, cmb)
+
+    def simulated_cov(self, n_sims=400, *, box=None, seed=0, mask=None, depth=None, lmax_unl=None, nthreads=None):
+        """The covariance of bandpowers() from n_sims flat-sky simulations of this estimator on a small periodic box, scaled to
+        the survey: a SimulatedCovariance, with cov for theory CMB spectra in the model and cov_same_sky for those measured from
+        the same maps, both total covariances to give to save_cmblikes(cov=).  It has what self.cov leaves out: the noise is not
+        Gaussian, and it is correlated with the lenses and, through the realized CMB, between the bands.  Each simulation has its
+        own RDN0 (the semi-analytic one, for its measured spectra).
+
+        This is an approximation for a survey: the covariance is taken relative to the Gaussian one of the simulations, which was
+        found to depend little on a mask and the variation of the depth (docs/validation.md), and multiplied by the Gaussian
+        standard deviations of the survey, those of self.cov.  For a PatchReconstruction the simulations have the mean depth, and
+        its matrices for the measured CMB spectra are those of the average over the patches.
+
+        box: side in radians, by default 10 degrees, or up to 30 for a low first band.  mask, depth: periodic square maps on the
+        box, of any resolution, to simulate them too, with the one isotropic filter: the mask that multiplies the maps (smooth on
+        the scale of the CMB modes), and the relative noise variance, which is scaled to the mean 1 with the weights mask^2 (the noise
+        of the estimator is that of the masked maps).  With a mask, the mean of the bands also has its mode coupling, which d
+        leaves out.  lmax_unl: band of the unlensed CMB and the lenses, by default lmax + 500.  The error of the variances is
+        sqrt(2 / n_sims).  A simulation takes a few tenths of a second on one core at lmax 4000."""
+        from .flatsky.covariance import simulated_covariance
+        rec = self.rec
+        if rec is None:
+            raise ValueError("simulated_cov needs the reconstruction, which a pickled or copied LikelihoodData does not have")
+        cross, N1 = isinstance(rec, CrossReconstruction), self.N1
+        if cross:
+            raise ValueError("simulated_cov is for the auto-spectrum of a reconstruction")
+        if isinstance(rec, PatchReconstruction):
+            if mask is not None or depth is not None:
+                raise ValueError("mask and depth are for a Reconstruction: those of a PatchReconstruction are in its Gaussian covariance")
+            rec, N1 = rec._mean_rec(), rec._mean_N1(self.flat)
+        if len(rec.exps) > 1:
+            raise ValueError("simulated_cov is for estimators of one data map")
+        return simulated_covariance(self, rec, N1, n_sims, box, seed, mask, depth, lmax_unl, nthreads)
+
+    def sample_cov(self, cl, N0=None, cmb=None):
+        """The covariance of bandpowers() from your own simulations, treated as the data (a SimulatedCovariance, not scaled)
+        cl: (n_sims, Lmax + 1) the power spectra of the normalized reconstructions, or anything that bandpowers takes one by one.
+        N0: that of each simulation, realization-dependent as for the data (rec.RDN0 of its measured spectra, or a Monte Carlo
+        one), or one for all.
+        cmb: a sequence of the measured signal spectra of each simulation, dicts as for cmb_correction, for cov_same_sky."""
+        cl = list(cl)
+        N0s = [N0] * len(cl) if N0 is None or np.ndim(N0) == 1 else list(N0)
+        if len(N0s) != len(cl) or (cmb is not None and len(cmb) != len(cl)):
+            raise ValueError("cl, N0 and cmb must have the same number of simulations")
+        x = np.array([self.bandpowers(c, n) for c, n in zip(cl, N0s)])
+        y = None if cmb is None else x - np.array([self.cmb_correction(c) for c in cmb])
+        return SimulatedCovariance(x, y, self.cov, np.ones(len(self.L)))
 
     def save_cmblikes(self, root, bandpowers=None, cov=None, marginalize=False, lmax=None, calibration=None, *,
                       cmb=None, cmb_cov=None, same_sky=False):
